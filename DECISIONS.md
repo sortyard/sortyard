@@ -732,3 +732,54 @@ provenance; where they conflict, the amendment wins.
   limit after it); a separate state for capacity (the ticket names `waiting`).
 - **To reverse:** remove `capacity` from the three states' `next`; a capacity result is then an
   outcome the state does not have, and the state's limit and default apply as before.
+
+## SY-DEC-018 — The Walwarden release workflow canaries on Container Apps revisions (2026-11-28)
+
+- **Context:** phase 2 of HARNESS-V3 (SORTYARD-245 to 250; origin: owner, phase 2 of the plan).
+  Section 3.4 names Argo Rollouts for the canary, but Walwarden runs on Azure Container Apps
+  (walwarden-web and walwarden-docs), not on Kubernetes, and its deploy.yml builds, migrates and
+  promotes on every push to main. The plan leaves the mapping open, so the build lead ran one
+  bounded design consult (Fable, 2026-11-28) and records its answer here. Provisional until the
+  phase 2 exit evidence (SORTYARD-250).
+- **Choice:**
+  - Both apps move to multiple-revision mode. A release is a new revision at zero traffic with
+    the label `canary`, probed at its label URL by the independent prober (SORTYARD-247), which
+    asserts the commit served (`WALWARDEN_COMMIT_SHA`). No weighted canary traffic.
+  - Promote and rollback are traffic changes on both apps together (both or neither), made by
+    the release worker through ARM (`configuration.ingress.traffic`). A failed canary loses its
+    label and the revision is deactivated.
+  - Revisions are created by walwarden's deploy.yml (build, `prisma migrate deploy`, template
+    apply), started by the release workflow by `workflow_dispatch` with `stage=canary` and the
+    sha. One walwarden repo variable, `RELEASE_OWNER` (`deploy-yml` or `sortyard`), says who
+    promotes: deploy.yml's promote and live jobs run only for `deploy-yml`, and the release
+    worker refuses any traffic change unless it reads `sortyard`. No dual-write; moving back is
+    flipping the variable.
+  - Migrations run before the canary and must be expand-only (section 3.4, rule 8): the canary
+    stage refuses a release with a destructive migration. A failed canary leaves expand
+    migrations applied; nothing is migrated down.
+  - The release code is `src/sortyard/release`, its own Temporal workflow on the same engine with
+    its own task queue and Deployment. The kernel does not import it, so it is not counted
+    (criterion 10, SY-DEC-010). It shares the engine module and reaches items through the API, as
+    the red-main observer does (SY-DEC-014). Section 4 of the plan calls the release workflow
+    kernel, so the day-28 verdict reports both sizes: counted kernel, and kernel plus release.
+  - The release worker runs in aks-obs-01, namespace `sortyard`, under a user-assigned managed
+    identity federated to its service account, with a custom role scoped to the two container
+    apps (read, write, revisions read, activate and deactivate). ARM has no traffic-only action,
+    so `write` is whole-app write; recorded as a limit. The GitHub App needs `actions: write` and
+    variables read on walwarden.
+  - The phase 2 broken-change drill runs on scratch apps (`walwarden-drill-web`,
+    `walwarden-drill-docs`) from the same template, with no custom domains, under a separate
+    product config, from a branch that is never merged. The port refuses any app not named in its
+    product config.
+- **Alternatives considered:** weighted canary traffic (real users on an unproven release, and at
+  one or two replicas the prober is the only analysis); building in the release worker (it would
+  duplicate the deployer identity's Key Vault, ACR and deployment rights in the kernel's
+  cluster); running on the walwarden-deploy runner (lease timers and rollback would hang on a
+  product CI runner, and the prober must be independent of product CI); a flagged zero-weight
+  revision on the production app for the drill (the drill is the first proof that zero weight is
+  safe).
+- **Not verified here:** whether walwarden-web does background work at start that a zero-weight
+  revision would perform against production data; whether aks-obs-01 has the OIDC issuer and
+  workload identity enabled.
+- **To reverse:** set `RELEASE_OWNER=deploy-yml`; deploy.yml promotes as before (the `traffic`
+  parameter defaults to the latest revision at 100).
