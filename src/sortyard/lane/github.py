@@ -148,11 +148,9 @@ class GitHub(Protocol):
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         """A new installation token for that one repository with those permissions only."""
-        ...
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
         """The pull request of a branch of the repository: the open one, else the newest."""
-        ...
 
     def open_pull(
         self, token: Token, repository: str, *, branch: str, base: str, title: str, body: str = ""
@@ -160,29 +158,23 @@ class GitHub(Protocol):
 
     def required_checks(self, token: Token, repository: str, branch: str) -> tuple[str, ...]:
         """The checks the branch's protection requires; none for an unprotected branch."""
-        ...
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
-        ...
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         """Merge the pull request if its head is `head`; the merge commit."""
-        ...
 
     def parents(self, token: Token, repository: str, sha: str) -> tuple[str, ...]:
         """The parent commits of a commit, in order."""
-        ...
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
-        ...
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         """The refs whose name starts with `refs/<prefix>`."""
-        ...
 
     def create_ref(self, token: Token, repository: str, ref: str, sha: str) -> None: ...
 

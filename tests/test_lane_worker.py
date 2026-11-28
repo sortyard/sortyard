@@ -623,7 +623,7 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
     async def scenario(w: World) -> list[Mapping[str, Any]]:
         launcher = w.launcher()
         registry = Registry()
-        owners = {**dict.fromkeys([*scripted, "need"], other), **launcher.owners()}
+        owners = {**dict.fromkeys([*scripted, "need", "person"], other), **launcher.owners()}
         register(registry, owners=owners, decide=lambda question: None, record=events.append)
         async with time_skipping_engine() as skipping:
             engine = skipping.engine

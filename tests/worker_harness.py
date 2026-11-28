@@ -73,7 +73,10 @@ seen.write_text(json.dumps({
 def commit(name):
     # The branch is in the content, so two items' commits are never the same commit.
     branch = git("rev-parse", "--abbrev-ref", "HEAD").strip()
-    pathlib.Path(name).write_text("made by the agent on " + branch + "\n")
+    path, text = pathlib.Path(name), "made by the agent on " + branch + "\n"
+    if path.exists():  # a second fix of the same branch: a new commit all the same
+        text = path.read_text() + "again on " + git("rev-parse", "HEAD")
+    path.write_text(text)
     git("add", name)
     git("commit", "-q", "-m", "add " + name)
 

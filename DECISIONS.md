@@ -605,3 +605,55 @@ provenance; where they conflict, the amendment wins.
   own limits.
 - **To reverse:** set `redMain.enabled=false`; open triage items are withdrawn by request like
   any item.
+
+## SY-DEC-015 — The table answers a question once; churn and repeats go to a person (2026-11-28)
+
+- **Context:** SORTYARD-252 (SY-V3-CHURN-BOUNDED; origin: harness, not an owner ask; authority:
+  owner 2026-11-24 "what I dont want to happen for anything is standing still", INTENTS I62).
+  Two live cases. WW-PR-DEPLOY-GATE-INITDB-CAUSE (2026-11-25) went reviewing, fixing, checking
+  and reviewing about twelve times; twice fixing hit its repeat-finding limit and the table
+  answered resume at once. WALWARDEN-226 and 230 (2026-11-27/28) failed every build: the repeat
+  rule sent them to `waiting` on the need "a different answer", which no one owns; at its 24h
+  limit the table answered resume, and resume went back to that wait, for ever, holding both
+  lane slots. Nothing bounded the table's own answers, and nothing bounded the number of
+  rounds: HARNESS-V3 section 3.6 says rounds "stop on evidence of repetition, never on a count",
+  and the fixing limit did exactly that.
+- **Choice** (`src/sortyard/kernel/item_states.toml`, `src/sortyard/kernel/item.py`):
+  1. The table's own answer is given to a question (the state the item came from, the cause,
+     the outcome and the action; not the detail, which changes with each finding) once in the
+     item's life. Policy and the item's own default are not limited by this.
+  2. `fixing` carries a round budget: `rounds = 6` on its repeat-finding limit. The seventh
+     time the item enters fixing with a finding since a person last decided, the limit passes at
+     once with the cause `rounds`, and the decision gets the action `narrow-or-split`. The table
+     does not answer a question of cause `rounds`; a policy rule may.
+  3. The table does not answer a question that comes from the wait on "a different answer".
+  4. Each of those, like a decision that repeats straight after the same answer, gets the
+     decision's on-repeat answer. In the shipped table that is now `escalate`, to the new state
+     `escalated`: owner `person`, a wait on a named need (limit 24h; default: re-arm), reason
+     `person-must-answer`. Entering it writes one escalation Event per stay
+     (`sortyard.lane.runtime`), and the tracker view shows the state, owner and reason. Its
+     owner dispatches nothing, so no model is called. Every way into it (a policy that answers
+     `escalate` included) records the need and the question a person must answer; a request the
+     table answers, which resumes the same stay, writes no second Event. A person answers with a
+     decision request, as for any change; the shipped policy grants an operator's withdraw and
+     recheck. Only a request policy grants starts the round budget again: a request the table
+     answers (the red-main observer's evidence, a resume no rule grants) does not.
+  5. These rules hold for a table of version 2 and later. The shipped table is now version 2; an
+     item started on version 1 keeps the rules it ran on (next point).
+- **Departures, recorded:** the round budget is a count, which section 3.6 rules out; the ticket
+  asks for it and the live case shows rounds that each find something new can still loop. The
+  "a different answer" wait of section 3.1's repeat rule is replaced, in the shipped table, by
+  the person's wait. The numbers (6 rounds, 24h before re-arming the escalation) and the
+  question key are the build team's and provisional: each is one value in the data file or one
+  line in the workflow.
+- **Consequences:** an item can no longer reach a decision more than once for the same reason
+  with only the table answering. An escalated item holds its lane slot until a person answers
+  (as any wait does). Items started before this change keep the table they started with
+  (`from_record`), version 1, and with it the rules they ran on: their histories replay under
+  the new code on the path they took (`tests/item_v1.py` is the code before this change, and a
+  test replays its histories of both live cases under the new code). They are not bounded by
+  this change: WALWARDEN-226 and 230 still need a person's withdraw or recheck by request.
+  `tests/test_item_workflow.py`, `tests/test_state_table.py` and
+  `tests/test_lane_runtime.py` hold the behaviour.
+- **To reverse:** set `on-repeat = "wait"` and remove `rounds` in the table; the once-only rule
+  is the `escalate` condition in `item_workflow`.

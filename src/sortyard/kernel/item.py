@@ -16,8 +16,8 @@ outcome arrives later as an input signal (`send_outcome`), which is how a webhoo
 a build, a check or a review finished. Either way the limit covers the whole stay.
 
 Nothing an owner, the decision service or a signal sends can stop the workflow: a reply that is
-not understood counts as no reply, and the limit and its default still apply. Two rules keep an
-item from spinning between rounds with no timer:
+not understood counts as no reply, and the limit and its default still apply. These rules keep
+an item from spinning between rounds with no timer, or churning between rounds for ever:
 
 - An outcome the state does not know is not acted on at once. The item stays until the limit
   passes, then takes the default. So an owner that keeps answering nonsense is dispatched once
@@ -25,6 +25,10 @@ item from spinning between rounds with no timer:
 - A decision that repeats (the same question, straight after it got the same answer) does not
   give that answer again. It gives the table's `on-repeat` answer, which leads to a wait on a
   named need: "a different answer". That is a stop on evidence of repetition, not on a count.
+- The table's own answer is given to a question (state, cause, outcome, action) once in the
+  item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
+  counted since a person last decided) or one from the wait on a different answer: those get
+  the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -126,12 +130,8 @@ def _is_answer(candidate: Any, state: State) -> bool:
     if not isinstance(candidate, Mapping):
         return False
     answer, reverse = candidate.get("answer"), candidate.get("reverse")
-    return (
-        isinstance(answer, str)
-        and answer in state.next
-        and isinstance(reverse, str)
-        and bool(reverse.strip())
-    )
+    named = isinstance(answer, str) and answer in state.next
+    return named and isinstance(reverse, str) and bool(reverse.strip())
 
 
 async def start_item(
@@ -232,16 +232,11 @@ def _request(received: Any) -> dict[str, Any] | None:
 
 def _apply_default(state: State, default: Default, retries_used: dict[str, int]) -> str:
     """The state the declared default sends the item to; counts the retries it spends."""
-    if default.kind == "retry":
-        used = retries_used.get(state.name, 0)
-        if used < default.retries:
-            retries_used[state.name] = used + 1
-            return state.name
-        retries_used.pop(state.name, None)
-    if default.kind in ("to", "retry"):
-        assert default.to is not None
-        return default.to
-    return state.name  # redispatch
+    used = retries_used.pop(state.name, 0)
+    if default.kind == "retry" and used < default.retries:
+        retries_used[state.name] = used + 1
+        return state.name
+    return default.to or state.name  # redispatch names no state: it stays
 
 
 def _limit_for(state: State, tier: str, detail: Payload) -> timedelta | None:
@@ -267,6 +262,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 
 REQUESTED = "@request"
+NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 
 
 class _Inputs:
@@ -347,6 +343,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
+    rounds = 0  # stays entered with a finding since a person last decided
+    table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
     # outcome moves the item on, so only a decision that comes straight back repeats.
@@ -394,11 +392,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "resumed": resumed,
                 "detail": detail,
                 "entered_at": entered.isoformat(),
-                "outcome": None,
-                "default": None,
-                "action": None,
-                "decision": None,
-                "request": None,
+                # What the move into the state was: `move` gives those it has.
+                **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
                 **move,
             },
         )
@@ -434,20 +429,28 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
+            bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
+            again = (key := [*asked[:3], question["action"]]) in table_answered
+            again = again or question["cause"] == "rounds"
+            escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
-            if not requested and last_decision == [*asked, answer]:
-                # The same question, straight after the same answer: giving it again would
-                # go round again. Wait on a named need instead: a different answer.
+            if not requested and (escalate or last_decision == [*asked, answer]):
+                # The same question, straight after the same answer, would go round again; and
+                # the table may not answer this one itself. Wait on a different answer instead.
                 assert default.on_repeat is not None
-                source, answer = "repeat", default.on_repeat
+                source, answer = "escalation" if escalate else "repeat", default.on_repeat
                 reverse = "Close the need, or send the item a decision with a different answer."
-                detail = {"need": "a-different-answer", "question": question}
+            if answer == default.on_repeat and (bounded or source == "repeat"):
+                detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
             if not requested:
                 last_decision = [*asked, answer]
+                table_answered += [key] if source == "table" else []
                 # A decision starts progress over: the findings seen before it no longer count.
                 findings.clear()
+            elif source == "policy":
+                rounds = 0  # a person's request was granted: the round budget starts again
             target = state.next[answer]
             move = {
                 **here,
@@ -476,8 +479,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = deciders[0]
             continue
 
-        # Evidence of repetition: the item enters with a finding it entered with before.
-        repeated = False
+        # Evidence of repetition: the item enters with a finding it entered with before; or
+        # it enters with a finding once more than its round budget allows.
+        repeated, cause, unknown = False, "limit", None
         if (
             not resumed
             and declared_limit.kind == "repeat-finding"
@@ -485,9 +489,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         ):
             repeated = detail["finding"] in findings
             findings.append(detail["finding"])
+            rounds += 1
+            if 0 < declared_limit.rounds < rounds:
+                repeated, cause = True, "rounds"
 
         outcome: tuple[str, dict[str, Any]] | None = None
-        cause, unknown = "limit", None
         if resumed:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)

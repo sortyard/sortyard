@@ -65,14 +65,16 @@ class Limit:
     """How long an item may stay in a state.
 
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
-    `repeat-finding` (by progress, with a time bound by risk tier in `by_tier`), `same-pass` or
-    `none`. `text` is the limit in words, for records and the tracker view.
+    `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
+    budget in `rounds`, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
+    records and the tracker view.
     """
 
     kind: str
     text: str
     duration: timedelta | None = None
     by_tier: Mapping[str, timedelta] = field(default_factory=dict)
+    rounds: int = 0
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,9 @@ def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
+        rounds = rest.pop("rounds", 0) if by == "repeat-finding" else 0
+        if type(rounds) is not int or rounds < 0:
+            raise _fail(name, "limit rounds must be a whole number (0: no round budget)")
         try:
             durations = {key: parse_duration(str(value)) for key, value in rest.items()}
         except ValueError as error:
@@ -153,8 +158,9 @@ def _limit(name: str, raw: Any) -> Limit:
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
         if by == "repeat-finding" and durations:
-            words = f"the same finding twice, or by risk tier: {text}"
-            return Limit("repeat-finding", words, by_tier=durations)
+            budget = f", more than {rounds} findings" if rounds else ""
+            words = f"the same finding twice{budget}, or by risk tier: {text}"
+            return Limit("repeat-finding", words, by_tier=durations, rounds=rounds)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
         raise _fail(
@@ -390,6 +396,7 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 "text": limit.text,
                 "duration": seconds(limit.duration),
                 "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
+                "rounds": limit.rounds,
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
@@ -421,6 +428,7 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
                 by_tier={
                     tier: timedelta(seconds=value) for tier, value in limit["by_tier"].items()
                 },
+                rounds=limit.get("rounds", 0),  # absent from a record made before the budget
             ),
             default=default and Default(**default),
             next=raw["next"],

@@ -155,8 +155,9 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
     runtime = kernel.assemble(settings)
     assert sorted(runtime.owners) == TABLE_OWNERS
     runtime.register(Registry())  # nothing missing
-    # Only the capability-checker has no look: it answers in its own step, every time.
-    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == ["capability-checker"]
+    # Two owners have no look: the capability-checker answers in its own step, every time, and
+    # a person's answer comes as a decision request, which is not observed (SY-V3-CHURN-BOUNDED).
+    assert sorted(set(TABLE_OWNERS) - set(runtime.looks)) == ["capability-checker", "person"]
     for owner in TABLE_OWNERS:
         without = {name: fn for name, fn in runtime.owners.items() if name != owner}
         with pytest.raises(ValueError) as refused:

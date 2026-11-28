@@ -26,6 +26,9 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+- **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
+  owned by a person (escalated) is recorded with one escalation Event per stay. The person's
+  owner dispatches nothing: a person answers with a decision request.
 """
 
 from __future__ import annotations
@@ -67,6 +70,7 @@ from sortyard.lane.worker import probes as worker_probes
 PUSHED = frozenset({"built", "fixed"})
 UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's docstring)
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
+PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 
 
@@ -192,12 +196,16 @@ def build(
         **launcher.owners(),
         CI_OWNER: looks[CI_OWNER],  # as its look: a closed pull request is opened again
         MERGE_OWNER: looks[MERGE_OWNER],
+        PERSON_OWNER: lambda call: None,
     }
     ledger = Ledger(connect)
 
     def record(transition: Payload) -> None:
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
-            return ledger.record(transition)
+            ledger.record(transition)
+            if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
+                ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
+            return
         tenant, item = str(transition["tenant"]), str(transition["item"])
         try:
             spec, branch = items.spec(tenant, item), branch_of(item)
