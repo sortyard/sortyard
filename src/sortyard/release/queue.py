@@ -10,7 +10,8 @@ head of the product's branch and signals it (`MERGE_SIGNAL`, `{"sha": ...}`).
 The queue. Merges signalled while a release runs wait in the engine (a signal is kept until it
 is read). When the release ends, the workflow takes every merge that arrived and releases the
 newest (the last signalled); the others are superseded and are named in that release. A release
-whose commit is already in an earlier release is not made again.
+whose commit is already in an earlier release is not made again: such a commit is dropped from
+the merges taken, and a newer one beside it is still released.
 
 A release, in order:
 
@@ -20,6 +21,8 @@ A release, in order:
    the release's items. The commits not in any earlier release are the candidates it takes
    (the newest is its commit, the rest are superseded); the ones that were in a failed release
    since are carried. The walk runs on the commits, so a merge the watcher never saw is named.
+   A walk that stops at `walk-limit` short of the last success fails the release as incomplete,
+   before any dispatch: a release never names less than it carries.
 2. **turn**: take the product's write turn. One workflow per product exists (its id), and it
    makes one release at a time; and before it dispatches, no run of the product's deploy
    workflow may be queued or in progress (SY-DEC-018: the handover, and canary applies under
@@ -110,9 +113,12 @@ async def release_workflow(ctx: Context, arg: Any) -> Any:
         if not merges:
             merges = [await ctx.wait_signal(MERGE_SIGNAL), *ctx.drain_signals(MERGE_SIGNAL)]
         queued = _shas(merges)
-        if not queued or queued[-1] in state["included"]:
+        # A commit released already (a head signalled again) is dropped, and only it: a newer
+        # merge in the same batch is still released.
+        fresh = [sha for sha in queued if sha not in state["included"]]
+        if not fresh:
             continue
-        record = await _release(ctx, product, state, queued[-1], queued)
+        record = await _release(ctx, product, state, fresh[-1], queued)
         included = [*state["included"], *record.get("candidates", [record["commit"]])]
         state = {
             "number": record["number"],
@@ -148,27 +154,41 @@ async def _release(
                 "origin": state["origin"],
             },
         )
-        turn = timedelta(seconds=product.turn_limit_seconds)
-        free = await ctx.step(
-            TURN_STEP,
-            {"product": config, "until": _when(ctx.now() + turn)},
-            limit=turn + MARGIN,
-        )
-        if free["busy"]:
+        if record["truncated"]:
+            # Fail closed: a release never names less than it carries, and a failed release
+            # does not move the last success, so no item is lost from the records.
             reason = (
-                f"no write turn within {turn}: runs of {product.workflow} still queued or in "
-                f"progress: {free['busy']}"
+                f"incomplete: {product.walk_limit} commits back from {commit} the walk did not "
+                f"reach the last release that succeeded ({record['since']}); the items of the "
+                "commits before them are not recorded, so nothing is dispatched (raise "
+                "walk-limit)"
             )
         else:
-            record["run"] = await ctx.step(DISPATCH_STEP, {"product": config, "commit": commit})
-            limit = timedelta(seconds=product.run_limit_seconds)
-            done = await ctx.step(
-                AWAIT_STEP,
-                {"product": config, "run": record["run"]["id"], "until": _when(ctx.now() + limit)},
-                limit=limit + MARGIN,
+            turn = timedelta(seconds=product.turn_limit_seconds)
+            free = await ctx.step(
+                TURN_STEP,
+                {"product": config, "until": _when(ctx.now() + turn)},
+                limit=turn + MARGIN,
             )
-            record["run"], record["images"] = done["run"], done["images"]
-            outcome, reason = _judge(product, done, limit)
+            if free["busy"]:
+                reason = (
+                    f"no write turn within {turn}: runs of {product.workflow} still queued or in "
+                    f"progress: {free['busy']}"
+                )
+            else:
+                record["run"] = await ctx.step(DISPATCH_STEP, {"product": config, "commit": commit})
+                limit = timedelta(seconds=product.run_limit_seconds)
+                done = await ctx.step(
+                    AWAIT_STEP,
+                    {
+                        "product": config,
+                        "run": record["run"]["id"],
+                        "until": _when(ctx.now() + limit),
+                    },
+                    limit=limit + MARGIN,
+                )
+                record["run"], record["images"] = done["run"], done["images"]
+                outcome, reason = _judge(product, done, limit)
     except (StepFailed, LimitPassed) as error:
         reason = str(error)
     record |= {"outcome": outcome, "reason": reason, "ended_at": _when(ctx.now())}
@@ -249,8 +269,12 @@ def register(
             except GitHubError as error:
                 log.warning("turn of %s not read: %s", product.product, error)
                 busy = ["unread"]  # unknown: not free
-            if not busy or clock() >= until:
-                return {"busy": busy}
+            # A read that returns after the deadline grants nothing: the turn was not free
+            # within the limit.
+            if clock() >= until:
+                return {"busy": busy or ["the limit passed"]}
+            if not busy:
+                return {"busy": []}
             sleep(product.poll_seconds)
 
     def dispatch(arg: Mapping[str, Any]) -> dict[str, Any]:

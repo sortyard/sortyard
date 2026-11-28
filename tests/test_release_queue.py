@@ -19,7 +19,7 @@ import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 import pytest
@@ -35,9 +35,11 @@ from sortyard.release.config import ConfigError, Product
 from sortyard.release.github import ANNOTATION, DISPATCH, READS, HttpReleaseGitHub
 from sortyard.release.queue import (
     FAILED,
+    MERGE_SIGNAL,
     RELEASE_WORKFLOW,
     SUCCEEDED,
     TASK_QUEUE,
+    TURN_STEP,
     register,
     start_arg,
     workflow_id,
@@ -457,3 +459,131 @@ def test_the_service_names_a_missing_setting_and_exits_2(
     assert cli.main(["queue", "--once"]) == 2
     said = capsys.readouterr().err
     assert all(name in said for name in service.REQUIRED)
+
+
+def test_a_commit_signalled_again_in_a_batch_drops_only_itself() -> None:
+    """Release A ends with [B, A] buffered (B merged, then A's head signalled again, as a
+    restarted watcher does): A is dropped and B is still released (Codex review of PR 65)."""
+
+    async def scenario() -> None:
+        async with world() as w:
+            _, first = await w.merge("pr-1")
+            run_1 = await w.dispatched(1)
+            second_item, second = await w.merge("pr-2")
+            await w.engine.signal(workflow_id("walwarden"), MERGE_SIGNAL, {"sha": first})
+            await until(w.signals, lambda n: n == 3, "B, then A again, signalled")
+            w.finish(run_1)
+            w.finish(await w.dispatched(2))
+            one, two = await w.released(2)
+            assert one["commit"] == first
+            assert (two["commit"], two["outcome"], two["items"]) == (
+                second,
+                SUCCEEDED,
+                [second_item],
+            )
+            assert two["queued"] == [second, first]
+            assert w.repo.dispatched[1][2] == {"stage": "canary", "sha": second}
+
+    asyncio.run(scenario())
+
+
+def test_a_walk_cut_short_by_its_limit_fails_the_release_and_loses_no_item() -> None:
+    """A succeeds; then B, C and D merge while it runs, with walk-limit 2. The release of D
+    cannot see B: it fails as incomplete before any dispatch, and the last success stays A,
+    so a later release still walks back to A (Codex review of PR 65)."""
+
+    async def scenario() -> None:
+        async with world(replace(PRODUCT, walk_limit=2)) as w:
+            _, first = await w.merge("pr-a")
+            run_1 = await w.dispatched(1)
+            await w.merge("pr-b")
+            await w.merge("pr-c")
+            _, fourth = await w.merge("pr-d")
+            w.finish(run_1)
+            one, two = await w.released(2)
+            assert one["outcome"] == SUCCEEDED
+            assert (two["commit"], two["outcome"], two["run"]) == (fourth, FAILED, None)
+            assert two["truncated"] and two["reason"].startswith("incomplete: 2 commits back")
+            assert len(w.repo.dispatched) == 1
+            _, fifth = await w.merge("pr-e")
+            *_, three = await w.released(3)
+            assert (three["commit"], three["since"], three["outcome"]) == (fifth, first, FAILED)
+            assert len(w.repo.dispatched) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_read_after_its_deadline_grants_no_dispatch() -> None:
+    """The deploy run clears on a read made after the turn's deadline (the poll interval is
+    longer than what is left): that read does not grant the turn (Codex review of PR 65)."""
+    now = [1_800_000_000.0]
+    fake = FakeGitHub(APP_ID, KEY.public_key(), clock=lambda: now[0])
+    with serving(fake) as url:
+        repo = fake.repo(REPO, GRANT)
+        deploy = fake.workflow(repo, DEPLOY, "deploy", dispatch=("stage", "sha"))
+        busy = fake.workflow_run(repo, deploy, None)
+        until_at = now[0] + 1.0
+
+        def arriving(seen: Any) -> None:
+            if seen.operation == "actions/list-workflow-runs" and now[0] >= until_at:
+                fake.run_of(repo, busy)["conclusion"] = "success"
+
+        fake.arriving = arriving
+        registry = Registry()
+        port = HttpReleaseGitHub(APP_ID, PEM, base_url=url, clock=lambda: now[0])
+        clock = lambda: now[0]  # noqa: E731
+        register(registry, port, lambda _: None, clock=clock, sleep=_advance(now))
+        product = replace(PRODUCT, poll_seconds=0.6)
+        until_text = datetime.fromtimestamp(until_at, UTC).isoformat()
+        answer = registry.steps[TURN_STEP].function(
+            {"product": product.to_dict(), "until": until_text}
+        )
+    assert answer == {"busy": ["the limit passed"]}
+    assert fake.run_of(repo, busy)["conclusion"] == "success"  # it did clear, too late
+    fake.verify()
+
+
+def _advance(now: list[float]) -> Callable[[float], None]:
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return sleep
+
+
+def test_every_page_of_a_runs_jobs_and_annotations_is_read() -> None:
+    """A second, different web image on the second page of annotations fails the release, and
+    an image named by a job on the second page of jobs is found (Codex review of PR 65)."""
+
+    async def scenario() -> dict[str, Any]:
+        async with world() as w:
+            _, first = await w.merge("pr-1")
+            run_1 = await w.dispatched(1)
+            notes = (
+                (ANNOTATION, f"web {image('web', first)}"),
+                (ANNOTATION, f"docs {image('docs', first)}"),
+                *(("lint", f"note {n}") for n in range(98)),
+                (ANNOTATION, f"web {image('web', 'other')}"),
+            )
+            w.fake.finish_run(w.repo, run_1, "success", notes)
+            (one,) = await w.released(1)
+            return one
+
+    one = asyncio.run(scenario())
+    assert one["outcome"] == FAILED and "for site web" in one["reason"]
+    assert len(one["images"]["web"]) == 2
+
+    fake = FakeGitHub(APP_ID, KEY.public_key())
+    with serving(fake) as url:
+        repo = fake.repo(REPO, GRANT)
+        deploy = fake.workflow(repo, DEPLOY, "deploy", dispatch=("stage", "sha"))
+        run = fake.workflow_run(repo, deploy, None)
+        fake.finish_run(repo, run, "success")
+        reference = image("web", "x")
+        fake.run_of(repo, run)["jobs"] = [
+            {"id": 80_000 + n, "name": f"job {n}", "notes": []} for n in range(100)
+        ] + [{"id": 80_100, "name": "canary", "notes": [(ANNOTATION, f"web {reference}")]}]
+        found = HttpReleaseGitHub(APP_ID, PEM, base_url=url).images(REPO, run)
+    assert found == {"web": [reference]}
+    pages = [seen.query["page"] for seen in fake.seen("actions/list-jobs-for-workflow-run")]
+    assert pages == ["1", "2"]
+    fake.verify()

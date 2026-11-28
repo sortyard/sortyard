@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
 
@@ -37,7 +37,11 @@ DIGEST_PINNED = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 # A run in any of these states is not finished: it holds, or waits for, the product's runner.
 UNFINISHED = ("queued", "in_progress", "waiting", "requested", "pending")
 PAGE = 100
+# Pages read of a run's jobs, or of one job's annotations, before the read fails: never a
+# verdict on part of what the run said.
+MAX_PAGES = 10
 KEEP_TOKEN_UNTIL = timedelta(minutes=5)  # before it expires
+_Item = TypeVar("_Item")
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,8 @@ class ReleaseGitHub(Protocol):
     def run(self, repository: str, run_id: int) -> Run: ...
 
     def images(self, repository: str, run_id: int) -> dict[str, list[str]]:
-        """By site, every image reference the run's jobs named (see the module docstring)."""
+        """By site, every distinct image reference the run's jobs named, read from every page
+        of its jobs and their annotations (see the module docstring)."""
 
 
 def _expires(token: Token) -> datetime:
@@ -173,30 +178,46 @@ class HttpReleaseGitHub(HttpGitHub):
 
         return self._read(shape, "GET", path, token)
 
+    def _pages(
+        self,
+        shape: Callable[[Any], list[_Item]],
+        path: str,
+        token: Token,
+        query: Mapping[str, Any],
+    ) -> list[_Item]:
+        """Every page of a list, read until a page comes back short. More than `MAX_PAGES` is
+        an error: nothing is judged on a part of the list."""
+        found: list[_Item] = []
+        for page in range(1, MAX_PAGES + 1):
+            listed = self._read(shape, "GET", path, token, query={**query, "page": page})
+            found += listed
+            if len(listed) < PAGE:
+                return found
+        raise GitHubError(0, "GET", path, f"more than {MAX_PAGES} pages")
+
     def images(self, repository: str, run_id: int) -> dict[str, list[str]]:
         token = self._token(repository, READS)
-        path = f"/repos/{repository}/actions/runs/{run_id}/jobs"
-        checks = self._read(
+        checks = self._pages(
             lambda r: [int(str(job["check_run_url"]).rsplit("/", 1)[1]) for job in r["jobs"]],
-            "GET",
-            path,
+            f"/repos/{repository}/actions/runs/{run_id}/jobs",
             token,
-            query={"filter": "latest", "per_page": PAGE},
+            {"filter": "latest", "per_page": PAGE},
         )
         found: dict[str, list[str]] = {}
         for check in checks:
-            notes = self._read(
+            notes = self._pages(
                 lambda r: [(each["title"], each["message"]) for each in r],
-                "GET",
                 f"/repos/{repository}/check-runs/{check}/annotations",
                 token,
-                query={"per_page": PAGE},
+                {"per_page": PAGE},
             )
             for title, message in notes:
                 site, _, image = str(message or "").strip().partition(" ")
-                if title == ANNOTATION and site and image.strip():
-                    found.setdefault(site, []).append(image.strip())
-        return found
+                named = found.setdefault(site, []) if title == ANNOTATION and site else None
+                # The same reference named twice is one image; two references are two.
+                if named is not None and image.strip() and image.strip() not in named:
+                    named.append(image.strip())
+        return {site: named for site, named in found.items() if named}
 
 
 __all__ = [

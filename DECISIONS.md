@@ -864,14 +864,19 @@ provenance; where they conflict, the amendment wins.
     last one. The release walks first parents from its commit back to the last release that
     succeeded, so a merge the watcher never saw, and the superseded ones, are named in it; the
     commits of failed releases since are carried into it. A release's items are the merged pull
-    requests of those commits (GitHub's pull requests of a commit).
+    requests of those commits (GitHub's pull requests of a commit). A walk that reaches `walk-limit`
+    before the last success fails the release as incomplete, before any dispatch; the last
+    success does not move, so no item drops out of the records. A commit signalled again is
+    dropped from the merges taken; a newer one beside it still releases.
   - The dispatch is `workflow_dispatch` on the configured ref with `stage` and `sha`, asking for
     the run's id (`return_run_details`): `ref` must be a branch or a tag, so the candidate goes
     in the `sha` input. One attempt: a second dispatch would start a second run.
+  - The write turn is free only on a read made before its deadline.
   - A run names its images in annotations titled `sortyard-release-image` (message: the site, a
     space, the image reference pinned by digest), read through the run's jobs. A release
     succeeded only when the run concluded `success` and every configured site named exactly one
-    digest-pinned image. Anything else (a step out of attempts, a limit passed, the run not
+    digest-pinned image, read from every page of the run's jobs and their annotations (more
+    than ten pages fails the read; two references for one site fail the release). Anything else (a step out of attempts, a limit passed, the run not
     successful, an image missing) fails the release; nothing is retried, and the next merge
     releases.
   - The release record (commit, candidates, superseded, carried, items, run, images, outcome,
