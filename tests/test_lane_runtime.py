@@ -596,8 +596,14 @@ def escalations(w: World, item: str) -> list[dict[str, Any]]:
     return [event for event in w.timeline(item) if event["transition"]["name"] == "escalation"]
 
 
-def deletes(w: World) -> int:
-    return sum(exchange.method == "DELETE" for exchange in w.cluster.exchanges)
+def deletes(w: World, item: str) -> int:
+    """How many DELETEs the cluster was asked for the item's Jobs, per-job secrets and briefs
+    (each named after one of its Jobs, `job_name`)."""
+    label = item_label(WS, item)
+    return sum(
+        exchange.method == "DELETE" and f"/sy-{label}-" in exchange.path
+        for exchange in w.cluster.exchanges
+    )
 
 
 @requires_postgres
@@ -631,11 +637,16 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                     lambda recorded: recorded.status == "completed",
                     "the workflow of R ended",
                 )
-                asked = deletes(w)
+                # Only R's. The cluster refuses every Job delete, M's too: M's fix launch, which
+                # first deletes its earlier Jobs, is refused and retried, and each pass the
+                # observer deletes the per-job secret of M's stay whose Job is not running. Those
+                # are M's, not R's cleanup; counting them made this test fail now and then
+                # (SORTYARD-264, SY-V3-CLEANUP-TEST-SCOPED).
+                asked = deletes(w, "R")
                 for _ in range(5):
                     await service.run_pass()
                     await w.turn()
-                assert deletes(w) == asked  # no longer retried
+                assert deletes(w, "R") == asked  # no longer retried
             finally:
                 await service.kill()
             (escalated,) = escalations(w, "R")
