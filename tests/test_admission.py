@@ -609,3 +609,32 @@ def test_the_api_service_admits_on_its_own_configuration(tmp_path: pathlib.Path)
                     server.server_close()
 
     asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_project_token_replaces_only_what_waits_on_it_within_its_project() -> None:
+    """A token confined to proj-a may not admit a replacement that would move the link of an
+    item of proj-b: refused (403, naming that item), and no link moves. A workspace-wide
+    operator's replacement moves every link, across projects."""
+    for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, lambda *_: None)):
+        assert api.ws("POST", "/items", "operator", body("OLD")).status == 201
+        for item, project_id in (("MINE", "proj-a"), ("THEIRS", "proj-b")):
+            asked = body(item, project_id=project_id, blocked_by=["OLD"])
+            assert api.ws("POST", "/items", "operator", asked).status == 201
+        ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+        for sequence, state in enumerate(("admitted", "decision", "withdrawn"), start=1):
+            enter(ledger, WS, "OLD", sequence, state)
+
+        def waits_on(conninfo: str = api.conninfo) -> dict[str, str]:
+            with psycopg.connect(conninfo) as conn:
+                found = conn.execute("SELECT item_id, blocked_by FROM sortyard.item_link")
+                return dict(found.fetchall())
+
+        before = rows(api)
+        refused = api.ws("POST", "/items", "grooming-agent", body("NEW", replaces="OLD"))
+        assert (refused.status, refused.body["reason_code"]) == (403, "project_scope")
+        assert "THEIRS" in refused.body["detail"] and "MINE" not in refused.body["detail"]
+        assert waits_on() == {"MINE": "OLD", "THEIRS": "OLD"}
+        assert rows(api) == before  # nothing admitted
+        assert api.ws("POST", "/items", "operator", body("NEW", replaces="OLD")).status == 201
+        assert waits_on() == {"MINE": "NEW", "THEIRS": "NEW"}

@@ -810,3 +810,38 @@ provenance; where they conflict, the amendment wins.
   the handover (no release workflow in a write step), then set `RELEASE_OWNER=deploy-yml`.
   deploy.yml promotes as before: its promote pins the new revision by name at 100%, and the
   `traffic` parameter returns to latest-revision only after no canary revision is active.
+
+## SY-DEC-019 — An escalated item gives its slot back and ends at its limit (2026-11-28)
+
+- **Context:** SORTYARD-262 (SY-V3-ESCALATION-FREES-SLOT; origin: harness, coordinator
+  2026-11-28; authority: INTENTS I68, I42, I62). The escalated state of SY-DEC-015 dispatched
+  nothing but kept the item's lane slot, and at its 24h limit re-armed: a wait on a person held
+  the lane still, for ever. WALWARDEN-226 and 230 hold both walwarden slots the same way on the
+  version 1 table.
+- **Choice** (state table version 3; `src/sortyard/kernel/item.py`, `lane/runtime.py`,
+  `kernel/admission.py`, `kernel/decision_policy.toml`):
+  1. Entering a person's state on a version 3 table, the record step deletes the item's slot
+     grant, so the next queued item can be dispatched.
+  2. A decision from that state whose answer sends the item back to work (rebuild, recheck,
+     wait) goes to `admitted` first and on to the answered state once the scheduler dispatches
+     it again: the item never works without a slot. An answer that ends it (withdraw) or keeps
+     it with the person does not.
+  3. escalated's default is `{ to = "decision", action = "unanswered" }`, and the shipped policy
+     answers that question `withdraw`: the stop contract's default, recorded with the
+     escalation's question. It is in the policy, not the table, because the decision state's
+     table default is one answer for every question.
+  4. The item's filer admits the work again under a new id with `replaces` naming the withdrawn
+     one: the links of the items it blocked move to the new item in the admission transaction.
+     Refused unless the replaced item ended unmerged and the new item's own blockers do not
+     already wait on it (which would make it wait on itself).
+  5. All of it holds for a table of version 3. Items started on version 1 or 2 keep the rules
+     they ran on; replay tests of a version 1 and a version 2 history hold that.
+- **Not here:** re-filing is the filer's step (for walwarden, whatever admits its items). Until
+  it re-files with `replaces`, the items the withdrawn one blocked stay queued, named in the
+  queue's `ended_blockers` and in getItem's `blocks`. The kernel cannot write the new spec.
+- **Kernel size:** `InMemoryGapRegistry` moved from `sortyard.kernel.preflight` to
+  `tests/gap_registry.py`. Nothing the kernel runs used it (the service runs `PgGapRegistry`);
+  it is the contract tests' reference implementation. The state table's record round trip was
+  written more compactly. No behaviour, spec line or test was dropped.
+- **To reverse:** set the table back to version 2 (escalated re-arms, keeps its slot); remove
+  the policy rule; `replaces` is optional and changes nothing when not given.

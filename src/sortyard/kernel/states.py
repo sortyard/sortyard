@@ -377,20 +377,14 @@ def to_record(table: StateTable) -> dict[str, Any]:
             "next": dict(state.next),
             "limit": limit
             and {
-                "kind": limit.kind,
-                "text": limit.text,
+                **asdict(limit),  # its durations as seconds:
                 "duration": seconds(limit.duration),
                 "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
-                "rounds": limit.rounds,
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
-    return {
-        "version": table.version,
-        "initial": table.initial,
-        "reasons": dict(table.reasons),
-        "states": states,
-    }
+    reasons, initial = dict(table.reasons), table.initial
+    return {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
 
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
@@ -402,19 +396,14 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
     states: dict[str, State] = {}
     for name, raw in record["states"].items():
         limit, default = raw["limit"], raw["default"]
+        by_tier = {
+            tier: timedelta(seconds=v) for tier, v in (limit or {}).get("by_tier", {}).items()
+        }
         states[name] = State(
             name,
             **{key: raw[key] for key in _PLAIN},
-            limit=limit
-            and Limit(
-                limit["kind"],
-                limit["text"],
-                duration=duration(limit["duration"]),
-                by_tier={
-                    tier: timedelta(seconds=value) for tier, value in limit["by_tier"].items()
-                },
-                rounds=limit.get("rounds", 0),  # absent from a record made before the budget
-            ),
+            limit=limit  # a record made before the round budget has no rounds: 0
+            and Limit(**{**limit, "duration": duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
             next=raw["next"],
             lifecycle=raw.get("lifecycle"),

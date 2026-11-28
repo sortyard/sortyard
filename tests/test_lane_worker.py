@@ -26,13 +26,7 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
-from sortyard.kernel.preflight import (
-    CAPACITY_MARGIN,
-    InMemoryGapRegistry,
-    Preflight,
-    ProbeResult,
-    TaskNeeds,
-)
+from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -60,6 +54,7 @@ from sortyard.lane.worker import (
     probes,
 )
 from tests.fake_jobs import FakeCluster
+from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
 from tests.worker_harness import (
     LANE,

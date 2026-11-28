@@ -247,7 +247,15 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "person-must-answer",
     )
     assert "a person must answer" in table.reasons["person-must-answer"]
-    assert escalated.default is not None and escalated.default.kind == "redispatch"
+    # Unanswered by its limit it goes to the decision (SY-V3-ESCALATION-FREES-SLOT), whose
+    # shipped policy withdraws it; it is never re-armed.
+    assert escalated.default is not None
+    assert (escalated.default.kind, escalated.default.to, escalated.default.action) == (
+        "to",
+        "decision",
+        "unanswered",
+    )
+    assert table.version == 3
     assert [state.kind for state in table.states.values()] == [
         *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
@@ -331,7 +339,7 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
     table = shipped()
     assert dispatched_without_bound(table) == []
     waits = [n for n, s in table.states.items() if s.default and s.default.kind == "redispatch"]
-    assert waits == ["escalated"] and table.state("escalated").kind == "need"
+    assert waits == []  # escalated, the last, ends at its limit since version 3
     for state in table.states.values():
         if state.default is not None and state.default.kind == "retry":
             assert state.default.retries >= 1 and state.default.to != state.name, state.name

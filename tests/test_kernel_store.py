@@ -15,9 +15,10 @@ from typing import Any
 import psycopg
 import pytest
 
-from sortyard.kernel.preflight import GapItem, GapRegistry, InMemoryGapRegistry, ProbeRecord
+from sortyard.kernel.preflight import GapItem, GapRegistry, ProbeRecord
 from sortyard.kernel.store import Items, PgGapRegistry
 from tests.api_harness import OTHER_WS, WS
+from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_db import Connect, admitted, database, enter
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
