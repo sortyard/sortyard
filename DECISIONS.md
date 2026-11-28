@@ -709,10 +709,12 @@ provenance; where they conflict, the amendment wins.
     lane and the reset the worker gave (the hour the wait ends when none was given), so the
     first item of the lane to record it writes it and the rest append nothing. It names the
     lane, the reset and the end of the wait.
-- **What this does not do:** a fix or a review that meets the limit returns to preflight like a
-  build, as the ticket says, and preflight's `ready` leads to building: the item is built again
-  from its base branch, and the earlier branch is replaced. Returning a fix or a review to its
-  own state after the wait would need a `waiting` exit the table does not have.
+- **Its cost, accepted (build lead, 2026-11-28; capacity episodes are rare):** a fix or a review
+  that meets the limit returns to preflight like a build, as the ticket says, and preflight's
+  `ready` leads to building. The item is built again from its base branch: the work of the fix
+  round is lost and the pull request's branch is replaced by the new build. **Follow-up option:**
+  a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
+  would have to allow (today only a decision state may name `@origin`).
 - **Alternatives considered:** the need's observer look answering `closed` once the reset
   passed (no workflow change, but a stop that depends on the observer running, and a backstop
   limit after it); a separate state for capacity (the ticket names `waiting`).
