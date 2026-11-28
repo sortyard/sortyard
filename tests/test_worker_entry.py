@@ -325,12 +325,9 @@ def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
     for n, (mode, action, outcome, reported) in enumerate(
         [
             ("build", f"exit:75:{said(reset)}", "capacity", reset),
-            (
-                "build",
-                f"exit:75:{said('2026-11-29T00:00:00Z')}",
-                "capacity",
-                "2026-11-29T00:00:00Z",
-            ),
+            # Given back in one short form, in UTC.
+            ("build", f"exit:75:{said('2026-11-29T00:00:00Z')}", "capacity", reset),
+            ("build", f"exit:75:{said('2026-11-28T19:00:00-05:00')}", "capacity", reset),
             ("fix", f"exit:75:{said(None)}", "capacity", None),
             ("review", f"exit:75:{said('12am (UTC)')}", "capacity", None),
             ("review", f"exit:75:{said('2026-11-29T00:00:00')}", "capacity", None),  # no offset

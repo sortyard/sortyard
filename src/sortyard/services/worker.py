@@ -53,7 +53,8 @@ itself (see SY-DEC-012 for the residual risk).
 An agent command that exits `CAPACITY_STATUS` (75, EX_TEMPFAIL) with an answer whose last line
 is `{"capacity":{"reset":"<ISO 8601 with offset>"|null}}` says the model account it runs on is
 out of capacity until that time (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258): `push` pushes
-nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset` null when the
+nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset` given back in
+UTC in one short form (so the result always fits the termination message), or null when the
 time given cannot be read. Any other answer with that status is a failed result, as before.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
@@ -101,7 +102,7 @@ import termios
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -252,10 +253,10 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     if not isinstance(capacity, Mapping):
         raise WorkerError(f"the agent command exited {CAPACITY_STATUS} with no capacity line")
     reset = capacity.get("reset")
-    try:  # a time with its offset, or none: anything else is not read as a time
-        if not isinstance(reset, str) or datetime.fromisoformat(reset).utcoffset() is None:
-            reset = None
-    except ValueError:
+    try:  # a time with its offset, given back in one short form (UTC); anything else is none
+        moment = datetime.fromisoformat(reset) if isinstance(reset, str) else None
+        reset = moment.astimezone(UTC).isoformat() if moment and moment.tzinfo else None
+    except (ValueError, OverflowError):
         reset = None
     return {"outcome": "capacity", "head": head, "reset": reset}
 

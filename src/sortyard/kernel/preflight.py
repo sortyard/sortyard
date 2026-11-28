@@ -63,19 +63,15 @@ CAPACITY_MARGIN, CAPACITY_UNKNOWN, CAPACITY_MOST = 300, 3600, 7 * 86400
 
 def capacity_wait(reset: Any, now: float) -> dict[str, Any]:
     """The detail of a wait on model capacity, from the time the account's limit resets (ISO
-    8601 with an offset; else unknown) and the time now: its limit, and `at_limit`, which says
-    the passing of that limit closes the need."""
-    try:
-        moment = datetime.fromisoformat(reset)
-        if moment.utcoffset() is None:
-            raise ValueError(reset)
-        seconds = max(moment.timestamp() - now, 0) + CAPACITY_MARGIN
+    8601 with an offset; else unknown) and the time now: when it ends (`until`, absolute, so a
+    late delivery does not lengthen it), and `at_limit`, which says that end closes the need."""
+    try:  # a time with no offset is no time: subtracting it from one with an offset is TypeError
+        left = (datetime.fromisoformat(reset) - datetime.fromtimestamp(now, UTC)).total_seconds()
+        seconds = max(left, 0) + CAPACITY_MARGIN
     except (TypeError, ValueError):
         reset, seconds = None, CAPACITY_UNKNOWN
-    seconds = int(min(seconds, CAPACITY_MOST))
-    until = datetime.fromtimestamp(int(now) + seconds, UTC).isoformat()
-    detail = {"need": CAPACITY_NEED, "reset": reset, "until": until, "limit": f"{seconds}s"}
-    return {**detail, "at_limit": "closed"}
+    until = datetime.fromtimestamp(int(now) + int(min(seconds, CAPACITY_MOST)), UTC).isoformat()
+    return {"need": CAPACITY_NEED, "reset": reset, "until": until, "at_limit": "closed"}
 
 
 @dataclass(frozen=True)
@@ -455,6 +451,8 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
         return None
     failures: dict[str, Exception] = {}
     for item in gap.items:
+        if gap.id not in [linked.id for linked in gaps.for_item(gap.tenant, item)]:
+            continue  # it waits on this gap item no more: a retry must not end another wait
         try:
             await send_outcome(
                 engine,

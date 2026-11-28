@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -531,7 +532,6 @@ def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacit
                     "need": "model-capacity",
                     "reset": reset,
                     "until": until,
-                    "limit": "7500s",
                     "at_limit": "closed",
                 },
             }
@@ -539,24 +539,51 @@ def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacit
     now = 1_000_000.0
 
     def limit(**more: Any) -> tuple[Any, Any]:
+        """The wait's length from `now` in seconds (its end is absolute), and the reset."""
         detail = (outcome_of("building", result("capacity", **more), now) or {})["detail"]
-        return detail["limit"], detail["reset"]
+        return datetime.fromisoformat(detail["until"]).timestamp() - now, detail["reset"]
 
     later = datetime.fromtimestamp(now + 60, UTC)
-    assert limit(reset=later.isoformat()) == ("360s", later.isoformat())
-    assert limit(reset=later.strftime("%Y-%m-%dT%H:%M:%SZ"))[0] == "360s"
-    assert limit() == limit(reset=None) == ("3600s", None)  # no reset given: an hour
+    assert limit(reset=later.isoformat()) == (360, later.isoformat())
+    assert limit(reset=later.strftime("%Y-%m-%dT%H:%M:%SZ"))[0] == 360
+    assert limit() == limit(reset=None) == (3600, None)  # no reset given: an hour
     for unreadable in ("12am (UTC)", "", 7, ["x"], later.replace(tzinfo=None).isoformat()):
-        assert limit(reset=unreadable) == ("3600s", None)
+        assert limit(reset=unreadable) == (3600, None)
     past = datetime.fromtimestamp(now - 600, UTC).isoformat()
-    assert limit(reset=past) == ("300s", past)  # already passed: the margin alone
+    assert limit(reset=past) == (300, past)  # already passed: the margin alone
     far = datetime.fromtimestamp(now + 30 * 86400, UTC).isoformat()
-    assert limit(reset=far) == ("604800s", far)  # never more than seven days
+    assert limit(reset=far) == (604800, far)  # never more than seven days
     # Capacity is still a result of the state's Job: it carries a head, and no other state
     # takes it.
     assert outcome_of("building", '{"outcome":"capacity"}', now) is None
     assert outcome_of("merging", result("capacity"), now) is None
     assert outcome_of("checking", result("capacity"), now) is None
+
+
+def test_a_capacity_result_with_a_long_reset_fits_the_termination_message(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A reset Python reads but that is thousands of characters long (a long fraction of a
+    second) is given back in one short form, so the result stays under the kubelet's 4,096-byte
+    cut of the termination message and is still read (review of #59)."""
+    bare = make_remote(tmp_path)
+    long_reset = "2026-11-29T00:00:00." + "1" * 5000 + "+00:00"
+    line = json.dumps({"capacity": {"reset": long_reset}})
+    agents = {mode: agent_command(tmp_path, f"exit:75:{line}", mode) for mode in AGENTS}
+    config = WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
+    with world(config) as w:
+        launcher = w.launcher()
+        stay = call("ITEM-1", "building", 3)
+        launcher.launch(stay)
+        name = job_name(TENANT, "ITEM-1", 3)
+        brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
+        assert status == 0 and len(text.encode()) < 4096
+        w.cluster.finish(name, text, status)  # cut at 4,096 bytes, as the kubelet does
+        seen = launcher.observe(stay)
+        assert seen is not None and seen["outcome"] == "capacity"
+        assert seen["detail"]["reset"] == "2026-11-29T00:00:00.111111+00:00"
+    assert remote_head(bare, "sortyard/ITEM-1") is None
 
 
 def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None:
@@ -832,6 +859,7 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
                 token = w.cluster.secret_value(name, TOKEN_KEY)
                 status, text = await asyncio.to_thread(run_worker, tmp_path / name, brief, token)
                 w.cluster.finish(name, text, status)
+                w.now = (await skipping.clock.now()).timestamp()  # seen at the engine's time
                 outcome = w.launcher().observe(stay)
                 assert outcome is not None, text
                 await send_outcome(
@@ -848,11 +876,12 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
                 await idle_in("building")
                 await run_job()
                 waiting = await idle_in("waiting")
+                left = ends - (await skipping.clock.now()).timestamp()
                 assert len(waiting.pending_timers) == 1
-                assert waiting.pending_timers[0] <= timedelta(seconds=7200 + CAPACITY_MARGIN)
+                assert left - 60 < waiting.pending_timers[0].total_seconds() <= left
                 # The account has capacity again by the reset; the next build commits.
                 w.config = config("commit:feature.txt")
-                await skipping.clock.advance(timedelta(seconds=7200 + CAPACITY_MARGIN))
+                await skipping.clock.advance(timedelta(seconds=left))
                 await idle_in("building")
                 await run_job()
                 await idle_in("reviewing")
@@ -860,7 +889,9 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
 
-    reset = datetime.fromtimestamp(1_000_000.0 + 7200, UTC).isoformat()
+    # Two hours from now by the wall clock, which the engine's test clock starts from.
+    reset = datetime.fromtimestamp(int(time.time()) + 7200, UTC).isoformat()
+    ends = datetime.fromisoformat(reset).timestamp() + CAPACITY_MARGIN
     capacity = json.dumps({"capacity": {"reset": reset}})
     with world(config(f"exit:75:{capacity}")) as w:
         asyncio.run(scenario(w))
@@ -876,7 +907,7 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
             "need",
         )
         assert wait["detail"]["need"] == "model-capacity" and wait["detail"]["reset"] == reset
-        assert wait["limit_seconds"] == 7200 + CAPACITY_MARGIN
+        assert 7200 + CAPACITY_MARGIN - 120 < wait["limit_seconds"] <= 7200 + CAPACITY_MARGIN
         back = events[4]
         assert (back["cause"], back["outcome"]) == ("outcome", "closed")
         # Nothing the capacity-limited build committed was pushed; the second build was.

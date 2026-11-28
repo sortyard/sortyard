@@ -715,6 +715,18 @@ provenance; where they conflict, the amendment wins.
   round is lost and the pull request's branch is replaced by the new build. **Follow-up option:**
   a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
   would have to allow (today only a decision state may name `@origin`).
+- **Review of sortyard/sortyard#59 (2026-11-28):**
+  - The wait ends at the absolute `until` fixed when the result was seen (`_limit_for` takes a
+    need's `until` before a duration), so an outcome delivered late does not lengthen it.
+  - `close_gap` tells only the items that still wait on that gap item, so a retried close cannot
+    end a later wait of another kind (model-capacity) early.
+  - `push` gives the reset back in UTC in one short form; `at_limit` counts only when it equals
+    one of the state's outcomes (any other JSON value is no outcome).
+  - **Rollout:** an item keeps the table it started with. Items admitted before the release
+    that carries this record have no `capacity` in building, fixing or reviewing; for them the
+    outcome is one the state does not have, so they keep today's path (the limit, the retry,
+    the decision), with no defect. Live workflows are not migrated. WALWARDEN-226 and
+    WALWARDEN-230, waiting since 2026-11-27, are handled by hand after the reset.
 - **Alternatives considered:** the need's observer look answering `closed` once the reset
   passed (no workflow change, but a stop that depends on the observer running, and a backstop
   limit after it); a separate state for capacity (the ticket names `waiting`).
