@@ -48,14 +48,15 @@ sortyard-kernel = "sortyard.services.kernel:main"
 sortyard-red-main = "sortyard.services.red_main:main"
 # The phase 1 exit report (SY-V3-PHASE1-EXIT): reads the ledger, writes nothing.
 sortyard-exit-report = "sortyard.report.exit_report:main"
-# The release side (SY-DEC-018): `probe` is the independent prober (SY-V3-RELEASE-PROBER).
+# The release side (SY-DEC-018): `probe` is the independent prober (SY-V3-RELEASE-PROBER), `queue`
+# the release queue's worker and watcher (SY-V3-RELEASE-QUEUE, SY-DEC-020).
 sortyard-release = "sortyard.release.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "release/contracts/*.toml"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "release/contracts/*.toml", "release/products/*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

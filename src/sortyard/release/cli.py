@@ -8,6 +8,11 @@ Every probe names the candidate commit (`--commit`, the full sha): every site pr
 it. `probe` prints one JSON result (`prober.Result.to_dict`) on standard output and exits 0 only on
 `pass`; `fail` and `fail-empty` exit 1, and so does a contract or target that cannot be used
 (printed as `fail-empty` with the reason). A command line that does not parse exits 2.
+
+    sortyard-release queue [--once]
+
+runs the release queue (`service.py`, SY-V3-RELEASE-QUEUE): the release workflow's worker and
+the watcher that signals merges to it, configured from the environment (see `service.py`).
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import sys
 from collections.abc import Sequence
 
 from sortyard.release import contract as contracts
+from sortyard.release import service
 from sortyard.release.prober import PASS, Result, probe, targets
 from sortyard.release.web import HttpSite
 
@@ -35,11 +41,15 @@ def _parser() -> argparse.ArgumentParser:
         "--commit", required=True, help="the candidate's full sha, which every site must serve"
     )
     run.add_argument("--timeout", type=float, default=15.0, help="seconds per request")
+    queue = commands.add_parser("queue", help="run the release queue's worker and watcher")
+    queue.add_argument("--once", action="store_true", help="start, signal once and exit")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "queue":
+        return service.main(["--once"] if args.once else [])
     product = args.product or str(args.contract)
     try:
         contract = (

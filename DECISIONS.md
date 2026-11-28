@@ -845,3 +845,54 @@ provenance; where they conflict, the amendment wins.
   written more compactly. No behaviour, spec line or test was dropped.
 - **To reverse:** set the table back to version 2 (escalated re-arms, keeps its slot); remove
   the policy rule; `replaces` is optional and changes nothing when not given.
+
+## SY-DEC-020 — The release queue: newest merge wins, the canary stage is dispatched (2026-11-28)
+
+- **Context:** SORTYARD-245 (SY-V3-RELEASE-QUEUE; origin: owner, phase 2 of HARNESS-V3, section
+  3.4 steps 1 and 2), as amended by its 2026-11-28 comment and SY-DEC-018: the release workflow
+  does not build; it dispatches walwarden deploy.yml's canary stage. What SY-DEC-018 left to the
+  build is recorded here.
+- **Choice** (`src/sortyard/release/`):
+  - One release workflow per product on the kernel's engine, id `sortyard-release-<product>`,
+    task queue `sortyard-release`, configured by `products/<product>.toml` (walwarden first).
+    One id per product is one workflow per product, and it makes one release at a time: that is
+    the product's write turn. Before it dispatches, no run of the product's deploy workflow may
+    be queued or in progress (GitHub API), which covers SY-DEC-018's handover and its one
+    concurrency group; a turn not free within `turn-limit-seconds` fails the release.
+  - Merges reach it as signals from a watcher (`service.py`) that reads the head of the branch;
+    the engine keeps the signals that arrive while a release runs, and the workflow releases the
+    last one. The release walks first parents from its commit back to the last release that
+    succeeded, so a merge the watcher never saw, and the superseded ones, are named in it; the
+    commits of failed releases since are carried into it. A release's items are the merged pull
+    requests of those commits (GitHub's pull requests of a commit).
+  - The dispatch is `workflow_dispatch` on the configured ref with `stage` and `sha`, asking for
+    the run's id (`return_run_details`): `ref` must be a branch or a tag, so the candidate goes
+    in the `sha` input. One attempt: a second dispatch would start a second run.
+  - A run names its images in annotations titled `sortyard-release-image` (message: the site, a
+    space, the image reference pinned by digest), read through the run's jobs. A release
+    succeeded only when the run concluded `success` and every configured site named exactly one
+    digest-pinned image. Anything else (a step out of attempts, a limit passed, the run not
+    successful, an image missing) fails the release; nothing is retried, and the next merge
+    releases.
+  - The release record (commit, candidates, superseded, carried, items, run, images, outcome,
+    reason, times) is the input of the record step, so it is in the engine's history; the
+    service's recorder also writes it to its log as one JSON line.
+  - `src/sortyard/release` imports `sortyard.engine` (SY-DEC-018: it shares the engine module)
+    and `sortyard.lane.github` (the GitHub App client, rather than a second copy of it). The
+    kernel imports nothing of it; `tests/test_kernel_size.py` holds both.
+- **Gaps from the spec, and why:**
+  - "Since the last live release": nothing is live yet (promote is SORTYARD-246 onwards), so
+    the walk ends at the last release that *succeeded*. When promote lands it should end at the
+    last promoted one.
+  - The first release of a product names only its own commit: there is no earlier release to
+    walk back to.
+  - The workflow never ends, and the engine boundary has no continue-as-new, so its history
+    grows by one release's events per release: 38, measured on the test engine. Temporal's
+    default history limit (51,200 events, a warning from 10,240; server defaults, not checked
+    on the estate's engine) is then about 1,300 releases away. A boundary primitive to roll the
+    history over is a follow-up.
+  - Walwarden's deploy.yml has no `stage` or `sha` input and writes no image annotation today,
+    the GitHub App lacks actions write on walwarden, and nothing deploys the service: follow-ups
+    (SORTYARD-246 and 250 list the walwarden prerequisites).
+- **To reverse:** stop the service and terminate the product's release workflow; deploy.yml
+  keeps deploying on push while `RELEASE_OWNER` is `deploy-yml`.
