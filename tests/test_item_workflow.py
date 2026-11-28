@@ -9,6 +9,8 @@ pass because the test clock is advanced.
 from __future__ import annotations
 
 import asyncio
+import functools
+import operator
 import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -32,7 +34,7 @@ from sortyard.kernel.item import (
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
-from tests import item_v1, item_v2
+from tests import item_v1, item_v2, item_v2_capacity
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -1163,7 +1165,8 @@ def test_a_second_table_resume_of_the_same_question_escalates_and_dispatches_not
     As seen live (WALWARDEN-226, 230): a build that fails every dispatch went decision, resume,
     building, decision, wait, decision, resume, wait... for ever, holding its lane slot. Now the
     second time the table would answer resume, the decision escalates to a person: the item
-    sits in escalated, re-armed at its limit, and no owner but the person's is called."""
+    sits in escalated and no owner but the person's is called. An operator's answer sends it
+    back to work through the queue (SY-V3-ESCALATION-FREES-SLOT)."""
     fakes = Ruled(script={"building": [SILENT] * 4})
     hour = timedelta(hours=1)
 
@@ -1175,16 +1178,9 @@ def test_a_second_table_resume_of_the_same_question_escalates_and_dispatches_not
                 await k.clock.advance(hour)
             escalated = await k.idle_in(identifier, "escalated")
             one_timer(escalated, timedelta(hours=24))
-            calls = len(fakes.calls)
-            # Its limit passes: the wait is re-armed for the person; nothing is built.
-            await k.clock.advance(timedelta(hours=24))
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
-                lambda person: len(person) == 2,
-                "the escalation re-armed",
-            )
-            one_timer(await k.idle_in(identifier, "escalated"), timedelta(hours=24))
-            assert len(fakes.calls) == calls + 1
+            # Hours pass short of the limit: nothing is built and nothing re-armed.
+            await k.clock.advance(timedelta(hours=6))
+            await k.idle_in(identifier, "escalated")
             # A request the policy does not grant changes nothing: still the person's.
             await send_request(
                 k.engine, identifier, request_id="r1", answer="resume", reason="", by=OPERATOR
@@ -1209,12 +1205,11 @@ def test_a_second_table_resume_of_the_same_question_escalates_and_dispatches_not
     assert len(fakes.calls_for("building")) == 4
     # Every model-free call while escalated was the person's owner; none was an executor's.
     persons = fakes.calls_for("escalated")
-    assert [(c["owner"], c["cause"]) for c in persons] == [
-        ("person", "decision"),
-        ("person", "limit"),
-    ]
+    assert [(c["owner"], c["cause"]) for c in persons] == [("person", "decision")]
     stays = [e for e in fakes.events if e["state"] == "escalated"]
-    assert [(e["state_kind"], e["reason"]) for e in stays] == [("need", "person-must-answer")] * 3
+    assert [(e["state_kind"], e["reason"]) for e in stays] == [("need", "person-must-answer")] * 2
+    # The answer went to the queue first, then to the checks once dispatched again.
+    assert fakes.states()[-6:-3] == ["decision", "admitted", "checking"]
     assert stays[0]["detail"]["question"]["state"] == "building"
     assert lifecycle_kind(stays[0]) == "readiness_hold"
 
@@ -1522,7 +1517,7 @@ def test_a_review_that_fails_once_and_passes_on_the_redispatch_moves_on() -> Non
 def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -> None:
     """The shipped sequence for a reviewer that never answers: three dispatches, the decision
     (the table's resume, given once), three more, and the same question again goes to a person.
-    Six dispatches over three hours, then none."""
+    Six dispatches over three hours, then none; unanswered by its limit, it is withdrawn."""
     fakes = Ruled(script={"reviewing": [SILENT] * 7})
     half_hour = timedelta(minutes=30)
 
@@ -1534,19 +1529,17 @@ def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -
                 assert len(fakes.calls_for("reviewing")) == dispatched
                 await k.clock.advance(half_hour)
             await k.idle_in(identifier, "escalated")
-            await k.clock.advance(timedelta(hours=24))  # re-armed for the person, not the reviewer
-            await until(
-                lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
-                lambda calls: len(calls) == 2,
-                "the escalation re-armed",
-            )
+            await k.clock.advance(timedelta(hours=24))  # unanswered: withdrawn, not re-armed
+            assert (await k.result(identifier))["state"] == "withdrawn"
 
     asyncio.run(scenario())
     assert len(fakes.calls_for("reviewing")) == 6
     assert decided(fakes) == [
         ("reviewing", "limit", "resume", "table"),
         ("reviewing", "limit", "escalate", "escalation"),
+        ("escalated", "limit", "withdraw", "policy"),
     ]
+    assert len(fakes.calls_for("escalated")) == 1
     assert [c["action"] for c in fakes.calls_for("reviewing")] == [
         *[None, "review-failed", "review-failed"],
         *[None, "review-failed", "review-failed"],
@@ -1554,7 +1547,7 @@ def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -
 
 
 # The shipped (version 2) table as it was before the capacity outcome (SORTYARD-258).
-V2_TABLE = load(shipped_text().replace(', capacity = "waiting"', ""))
+V2_TABLE = load((pathlib.Path(__file__).parent / "item_states_v2.toml").read_text())
 
 
 @pytest.mark.parametrize(
@@ -1604,3 +1597,200 @@ def test_a_workflow_started_before_the_capacity_outcome_replays_and_keeps_todays
         *["checking", "reviewing", "merging", "merged"],
     ]
     assert fakes.questions == []
+
+
+# SY-V3-ESCALATION-FREES-SLOT: an escalated item gives its slot back, an answer takes it through
+# the scheduler again, and its limit takes the declared default.
+
+
+def no_change_twice() -> dict[str, list[Reply]]:
+    """A fresh script (the fakes consume their lists): building finds no change twice."""
+    return {"building": [{"outcome": "no-change"}] * 2}
+
+
+def test_an_escalated_item_nobody_answers_is_withdrawn_at_its_limit_not_re_armed() -> None:
+    """must_catch: an escalated item past its limit re-armed instead of taking the default. The
+    decision is asked with the action unanswered and the shipped policy withdraws the item,
+    recorded with the escalation's question for its filer."""
+    fakes = Ruled(script=no_change_twice())
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            one_timer(await k.idle_in(identifier, "escalated"), timedelta(hours=24))
+            await k.clock.advance(timedelta(hours=24))
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "withdrawn"
+    assert decided(fakes)[-1] == ("escalated", "limit", "withdraw", "policy")
+    withdrawn = fakes.events[-1]["decision"]
+    assert withdrawn["question"]["action"] == "unanswered"
+    assert withdrawn["question"]["detail"]["need"] == "a-different-answer"
+    assert withdrawn["question"]["detail"]["question"]["state"] == "building"
+    assert "replaces" in withdrawn["reverse"]
+    assert len(fakes.calls_for("escalated")) == 1  # never dispatched again
+
+
+async def states_of(fakes: Fakes, item: str) -> list[str]:
+    return [event["state"] for event in fakes.events if event["item"] == item]
+
+
+def test_a_persons_answer_sends_an_escalated_item_through_the_scheduler_again() -> None:
+    """must_allow: a person answering before the limit (rebuild, recheck, withdraw) as today;
+    the item gets a slot through the scheduler. An answer that sends it back to work goes to
+    admitted first, and the work starts only when the scheduler dispatches it; withdraw ends
+    it at once."""
+    fakes = Fakes(script={f"{i}/building": [{"outcome": "no-change"}] * 2 for i in "ABC"})
+    answers = {"A": "rebuild", "B": "recheck", "C": "withdraw"}
+    fakes.script["A/admitted"] = [HAPPY["admitted"], SILENT]  # the scheduler holds A a while
+
+    async def scenario() -> dict[str, Any]:
+        ended = {}
+        async with kernel(fakes) as k:
+            for item, answer in answers.items():
+                identifier = await k.start(item)
+                stays = functools.partial(states_of, fakes, item)
+                await until(stays, lambda states: states[-1:] == ["escalated"], f"{item} escalated")
+                fakes.decisions[:] = [{"answer": answer, "reverse": "Answer again."}]
+                await send_request(
+                    k.engine, identifier, request_id="r", answer=answer, reason="", by=OPERATOR
+                )
+                if item == "A":
+                    await k.idle_in(identifier, "admitted")  # no slot yet: no build either
+                    assert [c["item"] for c in fakes.calls_for("building")].count("A") == 2
+                    await send_outcome(k.engine, identifier, state="admitted", outcome="dispatched")
+                ended[item] = (await k.result(identifier))["state"]
+        return ended
+
+    assert asyncio.run(scenario()) == {"A": "merged", "B": "merged", "C": "withdrawn"}
+    path = {i: [e["state"] for e in fakes.events if e["item"] == i] for i in answers}
+    after = {i: p[p.index("escalated") + 1 :][:3] for i, p in path.items()}
+    assert after == {
+        "A": ["decision", "admitted", "building"],
+        "B": ["decision", "admitted", "checking"],
+        "C": ["decision", "withdrawn"],
+    }
+    # A and B each asked the scheduler again; C did not.
+    assert {i: [c["item"] for c in fakes.calls_for("admitted")].count(i) for i in answers} == {
+        "A": 2,
+        "B": 2,
+        "C": 1,
+    }
+
+
+def short_waits(name: str) -> StateTable:
+    """A frozen state table with its wait on a need cut to a few seconds."""
+    text = (pathlib.Path(__file__).parent / name).read_text()
+    return load(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
+
+
+@pytest.mark.parametrize(
+    ("code", "table"),
+    [(item_v2, "item_states_v2.toml"), (item_v2_capacity, "item_states_v2_capacity.toml")],
+    ids=["v2-e7eb7b2", "v2-e1b9f50"],
+)
+def test_a_workflow_on_the_version_2_table_replays_its_history_under_the_new_code(
+    code: Any, table: str
+) -> None:
+    """An item that escalated on version 2 code and table re-armed its escalated stay at each
+    limit, holding its slot: as the code before the capacity outcome ran it (`tests/item_v2.py`,
+    with the table of e7eb7b2), and as the release live since 2026-11-28 18:51Z runs it
+    (`tests/item_v2_capacity.py`, e1b9f50). Its history, re-armed twice, replays under the
+    current code on the path it took, and a person's answer then takes it on as version 2 did:
+    straight to the work, not through the queue. The v2 wait is cut to a few seconds: the
+    engine's development server runs on the wall clock."""
+    fakes = Fakes(script={"OLD/building": [{"outcome": "no-change"}] * 2})
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, code):
+                identifier = await start_item(
+                    engine, "OLD", tenant="acme", table=short_waits(table)
+                )
+                await old.idle_in(identifier, "escalated")
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
+                    lambda calls: len(calls) >= 3,
+                    "the escalation re-armed twice",
+                )
+            fakes.decisions[:] = [{"answer": "recheck", "reverse": "Answer again."}]
+            async with serving(engine, fakes, current_item):
+                await send_request(
+                    engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+                )
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(scenario())
+    assert (ended.status, ended.defect) == ("completed", None)
+    path = fakes.states()
+    assert path[path.index("escalated") :].count("escalated") >= 3
+    assert path[-5:] == ["decision", "checking", "reviewing", "merging", "merged"]
+    assert "admitted" not in path[1:]
+
+
+def test_a_second_request_while_an_answered_item_waits_in_the_queue_does_not_skip_the_grant() -> (
+    None
+):
+    """An answered item waits in admitted for the scheduler's grant. A second request answered
+    while it waits (recheck again) does not send it to work without a slot: it stays queued,
+    and its checks start only when the scheduler dispatches it."""
+    fakes = Fakes(script={"building": [{"outcome": "no-change"}] * 2})
+    fakes.script["admitted"] = [HAPPY["admitted"], SILENT, SILENT]
+    recheck = {"answer": "recheck", "reverse": "Answer again."}
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "escalated")
+            for number in (1, 2):
+                fakes.decisions[:] = [recheck]
+                await send_request(
+                    k.engine,
+                    identifier,
+                    request_id=f"r{number}",
+                    answer="recheck",
+                    reason="",
+                    by=OPERATOR,
+                )
+                await until(
+                    lambda: asyncio.sleep(0, len(fakes.questions)),
+                    functools.partial(operator.le, number + 2),  # two decisions before the requests
+                    f"request {number} decided",
+                )
+                await k.idle_in(identifier, "admitted")
+                assert "checking" not in fakes.states()
+            await send_outcome(k.engine, identifier, state="admitted", outcome="dispatched")
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    path = fakes.states()
+    after = path[path.index("escalated") + 1 :]
+    assert after[:5] == ["decision", "admitted", "decision", "admitted", "checking"]
+    assert len(fakes.calls_for("admitted")) == 3  # the scheduler was asked each time
+
+
+def test_a_wait_answer_from_escalated_carries_the_need_and_the_question_into_the_wait() -> None:
+    """A person answers wait: the item goes to admitted, then, once the scheduler dispatches it,
+    to waiting, still on the need a different answer and with the question it was escalated
+    with; the scheduler's dispatched outcome does not replace them."""
+    fakes = Fakes(script=no_change_twice())
+    wait = {"answer": "wait", "reverse": "Answer again."}
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "escalated")
+            fakes.decisions[:] = [wait]
+            await send_request(
+                k.engine, identifier, request_id="r1", answer="wait", reason="", by=OPERATOR
+            )
+            await k.idle_in(identifier, "waiting")
+
+    asyncio.run(scenario())
+    path = fakes.states()
+    assert path[path.index("escalated") + 1 :] == ["decision", "admitted", "waiting"]
+    (waited,) = fakes.calls_for("waiting")
+    assert waited["detail"]["need"] == "a-different-answer"
+    assert waited["detail"]["question"]["state"] == "building"

@@ -27,10 +27,12 @@
 #   answer = "wait"
 #   reverse = "Send the item a decision request with the answer rebuild."
 #
-# The shipped policy has two rules. An operator's request to withdraw an item is honoured, so a
+# The shipped policy has three rules. An operator's request to withdraw an item is honoured, so a
 # lane can be moved back to another system (HARNESS-V3 section 6). An operator's request to
 # recheck an item is honoured: its checks are looked at again, on a branch brought up to date
-# with its base when it is behind (SY-V3-RED-FIXED-ON-BASE). Nothing else is covered:
+# with its base when it is behind (SY-V3-RED-FIXED-ON-BASE). An escalated item nobody answered
+# by its limit is withdrawn (SY-V3-ESCALATION-FREES-SLOT): the stop contract's default, recorded
+# with the escalation's question, for its filer to admit the work again. Nothing else is covered:
 # which answer any other question deserves is the operator's to write, and until a rule is
 # written the table's defaults decide. A policy file that replaces this one must carry the rule
 # itself, or no request can withdraw an item.
@@ -50,3 +52,10 @@ request = "recheck"
 role = "operator"
 answer = "recheck"
 reverse = "Send the item a decision request with a different answer."
+
+[[rules]]
+state = "escalated"
+cause = "limit"
+action = "unanswered"
+answer = "withdraw"
+reverse = "A withdrawn item is not resumed. Admit the work again under a new id, with replaces naming this one, and the items it blocks follow the new id."

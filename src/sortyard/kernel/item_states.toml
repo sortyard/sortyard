@@ -76,9 +76,16 @@
 # instead: escalate. That puts the item in escalated, owned by a person: an escalation Event is
 # written and the tracker shows the state; nothing is dispatched and no model is called. A
 # person answers with a decision request (send_request), as for any other change; an operator's
-# withdraw or recheck is honoured by the shipped policy. Its limit re-arms the wait (and writes
-# the escalation again) rather than answering for the person. The round budget of fixing (6) and
+# withdraw or recheck is honoured by the shipped policy. The round budget of fixing (6) and
 # escalated's 24h are the build team's and provisional.
+#
+# escalated gives the item's lane slot back as it enters (SY-V3-ESCALATION-FREES-SLOT, DECISIONS.md
+# SY-DEC-019): a wait on a person must not hold the lane still. A person's answer that sends the
+# item back to work takes it through admitted first, so the scheduler gives it a slot again before
+# the work is dispatched. Unanswered by its limit, the item goes to the decision with the action
+# unanswered, which the shipped policy answers withdraw: recorded with the escalation's question,
+# for the item's filer to admit the work again (with `replaces`, which moves the links of the items
+# it blocks to the new id). On version 2 the limit re-armed the wait instead, for ever.
 #
 # reviewing: section 3.1 gives its default as "dispatch the reviewer again", which the table
 # shipped as redispatch with no count. A reviewer whose answer is never a valid verdict was then
@@ -101,8 +108,9 @@
 # provisional: DECISIONS.md SY-DEC-009 records the options and the choice.
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
-# (above); an item started on version 1 keeps the rules it started with.
-version = 2
+# (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
+# back and ends at its limit. An item keeps the rules of the version it started on.
+version = 3
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -113,7 +121,7 @@ review-in-progress = "A reviewer that did not write the change is reading it."
 fix-in-progress = "An executor is fixing a finding or a failing check."
 merge-in-progress = "The merge adapter is landing the change."
 waiting-on-need = "The item waits on a named need that has its own owner and limit."
-person-must-answer = "Escalated: a person must answer, with a decision request. Nothing is dispatched meanwhile."
+person-must-answer = "Escalated: a person must answer, with a decision request. Nothing is dispatched meanwhile and the lane slot is given back; unanswered by the limit, the item is withdrawn for its filer to admit again."
 decision-required = "A limit passed or an owner could not proceed; the decision service answers."
 done = "The change is merged. Terminal for the item; the release workflow owns what follows."
 withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is left open."
@@ -187,7 +195,7 @@ next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = 
 [states.escalated]
 owner = "person"
 limit = { by = "need", otherwise = "24h" }
-default = { redispatch = true }
+default = { to = "decision", action = "unanswered" }
 reason = "person-must-answer"
 next = { answered = "decision" }
 

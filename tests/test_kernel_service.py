@@ -172,10 +172,11 @@ def test_sortyard_kernel_is_a_console_script_of_the_package() -> None:
 
 def test_the_decision_policy_answers_what_a_rule_covers_and_nothing_else() -> None:
     """The decision step answers from the first matching rule; a question no rule covers gets
-    no answer, so the item's default and then the table's apply. The shipped policy has two
-    rules, for an operator's withdraw and recheck requests (below), and answers nothing else.
+    no answer, so the item's default and then the table's apply. The shipped policy has three
+    rules, for an operator's withdraw and recheck requests and for an escalated item nobody
+    answered by its limit (below), and answers nothing else.
     A file that cannot be read in full is refused."""
-    assert len(policy.shipped().rules) == 2
+    assert len(policy.shipped().rules) == 3
     assert policy.shipped().decide({"state": "building", "cause": "limit"}) is None
     loaded = policy.load(
         """
@@ -234,6 +235,13 @@ reverse = "ask to resume"
     assert recheck is not None and recheck["answer"] == "recheck" and recheck["reverse"]
     assert shipped().state("decision").next["recheck"] == "checking"
     assert shipped_rule(asked("recheck", kind="operator", id="op-1", role="admin")) is None
+    # The third (SY-V3-ESCALATION-FREES-SLOT): escalated past its limit is withdrawn; an
+    # escalated item's other questions, and that action from another state, are not covered.
+    unanswered = {"state": "escalated", "cause": "limit", "action": "unanswered"}
+    defaulted = shipped_rule(unanswered)
+    assert defaulted is not None and defaulted["answer"] == "withdraw" and defaulted["reverse"]
+    for near in ({"state": "escalated", "cause": "request"}, {**unanswered, "state": "fixing"}):
+        assert shipped_rule(near) is None, near
     # The two request keys work in any policy file, beside the others.
     by_role = policy.load(
         'version = 1\n[[rules]]\nrole = "admin"\nrequest = "rebuild"\nstate = "fixing"\n'
