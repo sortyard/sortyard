@@ -455,4 +455,5 @@ def test_the_service_names_a_missing_setting_and_exits_2(
     assert all(name in said for name in service.REQUIRED)
     # The same through the release side's command line.
     assert cli.main(["queue", "--once"]) == 2
-    assert all(name in capsys.readouterr().err for name in service.REQUIRED)
+    said = capsys.readouterr().err
+    assert all(name in said for name in service.REQUIRED)
