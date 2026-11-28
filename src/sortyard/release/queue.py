@@ -15,14 +15,16 @@ the merges taken, and a newer one beside it is still released.
 
 A release, in order:
 
-1. **prepare**: walk the branch's first parents back from the candidate to the last release that
-   succeeded (to the commit before the first release, before there is one; at most
-   `walk-limit` commits). Every commit on the way is a merge, and its merged pull requests are
-   the release's items. The commits not in any earlier release are the candidates it takes
-   (the newest is its commit, the rest are superseded); the ones that were in a failed release
-   since are carried. The walk runs on the commits, so a merge the watcher never saw is named.
-   A walk that stops at `walk-limit` short of the last success fails the release as incomplete,
-   before any dispatch: a release never names less than it carries.
+1. **walk**: walk the branch's first parents back from the candidate to the last release that
+   succeeded (to the commit before the first release, before there is one), `walk-page` commits
+   per step, as many steps as it takes. Every commit on the way is a merge, and its merged pull
+   requests are the release's items. The commits not in any earlier release are the
+   candidates it takes (the newest is its commit, the rest are superseded); the ones that were
+   in a failed release since are carried. The walk runs on the commits, so a merge the
+   watcher never saw is named.
+   Only the hard cap, `walk-cap` commits in all, stops it short: that fails the release as
+   incomplete, before any dispatch, and the last success does not move, so a release never
+   names less than it carries.
 2. **turn**: take the product's write turn. One workflow per product exists (its id), and it
    makes one release at a time; and before it dispatches, no run of the product's deploy
    workflow may be queued or in progress (SY-DEC-018: the handover, and canary applies under
@@ -60,7 +62,7 @@ log = logging.getLogger("sortyard.release")
 TASK_QUEUE = "sortyard-release"
 RELEASE_WORKFLOW = "sortyard.release"
 MERGE_SIGNAL = "sortyard.release.merge"
-PREPARE_STEP = "sortyard.release.prepare"
+WALK_STEP = "sortyard.release.walk"
 TURN_STEP = "sortyard.release.turn"
 DISPATCH_STEP = "sortyard.release.dispatch"
 AWAIT_STEP = "sortyard.release.await"
@@ -144,24 +146,14 @@ async def _release(
     }
     outcome, reason = FAILED, ""
     try:
-        record |= await ctx.step(
-            PREPARE_STEP,
-            {
-                "product": config,
-                "commit": commit,
-                "released": state["released"],
-                "good": state["good"],
-                "origin": state["origin"],
-            },
-        )
+        record |= await _walk(ctx, product, state, commit)
         if record["truncated"]:
             # Fail closed: a release never names less than it carries, and a failed release
             # does not move the last success, so no item is lost from the records.
             reason = (
-                f"incomplete: {product.walk_limit} commits back from {commit} the walk did not "
-                f"reach the last release that succeeded ({record['since']}); the items of the "
-                "commits before them are not recorded, so nothing is dispatched (raise "
-                "walk-limit)"
+                f"incomplete: {product.walk_cap} commits back from {commit} (walk-cap) the walk "
+                f"did not reach the last release that succeeded ({record['since']}); the items "
+                "of the commits before them are not recorded, so nothing is dispatched"
             )
         else:
             turn = timedelta(seconds=product.turn_limit_seconds)
@@ -194,6 +186,43 @@ async def _release(
     record |= {"outcome": outcome, "reason": reason, "ended_at": _when(ctx.now())}
     await ctx.step(RECORD_STEP, record)
     return record
+
+
+async def _walk(
+    ctx: Context, product: Product, state: Mapping[str, Any], commit: str
+) -> dict[str, Any]:
+    """Walk first parents back from `commit`, a page (`walk-page` commits) per step, until the
+    last release that succeeded (or the commit before the first release), or `walk-cap`
+    commits in all; and what the release takes, supersedes, carries and names from it."""
+    config = product.to_dict()
+    released, origin = state["released"], state["origin"]
+    stop = state["good"] or origin
+    first = released is None and stop is None
+    merges: list[dict[str, Any]] = []
+    sha, reached = commit, False
+    while sha is not None and not reached and len(merges) < product.walk_cap:
+        # The first release takes only its own commit; every later walk ends at the commit
+        # before it.
+        size = 1 if first else min(product.walk_page, product.walk_cap - len(merges))
+        page = await ctx.step(
+            WALK_STEP, {"product": config, "from": sha, "stop": stop, "size": size}
+        )
+        merges += page["merges"]
+        sha, reached = page["next"], page["reached"] or first
+        if first:
+            origin = sha
+    chain = [merge["sha"] for merge in merges]
+    taken = chain[: chain.index(released)] if released in chain else chain
+    return {
+        "since": stop,
+        "origin": origin,
+        "truncated": not reached,
+        "candidates": taken,
+        "superseded": taken[1:],
+        "carried": [each for each in chain if each not in taken],
+        "merges": merges,
+        "items": sorted({pull for merge in merges for pull in merge["pulls"]}),
+    }
 
 
 def _judge(product: Product, done: Mapping[str, Any], limit: timedelta) -> tuple[str, str]:
@@ -229,34 +258,18 @@ def register(
     `record` gets every release when it ends and must persist it (it is retried until it
     returns)."""
 
-    def prepare(arg: Mapping[str, Any]) -> dict[str, Any]:
+    def walk(arg: Mapping[str, Any]) -> dict[str, Any]:
+        """One page of the walk: up to `size` commits back from `from`, each with its merged
+        pull requests, stopping at `stop`. `next` is where the next page starts (None: the
+        root was passed), and `reached` says the walk got to `stop` or to the root."""
         product = Product.from_dict(arg["product"])
-        repository, commit = product.repository, arg["commit"]
-        released, good, origin = arg["released"], arg["good"], arg["origin"]
-        stop = good or origin
-        chain: list[str] = []
-        if released is None and stop is None:
-            # The first release: only its own commit. The walk of every later one ends at the
-            # commit before it.
-            chain, origin, reached = [commit], github.first_parent(repository, commit), True
-        else:
-            sha: str | None = commit
-            while sha is not None and sha != stop and len(chain) < product.walk_limit:
-                chain.append(sha)
-                sha = github.first_parent(repository, sha)
-            reached = sha is None or sha == stop
-        taken = chain[: chain.index(released)] if released in chain else chain
-        merges = [{"sha": each, "pulls": list(github.pulls(repository, each))} for each in chain]
-        return {
-            "since": stop,
-            "origin": origin,
-            "truncated": not reached,
-            "candidates": taken,
-            "superseded": taken[1:],
-            "carried": [each for each in chain if each not in taken],
-            "merges": merges,
-            "items": sorted({pull for merge in merges for pull in merge["pulls"]}),
-        }
+        merges: list[dict[str, Any]] = []
+        sha: str | None = arg["from"]
+        while sha is not None and sha != arg["stop"] and len(merges) < arg["size"]:
+            pulls = list(github.pulls(product.repository, sha))
+            merges.append({"sha": sha, "pulls": pulls})
+            sha = github.first_parent(product.repository, sha)
+        return {"merges": merges, "next": sha, "reached": sha is None or sha == arg["stop"]}
 
     def turn(arg: Mapping[str, Any]) -> dict[str, Any]:
         product = Product.from_dict(arg["product"])
@@ -303,7 +316,7 @@ def register(
     def recorded(release: dict[str, Any]) -> None:
         record(release)
 
-    registry.step(PREPARE_STEP, timeout=timedelta(minutes=10), max_attempts=5)(prepare)
+    registry.step(WALK_STEP, timeout=timedelta(minutes=10), max_attempts=5)(walk)
     registry.step(TURN_STEP, timeout=LONG_STEP)(turn)
     registry.step(DISPATCH_STEP, timeout=timedelta(minutes=2), max_attempts=1)(dispatch)
     registry.step(AWAIT_STEP, timeout=LONG_STEP, max_attempts=5)(wait)

@@ -864,11 +864,13 @@ provenance; where they conflict, the amendment wins.
     last one. The release walks first parents from its commit back to the last release that
     succeeded, so a merge the watcher never saw, and the superseded ones, are named in it; the
     commits of failed releases since are carried into it. A release's items are the merged pull
-    requests of those commits (GitHub's pull requests of a commit). A walk that reaches `walk-limit`
-    before the last success fails the release as incomplete, before any dispatch; the last
-    success does not move, so no item drops out of the records. A commit signalled again is
-    dropped from the merges taken; a newer one beside it still releases. Limit: when more merges queue
-    than `walk-limit`, every release fails as incomplete until `walk-limit` is raised.
+    requests of those commits (GitHub's pull requests of a commit). The walk reads `walk-page`
+    commits per step (default 100), as many steps as it takes, so a backlog larger than a page
+    still releases and names every merge. Only a hard cap, `walk-cap` commits in all (default
+    1,000), stops it short: the release fails as incomplete, before any dispatch, with the
+    reason recorded, and the last success does not move, so no item drops out of the records.
+    A commit signalled again is dropped from the merges taken; a newer one beside it still
+    releases.
   - The dispatch is `workflow_dispatch` on the configured ref with `stage` and `sha`, asking for
     the run's id (`return_run_details`): `ref` must be a branch or a tag, so the candidate goes
     in the `sha` input. One attempt: a second dispatch would start a second run.

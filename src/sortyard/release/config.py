@@ -13,10 +13,11 @@ One TOML file per product, shipped in `products/<product>.toml` or given as a pa
   run-limit-seconds = 5400           # a run not finished by then fails the release
   turn-limit-seconds = 3600          # how long a release waits for the write turn
   poll-seconds = 20                  # how often a run and the turn are read
-  walk-limit = 100                   # optional: how many commits back a release looks
+  walk-page = 100                    # optional: commits read back per walk step
+  walk-cap = 1000                    # optional: commits read back at most, in all
 
-Every key but `walk-limit` is required and no other key is allowed: a file that cannot be read
-in full is refused with `ConfigError`, which names what is wrong.
+Every key but `walk-page` and `walk-cap` is required and no other key is allowed: a file that
+cannot be read in full is refused with `ConfigError`, which names what is wrong.
 """
 
 from __future__ import annotations
@@ -32,7 +33,9 @@ NAME = re.compile(r"[a-z][a-z0-9-]{0,40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TEXTS = ("product", "repository", "branch", "workflow", "ref", "stage")
 NUMBERS = ("run-limit-seconds", "turn-limit-seconds", "poll-seconds")
-WALK_LIMIT = 100
+WALK_PAGE = 100
+WALK_CAP = 1000
+OPTIONAL = {"walk-page": WALK_PAGE, "walk-cap": WALK_CAP}
 
 
 class ConfigError(ValueError):
@@ -53,7 +56,8 @@ class Product:
     run_limit_seconds: float
     turn_limit_seconds: float
     poll_seconds: float
-    walk_limit: int = WALK_LIMIT
+    walk_page: int = WALK_PAGE
+    walk_cap: int = WALK_CAP
 
     def to_dict(self) -> dict[str, Any]:
         found = asdict(self)
@@ -70,8 +74,8 @@ def parse(text: str, where: str = "the configuration") -> Product:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{where}: {error}") from None
-    keys = {"version", *TEXTS, "sites", *NUMBERS, "walk-limit"}
-    missing = sorted((keys - {"walk-limit"}) - set(raw))
+    keys = {"version", *TEXTS, "sites", *NUMBERS, *OPTIONAL}
+    missing = sorted((keys - set(OPTIONAL)) - set(raw))
     if raw.get("version") != 1:
         raise ConfigError(f"{where}: version = 1 is required")
     if missing or set(raw) - keys:
@@ -99,9 +103,12 @@ def parse(text: str, where: str = "the configuration") -> Product:
         if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
             raise ConfigError(f"{where}: {key} is a positive number")
         numbers[key.replace("-", "_")] = float(value)
-    walk = raw.get("walk-limit", WALK_LIMIT)
-    if isinstance(walk, bool) or not isinstance(walk, int) or walk < 1:
-        raise ConfigError(f"{where}: walk-limit is a positive whole number")
+    walks = {key: raw.get(key, default) for key, default in OPTIONAL.items()}
+    for key, value in walks.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ConfigError(f"{where}: {key} is a positive whole number")
+    if walks["walk-cap"] < walks["walk-page"]:
+        raise ConfigError(f"{where}: walk-cap is at least walk-page")
     return Product(
         product=raw["product"],
         repository=raw["repository"],
@@ -113,7 +120,8 @@ def parse(text: str, where: str = "the configuration") -> Product:
         run_limit_seconds=numbers["run_limit_seconds"],
         turn_limit_seconds=numbers["turn_limit_seconds"],
         poll_seconds=numbers["poll_seconds"],
-        walk_limit=walk,
+        walk_page=walks["walk-page"],
+        walk_cap=walks["walk-cap"],
     )
 
 

@@ -40,6 +40,7 @@ from sortyard.release.queue import (
     SUCCEEDED,
     TASK_QUEUE,
     TURN_STEP,
+    WALK_STEP,
     register,
     start_arg,
     workflow_id,
@@ -430,6 +431,8 @@ def test_the_release_configuration_is_data_and_is_checked_in_full(tmp_path: path
         (text + 'extra = "x"\n', "unknown ['extra']"),
         (text.replace('sites = ["web", "docs"]', "sites = []"), "sites"),
         (text.replace("poll-seconds = 20", "poll-seconds = 0"), "poll-seconds"),
+        (text + "walk-page = 0\n", "walk-page"),
+        (text + "walk-page = 50\nwalk-cap = 10\n", "walk-cap is at least walk-page"),
         (text.replace('repository = "noncelogic/walwarden"', 'repository = "x"'), "owner/name"),
         ("version = ", "the configuration"),
     ):
@@ -487,13 +490,39 @@ def test_a_commit_signalled_again_in_a_batch_drops_only_itself() -> None:
     asyncio.run(scenario())
 
 
-def test_a_walk_cut_short_by_its_limit_fails_the_release_and_loses_no_item() -> None:
-    """A succeeds; then B, C and D merge while it runs, with walk-limit 2. The release of D
-    cannot see B: it fails as incomplete before any dispatch, and the last success stays A,
-    so a later release still walks back to A (Codex review of PR 65)."""
+def test_a_walk_longer_than_a_page_reads_on_and_names_every_merge() -> None:
+    """A succeeds; then B, C and D merge while it runs, three merges past a page of two. The
+    release of D reads a second page, succeeds and names all three (a lane never stands still
+    because more merged than one page holds)."""
 
     async def scenario() -> None:
-        async with world(replace(PRODUCT, walk_limit=2)) as w:
+        async with world(replace(PRODUCT, walk_page=2)) as w:
+            _, first = await w.merge("pr-a")
+            run_1 = await w.dispatched(1)
+            items, shas = [], []
+            for name in ("pr-b", "pr-c", "pr-d"):
+                number, sha = await w.merge(name)
+                items.append(number)
+                shas.append(sha)
+            w.finish(run_1)
+            w.finish(await w.dispatched(2))
+            _, two = await w.released(2)
+            assert (two["commit"], two["outcome"], two["truncated"]) == (shas[-1], SUCCEEDED, False)
+            assert two["items"] == items and two["since"] == first
+            assert two["candidates"] == shas[::-1] and two["superseded"] == shas[-2::-1]
+            recorded = await w.engine.recorded(workflow_id("walwarden"))
+            assert recorded.finished_steps.count(WALK_STEP) == 3  # A's one, D's two pages
+
+    asyncio.run(scenario())
+
+
+def test_a_walk_that_hits_its_hard_cap_fails_as_incomplete_without_moving_the_baseline() -> None:
+    """With walk-cap 2, B, C and D past A cannot all be read: the release of D fails as
+    incomplete before any dispatch, and the last success stays A, so a later release still
+    walks back to A (Codex review of PR 65)."""
+
+    async def scenario() -> None:
+        async with world(replace(PRODUCT, walk_page=1, walk_cap=2)) as w:
             _, first = await w.merge("pr-a")
             run_1 = await w.dispatched(1)
             await w.merge("pr-b")
@@ -504,6 +533,7 @@ def test_a_walk_cut_short_by_its_limit_fails_the_release_and_loses_no_item() -> 
             assert one["outcome"] == SUCCEEDED
             assert (two["commit"], two["outcome"], two["run"]) == (fourth, FAILED, None)
             assert two["truncated"] and two["reason"].startswith("incomplete: 2 commits back")
+            assert "walk-cap" in two["reason"] and len(two["merges"]) == 2
             assert len(w.repo.dispatched) == 1
             _, fifth = await w.merge("pr-e")
             *_, three = await w.released(3)
