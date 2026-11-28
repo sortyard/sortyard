@@ -27,26 +27,14 @@ from psycopg.types.json import Jsonb
 from sortyard.kernel.states import merged_states
 
 Conn = psycopg.Connection[Any]
+Payload = Mapping[str, Any]
 
 LIFECYCLE_RECORD_TYPE = "harness.lifecycle.v1"
 #: The kinds of harness.lifecycle.v1 (k3s-harness control-plane/conductor/lifecycle_events.py).
 LIFECYCLE_KINDS = frozenset(
-    {
-        "released",
-        "merged",
-        "handback",
-        "readiness_hold",
-        "readiness_cleared",
-        "refused",
-        "main_red",
-        "main_green",
-        "coverage",
-        "completion",
-        "release_suspended",
-        "tunable_default",
-        "secret_repaired",
-        "capacity_step",
-    }
+    {"released", "merged", "handback", "readiness_hold", "readiness_cleared", "refused"}
+    | {"main_red", "main_green", "coverage", "completion", "release_suspended"}
+    | {"tunable_default", "secret_repaired", "capacity_step"}
 )
 ACTOR = {"kind": "system", "id": "item-workflow"}
 _APPEND_ONCE = "INSERT INTO sortyard.event (doc) VALUES (%s) ON CONFLICT (id) DO NOTHING"
@@ -198,11 +186,14 @@ class Ledger:
                 (Jsonb(dict(transition)), Jsonb(event_for(transition))),
             )
 
-    def escalate(self, transition: Mapping[str, Any], facts: Mapping[str, Any]) -> None:
-        """An escalation Event after a recorded transition's, dated as it: appended once."""
+    def escalate(self, transition: Payload, facts: Payload, episode: str | None = None) -> None:
+        """An escalation Event after a recorded transition's, dated as it: appended once, or
+        once for the tenant's `episode` when one is named, whichever item records it first."""
         event = event_for(transition)
         moved = {"name": "escalation", "from": transition["state"], "to": transition["state"]}
-        event |= {"id": f"{event['id']}-escalation", "transition": moved, "facts": dict(facts)}
+        once = f"escalation-{_digest(transition['tenant'], episode)}" if episode else None
+        event |= {"id": once or f"{event['id']}-escalation", "transition": moved}
+        event["facts"] = dict(facts)
         with self._connect() as conn:
             conn.execute(_APPEND_ONCE, [Jsonb(event)])
 

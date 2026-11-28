@@ -329,6 +329,17 @@ start of the Job, the clone before the agent and the push after it included. An 
 commits its work and exits before then has that work pushed and reported as usual; one that
 ignores the figure is stopped with the Job, and nothing it did is pushed.
 
+An agent whose model account is out of capacity says so, and the item waits for the account
+instead of failing (SORTYARD-258, SY-V3-MODEL-CAPACITY-WAIT): it exits 75 (EX_TEMPFAIL) with
+`{"capacity":{"reset":"<ISO 8601 with offset>"}}` (or `"reset":null`) as the last line its own
+process writes to standard output. The worker pushes nothing and reports `capacity` (the reset
+in UTC); the item
+waits on the need `model-capacity` until the reset and 5 minutes (an hour when no reset is
+given, never more than 7 days), then goes back to preflight and is dispatched again, with no
+decision. The first such wait of a lane's episode writes one escalation event naming the reset.
+Items admitted before the release that brings this keep their old table, and so the old path.
+Exit 75 without that line, or the line with another status, is what it was: a failed result.
+
 What an agent command may rely on, and what it must not:
 
 - A review's answer is what the command's own process writes to its standard output, ending

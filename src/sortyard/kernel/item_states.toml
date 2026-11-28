@@ -17,7 +17,10 @@
 #                                a duration by the item's risk tier
 #   { by = "need", otherwise = ".." }
 #                                the named need the item waits on sets it; otherwise applies
-#                                when the need sets none
+#                                when the need sets none. A need that ends at a known time
+#                                also names the outcome the passing of its limit stands for
+#                                (`at_limit` in its detail): that outcome is taken, not the
+#                                default
 #   { by = "repeat-finding", rounds = N, low = "..", medium = "..", high = ".." }
 #                                by progress: the limit passes when the item enters the state
 #                                with a finding it has entered it with since its last decision;
@@ -84,6 +87,13 @@
 # with the action review-failed. The count is the build team's and provisional: DECISIONS.md
 # SY-DEC-016.
 #
+# capacity (building, reviewing, fixing): the worker's model account is out of capacity
+# (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258). The item waits on the need model-capacity until
+# the account's reset and a margin (an hour when no reset was given, never more than 7 days);
+# that wait closes at its limit (`at_limit`), so the item goes back to preflight and is
+# dispatched again with no decision and no retry spent (sortyard.kernel.preflight
+# `capacity_wait`; DECISIONS.md SY-DEC-017).
+#
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -129,7 +139,7 @@ owner = "executor"
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
-next = { built = "checking", no-change = "decision" }
+next = { built = "checking", no-change = "decision", capacity = "waiting" }
 
 [states.checking]
 owner = "ci-adapter"
@@ -143,14 +153,14 @@ owner = "reviewer"
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting" }
 
 [states.fixing]
 owner = "executor"
 limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "checking" }
+next = { fixed = "checking", no-change = "checking", capacity = "waiting" }
 
 [states.merging]
 owner = "merge-adapter"

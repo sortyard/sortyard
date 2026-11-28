@@ -239,16 +239,19 @@ def _apply_default(state: State, default: Default, retries_used: dict[str, int])
     return default.to or state.name  # redispatch names no state: it stays
 
 
-def _limit_for(state: State, tier: str, detail: Payload) -> timedelta | None:
-    """The time the item may stay in `state`: none only for a queue."""
+def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timedelta | None:
+    """The time the item may stay in `state`: none for a queue, a decision and an end."""
     limit = state.limit
-    assert limit is not None
+    if limit is None or state.terminal or state.decision:
+        return None
     if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
         return limit.by_tier.get(tier) or min(limit.by_tier.values())
     if limit.kind == "by-need":
-        try:
+        try:  # the need's end (`until`, with its offset: SY-DEC-017), else the duration it sets
+            if isinstance(until := detail.get("until"), str):
+                return max(datetime.fromisoformat(until) - now, timedelta(0))
             return parse_duration(str(detail.get("limit")))
-        except ValueError:
+        except (TypeError, ValueError):
             return limit.duration
     return limit.duration
 
@@ -368,7 +371,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
             dispatch = sequence
-            limit = None if state.terminal or state.decision else _limit_for(state, tier, detail)
+            limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
         if not state.decision and not state.terminal:
@@ -530,6 +533,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
+        at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
+        if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
+            outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
 
         origin = state
         if outcome is not None and outcome[0] == REQUESTED:

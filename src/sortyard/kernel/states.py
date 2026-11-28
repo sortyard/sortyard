@@ -26,20 +26,9 @@ FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
-_STATE_KEYS = frozenset(
-    {
-        "owner",
-        "limit",
-        "default",
-        "reason",
-        "next",
-        "initial",
-        "queue",
-        "decision",
-        "terminal",
-        "lifecycle",
-    }
-)
+# The fields of a `State` that a record carries as they are.
+_PLAIN = ("reason", "owner", "initial", "queue", "decision", "terminal")
+_STATE_KEYS = frozenset({*_PLAIN, "limit", "default", "next", "lifecycle"})
 _DEFAULT_KEYS = frozenset(
     {"to", "retry", "then", "redispatch", "answer", "reverse", "on-repeat", "action"}
 )
@@ -367,10 +356,6 @@ def load(text: str) -> StateTable:
         if state.name not in reachable:
             raise _fail(state.name, "cannot be reached from the initial state")
     return StateTable(version, reasons, states, initial[0], text)
-
-
-# The fields of a `State` that a record carries as they are.
-_PLAIN = ("reason", "owner", "initial", "queue", "decision", "terminal")
 
 
 def to_record(table: StateTable) -> dict[str, Any]:

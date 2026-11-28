@@ -14,7 +14,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 import pytest
@@ -25,6 +25,7 @@ from sortyard.kernel import preflight as preflight_module
 from sortyard.kernel.capabilities import KINDS, Lane, Need, load
 from sortyard.kernel.item import Owner, register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import (
+    CAPACITY_MARGIN,
     CHECKER_OWNER,
     PLATFORM_RESOLVER,
     PREFLIGHT_NEED,
@@ -36,6 +37,7 @@ from sortyard.kernel.preflight import (
     ProbeRecord,
     ProbeResult,
     TaskNeeds,
+    capacity_wait,
     close_gap,
 )
 from sortyard.kernel.states import shipped
@@ -842,6 +844,51 @@ def test_an_item_never_told_its_gap_closed_returns_to_preflight_at_its_limit(
         "preflight",
         *TO_MERGED,
     ]
+
+
+def test_a_gap_closed_again_later_does_not_end_a_wait_on_model_capacity() -> None:
+    """SY-V3-MODEL-CAPACITY-WAIT (review of sortyard/sortyard#59): a close of a gap item that is
+    repeated (a retry) after the item left that wait tells only the items still waiting on it.
+    An item now waiting on model-capacity keeps waiting until its reset, not sent back early."""
+    world = World()
+    world.findings[SECRET] = DENIED
+
+    async def scenario() -> Any:
+        async with kernel(world) as k:
+            now = (await k.clock.now()).timestamp()
+            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
+            world.replies["building"] = [
+                {"outcome": "capacity", "detail": {"head": "h", **capacity_wait(reset, now)}}
+            ]
+            await k.start("ITEM-1", SECRET)
+            await k.idle_in("ITEM-1", "waiting")
+            (gap,) = k.gaps.all()
+            world.findings[SECRET] = OK
+            assert await close_gap(k.engine, k.gaps, gap.id) is not None
+            await until(
+                lambda: asyncio.sleep(0, world.states("ITEM-1")),
+                lambda states: states.count("waiting") == 2,
+                "the wait on model capacity",
+            )
+            parked = await k.idle_in("ITEM-1", "waiting")
+            assert len(parked.pending_timers) == 1
+            # The resolver's close is retried: the gap item still lists ITEM-1, which no longer
+            # waits on it.
+            assert await close_gap(k.engine, k.gaps, gap.id) is not None
+            still = await k.idle_in("ITEM-1", "waiting")
+            # Not told: the one signal is the first close's, and the timer still runs.
+            assert len(still.signals) == 1 and len(still.pending_timers) == 1
+            assert len(world.builds("ITEM-1")) == 1
+            await k.clock.advance(timedelta(seconds=7200 + CAPACITY_MARGIN))
+            return await k.result("ITEM-1")
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    world.verify()
+    assert world.states("ITEM-1") == [
+        *["admitted", "preflight", "waiting", "preflight", "building", "waiting"],
+        *["preflight", *TO_MERGED],
+    ]
+    assert len(world.builds("ITEM-1")) == 2
 
 
 def test_an_item_on_two_gap_items_waits_again_on_the_one_still_open() -> None:

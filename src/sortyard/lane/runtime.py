@@ -18,6 +18,10 @@ Three things happen here that no single adapter owns:
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so an item whose `closed` was lost (the service
   stopped between closing the gap item and telling the item) still returns to preflight.
+- **A model account out of capacity.** Entering a wait on model-capacity writes one escalation
+  Event for the lane's capacity episode (its lane and the reset its worker gave, or the hour the
+  wait ends when none was given), naming the reset, whichever of the lane's items records it
+  first (SY-V3-MODEL-CAPACITY-WAIT, SY-DEC-017).
 - **An item that ends without merging** (withdrawn). A terminal state has no owner and no open
   stay, so the record step, retried until it succeeds, cleans up: it records what the item left
   (its branch; its pull request open, merged, closed or none), then deletes its Jobs and per-job
@@ -45,7 +49,7 @@ from sortyard.kernel.capabilities import REPOSITORY, Lane
 from sortyard.kernel.item import Decide, Owner, Payload, Record, register
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
-from sortyard.kernel.preflight import NEED_OWNER, Preflight, Probe, TaskNeeds
+from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
 from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
@@ -201,12 +205,17 @@ def build(
     ledger = Ledger(connect)
 
     def record(transition: Payload) -> None:
+        tenant, item = str(transition["tenant"]), str(transition["item"])
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
             if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
                 ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
-            return
-        tenant, item = str(transition["tenant"]), str(transition["item"])
+            wait = transition["detail"] if transition["state_kind"] == "need" else {}
+            if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)
+                lane = items.spec(tenant, item).lane
+                end = wait.get("reset") or str(wait.get("until"))[:13]  # the hour
+                ledger.escalate(transition, {**wait, "lane": lane}, f"{lane}@{end}")
+            return None
         try:
             spec, branch = items.spec(tenant, item), branch_of(item)
         except LookupError:  # not admitted with a spec: no branch, no Job

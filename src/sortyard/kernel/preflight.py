@@ -24,6 +24,9 @@ lookup of the item's needs that raises: the gap item then names the preflight it
 
 What is not known does not hold an item. A gap item the registry does not know counts as
 closed: an item waiting on it returns to preflight and is probed again.
+
+A worker whose model account is out of capacity waits on the need `model-capacity`
+(`capacity_wait`), which closes when its limit passes: no gap item, no decision (SY-DEC-017).
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.engine import Engine, WorkflowNotFound
@@ -51,6 +55,23 @@ UNKNOWN_LANE = "(unknown)"
 # Who resolves a gap when the lane, and so its declared resolver, could not be read: the
 # platform lane, as HARNESS-V3 section 3.3 gives it.
 PLATFORM_RESOLVER = "platform"
+# A model account out of capacity: the need; its wait past the reset given, when none is given,
+# and at most, in seconds (SY-V3-MODEL-CAPACITY-WAIT; provisional, SY-DEC-017).
+CAPACITY_NEED = "model-capacity"
+CAPACITY_MARGIN, CAPACITY_UNKNOWN, CAPACITY_MOST = 300, 3600, 7 * 86400
+
+
+def capacity_wait(reset: Any, now: float) -> dict[str, Any]:
+    """The detail of a wait on model capacity, from the time the account's limit resets (ISO
+    8601 with an offset; else unknown) and the time now: when it ends (`until`, absolute, so a
+    late delivery does not lengthen it), and `at_limit`, which says that end closes the need."""
+    try:  # a time with no offset is no time: subtracting it from one with an offset is TypeError
+        left = (datetime.fromisoformat(reset) - datetime.fromtimestamp(now, UTC)).total_seconds()
+        seconds = max(left, 0) + CAPACITY_MARGIN
+    except (TypeError, ValueError):
+        reset, seconds = None, CAPACITY_UNKNOWN
+    until = datetime.fromtimestamp(int(now) + int(min(seconds, CAPACITY_MOST)), UTC).isoformat()
+    return {"need": CAPACITY_NEED, "reset": reset, "until": until, "at_limit": "closed"}
 
 
 @dataclass(frozen=True)
@@ -430,6 +451,8 @@ async def close_gap(engine: Engine, gaps: GapRegistry, gap_id: str) -> GapItem |
         return None
     failures: dict[str, Exception] = {}
     for item in gap.items:
+        if gap.id not in [linked.id for linked in gaps.for_item(gap.tenant, item)]:
+            continue  # it waits on this gap item no more: a retry must not end another wait
         try:
             await send_outcome(
                 engine,

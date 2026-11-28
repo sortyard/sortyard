@@ -15,7 +15,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from typing import Any
 
 import psycopg
@@ -79,20 +79,12 @@ class Items:
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO sortyard.probe_result"
-                " (workspace_id, item_id, dispatch, need, lane, passed, output)"
+                " (workspace_id, item_id, lane, dispatch, need, passed, output)"  # its fields
                 " VALUES (%s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (workspace_id, item_id, dispatch, need) DO UPDATE SET"
                 " lane = EXCLUDED.lane, passed = EXCLUDED.passed, output = EXCLUDED.output,"
                 " recorded_at = now()",
-                (
-                    record.tenant,
-                    record.item,
-                    record.dispatch,
-                    record.need,
-                    record.lane,
-                    record.passed,
-                    record.output,
-                ),
+                astuple(record),
             )
 
     def probe_results(self, tenant: str, item: str) -> list[ProbeRecord]:
