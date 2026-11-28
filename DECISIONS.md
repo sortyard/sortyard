@@ -778,8 +778,35 @@ provenance; where they conflict, the amendment wins.
   product CI runner, and the prober must be independent of product CI); a flagged zero-weight
   revision on the production app for the drill (the drill is the first proof that zero weight is
   safe).
+- **Safety rules (from the independent review of PR 63):**
+  - *Pinned traffic.* Before the first release under `sortyard`, both apps pin 100% to their
+    known-good revision by name (no `latestRevision` rule). Every canary template apply passes
+    those pins in, so a new revision never gets traffic by becoming ready. Zero weight is
+    enforced by naming revisions, never by "latest".
+  - *Not atomic, so reconciled.* ARM updates one app at a time, so "both or neither" is a
+    target, not a transaction. Before the first write, the release workflow records the intended
+    traffic of both apps durably (workflow state). It then writes and re-reads until both apps
+    match. A worker restart resumes from the record and converges. A failure after the first app
+    switches rolls that app back to its recorded previous target. The one permitted intermediate
+    state is the switch window, with web and docs on different releases; it is recorded with its
+    start and end. The phase 2 drill injects a failure after the first update and checks the
+    final targets after a worker restart.
+  - *Handover and serialization.* `RELEASE_OWNER` alone is not a lock. The flip to `sortyard` is
+    a handover: after the flip, the release worker makes no write until no deploy.yml run for
+    walwarden is queued or in progress (GitHub API). The flip back waits until no release
+    workflow is in a write step. Per product, one release workflow holds the write turn. It never
+    dispatches a canary apply while a promote or rollback of that product is in flight, and
+    canary applies run under one deploy.yml concurrency group. The apply takes the current
+    recorded targets as inputs, so it cannot overwrite a traffic change.
+  - *An isolated drill path.* Scratch app names alone do not isolate the drill. The drill needs:
+    an explicit deploy.yml stage (`stage=drill`) that the dispatch classifier allows from a named
+    branch; a separate GitHub environment; an identity scoped to the scratch apps only; and a
+    scratch database, not the production Key Vault connection string. These are walwarden-repo
+    changes, listed with the other walwarden prerequisites on SORTYARD-246 and 250.
 - **Not verified here:** whether walwarden-web does background work at start that a zero-weight
   revision would perform against production data; whether aks-obs-01 has the OIDC issuer and
   workload identity enabled.
-- **To reverse:** set `RELEASE_OWNER=deploy-yml`; deploy.yml promotes as before (the `traffic`
-  parameter defaults to the latest revision at 100).
+- **To reverse:** finish or roll back any release in flight, deactivate canary revisions, run
+  the handover (no release workflow in a write step), then set `RELEASE_OWNER=deploy-yml`.
+  deploy.yml promotes as before: its promote pins the new revision by name at 100%, and the
+  `traffic` parameter returns to latest-revision only after no canary revision is active.
