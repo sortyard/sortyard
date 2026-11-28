@@ -124,7 +124,9 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
 
     async def scenario() -> None:
         async with world(tmp_path) as w:
-            w.red_once = {"ITEM-3"}  # its first head fails the check: one fix round
+            # ITEM-3 is red until its fix runs, a branch updated from main included: one fix
+            # round, whichever items merged meanwhile (SORTYARD-269).
+            w.red_once = {"ITEM-3"}
             # ITEM-5 needs a repository the lane declares and GitHub does not have yet.
             needs = {"ITEM-5": [f"repository:{OTHER_REPO}"]}
             # Ten at once, on a lane with two slots.
@@ -832,8 +834,15 @@ def test_an_escalated_item_gives_its_slot_back_and_an_answer_waits_for_one(
                 await drive(w, service, lambda: slotted(w) == {"E", "H"}, "E and H slotted")
                 assert w.admit("X").status == 201
                 await drive(w, service, lambda: w.states()["E"] == "escalated", "E escalated")
-                await drive(w, service, lambda: slotted(w) == {"H", "X"}, "X takes E's slot")
-                assert w.states()["H"] == "building" and w.states()["X"] != "admitted"
+                # The scheduler writes X's grant, and X's workflow then records leaving the
+                # queue: under load a pass can read the grant before that record (SORTYARD-269).
+                await drive(
+                    w,
+                    service,
+                    lambda: slotted(w) == {"H", "X"} and w.states()["X"] != "admitted",
+                    "X takes E's slot and is dispatched",
+                )
+                assert w.states()["H"] == "building"
                 assert request(w, "E", "recheck") == 202
                 await drive(w, service, lambda: w.states()["E"] == "admitted", "E queued again")
                 jobs = jobs_of(w, "E")

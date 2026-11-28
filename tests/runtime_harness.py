@@ -99,7 +99,9 @@ class World:
     # reporting yet.
     held: set[str] = field(default_factory=set)
     ci_held: bool = False
-    # Items whose first head fails the check, and items whose every head does.
+    # Items whose heads fail the check until the item's fix Job has run, and items whose every
+    # head does. A red that only a fix clears: a branch updated from its base is red again, as
+    # the item's own code is what fails (SORTYARD-269).
     red_once: set[str] = field(default_factory=set)
     red_always: set[str] = field(default_factory=set)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
@@ -160,6 +162,8 @@ class World:
                 run_worker, self.root / "jobs" / name, brief, token
             )
             self.ran.append(brief)
+            if brief["mode"] == "fix":
+                self.red_once.discard(brief["item"])
             head = remote_head(self.bare, brief["branch"])
             if head is not None and self.repo.refs.get(f"refs/heads/{brief['branch']}") != head:
                 self.fake.push(self.repo, brief["branch"], sha=head)
@@ -171,7 +175,6 @@ class World:
             if pull.open and not self.repo.runs.get(pull.head):
                 item = pull.branch.removeprefix("sortyard/")
                 failing = item in self.red_once or item in self.red_always
-                self.red_once.discard(item)
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 
     def verify(self) -> None:
