@@ -13,7 +13,7 @@ import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
 import pytest
@@ -30,6 +30,7 @@ from sortyard.kernel.item import (
     start_item,
 )
 from sortyard.kernel.ledger import lifecycle_kind
+from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
 from tests import item_v1
 
@@ -543,9 +544,10 @@ def test_a_request_that_asks_for_a_move_is_granted_by_the_decision_not_by_the_se
 
 def test_a_new_state_is_added_by_editing_only_the_data_file() -> None:
     text = shipped_text().replace(
-        'next = { built = "checking", no-change = "decision" }',
-        'next = { built = "linting", no-change = "decision" }',
+        'next = { built = "checking", no-change = "decision", capacity = "waiting" }',
+        'next = { built = "linting", no-change = "decision", capacity = "waiting" }',
     )
+    assert "linting" in text
     text += """
 [states.linting]
 owner = "ci-adapter"
@@ -611,6 +613,94 @@ def test_a_wait_on_a_need_takes_the_needs_limit() -> None:
     waits = [event for event in fakes.events if event["state"] == "waiting"]
     assert [event["limit_seconds"] for event in waits] == [7200, 86400, 86400, 86400]
     assert all(event["state_kind"] == "need" for event in waits)
+
+
+@pytest.mark.parametrize("state", ["building", "fixing", "reviewing"])
+def test_a_capacity_outcome_waits_on_model_capacity_until_the_reset_then_returns_to_preflight_with_no_decision(  # noqa: E501
+    state: str,
+) -> None:
+    """SY-V3-MODEL-CAPACITY-WAIT: the worker's model account is out of capacity. In any state an
+    executor or a reviewer works in, the item waits on model-capacity for exactly the need's
+    limit (the reset and a margin), then goes back to preflight and is dispatched again: no
+    decision, no retry spent, no repeat-wait."""
+    now = 1_000_000.0
+    reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
+    capacity: Reply = {"outcome": "capacity", "detail": {"head": "h", **capacity_wait(reset, now)}}
+    wait = timedelta(seconds=7200 + CAPACITY_MARGIN)
+    hour = timedelta(hours=1)
+    findings: Reply = {"outcome": "findings", "detail": {"finding": "f"}}
+    script: dict[str, list[Reply]] = {state: [capacity]}
+    if state == "fixing":
+        script["reviewing"] = [findings]
+    if state == "building":  # then silent twice: the build's own retry is still there
+        script["building"] += [SILENT, SILENT]
+    fakes = Fakes(script=script)
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            one_timer(await k.idle_in(identifier, "waiting"), wait)
+            await k.clock.advance(wait - timedelta(minutes=1))
+            still = await k.idle_in(identifier, "waiting")
+            assert len(still.pending_timers) == 1 and fakes.questions == []
+            await k.clock.advance(timedelta(minutes=1))  # the reset and the margin have passed
+            if state == "building":
+                one_timer(await k.idle_in(identifier, "building"), hour)
+                await k.clock.advance(hour)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("building")),
+                    lambda calls: len(calls) == 3,
+                    "the build retried",
+                )
+                one_timer(await k.idle_in(identifier, "building"), hour)
+                await k.clock.advance(hour)
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    states = fakes.states()
+    at = states.index("waiting")
+    assert states[at - 1] == state and states[at + 1 : at + 3] == ["preflight", "building"]
+    assert states.count("waiting") == 1
+    parked, back = fakes.events[at], fakes.events[at + 1]
+    assert (parked["cause"], parked["outcome"], parked["state_kind"]) == (
+        "outcome",
+        "capacity",
+        "need",
+    )
+    assert parked["limit_seconds"] == wait.total_seconds()
+    assert parked["detail"]["need"] == "model-capacity" and parked["detail"]["reset"] == reset
+    assert (back["cause"], back["outcome"], back["default"]) == ("outcome", "closed", None)
+    (waited,) = fakes.calls_for("waiting")
+    assert waited["detail"]["need"] == "model-capacity"
+    if state == "building":
+        # After the wait the build had its retry: a limit, a retry, a limit, then a decision.
+        limits = [(e["from_state"], e["state"]) for e in fakes.events if e["cause"] == "limit"]
+        assert limits == [("building", "building"), ("building", "decision")]
+        assert [q["cause"] for q in fakes.questions] == ["limit"]
+    else:
+        assert fakes.questions == []
+        assert all(event["cause"] != "limit" for event in fakes.events)
+
+
+def test_a_wait_on_another_need_still_takes_its_default_when_its_limit_passes() -> None:
+    """Only a wait whose need names what its limit stands for closes at the limit: a gap's wait,
+    and a wait whose need names an outcome the state does not have, go to a decision."""
+    gap: Reply = {"outcome": "gap", "detail": {"need": "secret:deploy-key", "limit": "2h"}}
+    odd: Reply = {"outcome": "gap", "detail": {"need": "x", "limit": "2h", "at_limit": "merged"}}
+    fakes = Fakes(script={"preflight": [gap, odd]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for _ in range(2):
+                one_timer(await k.idle_in(identifier, "waiting"), timedelta(hours=2))
+                await k.clock.advance(timedelta(hours=2))
+                await k.idle_in(identifier, "waiting")  # the decision resumed the wait
+                await send_outcome(k.engine, identifier, state="waiting", outcome="closed")
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert [q["cause"] for q in fakes.questions] == ["limit", "limit"]
 
 
 def test_an_outcome_the_state_does_not_know_waits_out_the_limit_then_gets_the_default() -> None:

@@ -31,7 +31,9 @@ its brief and the agent's `SORTYARD_LIMIT_SECONDS` give that figure, so the agen
 `push` reports the result as its termination message. `observe` trusts that message only as
 far as the state can use it: an outcome the state has, a head commit, and for findings one
 finding key. Anything else, a failed Job and a vanished Job are no reply, so the state's limit
-and default apply. `probes` gives the preflight its `secret`, `service` and `worker-image` probes.
+and default apply. `capacity` (the model account is out of capacity) carries the time it resets,
+which sets the wait on the need model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
+`probes` gives the preflight its `secret`, `service` and `worker-image` probes.
 """
 
 from __future__ import annotations
@@ -48,7 +50,7 @@ from typing import Any
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import Owner, Payload
-from sortyard.kernel.preflight import Probe, ProbeResult
+from sortyard.kernel.preflight import Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -63,13 +65,13 @@ from sortyard.lane.jobs import (
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
-BUILD, FIX, REVIEW = "build", "fix", "review"
+BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
 # What the worker does in each state, and the outcomes it may report there.
 MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIEW}
 OUTCOMES: Mapping[str, frozenset[str]] = {
-    "building": frozenset({"built", "no-change"}),
-    "fixing": frozenset({"fixed", "no-change"}),
-    "reviewing": frozenset({"approved", "findings"}),
+    "building": frozenset({"built", "no-change", CAPACITY}),
+    "fixing": frozenset({"fixed", "no-change", CAPACITY}),
+    "reviewing": frozenset({"approved", "findings", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
@@ -273,9 +275,10 @@ def manifest(
     }
 
 
-def outcome_of(state: str, message: str) -> Payload | None:
+def outcome_of(state: str, message: str, now: float) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
-    can use: a known outcome, the head commit, and for findings one finding key."""
+    can use: a known outcome, the head commit, for findings one finding key, and for capacity
+    the wait until the reset (seen at `now`)."""
     try:
         result = json.loads(message)
     except ValueError:
@@ -287,6 +290,8 @@ def outcome_of(state: str, message: str) -> Payload | None:
     if not isinstance(head, str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
+    if result["outcome"] == CAPACITY:
+        detail.update(capacity_wait(result.get("reset"), now))
     if result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
@@ -368,7 +373,7 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        return outcome_of(state, status.message)
+        return outcome_of(state, status.message, self._clock())
 
 
 def _http_status(url: str, timeout: float) -> int:

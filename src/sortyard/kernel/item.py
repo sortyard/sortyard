@@ -530,6 +530,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
+        at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
+        if outcome is None and cause == "limit" and at_limit in state.next:
+            outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
 
         origin = state
         if outcome is not None and outcome[0] == REQUESTED:

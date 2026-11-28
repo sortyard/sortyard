@@ -309,6 +309,62 @@ def test_a_failing_agent_is_a_failed_result_and_nothing_is_pushed(tmp_path: path
         assert remote_head(bare, BRANCH) is None
 
 
+def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-V3-MODEL-CAPACITY-WAIT: an agent command that exits 75 with the capacity line last is
+    reported as `capacity` with the reset it gave (none when that is not a time with an offset),
+    and nothing is pushed; with no capacity line, or the line with another status, the result
+    is what it was before (failed, or built)."""
+    bare = make_remote(tmp_path)
+    reset, pushed = "2026-11-29T00:00:00+00:00", None
+
+    def said(value: Any) -> str:
+        return json.dumps({"capacity": {"reset": value}})
+
+    for n, (mode, action, outcome, reported) in enumerate(
+        [
+            ("build", f"exit:75:{said(reset)}", "capacity", reset),
+            (
+                "build",
+                f"exit:75:{said('2026-11-29T00:00:00Z')}",
+                "capacity",
+                "2026-11-29T00:00:00Z",
+            ),
+            ("fix", f"exit:75:{said(None)}", "capacity", None),
+            ("review", f"exit:75:{said('12am (UTC)')}", "capacity", None),
+            ("review", f"exit:75:{said('2026-11-29T00:00:00')}", "capacity", None),  # no offset
+            ("build", f"exit:75:{said(7)}", "capacity", None),
+            # Not the capacity line, or not the capacity status: today's path.
+            ("build", "exit:75:out of capacity", "failed", None),
+            ("build", 'exit:75:{"capacity":"soon"}', "failed", None),
+            ("build", f"exit:1:{said(reset)}", "failed", None),
+            ("review", f"exit:1:{said(reset)}", "failed", None),
+        ]
+    ):
+        if mode != "build":
+            pushed = push_branch(tmp_path, bare)
+        head = pushed if mode != "build" else git("rev-parse", "main", cwd=bare)
+        status, text = run_worker(
+            tmp_path / f"job{n}", brief(bare, mode, agent_command(tmp_path, action))
+        )
+        result = json.loads(text)
+        assert result["outcome"] == outcome, (mode, action, result)
+        if outcome == "capacity":
+            assert status == 0 and result["reset"] == reported
+            assert set(result) == {"outcome", "head", "reset"}
+            # Where the agent started: nothing it committed is pushed.
+            assert result["head"] == head
+        else:
+            assert status == 1 and set(result) == {"outcome", "reason"}
+        assert remote_head(bare, BRANCH) == pushed
+    # The capacity line with exit 0 is a build like any other.
+    status, text = run_worker(
+        tmp_path / "built", brief(bare, "build", agent_command(tmp_path, f"exit:0:{said(reset)}"))
+    )
+    assert (status, json.loads(text)["outcome"]) == (0, "built")
+
+
 def test_git_configuration_the_agent_left_cannot_redirect_the_push_or_reach_the_token(
     tmp_path: pathlib.Path,
 ) -> None:

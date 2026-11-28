@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import os
 import pathlib
 import signal
@@ -31,6 +32,7 @@ from typing import Any
 import pytest
 
 from sortyard.engine import Engine
+from sortyard.kernel import preflight
 from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
@@ -45,6 +47,7 @@ from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
 from tests.pg import requires_postgres
 from tests.runtime_harness import OTHER_REPO, REPO, Service, World, drive, world
+from tests.worker_harness import agent_command
 
 HAPPY = ["admitted", "preflight", "building", "checking", "reviewing", "merging", "merged"]
 
@@ -646,6 +649,70 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
             assert escalated["facts"]["jobs"] == item_label(WS, "R")
             assert w.timeline("R")[-2]["transition"]["to"] == "withdrawn"
             assert escalations(w, "M") == []
+
+    asyncio.run(scenario())
+
+
+def use_agents(w: World, build: str) -> None:
+    """Configure the service's agent commands as `world` does, with `build` as the build's."""
+    agents = {
+        "build": agent_command(w.root, build, "build"),
+        "fix": agent_command(w.root, "commit:repair.txt", "fix"),
+        "review": agent_command(w.root, "review", "review"),
+    }
+    text = (w.root / "worker.toml").read_text().split("[agents]\n")[0]
+    (w.root / "worker.toml").write_text(
+        text + "[agents]\n" + "".join(f"{m} = {json.dumps(a)}\n" for m, a in agents.items())
+    )
+
+
+@requires_postgres
+def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_after_the_reset(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SY-V3-MODEL-CAPACITY-WAIT: both items of a lane meet the model account's limit in their
+    builds. Each waits on model-capacity, not in a decision; one escalation Event is written for
+    the lane's episode, naming the reset; once the wait passes each is built again and merges."""
+    monkeypatch.setattr(preflight, "CAPACITY_MARGIN", 3)  # the reset passed: a 3 s wait
+    reset = "2026-11-28T00:00:00+00:00"
+    capacity = json.dumps({"capacity": {"reset": reset}})
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            use_agents(w, f"exit:75:{capacity}")
+            for item in ("A", "B"):
+                assert w.admit(item).status == 201
+            service = Service(w)
+            try:
+                await drive(
+                    w,
+                    service,
+                    lambda: all("waiting" in w.path(item) for item in ("A", "B")),
+                    "A and B waiting on model capacity",
+                )
+            finally:
+                await service.kill()
+            use_agents(w, "commit:fix.txt")  # the account has capacity again
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: all_merged(w, 2), "A and B merged")
+            finally:
+                await service.kill()
+            (event,) = [*escalations(w, "A"), *escalations(w, "B")]
+            assert event["transition"] == {"name": "escalation", "from": "waiting", "to": "waiting"}
+            assert event["facts"]["need"] == "model-capacity"
+            assert (event["facts"]["lane"], event["facts"]["reset"]) == ("walwarden", reset)
+            for item in ("A", "B"):
+                moves = [e for e in w.timeline(item) if e["transition"]["name"] != "escalation"]
+                path = [e["transition"]["to"] for e in moves]
+                assert path[:4] == ["admitted", "preflight", "building", "waiting"]
+                assert path[-6:] == HAPPY[1:] and "decision" not in path
+                for at, state in enumerate(path):
+                    if state == "waiting":  # each wait came from a build and went to preflight
+                        assert (path[at - 1], path[at + 1]) == ("building", "preflight")
+                waits = [e for e in moves if e["transition"]["to"] == "waiting"]
+                assert all(e["facts"]["outcome"] == "capacity" for e in waits)
+                assert all(e["facts"]["lifecycle"]["kind"] == "readiness_hold" for e in waits)
 
     asyncio.run(scenario())
 

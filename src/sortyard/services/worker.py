@@ -14,10 +14,10 @@ GitHub token:
   (reads it, deletes the file), then runs the configured agent command in the clone with the
   brief text on standard input and the seconds the Job has (the brief's `limit_seconds`, the
   Job's deadline) in `SORTYARD_LIMIT_SECONDS`; an agent that stops at that limit has its work
-  pushed like any other. A review's answer is what the command's own process wrote to
-  its standard output, read from a socket and held in memory. When the command has exited,
-  every process it left is killed, and only then is the sentinel written: the exit status and
-  the answer, with a keyed digest of both. The container exits 0.
+  pushed like any other. The command's answer is what its own process wrote to its standard
+  output, read from a socket and held in memory: a review's verdict, or the capacity line.
+  When the command has exited, every process it left is killed, and only then is the sentinel
+  written: the exit status and the answer, with a keyed digest of both. The container exits 0.
 - `sortyard-worker push` (holds the token): waits for the sentinel, checks its digest with the
   key in the state directory, and reports the result as the container's termination message.
   A sentinel that does not carry that digest is a failed result. It never runs git inside the
@@ -49,6 +49,12 @@ names the writer of each piece read from the command's standard output, and only
 own process is heard (`AttestedOutput`, which a wrapper that relays a program's answer uses in
 turn). What is left to such code is to make the result fail, or to act on the command process
 itself (see SY-DEC-012 for the residual risk).
+
+An agent command that exits `CAPACITY_STATUS` (75, EX_TEMPFAIL) with an answer whose last line
+is `{"capacity":{"reset":"<ISO 8601 with offset>"|null}}` says the model account it runs on is
+out of capacity until that time (SY-V3-MODEL-CAPACITY-WAIT, SORTYARD-258): `push` pushes
+nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset` null when the
+time given cannot be read. Any other answer with that status is a failed result, as before.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
@@ -95,6 +101,7 @@ import termios
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
@@ -104,6 +111,8 @@ LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 FAILED = "failed"
+# The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
+CAPACITY_STATUS = "75"
 # What an approve verdict must carry to be an approval: the findings the reviewer checked and
 # ruled out, and the evidence it ran (SORTYARD-196).
 APPROVAL_EVIDENCE = ("checked", "evidence")
@@ -231,6 +240,26 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
     return result
 
 
+def _capacity(answer: str, head: str) -> dict[str, Any]:
+    """The capacity result in the answer of an agent that exited `CAPACITY_STATUS`, or
+    `WorkerError` when its last line is not the capacity line."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        said = None
+    capacity = said.get("capacity") if isinstance(said, Mapping) else None
+    if not isinstance(capacity, Mapping):
+        raise WorkerError(f"the agent command exited {CAPACITY_STATUS} with no capacity line")
+    reset = capacity.get("reset")
+    try:  # a time with its offset, or none: anything else is not read as a time
+        if not isinstance(reset, str) or datetime.fromisoformat(reset).utcoffset() is None:
+            reset = None
+    except ValueError:
+        reset = None
+    return {"outcome": "capacity", "head": head, "reset": reset}
+
+
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Make the bare clone and the agent's workspace, and record where the agent starts."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
@@ -352,7 +381,7 @@ def _kill_descendants() -> bool:
 
 
 def _start(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, stdout: int | None, env: dict[str, str]
+    argv: Sequence[str], text: str, cwd: pathlib.Path, stdout: int, env: dict[str, str]
 ) -> Any:
     """Start the agent command with `text` on its standard input, fed from a thread."""
     child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
@@ -460,14 +489,10 @@ class AttestedOutput:
         return answer
 
 
-def _run(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, capture: bool, env: dict[str, str]
-) -> tuple[int, str]:
-    """Run the agent command to its exit: its exit status and, with `capture`, the end of what
-    the command's own process wrote to its standard output (`AttestedOutput`). Everything
-    written there is copied to our output; only the command's own pieces are its answer."""
-    if not capture:
-        return _start(argv, text, cwd, None, env).wait(), ""
+def _run(argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str]) -> tuple[int, str]:
+    """Run the agent command to its exit: its exit status and the end of what the command's own
+    process wrote to its standard output (`AttestedOutput`). Everything written there is copied
+    to our output; only the command's own pieces are its answer."""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
         answer = output.collect(child)
@@ -492,8 +517,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     status, answer = "127", ""
     try:
         argv = [str(part) for part in brief["agent"]]
-        text, capture = str(brief.get("text") or ""), brief["mode"] == "review"
-        code, answer = _run(argv, text, work / CLONE_DIR, capture, _agent_env(brief))
+        text = str(brief.get("text") or "")
+        code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief))
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
@@ -534,9 +559,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     record = json.loads((state / RECORD).read_text())
     status, answer = _sealed(work, str(record["key"]))
+    before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
+    if status == CAPACITY_STATUS:
+        return _capacity(answer, before)
     if status != "0":
         raise WorkerError(f"the agent command exited {status[:40]}")
-    before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if mode == "review":
         return _verdict(answer, before)
     # The workspace is read as data: fetched by path from the bare clone, with no token.

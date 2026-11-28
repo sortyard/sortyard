@@ -191,31 +191,18 @@ class KubeJobs:
         current = created or self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
-        owner = {
-            "apiVersion": "batch/v1",
-            "kind": "Job",
-            "name": name,
-            "uid": current["metadata"]["uid"],
-            "controller": True,
-            "blockOwnerDeletion": True,
-        }
-        metadata = {
-            "name": name,
-            "labels": dict(job["metadata"].get("labels") or {}),
-            "ownerReferences": [owner],
-        }
+        owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
+        owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
+        labels = dict(job["metadata"].get("labels") or {})
+        metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
         self._call(
             "POST", f"{self._core}/configmaps", {**config, "data": {BRIEF_KEY: brief}}, absent=409
         )
         if self.secret_minted(name) is None:
-            secret = {
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {**metadata, "annotations": {MINTED: stamp}},
-                "type": "Opaque",
-                "stringData": {TOKEN_KEY: token()},
-            }
+            secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
+            secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
+            secret["stringData"] = {TOKEN_KEY: token()}
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         return created is not None
 

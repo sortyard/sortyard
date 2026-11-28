@@ -683,3 +683,38 @@ provenance; where they conflict, the amendment wins.
 - **Consequences:** a reviewer that fails once and answers on the redispatch moves on as before.
   Items started before this change keep their table (`from_record`) and its unbounded
   redispatch. `tests/test_item_workflow.py` and `tests/test_state_table.py` hold the behaviour.
+
+## SY-DEC-017 — A model account out of capacity parks the item until the reset (2026-11-28)
+
+- **Context:** SORTYARD-258 (SY-V3-MODEL-CAPACITY-WAIT; origin: harness, the build lead, not an
+  owner ask). A worker whose Claude Code account had hit its weekly limit failed in minutes; the
+  kernel read the failed Job as no outcome, so the item spent the state's limit, a retry, two
+  decisions and a repeat-wait, holding its lane slot (the walwarden lane, 2026-11-27/28). The
+  ticket fixes the outcome; the numbers below are the build team's and provisional.
+- **Choice:**
+  - The agent command exits 75 (EX_TEMPFAIL) with `{"capacity":{"reset":...}}` as the last line
+    of its own standard output; `sortyard-worker push` reports `capacity` with the reset (null
+    when it is not an ISO 8601 time with an offset) and pushes nothing. The worker entry point
+    now keeps the command's attested answer in every mode, not only in a review.
+  - building, fixing and reviewing map `capacity` to `waiting` in the state table. The need
+    `model-capacity` sets the wait's limit (`sortyard.kernel.preflight.capacity_wait`): the
+    reset plus a **5 minute margin**; **1 hour** when no reset can be read; never more than
+    **7 days**; a reset already passed waits the margin alone. The need also says what the
+    passing of its limit stands for (`at_limit = "closed"` in its detail), so the item returns
+    to preflight on its own durable timer: no decision, no retry spent, no repeat-wait. This is
+    the one change to the generic workflow (three lines in `sortyard.kernel.item`): a by-need
+    wait whose need names an outcome of the state takes that outcome at its limit.
+  - **One escalation Event per lane episode**, not per item: the record step of a transition
+    into a wait on model-capacity appends an escalation whose id is fixed by the tenant, the
+    lane and the reset the worker gave (the hour the wait ends when none was given), so the
+    first item of the lane to record it writes it and the rest append nothing. It names the
+    lane, the reset and the end of the wait.
+- **What this does not do:** a fix or a review that meets the limit returns to preflight like a
+  build, as the ticket says, and preflight's `ready` leads to building: the item is built again
+  from its base branch, and the earlier branch is replaced. Returning a fix or a review to its
+  own state after the wait would need a `waiting` exit the table does not have.
+- **Alternatives considered:** the need's observer look answering `closed` once the reset
+  passed (no workflow change, but a stop that depends on the observer running, and a backstop
+  limit after it); a separate state for capacity (the ticket names `waiting`).
+- **To reverse:** remove `capacity` from the three states' `next`; a capacity result is then an
+  outcome the state does not have, and the state's limit and default apply as before.

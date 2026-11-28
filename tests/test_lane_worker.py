@@ -16,6 +16,7 @@ import pathlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -24,7 +25,13 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
-from sortyard.kernel.preflight import InMemoryGapRegistry, Preflight, ProbeResult, TaskNeeds
+from sortyard.kernel.preflight import (
+    CAPACITY_MARGIN,
+    InMemoryGapRegistry,
+    Preflight,
+    ProbeResult,
+    TaskNeeds,
+)
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -443,22 +450,22 @@ def test_a_finished_build_is_observed_as_built_with_its_head_commit_and_an_uncha
 
     # A build is never taken as built on the worker's word for a state that has no such
     # outcome, without a head commit, or from a message that is not a result.
-    assert outcome_of("fixing", result("built")) is None
+    assert outcome_of("fixing", result("built"), 0.0) is None
     # A fix that found nothing in the change to fix says so: its checks are looked at again
     # (SY-V3-RED-FIXED-ON-BASE).
-    assert outcome_of("fixing", result("no-change")) == {
+    assert outcome_of("fixing", result("no-change"), 0.0) == {
         "outcome": "no-change",
         "detail": {"head": HEAD},
     }
-    assert outcome_of("building", result("fixed")) is None
-    assert outcome_of("building", '{"outcome":"built"}') is None
-    assert outcome_of("building", '{"outcome":"built","head":"main"}') is None
-    assert outcome_of("building", "built") is None
-    assert outcome_of("building", "") is None
-    assert outcome_of("building", '["built"]') is None
+    assert outcome_of("building", result("fixed"), 0.0) is None
+    assert outcome_of("building", '{"outcome":"built"}', 0.0) is None
+    assert outcome_of("building", '{"outcome":"built","head":"main"}', 0.0) is None
+    assert outcome_of("building", "built", 0.0) is None
+    assert outcome_of("building", "", 0.0) is None
+    assert outcome_of("building", '["built"]', 0.0) is None
     for odd in ("[]", "{}", '["built"]', "7", "null"):
-        assert outcome_of("building", f'{{"outcome":{odd},"head":"{HEAD}"}}') is None
-    assert outcome_of("merging", result("merged")) is None
+        assert outcome_of("building", f'{{"outcome":{odd},"head":"{HEAD}"}}', 0.0) is None
+    assert outcome_of("merging", result("merged"), 0.0) is None
 
 
 def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding_key() -> None:
@@ -493,10 +500,63 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
         assert launcher.observe(cut) is None
         assert w.job_secrets() == []
     for blank in ("", "   ", None, 7):
-        assert outcome_of("reviewing", result("findings", finding=blank, findings=findings)) is None
-    assert outcome_of("reviewing", result("findings", finding="k")) is None
-    assert outcome_of("reviewing", '{"outcome":"approved"}') is None
-    assert outcome_of("reviewing", result("built")) is None
+        assert (
+            outcome_of("reviewing", result("findings", finding=blank, findings=findings), 0.0)
+            is None
+        )
+    assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
+    assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
+    assert outcome_of("reviewing", result("built"), 0.0) is None
+
+
+def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
+    None
+):
+    """SY-V3-MODEL-CAPACITY-WAIT: `capacity` from a Job of building, fixing or reviewing is
+    observed as a wait on the need model-capacity, whose limit ends at the reset and a margin
+    (an hour with no readable reset, never more than seven days), closed when it passes."""
+    with world() as w:
+        launcher = w.launcher()
+        reset = datetime.fromtimestamp(w.now + 7200, UTC).isoformat()
+        stays = [call(f"ITEM-{n}", s, 4) for n, s in enumerate(("building", "fixing", "reviewing"))]
+        for stay in stays:
+            launcher.launch(stay)
+            w.cluster.finish(job_name(TENANT, stay["item"], 4), result("capacity", reset=reset))
+        until = datetime.fromtimestamp(w.now + 7200 + CAPACITY_MARGIN, UTC).isoformat()
+        for stay in stays:
+            assert launcher.observe(stay) == {
+                "outcome": "capacity",
+                "detail": {
+                    "head": HEAD,
+                    "need": "model-capacity",
+                    "reset": reset,
+                    "until": until,
+                    "limit": "7500s",
+                    "at_limit": "closed",
+                },
+            }
+        assert w.job_secrets() == []
+    now = 1_000_000.0
+
+    def limit(**more: Any) -> tuple[Any, Any]:
+        detail = (outcome_of("building", result("capacity", **more), now) or {})["detail"]
+        return detail["limit"], detail["reset"]
+
+    later = datetime.fromtimestamp(now + 60, UTC)
+    assert limit(reset=later.isoformat()) == ("360s", later.isoformat())
+    assert limit(reset=later.strftime("%Y-%m-%dT%H:%M:%SZ"))[0] == "360s"
+    assert limit() == limit(reset=None) == ("3600s", None)  # no reset given: an hour
+    for unreadable in ("12am (UTC)", "", 7, ["x"], later.replace(tzinfo=None).isoformat()):
+        assert limit(reset=unreadable) == ("3600s", None)
+    past = datetime.fromtimestamp(now - 600, UTC).isoformat()
+    assert limit(reset=past) == ("300s", past)  # already passed: the margin alone
+    far = datetime.fromtimestamp(now + 30 * 86400, UTC).isoformat()
+    assert limit(reset=far) == ("604800s", far)  # never more than seven days
+    # Capacity is still a result of the state's Job: it carries a head, and no other state
+    # takes it.
+    assert outcome_of("building", '{"outcome":"capacity"}', now) is None
+    assert outcome_of("merging", result("capacity"), now) is None
+    assert outcome_of("checking", result("capacity"), now) is None
 
 
 def test_a_failed_job_gives_no_reply_and_its_per_job_secret_is_deleted() -> None:
@@ -720,3 +780,106 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         # No agent saw a token.
         for name in ("build", "fix", "review"):
             assert TOKEN not in (tmp_path / f"{name}.json").read_text()
+
+
+def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_then_builds_again(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Through the real workflow, real Jobs and the real entry point: a build whose agent
+    reports capacity (exit 75 and the capacity line) parks the item on model-capacity until the
+    reset and a margin; when that passes the item goes back to preflight and is built again,
+    with no decision asked (SY-V3-MODEL-CAPACITY-WAIT)."""
+    bare = make_remote(tmp_path)
+    events: list[Mapping[str, Any]] = []
+    questions: list[Mapping[str, Any]] = []
+    scripted = {
+        "scheduler": "dispatched",
+        "capability-checker": "ready",
+        "ci-adapter": "green",
+    }
+
+    def other(made: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        return {"outcome": scripted[made["owner"]]} if made["owner"] in scripted else None
+
+    def config(action: str) -> WorkerConfig:
+        agents = {mode: agent_command(tmp_path, action, mode) for mode in ("build", "fix")}
+        agents["review"] = agent_command(tmp_path, "review", "review")
+        return WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
+
+    async def scenario(w: World) -> None:
+        def launch(made: Mapping[str, Any]) -> None:
+            w.launcher().launch(made)  # the configuration of the moment
+
+        registry = Registry()
+        owners = {**dict.fromkeys([*scripted, "need", "merge-adapter"], other)}
+        owners |= {"executor": launch, "reviewer": launch}
+        register(registry, owners=owners, decide=questions.append, record=events.append)
+        async with time_skipping_engine() as skipping:
+            engine = skipping.engine
+            worker = asyncio.create_task(engine.run_worker(registry))
+
+            async def idle_in(state: str) -> Any:
+                return await until(
+                    lambda: engine.recorded(identifier),
+                    lambda recorded: recorded.idle and events[-1]["state"] == state,
+                    f"idle in {state}",
+                )
+
+            async def run_job() -> None:
+                stay = {key: events[-1][key] for key in ("tenant", "item", "state", "dispatch")}
+                name = job_name(TENANT, "ITEM-1", stay["dispatch"])
+                brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+                token = w.cluster.secret_value(name, TOKEN_KEY)
+                status, text = await asyncio.to_thread(run_worker, tmp_path / name, brief, token)
+                w.cluster.finish(name, text, status)
+                outcome = w.launcher().observe(stay)
+                assert outcome is not None, text
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state=stay["state"],
+                    outcome=outcome["outcome"],
+                    detail=outcome["detail"],
+                    dispatch=stay["dispatch"],
+                )
+
+            try:
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                await idle_in("building")
+                await run_job()
+                waiting = await idle_in("waiting")
+                assert len(waiting.pending_timers) == 1
+                assert waiting.pending_timers[0] <= timedelta(seconds=7200 + CAPACITY_MARGIN)
+                # The account has capacity again by the reset; the next build commits.
+                w.config = config("commit:feature.txt")
+                await skipping.clock.advance(timedelta(seconds=7200 + CAPACITY_MARGIN))
+                await idle_in("building")
+                await run_job()
+                await idle_in("reviewing")
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    reset = datetime.fromtimestamp(1_000_000.0 + 7200, UTC).isoformat()
+    capacity = json.dumps({"capacity": {"reset": reset}})
+    with world(config(f"exit:75:{capacity}")) as w:
+        asyncio.run(scenario(w))
+        assert [event["state"] for event in events] == [
+            *["admitted", "preflight", "building", "waiting", "preflight", "building"],
+            *["checking", "reviewing"],
+        ]
+        assert questions == []  # no decision was asked
+        wait = events[3]
+        assert (wait["cause"], wait["outcome"], wait["state_kind"]) == (
+            "outcome",
+            "capacity",
+            "need",
+        )
+        assert wait["detail"]["need"] == "model-capacity" and wait["detail"]["reset"] == reset
+        assert wait["limit_seconds"] == 7200 + CAPACITY_MARGIN
+        back = events[4]
+        assert (back["cause"], back["outcome"]) == ("outcome", "closed")
+        # Nothing the capacity-limited build committed was pushed; the second build was.
+        head = remote_head(bare, "sortyard/ITEM-1")
+        assert head is not None and events[6]["detail"] == {"head": head}
+        assert [event["attempt"] for event in events if event["state"] == "building"] == [1, 2]

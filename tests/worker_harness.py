@@ -102,6 +102,13 @@ elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action == "fail":
     sys.exit(3)
+elif action.startswith("exit:"):
+    # exit:<status>:<last line>: work committed, then the line, then that exit status.
+    _, status, line = action.split(":", 2)
+    commit("partial.txt")
+    print("working")
+    print(line)
+    sys.exit(int(status))
 """
 
 
