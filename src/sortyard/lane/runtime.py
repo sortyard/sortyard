@@ -203,7 +203,7 @@ def build(
     def record(transition: Payload) -> None:
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
-            if transition["owner"] == PERSON_OWNER:  # appended once, after the transition
+            if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
                 ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
             return
         tenant, item = str(transition["tenant"]), str(transition["item"])

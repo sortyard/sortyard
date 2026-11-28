@@ -632,9 +632,14 @@ provenance; where they conflict, the amendment wins.
      `escalated`: owner `person`, a wait on a named need (limit 24h; default: re-arm), reason
      `person-must-answer`. Entering it writes one escalation Event per stay
      (`sortyard.lane.runtime`), and the tracker view shows the state, owner and reason. Its
-     owner dispatches nothing, so no model is called. A person answers with a decision request,
-     as for any change; the shipped policy grants an operator's withdraw and recheck. A request
-     answered by a person starts the round budget again.
+     owner dispatches nothing, so no model is called. Every way into it (a policy that answers
+     `escalate` included) records the need and the question a person must answer; a request the
+     table answers, which resumes the same stay, writes no second Event. A person answers with a
+     decision request, as for any change; the shipped policy grants an operator's withdraw and
+     recheck. Only a request policy grants starts the round budget again: a request the table
+     answers (the red-main observer's evidence, a resume no rule grants) does not.
+  5. These rules hold for a table of version 2 and later. The shipped table is now version 2; an
+     item started on version 1 keeps the rules it ran on (next point).
 - **Departures, recorded:** the round budget is a count, which section 3.6 rules out; the ticket
   asks for it and the live case shows rounds that each find something new can still loop. The
   "a different answer" wait of section 3.1's repeat rule is replaced, in the shipped table, by
@@ -644,13 +649,10 @@ provenance; where they conflict, the amendment wins.
 - **Consequences:** an item can no longer reach a decision more than once for the same reason
   with only the table answering. An escalated item holds its lane slot until a person answers
   (as any wait does). Items started before this change keep the table they started with
-  (`from_record`), so their on-repeat answer is still `wait`; rule 3 then gives them `wait`
-  again instead of the table's resume, which is no better: a person withdraws or rechecks them
-  by request. Their replays mostly take the same path as before (on such a table `resume` from
-  the wait and `wait` both lead to `waiting`, and a record with no `rounds` has no budget). One
-  history replays differently: a second table answer to a question that did not come straight
-  back (the first live case's shape) is now `wait`. Such an item is better withdrawn by request
-  before the deploy (the live cluster was not read for this record).
+  (`from_record`), version 1, and with it the rules they ran on: their histories replay under
+  the new code on the path they took (`tests/item_v1.py` is the code before this change, and a
+  test replays its histories of both live cases under the new code). They are not bounded by
+  this change: WALWARDEN-226 and 230 still need a person's withdraw or recheck by request.
   `tests/test_item_workflow.py`, `tests/test_state_table.py` and
   `tests/test_lane_runtime.py` hold the behaviour.
 - **To reverse:** set `on-repeat = "wait"` and remove `rounds` in the table; the once-only rule

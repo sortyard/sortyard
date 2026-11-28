@@ -81,7 +81,9 @@
 # ever. That departs from the section's wording, and the count is the build team's and
 # provisional: DECISIONS.md SY-DEC-009 records the options and the choice.
 
-version = 1
+# Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
+# (above); an item started on version 1 keeps the rules it started with.
+version = 2
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."

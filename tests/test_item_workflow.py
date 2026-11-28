@@ -9,6 +9,7 @@ pass because the test clock is advanced.
 from __future__ import annotations
 
 import asyncio
+import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -18,7 +19,8 @@ from typing import Any, TypeVar
 import pytest
 
 from sortyard.engine import Engine, Recorded, Registry, WorkflowNotFound
-from sortyard.engine.testing import TestClock, time_skipping_engine
+from sortyard.engine.testing import TestClock, local_engine, time_skipping_engine
+from sortyard.kernel import item as current_item
 from sortyard.kernel import policy
 from sortyard.kernel.item import (
     INPUT_SIGNAL,
@@ -29,6 +31,7 @@ from sortyard.kernel.item import (
 )
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
+from tests import item_v1
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -1143,3 +1146,149 @@ def test_a_decision_from_the_wait_on_a_different_answer_is_not_resumed_by_the_ta
         ("building", "outcome", "wait", "repeat"),
         ("waiting", "limit", "wait", "escalation"),
     ]
+
+
+def test_a_policy_that_answers_escalate_records_what_the_person_must_answer() -> None:
+    """Whatever gives the answer, an item that enters escalated carries the need and the
+    question: here a policy answers the round budget's decision with escalate itself."""
+    fakes = Fakes(script={"reviewing": [finding(f"F-{n}") for n in range(1, 8)]})
+    fakes.decisions = [{"answer": "escalate", "reverse": "Send the item another answer."}]
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            await k.idle_in(await k.start(), "escalated")
+
+    asyncio.run(scenario())
+    assert decided(fakes) == [("fixing", "rounds", "escalate", "policy")]
+    (person,) = fakes.calls_for("escalated")
+    assert person["detail"]["need"] == "a-different-answer"
+    assert (person["detail"]["question"]["cause"], person["detail"]["question"]["action"]) == (
+        "rounds",
+        "narrow-or-split",
+    )
+
+
+def test_a_request_the_table_answers_does_not_restart_the_round_budget() -> None:
+    """Only a person's request that is granted restarts the round budget. The red-main
+    observer's evidence (a request for resume, which no policy rule grants and the table
+    answers) arrives mid-fix and changes nothing: the seventh finding still goes to a person."""
+    fakes = Ruled(
+        script={
+            "reviewing": [finding(f"F-{n}") for n in range(1, 8)],
+            "fixing": [HAPPY["fixing"], HAPPY["fixing"], SILENT],
+        }
+    )
+    reason = (
+        "red-main evidence: run 7: the workflow ci (.github/workflows/ci.yml) failed again "
+        "(failure) on main at abc, push run 7: https://example.test/7. Recorded as evidence "
+        "on this item; no other item is admitted for it."
+    )
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("fixing")),
+                lambda calls: len(calls) == 3,
+                "the third fix",
+            )
+            await k.idle_in(identifier, "fixing")
+            await send_request(
+                k.engine, identifier, request_id="ev-7", answer="resume", reason=reason, by=OPERATOR
+            )
+            await until(
+                lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) == 1, "the evidence"
+            )
+            await k.idle_in(identifier, "fixing")
+            await send_outcome(k.engine, identifier, state="fixing", outcome="fixed")
+            await k.idle_in(identifier, "escalated")
+
+    asyncio.run(scenario())
+    assert decided(fakes) == [
+        ("fixing", "request", "resume", "table"),
+        ("fixing", "rounds", "escalate", "escalation"),
+    ]
+    assert len(fakes.calls_for("fixing")) == 6
+
+
+# The version 1 table, with its wait on a need cut to a few seconds: these histories are made
+# on the engine's development server, whose clock is the wall clock.
+V1_TABLE = load(
+    (pathlib.Path(__file__).parent / "item_states_v1.toml")
+    .read_text()
+    .replace('otherwise = "24h"', 'otherwise = "3s"')
+)
+
+
+@asynccontextmanager
+async def serving(engine: Engine, fakes: Fakes, code: Any) -> AsyncIterator[None]:
+    """A worker running the item workflow of `code` (a module with `register`)."""
+    owners = {s.owner: fakes.owner for s in shipped().states.values() if s.owner is not None}
+    registry = Registry()
+    code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+    worker = asyncio.create_task(engine.run_worker(registry))
+    try:
+        yield
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def replayed_to_the_end(engine: Engine, identifier: str) -> Recorded:
+    """Wait until the workflow ends, or its replay under the current code fails."""
+    return await until(
+        lambda: engine.recorded(identifier),
+        lambda r: r.status != "running" or r.defect is not None,
+        "the workflow to end or fail its replay",
+    )
+
+
+def test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_code() -> None:
+    """An item in flight when this ships ran the code before it (`tests/item_v1.py`) on the
+    version 1 table. Its history replays under the current code on exactly the path it took,
+    or the engine refuses the replay and the item is stuck. Two histories: the first live
+    case's shape (the table answered resume to the same fixing question twice, with rounds in
+    between), and the second's (a repeated decision, the wait on a different answer, its limit
+    and the table's resume back to the wait)."""
+    fakes = Fakes(
+        script={
+            "WAITED/building": [{"outcome": "no-change"}] * 2,
+            "CHURNED/reviewing": [finding("F-1")] * 3,
+            "CHURNED/merging": [SILENT],
+        }
+    )
+
+    async def scenario() -> list[Recorded]:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, item_v1):
+                waited = await start_item(engine, "WAITED", tenant="acme", table=V1_TABLE)
+                await old.idle_in(waited, "waiting")
+                await until(
+                    lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) == 3, "decision"
+                )
+                await old.idle_in(waited, "waiting")
+                churned = await start_item(engine, "CHURNED", tenant="acme", table=V1_TABLE)
+                await old.idle_in(churned, "merging")
+            # The old worker is gone; the current code takes both items from here.
+            fakes.decisions.append({"answer": "withdraw", "reverse": "Admit it again."})
+            async with serving(engine, fakes, current_item):
+                await send_outcome(engine, churned, state="merging", outcome="merged")
+                await send_request(
+                    engine, waited, request_id="r1", answer="withdraw", reason="", by=OPERATOR
+                )
+                return [await replayed_to_the_end(engine, w) for w in (churned, waited)]
+
+    ends = asyncio.run(scenario())
+    assert [(r.status, r.defect) for r in ends] == [("completed", None), ("completed", None)]
+    # The old code's decisions, as recorded: two table resumes of the same question, and a
+    # repeat, a wait, and the table's resume back into the wait.
+    assert decided(fakes, "CHURNED") == [("fixing", "limit", "resume", "table")] * 2
+    assert decided(fakes, "WAITED")[:3] == [
+        ("building", "outcome", "resume", "table"),
+        ("building", "outcome", "wait", "repeat"),
+        ("waiting", "limit", "resume", "table"),
+    ]
+    ended = {e["item"]: e["state"] for e in fakes.events}
+    assert ended == {"CHURNED": "merged", "WAITED": "withdrawn"}

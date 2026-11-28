@@ -677,6 +677,11 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
                 (row,) = [row for row in queue if row["id"] == "E"]
                 assert (row["id"], row["state"], row["owner"]) == ("E", "escalated", "person")
                 assert row["reason"] == "person-must-answer"
+                # A request the table answers resumes the same stay: no second escalation.
+                body = {"answer": "resume", "reason": "red-main evidence: run 9"}
+                assert w.api.ws("POST", "/items/E/requests", "operator", body).status == 202
+                await drive(w, service, lambda: w.path("E").count("escalated") == 2, "resumed")
+                assert len(escalations(w, "E")) == 1
                 assert withdraw(w, "E") == 202
                 await drive(w, service, lambda: w.states()["E"] == "withdrawn", "E withdrawn")
             finally:
@@ -703,6 +708,7 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
             assert answers == [
                 ("resume", "table"),
                 ("escalate", "escalation"),
+                ("resume", "table"),
                 ("withdraw", "policy"),
             ]
             assert [b["mode"] for b in w.ran] == ["build", "fix", "fix"]

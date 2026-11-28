@@ -130,12 +130,8 @@ def _is_answer(candidate: Any, state: State) -> bool:
     if not isinstance(candidate, Mapping):
         return False
     answer, reverse = candidate.get("answer"), candidate.get("reverse")
-    return (
-        isinstance(answer, str)
-        and answer in state.next
-        and isinstance(reverse, str)
-        and bool(reverse.strip())
-    )
+    named = isinstance(answer, str) and answer in state.next
+    return named and isinstance(reverse, str) and bool(reverse.strip())
 
 
 async def start_item(
@@ -433,10 +429,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
-            key = [*asked[:3], question["action"]]
-            escalate = source == "table" and (
-                key in table_answered or question["cause"] == "rounds" or detail.get("need") == NEED
-            )
+            bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
+            again = (key := [*asked[:3], question["action"]]) in table_answered
+            again = again or question["cause"] == "rounds"
+            escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -444,16 +440,17 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 assert default.on_repeat is not None
                 source, answer = "escalation" if escalate else "repeat", default.on_repeat
                 reverse = "Close the need, or send the item a decision with a different answer."
-                detail = {"need": NEED, "question": question}
+            if answer == default.on_repeat and (bounded or source == "repeat"):
+                detail = {"need": NEED, "question": question}  # what a person must answer
             elif isinstance(chosen.get("detail"), Mapping):
                 detail = dict(chosen["detail"])
-            if requested:
-                rounds = 0  # a person decided: the round budget starts again
-            else:
+            if not requested:
                 last_decision = [*asked, answer]
                 table_answered += [key] if source == "table" else []
                 # A decision starts progress over: the findings seen before it no longer count.
                 findings.clear()
+            elif source == "policy":
+                rounds = 0  # a person's request was granted: the round budget starts again
             target = state.next[answer]
             move = {
                 **here,
