@@ -657,3 +657,24 @@ provenance; where they conflict, the amendment wins.
   `tests/test_lane_runtime.py` hold the behaviour.
 - **To reverse:** set `on-repeat = "wait"` and remove `rounds` in the table; the once-only rule
   is the `escalate` condition in `item_workflow`.
+
+## SY-DEC-016 — A review that is never given is decided, not redispatched for ever (2026-11-28)
+
+- **Context:** SORTYARD-251 (SY-V3-REVIEW-BOUNDED; origin: harness, found by the independent
+  review of sortyard PR 57; authority: owner 2026-11-24 "what I dont want to happen for anything
+  is standing still", INTENTS I62). HARNESS-V3 section 3.1 gives `reviewing`'s default as
+  "dispatch the reviewer again", and the table shipped it as `redispatch` with no count. A
+  reviewer whose answer is never a valid verdict was dispatched every 30 minutes for ever, a
+  model call each time, and nothing was asked: the class SY-DEC-009 closed for `merging`.
+- **Choice:** `default = { retry = 2, then = "decision", action = "review-failed" }` in
+  `src/sortyard/kernel/item_states.toml`: the reviewer is dispatched again twice (each told the
+  action), and a review still not given after three half hours goes to the decision with the
+  action `review-failed`. The decision's table default is `resume`, which dispatches the
+  reviewer again once; the same question a second time escalates to a person (SY-DEC-015).
+  A redispatch default is kept only for a wait on a named need (today `escalated`), which an
+  outside event ends; `tests/test_state_table.py` holds that invariant for the shipped table.
+- **Departure, recorded:** section 3.1's wording has no count. The number 2 is the build team's
+  and provisional; it is one value in the data file. No kernel code changed.
+- **Consequences:** a reviewer that fails once and answers on the redispatch moves on as before.
+  Items started before this change keep their table (`from_record`) and its unbounded
+  redispatch. `tests/test_item_workflow.py` and `tests/test_state_table.py` hold the behaviour.

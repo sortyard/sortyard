@@ -216,7 +216,9 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert default("preflight") == ("to", "waiting", 0)
     assert default("building") == ("retry", "decision", 1)
     assert default("checking") == ("retry", "decision", 1)
-    assert default("reviewing") == ("redispatch", None, 0)
+    # Dispatch the reviewer again, twice; then a decision, not a redispatch for ever.
+    assert default("reviewing") == ("retry", "decision", 2)
+    assert table.state("reviewing").default.action == "review-failed"  # type: ignore[union-attr]
     assert default("fixing") == ("to", "decision", 0)
     # Update the branch and re-arm, three times; then a decision, not a fourth re-arm.
     assert default("merging") == ("retry", "decision", 3)
@@ -298,3 +300,21 @@ def test_durations() -> None:
     for bad in ("", "10", "m", "1.5h", "-5m", "0s", "5 m", "99999999999d", "3651d"):
         with pytest.raises(ValueError, match="not a duration"):
             parse_duration(bad)
+
+
+def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() -> None:
+    """SY-V3-REVIEW-BOUNDED: a redispatch default re-arms the same work for ever. Only a wait on
+    a named need may have one, since an outside event (the need closing, a person's request)
+    ends it; the table says so in its header. Every other state that dispatches its owner again
+    does so a counted number of times and then moves on."""
+    table = shipped()
+    unbounded = {
+        name: state.kind
+        for name, state in table.states.items()
+        if state.default is not None and state.default.kind == "redispatch"
+    }
+    assert unbounded and set(unbounded.values()) == {"need"}, unbounded
+    assert "wait on a named need" in shipped_text().split("\nversion = ")[0]
+    for state in table.states.values():
+        if state.default is not None and state.default.kind == "retry":
+            assert state.default.retries >= 1 and state.default.to != state.name, state.name
