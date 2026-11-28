@@ -90,3 +90,6 @@ jobs:
           docker run --rm ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-kernel; test $? -eq 2'
           docker run --rm -e SORTYARD_RESULT=/tmp/result ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-worker | grep -q usage'
           docker run --rm ghcr.io/sortyard/sortyard:ci git --version
+          # The release prober with its shipped contract: at a port nobody listens on it fails
+          # (not fail-empty, which a contract missing from the image would give) and exits 1.
+          docker run --rm ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-release probe --product walwarden --site web --base-url http://127.0.0.1:9 --commit 0000000000000000000000000000000000000000 > /tmp/r; test $? -eq 1 && grep -q "\"verdict\": \"fail\"," /tmp/r'

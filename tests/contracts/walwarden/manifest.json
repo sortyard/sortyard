@@ -1,0 +1,42 @@
+{
+  "web": [
+    {
+      "path": "/",
+      "file": "home-footer.html",
+      "content_type": "text/html; charset=utf-8",
+      "cf_ray": "a61bc116db4d3005-PHX"
+    },
+    {
+      "path": "/robots.txt",
+      "file": "robots.txt",
+      "content_type": "text/plain; charset=utf-8",
+      "cf_ray": "a61bb9e72c620b32-PHX"
+    },
+    {
+      "path": "/sitemap.xml",
+      "file": "sitemap.xml",
+      "content_type": "application/xml",
+      "cf_ray": "a61bb9e7bd510334-PHX"
+    },
+    {
+      "path": "/api/health",
+      "file": "health.json",
+      "content_type": "application/json",
+      "cf_ray": "a61bb9edaab488a8-PHX"
+    }
+  ],
+  "docs": [
+    {
+      "path": "/robots.txt",
+      "file": "robots.txt",
+      "content_type": "text/plain",
+      "cf_ray": "a61bb9e99986c0c4-PHX"
+    },
+    {
+      "path": "/sitemap.xml",
+      "file": "sitemap.xml",
+      "content_type": "text/xml",
+      "cf_ray": "a61bb9eb6fa4f00f-PHX"
+    }
+  ]
+}

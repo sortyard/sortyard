@@ -174,3 +174,6 @@ def test_the_image_smoke_runs_the_kernel_and_worker_entry_points_and_git() -> No
         assert f"sortyard:ci {command}" in runs, command
     assert "sortyard-kernel; test $? -eq 2" in runs
     assert "sortyard-worker | grep -q usage" in runs
+    # The release prober runs from the image with its contract (a fail, not a fail-empty).
+    assert "sortyard-release probe --product walwarden" in runs
+    assert 'grep -q "\\"verdict\\": \\"fail\\"," /tmp/r' in runs

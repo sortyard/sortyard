@@ -1,0 +1,223 @@
+# The release prober's contract for Walwarden (SORTYARD-247; DECISIONS.md SY-DEC-018).
+#
+# What it asserts is what walwarden's own live proof asserts today: the `live` job of
+# noncelogic/walwarden .github/workflows/deploy.yml runs `scripts/ops/verifyLiveSites.ts live`,
+# and `verifyLiveSites.ts origin <web|docs> <origin>` is the same proof at a Container Apps
+# origin. Per site, from that script:
+#   - robots.txt answers 200 and holds every non-blank line of the generated file
+#     (`buildRobots()` / `buildDocsRobots()` in apps/web/src/lib/seoRoutes.ts and
+#     apps/docs/lib/seoRoutes.ts), in order, compared without case (the Content-Signal line is
+#     one of them);
+#   - sitemap.xml answers 200, is a `<urlset`, and holds the expected `<loc>` entries;
+#   - at the public hosts both answers come through Cloudflare (`cf-ray` present, `server:
+#     cloudflare`); at an origin they do not, and walwarden-web's /api/health answers 200.
+# Added here, beyond verifyLiveSites: /api/health must also say it is walwarden-web.
+#
+# The commit served: walwarden builds WALWARDEN_COMMIT_SHA into the web image (Dockerfile.web,
+# `--build-arg WALWARDEN_COMMIT_SHA` from scripts/ops/azureSitesDeploy.ts) and the footer of
+# every public page renders its first 7 characters (apps/web/src/lib/buildInfo.ts
+# `resolveCommitShortHash`, apps/web/src/components/AppFooter.tsx
+# `data-walwarden-field="footer-commit-sha"`). walwarden-docs records the sha only as an image
+# label (Dockerfile.docs `org.walwarden.commit-sha`) and serves it nowhere, so the docs site
+# has no `commit` table, and every probe of docs fails until it serves one (SY-DEC-018).
+#
+# The expected lines are copied, not derived: verifyLiveSites derives them from seoRoutes, which
+# this repository cannot run. tests/test_release_contract.py holds them to the snapshot of what
+# the sites served, vendored in tests/contracts/walwarden/.
+
+product = "walwarden"
+source = "noncelogic/walwarden scripts/ops/verifyLiveSites.ts (deploy.yml, job live)"
+
+[[site]]
+name = "web"
+app = "walwarden-web"
+live = "https://walwarden.com"
+
+[site.commit]
+path = "/"
+pattern = 'data-walwarden-field="footer-commit-sha"[^>]*>([0-9a-f]+)<'
+length = 7
+
+[[site.check]]
+path = "/api/health"
+when = "override"
+status = 200
+contains = ['"ok":true', '"service":"walwarden-web"']
+
+[[site.check]]
+path = "/robots.txt"
+status = 200
+lines_in_order = """
+User-Agent: *
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /teams/
+Disallow: /o/
+Disallow: /settings
+Disallow: /members
+Disallow: /jobs
+Disallow: /databases
+Disallow: /destinations
+Disallow: /evidence
+Disallow: /audit-chain
+Disallow: /integrations/
+Disallow: /provider-connections/
+Disallow: /plan-grants/
+Disallow: /sign-in/verify
+Disallow: /sign-out
+Disallow: /e2e
+User-Agent: GPTBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /teams/
+Disallow: /o/
+Disallow: /settings
+Disallow: /members
+Disallow: /jobs
+Disallow: /databases
+Disallow: /destinations
+Disallow: /evidence
+Disallow: /audit-chain
+Disallow: /integrations/
+Disallow: /provider-connections/
+Disallow: /plan-grants/
+Disallow: /sign-in/verify
+Disallow: /sign-out
+Disallow: /e2e
+User-Agent: ClaudeBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /teams/
+Disallow: /o/
+Disallow: /settings
+Disallow: /members
+Disallow: /jobs
+Disallow: /databases
+Disallow: /destinations
+Disallow: /evidence
+Disallow: /audit-chain
+Disallow: /integrations/
+Disallow: /provider-connections/
+Disallow: /plan-grants/
+Disallow: /sign-in/verify
+Disallow: /sign-out
+Disallow: /e2e
+User-Agent: PerplexityBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /teams/
+Disallow: /o/
+Disallow: /settings
+Disallow: /members
+Disallow: /jobs
+Disallow: /databases
+Disallow: /destinations
+Disallow: /evidence
+Disallow: /audit-chain
+Disallow: /integrations/
+Disallow: /provider-connections/
+Disallow: /plan-grants/
+Disallow: /sign-in/verify
+Disallow: /sign-out
+Disallow: /e2e
+User-Agent: CCBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Disallow: /api/
+Disallow: /dashboard
+Disallow: /teams/
+Disallow: /o/
+Disallow: /settings
+Disallow: /members
+Disallow: /jobs
+Disallow: /databases
+Disallow: /destinations
+Disallow: /evidence
+Disallow: /audit-chain
+Disallow: /integrations/
+Disallow: /provider-connections/
+Disallow: /plan-grants/
+Disallow: /sign-in/verify
+Disallow: /sign-out
+Disallow: /e2e
+Sitemap: https://walwarden.com/sitemap.xml
+"""
+
+[[site.check]]
+path = "/sitemap.xml"
+status = 200
+contains = [
+    "<urlset",
+    "<loc>https://walwarden.com</loc>",
+    "<loc>https://walwarden.com/pricing</loc>",
+    "<loc>https://walwarden.com/blog</loc>",
+]
+
+[[site.check]]
+path = "/robots.txt"
+when = "live"
+status = 200
+headers_present = ["cf-ray"]
+headers_equal = { server = "cloudflare" }
+
+[[site.check]]
+path = "/sitemap.xml"
+when = "live"
+status = 200
+headers_present = ["cf-ray"]
+headers_equal = { server = "cloudflare" }
+
+[[site]]
+name = "docs"
+app = "walwarden-docs"
+live = "https://docs.walwarden.com"
+
+[[site.check]]
+path = "/robots.txt"
+status = 200
+lines_in_order = """
+User-Agent: *
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+User-Agent: GPTBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+User-Agent: ClaudeBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+User-Agent: PerplexityBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+User-Agent: CCBot
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+Allow: /
+Sitemap: https://docs.walwarden.com/sitemap.xml
+Sitemap: https://walwarden.com/sitemap.xml
+"""
+
+[[site.check]]
+path = "/sitemap.xml"
+status = 200
+contains = ["<urlset", "<loc>https://docs.walwarden.com</loc>", "<loc>https://docs.walwarden.com/docs/"]
+
+[[site.check]]
+path = "/robots.txt"
+when = "live"
+status = 200
+headers_present = ["cf-ray"]
+headers_equal = { server = "cloudflare" }
+
+[[site.check]]
+path = "/sitemap.xml"
+when = "live"
+status = 200
+headers_present = ["cf-ray"]
+headers_equal = { server = "cloudflare" }
