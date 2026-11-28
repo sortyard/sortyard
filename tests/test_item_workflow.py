@@ -32,7 +32,7 @@ from sortyard.kernel.item import (
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
-from tests import item_v1
+from tests import item_v1, item_v2
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -1548,3 +1548,56 @@ def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -
         *[None, "review-failed", "review-failed"],
         *[None, "review-failed", "review-failed"],
     ]
+
+
+# The shipped (version 2) table as it was before the capacity outcome (SORTYARD-258).
+V2_TABLE = load(shipped_text().replace(', capacity = "waiting"', ""))
+
+
+@pytest.mark.parametrize(
+    ("code", "table"), [(item_v1, V1_TABLE), (item_v2, V2_TABLE)], ids=["v1", "v2"]
+)
+def test_a_workflow_started_before_the_capacity_outcome_replays_and_keeps_todays_path(
+    code: Any, table: StateTable
+) -> None:
+    """SY-V3-MODEL-CAPACITY-WAIT: an item in flight when the capacity outcome ships ran the code
+    before it (`tests/item_v1.py` on the version 1 table, `tests/item_v2.py` on the version 2
+    table, neither with `capacity`). Its history, which holds a wait on a need with its timer,
+    replays under the current code; a `capacity` outcome sent to it afterwards is one its table
+    does not have, so it is passed over, and the item goes on as before."""
+    assert "capacity" not in "".join(str(dict(state.next)) for state in table.states.values())
+    gap: Reply = {"outcome": "gap", "detail": {"need": "secret:deploy-key", "limit": "600s"}}
+    fakes = Fakes(script={"OLD/preflight": [gap], "OLD/building": [SILENT]})
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
+            async with serving(engine, fakes, code):
+                identifier = await start_item(engine, "OLD", tenant="acme", table=table)
+                await old.idle_in(identifier, "waiting")
+            # The old worker is gone; the current code takes the item from here.
+            async with serving(engine, fakes, current_item):
+                await send_outcome(engine, identifier, state="waiting", outcome="closed")
+                await old.idle_in(identifier, "building")
+                now = datetime.now(UTC).timestamp()
+                detail = {"head": "h", **capacity_wait(None, now)}
+                await send_outcome(
+                    engine, identifier, state="building", outcome="capacity", detail=detail
+                )
+                read = await until(
+                    lambda: engine.recorded(identifier),
+                    lambda r: r.defect is not None or (r.idle and len(r.signals) == 2),
+                    "the capacity outcome read",
+                )
+                assert read.defect is None and fakes.states()[-1] == "building"
+                await send_outcome(engine, identifier, state="building", outcome="built")
+                return await replayed_to_the_end(engine, identifier)
+
+    end = asyncio.run(scenario())
+    assert (end.status, end.defect) == ("completed", None)
+    assert fakes.states() == [
+        *["admitted", "preflight", "waiting", "preflight", "building"],
+        *["checking", "reviewing", "merging", "merged"],
+    ]
+    assert fakes.questions == []
