@@ -13,13 +13,14 @@
 #     cloudflare`); at an origin they do not, and walwarden-web's /api/health answers 200.
 # Added here, beyond verifyLiveSites: /api/health must also say it is walwarden-web.
 #
-# The commit served: walwarden builds WALWARDEN_COMMIT_SHA into the web image (Dockerfile.web,
-# `--build-arg WALWARDEN_COMMIT_SHA` from scripts/ops/azureSitesDeploy.ts) and the footer of
-# every public page renders its first 7 characters (apps/web/src/lib/buildInfo.ts
-# `resolveCommitShortHash`, apps/web/src/components/AppFooter.tsx
-# `data-walwarden-field="footer-commit-sha"`). walwarden-docs records the sha only as an image
-# label (Dockerfile.docs `org.walwarden.commit-sha`) and serves it nowhere, so the docs site
-# has no `commit` table, and every probe of docs fails until it serves one (SY-DEC-018).
+# The commit served: each site serves its full build sha as plain text at /commit.txt, and the
+# probe compares it whole with the candidate (a 7-character prefix can be shared by two commits).
+# walwarden does not serve /commit.txt yet: WALWARDEN-248 adds it on both sites. Until then every
+# walwarden probe fails on its commit assertion, which is correct. What walwarden serves today:
+# WALWARDEN_COMMIT_SHA is built into the web image (Dockerfile.web, from
+# scripts/ops/azureSitesDeploy.ts) and only its first 7 characters are rendered, in the footer
+# (apps/web/src/lib/buildInfo.ts, AppFooter.tsx `footer-commit-sha`); walwarden-docs records it
+# only as an image label (Dockerfile.docs `org.walwarden.commit-sha`).
 #
 # The expected lines are copied, not derived: verifyLiveSites derives them from seoRoutes, which
 # this repository cannot run. tests/test_release_contract.py holds them to the snapshot of what
@@ -34,9 +35,7 @@ app = "walwarden-web"
 live = "https://walwarden.com"
 
 [site.commit]
-path = "/"
-pattern = 'data-walwarden-field="footer-commit-sha"[^>]*>([0-9a-f]+)<'
-length = 7
+path = "/commit.txt"
 
 [[site.check]]
 path = "/api/health"
@@ -179,6 +178,9 @@ headers_equal = { server = "cloudflare" }
 name = "docs"
 app = "walwarden-docs"
 live = "https://docs.walwarden.com"
+
+[site.commit]
+path = "/commit.txt"
 
 [[site.check]]
 path = "/robots.txt"

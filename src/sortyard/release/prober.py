@@ -13,7 +13,9 @@
 
 Every probe names its candidate, the full sha the release is of, and every target asserts that
 it serves it (SY-DEC-018: a pass from a revision other than the candidate is a failure). A site
-whose contract names no place where it serves its commit (`[site.commit]`) cannot pass.
+whose contract names no place where it serves its commit (`[site.commit]`) cannot pass. The
+commit served is compared whole: the body at the commit path must be the candidate's full sha,
+never a prefix of it.
 
 A target is one site at a base URL, in one of two modes. `live` is the site's public URL and
 applies the checks marked `always` and `live`; `override` is any other base URL (a Container
@@ -208,18 +210,15 @@ class _Run:
         answer = self.fetch(site.name, url)
         if answer is None:
             return
-        found = source.pattern.search(answer.body) if answer.status == 200 else None
-        served = found.group(1).lower() if found else ""
+        served = answer.body.strip()
         if answer.status != 200:
             actual = f"HTTP {answer.status}"
-        elif not served:
-            actual = "no commit found"
+        elif not SHA.fullmatch(served):
+            actual = f"not a full sha: {served[:60]!r}"
         else:
             actual = served
-        ok = len(served) >= source.length and candidate.startswith(served)
-        self._add(
-            site.name, url, "commit", candidate[: max(source.length, len(served))], actual, ok
-        )
+        ok = answer.status == 200 and served == candidate
+        self._add(site.name, url, "commit", candidate, actual, ok)
 
 
 def targets(contract: Contract, site: str | None, base_url: str | None) -> tuple[Target, ...]:

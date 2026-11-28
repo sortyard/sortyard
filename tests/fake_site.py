@@ -8,9 +8,9 @@ is not a GET, carries a body or credentials, or lacks the prober's `User-Agent` 
 `Cache-Control: no-cache` is answered 405 or as usual and kept in `violations`; `verify()` fails
 on any of them, and the tests call it when they are done.
 
-Three misbehaviours stand in for a target that does not answer: `delay` (an answer slower than
-the client's timeout), `garbage` (a reply that is not HTTP), and a port nobody listens on
-(`closed_port`).
+Four misbehaviours stand in for a target that does not answer: `delay` (an answer slower than
+the client's timeout), `garbage` (a reply that is not HTTP), `short_by` (a body cut short of its
+`Content-Length`, the connection then closed), and a port nobody listens on (`closed_port`).
 
 `snapshot(site, edge=...)` serves what walwarden's sites served on 2026-11-28, vendored in
 `tests/contracts/walwarden/` (its README says how it was taken).
@@ -47,6 +47,8 @@ class FakeSite:
     delay: float = 0.0
     # Reply with bytes that are not HTTP.
     garbage: bool = False
+    # Declare the whole body's Content-Length, send this many bytes fewer and close.
+    short_by: int = 0
     requests: list[tuple[str, str]] = field(default_factory=list)
     violations: list[str] = field(default_factory=list)
 
@@ -54,9 +56,12 @@ class FakeSite:
         assert self.violations == [], self.violations
 
 
-def snapshot(site: str, *, edge: bool) -> FakeSite:
+def snapshot(site: str, *, edge: bool, commit: str | None = None) -> FakeSite:
     """walwarden's `site` (web or docs) as it answered on 2026-11-28: through Cloudflare at its
-    public host (`edge`), or as a bare Container Apps origin (no edge headers)."""
+    public host (`edge`), or as a bare Container Apps origin (no edge headers).
+
+    With `commit`, it also serves `/commit.txt` holding that sha, as WALWARDEN-248 will have both
+    sites do; walwarden does not serve it yet, so the snapshot has no such file."""
     manifest = json.loads((SNAPSHOT / "manifest.json").read_text())
     pages: dict[str, Page] = {}
     for entry in manifest[site]:
@@ -65,6 +70,8 @@ def snapshot(site: str, *, edge: bool) -> FakeSite:
             headers |= {"Server": "cloudflare", "CF-RAY": entry["cf_ray"]}
         body = (SNAPSHOT / site / entry["file"]).read_text()
         pages[entry["path"]] = Page(body, 200, headers)
+    if commit is not None:
+        pages["/commit.txt"] = Page(f"{commit}\n", 200, {"Content-Type": "text/plain"})
     return FakeSite(pages)
 
 
@@ -82,6 +89,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
+        short_by = self.server.fake.short_by
+        if short_by:
+            self.wfile.write(raw[: max(len(raw) - short_by, 0)])
+            self.wfile.flush()
+            self.close_connection = True
+            return
         self.wfile.write(raw)
 
     def _refuse(self) -> None:

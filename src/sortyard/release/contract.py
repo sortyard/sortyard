@@ -3,11 +3,12 @@
 A contract is data, one TOML file per product in `contracts/` (`walwarden.toml` is the first
 and shows the format). Each site names its live URL and its checks; a check is one path, the
 status it must answer and what its answer must hold. A site may name where it serves the
-commit it was built from (`[site.commit]`); a site that does not cannot pass a probe that names
-a candidate commit.
+commit it was built from (`[site.commit]`): a plain-text path whose body is the full 40-character
+sha and nothing else. A site that names none cannot pass a probe, since every probe names its
+candidate.
 
 The loader refuses what would let a probe evaluate less than it seems to: an unknown key (a
-misspelt `contians` would otherwise check nothing), a site without checks, a commit pattern
+misspelt `contians` would otherwise check nothing), a site without checks, a commit source
 without exactly one group.
 """
 
@@ -26,7 +27,7 @@ WHEN = ("always", "live", "override")
 _NAME = re.compile(r"[a-z][a-z0-9-]*")
 _CONTRACT_KEYS = {"product", "source", "site"}
 _SITE_KEYS = {"name", "app", "live", "commit", "check"}
-_COMMIT_KEYS = {"path", "pattern", "length"}
+_COMMIT_KEYS = {"path"}
 _CHECK_KEYS = {
     "path",
     "when",
@@ -59,12 +60,10 @@ class Check:
 
 @dataclass(frozen=True)
 class CommitSource:
-    """Where a site serves its commit: the first group of `pattern` in the body at `path`,
-    which holds at least the first `length` characters of the full sha."""
+    """Where a site serves its commit: the body at `path` is the full 40-character sha (around
+    it, whitespace only). Never a prefix: two commits may share one (SORTYARD-247 review)."""
 
     path: str
-    pattern: re.Pattern[str]
-    length: int
 
 
 @dataclass(frozen=True)
@@ -153,16 +152,7 @@ def _check(raw: Any, where: str) -> Check:
 
 def _commit(raw: Any, where: str) -> CommitSource:
     table = _table(raw, _COMMIT_KEYS, where)
-    try:
-        pattern = re.compile(_text(table, "pattern", where))
-    except re.error as error:
-        raise ContractError(f"{where}: pattern does not compile: {error}") from None
-    if pattern.groups != 1:
-        raise ContractError(f"{where}: pattern must have exactly one group, the commit")
-    length = table.get("length")
-    if not isinstance(length, int) or isinstance(length, bool) or not 7 <= length <= 40:
-        raise ContractError(f"{where}: length must be between 7 and 40")
-    return CommitSource(path=_path(table, where), pattern=pattern, length=length)
+    return CommitSource(path=_path(table, where))
 
 
 def _site(raw: Any, where: str) -> Site:

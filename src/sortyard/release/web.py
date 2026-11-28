@@ -4,7 +4,8 @@
 no body, no credentials, no cookies, and it never follows a redirect (a 301 is the answer, as
 in walwarden's verifyLiveSites, `redirect: 'manual'`). It asks caches not to answer for the
 origin (`Cache-Control: no-cache`). Any status is an answer; no answer, a broken one or a
-timeout is `NoAnswer`, never an exception, so the prober records it as a failed assertion.
+timeout is `NoAnswer`, never an exception, and so is a body cut short of its
+`Content-Length`, so the prober records it as a failed assertion.
 
 Tests run `HttpSite` against `tests/fake_site.py` over real HTTP (`tests/test_release_contract.py`).
 """
@@ -65,18 +66,32 @@ class HttpSite:
         )
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                raw = response.read(MAX_BODY)
-                return Answer(response.status, _headers(response.headers), _text(raw))
+                return _answer(response.status, response.headers, response)
         except urllib.error.HTTPError as error:  # an answer with a status that is not 2xx
             try:
-                raw = error.read(MAX_BODY)
-            except (OSError, http.client.HTTPException):
-                raw = b""
-            return Answer(error.code, _headers(error.headers), _text(raw))
+                return _answer(error.code, error.headers, error)
+            except (OSError, http.client.HTTPException) as broken:
+                return _no_answer(broken)
         except (OSError, http.client.HTTPException, ValueError) as error:
-            # Refused, reset, timed out, TLS failed, or not HTTP at all.
-            reason = getattr(error, "reason", None) or error
-            return NoAnswer(f"no answer ({type(error).__name__}: {reason})"[:300])
+            # Refused, reset, timed out, TLS failed, not HTTP at all, or cut short.
+            return _no_answer(error)
+
+
+def _no_answer(error: BaseException) -> NoAnswer:
+    reason = getattr(error, "reason", None) or error
+    return NoAnswer(f"no answer ({type(error).__name__}: {reason})"[:300])
+
+
+def _answer(status: int, message: Message, body: Any) -> Answer | NoAnswer:
+    """The answer, or `NoAnswer` when its body is not whole: shorter than its Content-Length (the
+    connection ended early) or longer than `MAX_BODY`. A part of a page is not the page."""
+    raw = body.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY:
+        return NoAnswer(f"no answer (the body is larger than {MAX_BODY} bytes)")
+    declared = message.get("Content-Length")
+    if declared is not None and declared.strip().isdigit() and len(raw) < int(declared):
+        return NoAnswer(f"no answer (the body ended at {len(raw)} of {declared.strip()} bytes)")
+    return Answer(status, _headers(message), _text(raw))
 
 
 def _text(raw: bytes) -> str:

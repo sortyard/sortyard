@@ -65,14 +65,18 @@ def test_the_walwarden_contract_holds_on_the_snapshot_live_and_at_an_origin() ->
     contract = load("walwarden")
     for site in ("web", "docs"):
         for mode, edge in (("live", True), ("override", False)):
-            fake = snapshot(site, edge=edge)
-            with serving(fake) as url:
+            # As served today, without /commit.txt (WALWARDEN-248): only the commit fails.
+            today = snapshot(site, edge=edge)
+            # With the /commit.txt WALWARDEN-248 adds: it passes.
+            soon = snapshot(site, edge=edge, commit=CANDIDATE)
+            with serving(today) as url:
                 result = probe(contract, HttpSite(), [Target(site, url, mode)], commit=CANDIDATE)
-            fake.verify()
-            if site == "web":
-                assert result.verdict == PASS, (site, mode, result.reason)
-            else:  # docs serves no commit (README of the snapshot); everything else holds
-                assert [a.check for a in result.failed] == ["commit"], (mode, result.reason)
+            assert [a.check for a in result.failed] == ["commit"], (site, mode, result.reason)
+            with serving(soon) as url:
+                result = probe(contract, HttpSite(), [Target(site, url, mode)], commit=CANDIDATE)
+            assert result.verdict == PASS, (site, mode, result.reason)
+            today.verify()
+            soon.verify()
 
 
 def test_the_client_reads_any_status_and_follows_no_redirect() -> None:
@@ -114,6 +118,26 @@ def test_no_answer_is_noanswer_never_an_exception() -> None:
         fake.verify()
 
 
+@pytest.mark.parametrize("status", [200, 404, 500])
+@pytest.mark.parametrize("short_by", [1, 100])
+def test_a_body_cut_short_of_its_content_length_is_noanswer(status: int, short_by: int) -> None:
+    """The connection closes before the declared Content-Length arrived: what came is not the
+    page, whatever its status, so it is `NoAnswer` and nothing is asserted on it."""
+    body = "x" * 400
+    whole = FakeSite({"/": Page(body, status)})
+    cut = FakeSite({"/": Page(body, status)}, short_by=short_by)
+    client = HttpSite(timeout=2.0)
+    with serving(whole) as url:
+        got = client.get(url + "/")
+    assert isinstance(got, Answer) and (got.status, got.body) == (status, body)
+    with serving(cut) as url:
+        got = client.get(url + "/")
+    assert isinstance(got, NoAnswer), got
+    assert f"ended at {400 - short_by} of 400 bytes" in got.reason
+    whole.verify()
+    cut.verify()
+
+
 def test_the_fake_keeps_what_a_probe_may_not_send() -> None:
     fake = FakeSite({"/": Page("hello")})
     with serving(fake) as url:
@@ -138,9 +162,7 @@ source = "a test"
 name = "web"
 live = "https://demo.example"
 [site.commit]
-path = "/"
-pattern = 'sha=([0-9a-f]+)'
-length = 7
+path = "/commit.txt"
 [[site.check]]
 path = "/"
 status = 200
@@ -164,7 +186,7 @@ def test_the_loader_reads_every_field() -> None:
     assert check.lines_in_order == ("one", "two")
     assert check.headers_present == ("cf-ray",)
     assert check.headers_equal == (("server", "cloudflare"),)
-    assert site.commit is not None and site.commit.length == 7
+    assert site.commit is not None and site.commit.path == "/commit.txt"
     with pytest.raises(ContractError, match="no site"):
         contract.site("docs")
 
@@ -176,9 +198,10 @@ def test_the_loader_reads_every_field() -> None:
         (("status = 200", 'status = "200"'), "status"),
         (("status = 200", 'status = 200\nwhen = "sometimes"'), "when"),
         (('path = "/"\nstatus', 'path = "robots.txt"\nstatus'), "path"),
-        (("'sha=([0-9a-f]+)'", "'sha=[0-9a-f]+'"), "one group"),
-        (("'sha=([0-9a-f]+)'", "'sha=(['"), "compile"),
-        (("length = 7", "length = 4"), "length"),
+        # A commit is read whole from a plain-text path, never found by a pattern or a prefix.
+        (('path = "/commit.txt"', "path = \"/\"\npattern = 'sha=([0-9a-f]+)?'"), "unknown keys"),
+        (('path = "/commit.txt"', 'path = "/commit.txt"\nlength = 7'), "unknown keys"),
+        (('path = "/commit.txt"', 'path = "commit.txt"'), "path"),
         (('live = "https://demo.example"', 'live = "demo.example"'), "origin"),
         (('name = "web"', 'name = "Web Site"'), "lowercase"),
         (('product = "demo"', 'product = ""'), "product"),
