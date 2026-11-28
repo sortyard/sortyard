@@ -364,7 +364,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The stay a request interrupted (state, dispatch, deadline), and the one to resume next.
     interrupted: tuple[str, int, datetime | None] | None = None
     resume: tuple[str, int, datetime | None] | None = None
-    then: str | None = None  # where an answered item goes once the scheduler gives a slot back
+    # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
+    then: tuple[str, dict[str, Any]] | None = None
 
     while True:
         entered = ctx.now()
@@ -477,10 +478,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 resume = interrupted
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
-            freed = table.version > 2 and origin is not None and origin.owner == PERSON_OWNER
-            if freed and state.owner not in (None, PERSON_OWNER):
-                # A person's stay gave its lane slot back: ask the scheduler for one again.
-                then, state = state.name, table.state(table.initial)
+            slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)
+            work = not state.queue and state.owner not in (None, PERSON_OWNER)
+            if table.version > 2 and slotless and work:
+                # It holds no slot (a person's stay gave it back, or none was granted yet): the
+                # work waits in the queue for the scheduler's grant.
+                then, state = (state.name, detail), table.state(table.initial)
             continue
 
         if inputs.requests and deciders:
@@ -565,7 +568,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             retries_used.pop(state.name, None)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
-            detail = outcome[1]
-            state = table.state(then if state.queue and then else state.next[outcome[0]])
+            if state.queue and then:  # granted: on to the work the decision held
+                (after, detail), then = then, None
+            else:
+                after, detail = state.next[outcome[0]], outcome[1]
+            state = table.state(after)
             if not state.decision:
                 last_decision = None

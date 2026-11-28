@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from sortyard.kernel.admission import Admission, Refused, admit
+from sortyard.kernel.admission import Admission, Different, Refused, admit
 from sortyard.kernel.capabilities import CapabilityError, Lane, example_text, load
 from sortyard.kernel.ledger import queue
 from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler
@@ -444,3 +444,84 @@ def test_replaces_names_an_ended_unmerged_item_and_never_makes_an_item_wait_on_i
     assert [r.split(":")[0] for r in refused("N", "W", ("X",))] == ["bad-replaces"]
     assert [r.split(":")[0] for r in refused("N", "W", ("W",))] == ["bad-replaces"]
     assert links(connect) == before  # a refused item changes no link
+
+
+def withdrawn(connect: Connect, *items: str) -> None:
+    for item in items:
+        for state in ("preflight", "decision", "withdrawn"):
+            enter(connect, item, state)
+
+
+def asking(item: str, replaces: str | None = None, blocked_by: tuple[str, ...] = ()) -> Admission:
+    return Admission(
+        tenant=WS,
+        item=item,
+        project=PROJECTS[WS],
+        title=f"Item {item}",
+        lane=TWO.name,
+        repository=next(iter(TWO.repositories)),
+        spec=SPEC,
+        blocked_by=blocked_by,
+        replaces=replaces,
+    )
+
+
+@requires_postgres
+def test_two_replacements_admitted_at_the_same_moment_cannot_close_a_cycle(
+    connect: Connect,
+) -> None:
+    """X waits on the withdrawn A and Y on the withdrawn B. A2 replaces A and is blocked by Y,
+    while B2 replaces B and is blocked by X: each check alone passes, and both together would
+    make A2 -> Y -> B2 -> X -> A2. The second waits for the first to commit, then sees its
+    links and is refused."""
+    queued(connect, "A", "B")
+    queued(connect, "X", blocked_by=("A",))
+    queued(connect, "Y", blocked_by=("B",))
+    withdrawn(connect, "A", "B")
+    first = connect()
+    try:
+        assert admit(first, LANES, asking("A2", "A", ("Y",)))  # not committed yet
+        outcome: list[Any] = []
+
+        def second() -> None:
+            try:
+                with connect() as conn:
+                    outcome.append(admit(conn, LANES, asking("B2", "B", ("X",))))
+            except Refused as refused:
+                outcome.append(refused.reasons)
+
+        racing = threading.Thread(target=second)
+        racing.start()
+        racing.join(timeout=2)
+        assert racing.is_alive() and outcome == []  # it waits on the first's lock
+        first.commit()
+    finally:
+        first.close()
+    racing.join(timeout=30)
+    ((reason,),) = outcome
+    assert reason.startswith("bad-replaces:")
+    assert links(connect) == [("A2", "Y"), ("X", "A2"), ("Y", "B")]
+
+
+@requires_postgres
+def test_admitting_the_same_item_again_is_compared_with_what_it_was_admitted_with(
+    connect: Connect,
+) -> None:
+    """The retry contract holds across a replacement. D, admitted blocked by A, has its link
+    moved to A2: admitting D again exactly as asked answers that it is there (false), not that
+    it differs. A2 admitted again with the same `replaces` answers the same; with another one
+    it is a different item, refused, never quietly accepted."""
+    queued(connect, "A", "B")
+    queued(connect, "D", blocked_by=("A",))
+    withdrawn(connect, "A", "B")
+    with connect() as conn:
+        assert admit(conn, LANES, asking("A2", "A"))
+    assert links(connect) == [("D", "A2")]
+    with connect() as conn:
+        assert not admit(conn, LANES, asking("D", blocked_by=("A",)))
+        assert not admit(conn, LANES, asking("A2", "A"))
+        with pytest.raises(Different):
+            admit(conn, LANES, asking("A2", "B"))
+        with pytest.raises(Different):
+            admit(conn, LANES, asking("A2"))
+    assert links(connect) == [("D", "A2")]

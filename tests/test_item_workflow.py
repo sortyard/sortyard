@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import operator
 import pathlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -1601,14 +1602,17 @@ def test_a_workflow_started_before_the_capacity_outcome_replays_and_keeps_todays
 # SY-V3-ESCALATION-FREES-SLOT: an escalated item gives its slot back, an answer takes it through
 # the scheduler again, and its limit takes the declared default.
 
-NO_CHANGE_TWICE: dict[str, list[Reply]] = {"building": [{"outcome": "no-change"}] * 2}
+
+def no_change_twice() -> dict[str, list[Reply]]:
+    """A fresh script (the fakes consume their lists): building finds no change twice."""
+    return {"building": [{"outcome": "no-change"}] * 2}
 
 
 def test_an_escalated_item_nobody_answers_is_withdrawn_at_its_limit_not_re_armed() -> None:
     """must_catch: an escalated item past its limit re-armed instead of taking the default. The
     decision is asked with the action unanswered and the shipped policy withdraws the item,
     recorded with the escalation's question for its filer."""
-    fakes = Ruled(script=dict(NO_CHANGE_TWICE))
+    fakes = Ruled(script=no_change_twice())
 
     async def scenario() -> Any:
         async with kernel(fakes) as k:
@@ -1724,3 +1728,69 @@ def test_a_workflow_on_the_version_2_table_replays_its_history_under_the_new_cod
     assert path[path.index("escalated") :].count("escalated") >= 3
     assert path[-5:] == ["decision", "checking", "reviewing", "merging", "merged"]
     assert "admitted" not in path[1:]
+
+
+def test_a_second_request_while_an_answered_item_waits_in_the_queue_does_not_skip_the_grant() -> (
+    None
+):
+    """An answered item waits in admitted for the scheduler's grant. A second request answered
+    while it waits (recheck again) does not send it to work without a slot: it stays queued,
+    and its checks start only when the scheduler dispatches it."""
+    fakes = Fakes(script={"building": [{"outcome": "no-change"}] * 2})
+    fakes.script["admitted"] = [HAPPY["admitted"], SILENT, SILENT]
+    recheck = {"answer": "recheck", "reverse": "Answer again."}
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "escalated")
+            for number in (1, 2):
+                fakes.decisions[:] = [recheck]
+                await send_request(
+                    k.engine,
+                    identifier,
+                    request_id=f"r{number}",
+                    answer="recheck",
+                    reason="",
+                    by=OPERATOR,
+                )
+                await until(
+                    lambda: asyncio.sleep(0, len(fakes.questions)),
+                    functools.partial(operator.le, number + 2),  # two decisions before the requests
+                    f"request {number} decided",
+                )
+                await k.idle_in(identifier, "admitted")
+                assert "checking" not in fakes.states()
+            await send_outcome(k.engine, identifier, state="admitted", outcome="dispatched")
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    path = fakes.states()
+    after = path[path.index("escalated") + 1 :]
+    assert after[:5] == ["decision", "admitted", "decision", "admitted", "checking"]
+    assert len(fakes.calls_for("admitted")) == 3  # the scheduler was asked each time
+
+
+def test_a_wait_answer_from_escalated_carries_the_need_and_the_question_into_the_wait() -> None:
+    """A person answers wait: the item goes to admitted, then, once the scheduler dispatches it,
+    to waiting, still on the need a different answer and with the question it was escalated
+    with; the scheduler's dispatched outcome does not replace them."""
+    fakes = Fakes(script=no_change_twice())
+    wait = {"answer": "wait", "reverse": "Answer again."}
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "escalated")
+            fakes.decisions[:] = [wait]
+            await send_request(
+                k.engine, identifier, request_id="r1", answer="wait", reason="", by=OPERATOR
+            )
+            await k.idle_in(identifier, "waiting")
+
+    asyncio.run(scenario())
+    path = fakes.states()
+    assert path[path.index("escalated") + 1 :] == ["decision", "admitted", "waiting"]
+    (waited,) = fakes.calls_for("waiting")
+    assert waited["detail"]["need"] == "a-different-answer"
+    assert waited["detail"]["question"]["state"] == "building"

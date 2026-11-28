@@ -1339,6 +1339,24 @@ def admit_item(req: Request) -> Reply:
     if not re.match(store.ID_PATTERN, text["id"]):
         raise unprocessable("id is not a valid id")
     in_project_scope(req.principal, text["project_id"])
+    if text["replaces"] is not None and req.principal.project_id is not None:
+        # The items whose links the replacement moves must be in this token's project too.
+        req.conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{req.workspace_id}",)
+        )
+        outside = req.conn.execute(
+            "SELECT l.item_id FROM sortyard.item_link AS l JOIN sortyard.item AS i"
+            "   ON (i.workspace_id, i.id) = (l.workspace_id, l.item_id)"
+            " WHERE l.workspace_id = %s AND l.blocked_by = %s AND i.project_id IS DISTINCT FROM %s"
+            " ORDER BY 1",
+            (req.workspace_id, text["replaces"], req.principal.project_id),
+        ).fetchall()
+        if outside:
+            raise forbidden(
+                f"this token is confined to project {req.principal.project_id!r}: replacing "
+                f"{text['replaces']!r} would move the links of {[row[0] for row in outside]}",
+                "project_scope",
+            )
     if req.kernel is None:
         raise ApiError(
             503, "Service Unavailable", "this service runs without a workflow kernel", "engine"
