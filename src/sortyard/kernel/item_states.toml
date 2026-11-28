@@ -18,9 +18,12 @@
 #   { by = "need", otherwise = ".." }
 #                                the named need the item waits on sets it; otherwise applies
 #                                when the need sets none
-#   { by = "repeat-finding", low = "..", medium = "..", high = ".." }
+#   { by = "repeat-finding", rounds = N, low = "..", medium = "..", high = ".." }
 #                                by progress: the limit passes when the item enters the state
 #                                with a finding it has entered it with since its last decision;
+#                                by a round budget: when it enters the state with a finding for
+#                                the (N+1)th time since a person last decided (rounds is
+#                                optional; the limit then passes with the cause "rounds");
 #                                and by time, by the item's risk tier, so a fix that is never
 #                                reported is bounded too
 #   "same-pass"                  decision only: the answer is given in the pass that asks
@@ -33,8 +36,9 @@
 #   { answer = "..", reverse = "..", on-repeat = ".." }
 #                                        decision only: the answer when neither policy nor the
 #                                        item gives one, and how to reverse it; and the answer
-#                                        given instead when the same question has just had the
-#                                        same answer, which must lead to a wait on a named need
+#                                        given instead when the decision repeats or the table
+#                                        may not answer it (below), which must lead to a wait
+#                                        on a named need
 #   "none"                               queue only
 # and may carry action = "..", a word handed to the owner that is dispatched next.
 #
@@ -59,6 +63,18 @@
 # already fixed on the base so merges with no hand step; one that is still red comes back to
 # fixing with the same finding, which the repeat-finding limit takes to a decision.
 #
+# The table answers a decision by itself only so far (SY-V3-CHURN-BOUNDED, DECISIONS.md
+# SY-DEC-015). It answers a question (the state the item came from, the cause, the outcome and
+# the action) once in the item's life; it does not answer a decision of the round budget; and
+# it does not answer one that comes from the wait on "a different answer". Each of those, and a
+# decision that comes straight back to the same answer from anywhere, gets the on-repeat answer
+# instead: escalate. That puts the item in escalated, owned by a person: an escalation Event is
+# written and the tracker shows the state; nothing is dispatched and no model is called. A
+# person answers with a decision request (send_request), as for any other change; an operator's
+# withdraw or recheck is honoured by the shipped policy. Its limit re-arms the wait (and writes
+# the escalation again) rather than answering for the person. The round budget of fixing (6) and
+# escalated's 24h are the build team's and provisional.
+#
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -76,6 +92,7 @@ review-in-progress = "A reviewer that did not write the change is reading it."
 fix-in-progress = "An executor is fixing a finding or a failing check."
 merge-in-progress = "The merge adapter is landing the change."
 waiting-on-need = "The item waits on a named need that has its own owner and limit."
+person-must-answer = "Escalated: a person must answer, with a decision request. Nothing is dispatched meanwhile."
 decision-required = "A limit passed or an owner could not proceed; the decision service answers."
 done = "The change is merged. Terminal for the item; the release workflow owns what follows."
 withdrawn = "Withdrawn by a decision. Terminal: the kernel no longer drives the item; its pull request, if any, is left open."
@@ -119,7 +136,7 @@ next = { approved = "merging", findings = "fixing" }
 
 [states.fixing]
 owner = "executor"
-limit = { by = "repeat-finding", low = "30m", medium = "1h", high = "2h" }
+limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
 next = { fixed = "checking", no-change = "checking" }
@@ -142,9 +159,16 @@ next = { closed = "preflight" }
 decision = true
 owner = "decision-service"
 limit = "same-pass"
-default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "wait" }
+default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
-next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", withdraw = "withdrawn" }
+next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = "waiting", escalate = "escalated", withdraw = "withdrawn" }
+
+[states.escalated]
+owner = "person"
+limit = { by = "need", otherwise = "24h" }
+default = { redispatch = true }
+reason = "person-must-answer"
+next = { answered = "decision" }
 
 [states.merged]
 terminal = true

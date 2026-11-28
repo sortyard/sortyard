@@ -99,8 +99,9 @@ class World:
     # reporting yet.
     held: set[str] = field(default_factory=set)
     ci_held: bool = False
-    # Items whose first head fails the check.
+    # Items whose first head fails the check, and items whose every head does.
     red_once: set[str] = field(default_factory=set)
+    red_always: set[str] = field(default_factory=set)
     ran: list[dict[str, Any]] = field(default_factory=list)  # the brief of every Job run
 
     def connect(self) -> psycopg.Connection[Any]:
@@ -169,7 +170,7 @@ class World:
         for pull in self.repo.pulls:
             if pull.open and not self.repo.runs.get(pull.head):
                 item = pull.branch.removeprefix("sortyard/")
-                failing = item in self.red_once
+                failing = item in self.red_once or item in self.red_always
                 self.red_once.discard(item)
                 self.fake.check(self.repo, pull.head, CHECK, "failure" if failing else "success")
 

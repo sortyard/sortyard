@@ -32,6 +32,9 @@ SECTION_3_1 = {
     "merging": "merge-adapter",
     "waiting": "need",
     "decision": "decision-service",
+    # Not a section 3.1 state: a decision the table may not answer waits on a person here
+    # (SY-V3-CHURN-BOUNDED).
+    "escalated": "person",
     "merged": None,
     # Not a section 3.1 state: the terminal state of an item the kernel stopped driving
     # (SY-V3-ITEM-WITHDRAW).
@@ -222,6 +225,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     building, fixing, waiting = (table.state(n).limit for n in ("building", "fixing", "waiting"))
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
     assert fixing is not None and fixing.kind == "repeat-finding"
+    assert fixing.rounds == 6 and "more than 6 findings" in fixing.text  # the round budget
     assert set(fixing.by_tier) == {"low", "medium", "high"}  # bounded by time as well
     assert waiting is not None and waiting.kind == "by-need"
 
@@ -230,11 +234,39 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert decision.limit is not None and decision.limit.kind == "same-pass"
     assert decision.default is not None and decision.default.answer in decision.next
     assert decision.default.reverse
-    assert decision.default.on_repeat == "wait" and decision.next["wait"] == "waiting"
+    assert decision.default.on_repeat == "escalate" and decision.next["wait"] == "waiting"
+    # What the table may not answer goes to a person: a wait no owner's model call ends.
+    assert decision.next["escalate"] == "escalated"
+    escalated = table.state("escalated")
+    assert (escalated.owner, escalated.kind, escalated.reason) == (
+        "person",
+        "need",
+        "person-must-answer",
+    )
+    assert "a person must answer" in table.reasons["person-must-answer"]
+    assert escalated.default is not None and escalated.default.kind == "redispatch"
     assert [state.kind for state in table.states.values()] == [
-        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision"],
+        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
     ]
+
+
+def test_a_round_budget_is_a_whole_number_on_a_repeat_finding_limit_only() -> None:
+    fixing = '{ by = "repeat-finding", rounds = %s, low = "30m", medium = "1h", high = "2h" }'
+    for bad in ('"6"', "-1", "true", "2.5"):
+        with pytest.raises(StateTableError, match="state 'fixing': limit rounds must be"):
+            load(replaced(shipped_text(), "fixing", "limit", fixing % bad))
+    unbudgeted = load(replaced(shipped_text(), "fixing", "limit", fixing % 0)).state("fixing")
+    assert unbudgeted.limit is not None and unbudgeted.limit.rounds == 0
+    assert "findings" not in unbudgeted.limit.text
+    risk = '{ by = "risk-tier", rounds = 6, low = "30m" }'
+    with pytest.raises(StateTableError, match="not a duration"):
+        load(replaced(shipped_text(), "building", "limit", risk))
+    # A record made before the budget existed (an item in flight) reads back with none.
+    record = to_record(shipped())
+    del record["states"]["fixing"]["limit"]["rounds"]
+    limit = from_record(record).state("fixing").limit
+    assert limit is not None and limit.rounds == 0
 
 
 def test_a_table_survives_the_trip_into_a_workflow_and_back() -> None:

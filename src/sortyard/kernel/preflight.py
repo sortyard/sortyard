@@ -136,20 +136,16 @@ class GapRegistry(Protocol):
 
         The item then waits on that gap item. Linking an item twice links it once.
         """
-        ...
 
     def get(self, gap_id: str) -> GapItem:
         """The gap item, or `KeyError`."""
-        ...
 
     def close(self, gap_id: str) -> GapItem:
         """Close the gap item and return it as closed, or `KeyError`. Closing a closed one
         changes nothing."""
-        ...
 
     def for_item(self, tenant: str, item: str) -> tuple[GapItem, ...]:
         """The gap items the item waits on, open and closed, in the order it was linked."""
-        ...
 
     def settle(self, tenant: str, item: str, keep: Collection[str] = ()) -> None:
         """The item's preflight answered: it now waits on the gap items `keep` and no others.
@@ -157,7 +153,6 @@ class GapRegistry(Protocol):
         The item is unlinked from every other open gap item, which it no longer needs closed. A
         closed gap item keeps the items it had, as the record of what it held up.
         """
-        ...
 
 
 class InMemoryGapRegistry:

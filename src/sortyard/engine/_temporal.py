@@ -82,7 +82,6 @@ class Context(Protocol):
 
     def now(self) -> datetime:
         """The engine's clock, the same on replay. Never read the wall clock in a workflow."""
-        ...
 
     async def step(self, name: str, arg: Any = None, limit: timedelta | None = None) -> Any:
         """Run the registered step `name`; return its recorded result if it already finished.
@@ -90,11 +89,9 @@ class Context(Protocol):
         With a `limit`, a durable timer runs beside the step, retries included. If the timer
         fires first the step is abandoned and `LimitPassed` is raised.
         """
-        ...
 
     async def timer(self, duration: timedelta) -> None:
         """Wait for `duration`. The deadline is the engine's, so it survives any worker."""
-        ...
 
     async def wait_signal(self, name: str, timeout: timedelta | None = None) -> Any:
         """The payload of the next signal `name`, in arrival order.
@@ -102,14 +99,12 @@ class Context(Protocol):
         Signals sent before the workflow asked are kept. With a `timeout`, raises `TimeoutError`
         if none arrived in time.
         """
-        ...
 
     def drain_signals(self, name: str) -> list[Any]:
         """Take every signal `name` that has arrived and not been read, in arrival order.
 
         It does not wait. Use it to drop what arrived before the workflow began to expect it.
         """
-        ...
 
 
 WorkflowFunction = Callable[[Context, Any], Awaitable[Any]]

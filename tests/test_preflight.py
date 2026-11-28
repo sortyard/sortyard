@@ -85,6 +85,7 @@ HAPPY: dict[str, Reply] = {
     "reviewing": {"outcome": "approved"},
     "fixing": {"outcome": "fixed"},
     "merging": {"outcome": "merged"},
+    "escalated": None,  # the person's owner dispatches nothing; a person answers by request
 }
 TO_MERGED = ["building", "checking", "reviewing", "merging", "merged"]
 
@@ -650,8 +651,9 @@ def test_a_gap_item_the_registry_does_not_know_holds_no_item() -> None:
 
 def test_an_item_waiting_on_something_that_is_not_a_capability_gap_keeps_waiting() -> None:
     # The build ends without a change, twice: the decision repeats and the kernel has the item
-    # wait on "a different answer". The item had a gap item earlier, closed since. The need's
-    # owner must leave that wait alone, or the item goes round again with no timer.
+    # wait on "a different answer", which is a person's to give (escalated). The item had a gap
+    # item earlier, closed since. That closed gap must not end the wait, or the item goes round
+    # again with no timer; and the need's owner leaves such a wait alone wherever it is.
     world = World()
     world.findings[SECRET] = DENIED
     world.replies["building"] = [{"outcome": "no-change"}, {"outcome": "no-change"}]
@@ -662,12 +664,7 @@ def test_an_item_waiting_on_something_that_is_not_a_capability_gap_keeps_waiting
             await k.idle_in("ITEM-1", "waiting")
             world.findings[SECRET] = OK
             await close_gap(k.engine, k.gaps, k.gaps.all()[0].id)
-            await until(
-                lambda: asyncio.sleep(0, world.states("ITEM-1")),
-                lambda states: states.count("waiting") == 2,
-                "the wait on a different answer",
-            )
-            waiting = await k.idle_in("ITEM-1", "waiting")
+            waiting = await k.idle_in("ITEM-1", "escalated")
             assert k.gaps.for_item(TENANT, "ITEM-1") == ()
             return waiting
 
@@ -682,7 +679,7 @@ def test_an_item_waiting_on_something_that_is_not_a_capability_gap_keeps_waiting
         "decision",
         "building",
         "decision",
-        "waiting",
+        "escalated",
     ]
     assert world.events[-1]["detail"]["need"] == "a-different-answer"
     assert len(world.builds("ITEM-1")) == 2

@@ -75,32 +75,25 @@ class Jobs(Protocol):
 
         True when this call created the Job, false when it was already there.
         """
-        ...
 
     def status(self, name: str) -> JobStatus | None:
         """The Job's status, or nothing when no Job has the name."""
-        ...
 
     def delete_secret(self, name: str) -> None:
         """Delete the per-job secret of the Job; one that is gone already is not an error."""
-        ...
 
     def delete(self, name: str) -> None:
         """Delete the Job with its pods, brief and per-job secret."""
-        ...
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
-        ...
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
         nothing when no Secret has the name."""
-        ...
 
     def refresh_secret(self, name: str, token: str, stamp: str) -> None:
         """Replace the token of the per-job secret, if the secret exists."""
-        ...
 
 
 def _phase(job: Mapping[str, Any]) -> str:

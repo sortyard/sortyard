@@ -651,6 +651,67 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
 
 
 @requires_postgres
+def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches_no_more_jobs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-V3-CHURN-BOUNDED, end to end: an item whose check is red on every head is fixed, hits
+    the repeat-finding limit, is resumed once by the table, and hits it again. The second time
+    the decision goes to a person: the item is escalated in the tracker, one escalation Event
+    says what a person must answer, and no further Job is launched however long it waits. An
+    operator's request is how it leaves."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.red_always = {"E"}
+            assert w.admit("E").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: w.states()["E"] == "escalated", "E escalated")
+                await drive(w, service, lambda: bool(escalations(w, "E")), "the escalation Event")
+                launched = len(job_creates(w))
+                for _ in range(5):
+                    await service.run_pass()
+                    await w.turn()
+                assert len(job_creates(w)) == launched  # no model call while a person decides
+                queue = w.api.ws("GET", "/projects/proj-a/queue", "viewer").body["items"]
+                (row,) = [row for row in queue if row["id"] == "E"]
+                assert (row["id"], row["state"], row["owner"]) == ("E", "escalated", "person")
+                assert row["reason"] == "person-must-answer"
+                assert withdraw(w, "E") == 202
+                await drive(w, service, lambda: w.states()["E"] == "withdrawn", "E withdrawn")
+            finally:
+                await service.kill()
+            (escalated,) = escalations(w, "E")
+            assert escalated["transition"] == {
+                "name": "escalation",
+                "from": "escalated",
+                "to": "escalated",
+            }
+            facts = escalated["facts"]
+            assert facts["person_must_answer"] is True and facts["need"] == "a-different-answer"
+            question = facts["question"]
+            assert (question["state"], question["cause"], question["action"]) == (
+                "fixing",
+                "limit",
+                "narrow-or-split",
+            )
+            answers = [
+                (e["facts"]["decision"]["answer"], e["facts"]["decision"]["source"])
+                for e in w.timeline("E")
+                if e["transition"]["name"] == "decision"
+            ]
+            assert answers == [
+                ("resume", "table"),
+                ("escalate", "escalation"),
+                ("withdraw", "policy"),
+            ]
+            assert [b["mode"] for b in w.ran] == ["build", "fix", "fix"]
+            w.verify()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_gap_items_and_probe_results_survive_a_restart(tmp_path: pathlib.Path) -> None:
     """Gap items and probe results survive a restart."""
 
