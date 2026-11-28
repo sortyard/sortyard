@@ -250,7 +250,7 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
     async def scenario() -> Any:
         async with kernel(fakes) as k:
             identifier = await k.start()
-            # reviewing: 30 minutes, then "dispatch the reviewer again".
+            # reviewing: 30 minutes, then "dispatch the reviewer again" (twice at most).
             one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
             assert len(fakes.calls_for("reviewing")) == 1
             await k.clock.advance(half_hour - timedelta(minutes=2))
@@ -286,7 +286,13 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
         if e["cause"] == "limit"
     ]
     assert defaults == [
-        ("reviewing", "reviewing", "limit", "redispatch", None),
+        (
+            "reviewing",
+            "reviewing",
+            "limit",
+            "retry 2, then decision (review-failed)",
+            "review-failed",
+        ),
         ("checking", "checking", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
         ("checking", "decision", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
     ]
@@ -1292,3 +1298,89 @@ def test_a_workflow_started_on_the_old_code_replays_its_history_under_the_new_co
     ]
     ended = {e["item"]: e["state"] for e in fakes.events}
     assert ended == {"CHURNED": "merged", "WAITED": "withdrawn"}
+
+
+# SY-V3-REVIEW-BOUNDED: a review that keeps failing goes to a decision.
+
+
+def test_reviewing_retries_twice_then_goes_to_a_decision() -> None:
+    """must_catch: an item redispatched in reviewing more than the retry count without a
+    decision. A reviewer that never gives a verdict (here: silent, then an answer that is not
+    an outcome of reviewing, then a failed step) is dispatched three times in all, then the
+    decision is asked with the action review-failed."""
+    fakes = Fakes(script={"reviewing": [SILENT, {"outcome": "lgtm"}, SILENT, SILENT]})
+    wait = {"answer": "wait", "reverse": "Send the item another answer."}
+    fakes.decisions = [wait]
+    half_hour = timedelta(minutes=30)
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for dispatched in (1, 2, 3):
+                one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
+                assert len(fakes.calls_for("reviewing")) == dispatched
+                await k.clock.advance(half_hour)
+            await k.idle_in(identifier, "waiting")
+            # However long it waits now, the reviewer is not dispatched again by itself.
+            await k.clock.advance(timedelta(hours=6))
+            await k.idle_in(identifier, "waiting")
+
+    asyncio.run(scenario())
+    reviews = fakes.calls_for("reviewing")
+    assert [(c["attempt"], c["action"]) for c in reviews] == [
+        (1, None),
+        (2, "review-failed"),
+        (3, "review-failed"),
+    ]
+    (question,) = [q for q in fakes.questions if q["state"] == "reviewing"]
+    assert (question["cause"], question["action"]) == ("limit", "review-failed")
+
+
+def test_a_review_that_fails_once_and_passes_on_the_redispatch_moves_on() -> None:
+    """must_allow: a review that fails once and passes on the redispatch moves on as today."""
+    fakes = Fakes(script={"reviewing": [SILENT]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "reviewing")
+            await k.clock.advance(timedelta(minutes=30))
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert len(fakes.calls_for("reviewing")) == 2 and fakes.questions == []
+    assert fakes.states()[-4:] == ["reviewing", "reviewing", "merging", "merged"]
+
+
+def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -> None:
+    """The shipped sequence for a reviewer that never answers: three dispatches, the decision
+    (the table's resume, given once), three more, and the same question again goes to a person.
+    Six dispatches over three hours, then none."""
+    fakes = Ruled(script={"reviewing": [SILENT] * 7})
+    half_hour = timedelta(minutes=30)
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for dispatched in range(1, 7):
+                one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
+                assert len(fakes.calls_for("reviewing")) == dispatched
+                await k.clock.advance(half_hour)
+            await k.idle_in(identifier, "escalated")
+            await k.clock.advance(timedelta(hours=24))  # re-armed for the person, not the reviewer
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
+                lambda calls: len(calls) == 2,
+                "the escalation re-armed",
+            )
+
+    asyncio.run(scenario())
+    assert len(fakes.calls_for("reviewing")) == 6
+    assert decided(fakes) == [
+        ("reviewing", "limit", "resume", "table"),
+        ("reviewing", "limit", "escalate", "escalation"),
+    ]
+    assert [c["action"] for c in fakes.calls_for("reviewing")] == [
+        *[None, "review-failed", "review-failed"],
+        *[None, "review-failed", "review-failed"],
+    ]

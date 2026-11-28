@@ -12,6 +12,7 @@ from datetime import timedelta
 import pytest
 
 from sortyard.kernel.states import (
+    StateTable,
     StateTableError,
     from_record,
     load,
@@ -216,7 +217,9 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert default("preflight") == ("to", "waiting", 0)
     assert default("building") == ("retry", "decision", 1)
     assert default("checking") == ("retry", "decision", 1)
-    assert default("reviewing") == ("redispatch", None, 0)
+    # Dispatch the reviewer again, twice; then a decision, not a redispatch for ever.
+    assert default("reviewing") == ("retry", "decision", 2)
+    assert table.state("reviewing").default.action == "review-failed"  # type: ignore[union-attr]
     assert default("fixing") == ("to", "decision", 0)
     # Update the branch and re-arm, three times; then a decision, not a fourth re-arm.
     assert default("merging") == ("retry", "decision", 3)
@@ -298,3 +301,47 @@ def test_durations() -> None:
     for bad in ("", "10", "m", "1.5h", "-5m", "0s", "5 m", "99999999999d", "3651d"):
         with pytest.raises(ValueError, match="not a duration"):
             parse_duration(bad)
+
+
+def dispatched_without_bound(table: StateTable) -> list[str]:
+    """The states whose default dispatches their owner again with no count: a redispatch, or a
+    move back to the state itself, on any state but a wait on a named need."""
+    return [
+        name
+        for name, state in table.states.items()
+        if state.default is not None
+        and state.kind != "need"
+        and (state.default.kind == "redispatch" or state.default.to == name)
+    ]
+
+
+def header_rule(text: str) -> str:
+    """What the table's header says of a redispatch default, as one line of words."""
+    header = text.split("\nversion = ")[0]
+    words = " ".join(line.lstrip("#").strip() for line in header.splitlines())
+    return " ".join(words.split()).split("{ redispatch = true }")[1].split("{ answer")[0].strip()
+
+
+def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() -> None:
+    """SY-V3-REVIEW-BOUNDED: a redispatch default re-arms the same work for ever, and so does a
+    default that moves the item back into the state it left. Only a wait on a named need may do
+    so, since an outside event (the need closing, a person's request) ends it; the table's header
+    says so as a rule, not an example. Every other state that dispatches its owner again does so
+    a counted number of times and then moves on."""
+    table = shipped()
+    assert dispatched_without_bound(table) == []
+    waits = [n for n, s in table.states.items() if s.default and s.default.kind == "redispatch"]
+    assert waits == ["escalated"] and table.state("escalated").kind == "need"
+    for state in table.states.values():
+        if state.default is not None and state.default.kind == "retry":
+            assert state.default.retries >= 1 and state.default.to != state.name, state.name
+    assert header_rule(shipped_text()) == (
+        "dispatch the owner again, with a fresh limit: only for a wait on a named need, which an "
+        "outside event ends; a work state retries a fixed number of times"
+    )
+    # The check sees each way round it.
+    for default in ("{ redispatch = true }", '{ to = "reviewing" }'):
+        looping = load(replaced(shipped_text(), "reviewing", "default", default))
+        assert dispatched_without_bound(looping) == ["reviewing"], default
+    loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
+    assert header_rule(loose) != header_rule(shipped_text())

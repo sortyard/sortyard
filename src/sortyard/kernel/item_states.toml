@@ -32,7 +32,9 @@
 # default is one of
 #   { to = "state" }                     move the item there
 #   { retry = 1, then = "state" }        dispatch the owner again that many times, then move
-#   { redispatch = true }                dispatch the owner again, with a fresh limit
+#   { redispatch = true }                dispatch the owner again, with a fresh limit: only
+#                                        for a wait on a named need, which an outside event
+#                                        ends; a work state retries a fixed number of times
 #   { answer = "..", reverse = "..", on-repeat = ".." }
 #                                        decision only: the answer when neither policy nor the
 #                                        item gives one, and how to reverse it; and the answer
@@ -74,6 +76,13 @@
 # withdraw or recheck is honoured by the shipped policy. Its limit re-arms the wait (and writes
 # the escalation again) rather than answering for the person. The round budget of fixing (6) and
 # escalated's 24h are the build team's and provisional.
+#
+# reviewing: section 3.1 gives its default as "dispatch the reviewer again", which the table
+# shipped as redispatch with no count. A reviewer whose answer is never a valid verdict was then
+# dispatched every 30 minutes for ever, a model call each time (SY-V3-REVIEW-BOUNDED). It is
+# dispatched again twice; a review still not given after three half hours goes to a decision
+# with the action review-failed. The count is the build team's and provisional: DECISIONS.md
+# SY-DEC-016.
 #
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
@@ -132,7 +141,7 @@ next = { green = "reviewing", red = "fixing" }
 [states.reviewing]
 owner = "reviewer"
 limit = "30m"
-default = { redispatch = true }
+default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
 next = { approved = "merging", findings = "fixing" }
 
