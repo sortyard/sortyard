@@ -762,6 +762,9 @@ def test_a_wait_on_another_need_still_takes_its_default_when_its_limit_passes() 
     }
     mapped: Reply = {"outcome": "gap", "detail": {"need": "x", "limit": "2h", "at_limit": {"a": 1}}}
     fakes = Fakes(script={"preflight": [gap, odd, listed, mapped]})
+    # The decision at each passed limit is policy's (resume), so the table's once-only rule
+    # (SY-V3-CHURN-BOUNDED) does not send the item to a person.
+    fakes.decisions = [{"answer": "resume", "reverse": "Send another answer."}] * 4
 
     async def scenario() -> Any:
         async with kernel(fakes) as k:

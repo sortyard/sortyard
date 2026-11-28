@@ -838,7 +838,7 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
             w.launcher().launch(made)  # the configuration of the moment
 
         registry = Registry()
-        owners = {**dict.fromkeys([*scripted, "need", "merge-adapter"], other)}
+        owners = {**dict.fromkeys([*scripted, "need", "merge-adapter", "person"], other)}
         owners |= {"executor": launch, "reviewer": launch}
         register(registry, owners=owners, decide=questions.append, record=events.append)
         async with time_skipping_engine() as skipping:
