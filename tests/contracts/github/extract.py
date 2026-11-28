@@ -16,8 +16,9 @@ import pathlib
 import sys
 from typing import Any
 
-# (method, path) of every GitHub endpoint src/sortyard/lane/github.py calls, and the reads of
-# src/sortyard/services/red_main.py (the last four).
+# (method, path) of every GitHub endpoint src/sortyard/lane/github.py calls, the reads of
+# src/sortyard/services/red_main.py (the next four), and the calls of the release queue's port,
+# src/sortyard/release/github.py (the last five).
 OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/installation"),
     ("post", "/app/installations/{installation_id}/access_tokens"),
@@ -37,6 +38,11 @@ OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/contents/{path}"),
     ("get", "/repos/{owner}/{repo}/actions/workflows"),
     ("get", "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs"),
+    ("get", "/repos/{owner}/{repo}/commits/{commit_sha}/pulls"),
+    ("post", "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches"),
+    ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}"),
+    ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"),
+    ("get", "/repos/{owner}/{repo}/check-runs/{check_run_id}/annotations"),
 )
 PROSE = ("description", "example", "examples", "summary", "externalDocs")
 SCHEMAS = "#/components/schemas/"
