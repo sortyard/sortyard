@@ -31,7 +31,6 @@ from sortyard.kernel.preflight import (
     PREFLIGHT_NEED,
     UNKNOWN_LANE,
     GapItem,
-    InMemoryGapRegistry,
     ItemsNotSignalled,
     Preflight,
     ProbeRecord,
@@ -41,6 +40,7 @@ from sortyard.kernel.preflight import (
     close_gap,
 )
 from sortyard.kernel.states import shipped
+from tests.gap_registry import InMemoryGapRegistry
 
 DEADLINE = 60.0
 TENANT = "acme"

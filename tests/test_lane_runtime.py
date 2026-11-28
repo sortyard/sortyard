@@ -795,6 +795,67 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
     asyncio.run(scenario())
 
 
+def jobs_of(w: World, item: str) -> list[str]:
+    """Every Job the cluster accepted for the item, in order."""
+    return [
+        exchange.response["metadata"]["name"]
+        for exchange in w.cluster.exchanges
+        if exchange.method == "POST"
+        and exchange.path.endswith("/jobs")
+        and exchange.status == 201
+        and exchange.response["metadata"]["labels"][ITEM_LABEL] == item_label(WS, item)
+    ]
+
+
+def request(w: World, item: str, answer: str) -> int:
+    body = {"answer": answer, "reason": "a person answers"}
+    return w.api.ws("POST", f"/items/{item}/requests", "operator", body).status
+
+
+@requires_postgres
+def test_an_escalated_item_gives_its_slot_back_and_an_answer_waits_for_one(
+    tmp_path: pathlib.Path,
+) -> None:
+    """must_catch (SY-V3-ESCALATION-FREES-SLOT): an escalated item still holding a lane slot
+    after it entered escalated. On a lane of two slots, E escalates while H holds the other
+    slot: E's slot goes at once to X, which was queued. An operator's recheck then sends E to
+    the queue, where it waits, with no Job, until a slot is free again, and only then are its
+    checks looked at."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            w.red_always, w.held = {"E"}, {"H", "X"}
+            for item in ("E", "H"):
+                assert w.admit(item).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: slotted(w) == {"E", "H"}, "E and H slotted")
+                assert w.admit("X").status == 201
+                await drive(w, service, lambda: w.states()["E"] == "escalated", "E escalated")
+                await drive(w, service, lambda: slotted(w) == {"H", "X"}, "X takes E's slot")
+                assert w.states()["H"] == "building" and w.states()["X"] != "admitted"
+                assert request(w, "E", "recheck") == 202
+                await drive(w, service, lambda: w.states()["E"] == "admitted", "E queued again")
+                jobs = jobs_of(w, "E")
+                for _ in range(5):
+                    await service.run_pass()
+                    await w.turn()
+                assert w.states()["E"] == "admitted" and "E" not in slotted(w)
+                assert jobs_of(w, "E") == jobs  # nothing launched for it meanwhile
+                w.held = set()  # H and X go on and merge; their slots come free
+                await drive(w, service, lambda: "E" in slotted(w), "E slotted again")
+                await drive(w, service, lambda: w.states()["E"] != "admitted", "E dispatched")
+            finally:
+                await service.kill()
+            moves = [e for e in w.timeline("E") if e["transition"]["name"] != "escalation"]
+            path = [e["transition"]["to"] for e in moves]
+            after = path[path.index("escalated") + 1 :]
+            assert after[:3] == ["decision", "admitted", "checking"]
+            assert len(escalations(w, "E")) == 1
+
+    asyncio.run(scenario())
+
+
 @requires_postgres
 def test_gap_items_and_probe_results_survive_a_restart(tmp_path: pathlib.Path) -> None:
     """Gap items and probe results survive a restart."""

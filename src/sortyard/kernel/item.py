@@ -29,6 +29,9 @@ an item from spinning between rounds with no timer, or churning between rounds f
   item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
   counted since a person last decided) or one from the wait on a different answer: those get
   the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
+- On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
+  record step does), so an answer that sends the item back to work goes to the queue first and
+  on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -266,6 +269,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
 class _Inputs:
@@ -360,6 +364,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # The stay a request interrupted (state, dispatch, deadline), and the one to resume next.
     interrupted: tuple[str, int, datetime | None] | None = None
     resume: tuple[str, int, datetime | None] | None = None
+    then: str | None = None  # where an answered item goes once the scheduler gives a slot back
 
     while True:
         entered = ctx.now()
@@ -395,6 +400,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "resumed": resumed,
                 "detail": detail,
                 "entered_at": entered.isoformat(),
+                "table_version": table.version,
                 # What the move into the state was: `move` gives those it has.
                 **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
                 **move,
@@ -471,6 +477,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 resume = interrupted
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
+            freed = table.version > 2 and origin is not None and origin.owner == PERSON_OWNER
+            if freed and state.owner not in (None, PERSON_OWNER):
+                # A person's stay gave its lane slot back: ask the scheduler for one again.
+                then, state = state.name, table.state(table.initial)
             continue
 
         if inputs.requests and deciders:
@@ -556,6 +566,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             retries_used.pop(state.name, None)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             detail = outcome[1]
-            state = table.state(state.next[outcome[0]])
+            state = table.state(then if state.queue and then else state.next[outcome[0]])
             if not state.decision:
                 last_decision = None

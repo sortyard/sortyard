@@ -17,11 +17,12 @@ from typing import Any
 
 import pytest
 
+from sortyard.kernel.admission import Admission, Refused, admit
 from sortyard.kernel.capabilities import CapabilityError, Lane, example_text, load
 from sortyard.kernel.ledger import queue
 from sortyard.kernel.scheduler import FIRST_RECORD_WINDOW, Scheduler
 from tests.api_harness import OTHER_WS, WS
-from tests.kernel_db import Connect, admitted, database, enter
+from tests.kernel_db import PROJECTS, SPEC, Connect, admitted, database, enter
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
@@ -372,3 +373,74 @@ def test_an_admitted_item_that_never_records_holds_its_place_only_for_the_window
         )
     assert ask(scheduler, "LATER")
     assert granted(connect) == ["LATER"]
+
+
+def links(connect: Connect) -> list[tuple[str, str]]:
+    with connect() as conn:
+        rows = conn.execute("SELECT item_id, blocked_by FROM sortyard.item_link ORDER BY 1, 2")
+        return [(row[0], row[1]) for row in rows.fetchall()]
+
+
+@requires_postgres
+def test_items_blocked_by_a_withdrawn_item_follow_the_item_that_replaces_it(
+    connect: Connect,
+) -> None:
+    """must_catch (SY-V3-ESCALATION-FREES-SLOT): items blocked by an escalated item left queued
+    for ever after the default. The escalated item is withdrawn by the default; its filer admits
+    the work again with `replaces`, and what the withdrawn item blocked waits on the new one, is
+    dispatched once it merges, and is never left waiting on the withdrawn id."""
+    scheduler = Scheduler(connect, LANES)
+    queued(connect, "A")
+    queued(connect, "D", blocked_by=("A",))
+    queued(connect, "E", blocked_by=("D",))
+    assert [ask(scheduler, item) for item in "ADE"] == [True, False, False]
+    for state in ("preflight", "building", "decision", "escalated", "decision", "withdrawn"):
+        enter(connect, "A", state)
+    assert not ask(scheduler, "D")  # a withdrawn blocker still blocks
+    queued(connect, "A2", replaces="A")
+    assert links(connect) == [("D", "A2"), ("E", "D")]
+    with connect() as conn:
+        rows = {row["id"]: row for row in queue(conn, WS, "proj-a")}
+    assert (rows["D"]["blocked_by"], rows["D"]["ended_blockers"]) == (["A2"], {})
+    assert [ask(scheduler, item) for item in ("D", "A2")] == [False, True]
+    enter(connect, "A2", "preflight")
+    enter(connect, "A2", "merged")
+    assert ask(scheduler, "D")
+
+
+@requires_postgres
+def test_replaces_names_an_ended_unmerged_item_and_never_makes_an_item_wait_on_itself(
+    connect: Connect,
+) -> None:
+    queued(connect, "LIVE")
+    queued(connect, "W")
+    queued(connect, "X", blocked_by=("W",))
+    queued(connect, "M")
+    for item, end in (("W", "withdrawn"), ("M", "merged")):
+        enter(connect, item, "preflight")
+        enter(connect, item, end)
+    before = links(connect)
+
+    def refused(item: str, replaces: str, blocked_by: tuple[str, ...] = ()) -> list[str]:
+        asked = Admission(
+            tenant=WS,
+            item=item,
+            project=PROJECTS[WS],
+            title=item,
+            lane=TWO.name,
+            repository=next(iter(TWO.repositories)),
+            spec=SPEC,
+            blocked_by=blocked_by,
+            replaces=replaces,
+        )
+        with connect() as conn, pytest.raises(Refused) as error:
+            admit(conn, LANES, asked)
+        return error.value.reasons
+
+    # Not ended, merged, unknown: nothing to replace.
+    for replaced in ("LIVE", "M", "NOPE"):
+        assert [r.split(":")[0] for r in refused("N", replaced)] == ["bad-replaces"], replaced
+    # N blocked by X, which waits on W: moving X's link to N would make N wait on itself.
+    assert [r.split(":")[0] for r in refused("N", "W", ("X",))] == ["bad-replaces"]
+    assert [r.split(":")[0] for r in refused("N", "W", ("W",))] == ["bad-replaces"]
+    assert links(connect) == before  # a refused item changes no link

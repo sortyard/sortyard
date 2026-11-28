@@ -32,7 +32,9 @@ Three things happen here that no single adapter owns:
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
-  owner dispatches nothing: a person answers with a decision request.
+  owner dispatches nothing: a person answers with a decision request. On a table of version 3
+  (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
+  queued item can be dispatched; an answer takes it back through the scheduler.
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ from typing import Any
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
-from sortyard.kernel.item import Decide, Owner, Payload, Record, register
+from sortyard.kernel.item import PERSON_OWNER, Decide, Owner, Payload, Record, register
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
@@ -74,8 +76,8 @@ from sortyard.lane.worker import probes as worker_probes
 PUSHED = frozenset({"built", "fixed"})
 UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's docstring)
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
-PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
+_FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -209,6 +211,9 @@ def build(
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
             if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
+                if transition.get("table_version", 1) > 2:
+                    with connect() as conn:
+                        conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
                 ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)

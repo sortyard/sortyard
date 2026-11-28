@@ -166,6 +166,9 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   capability file it runs against, its one repository and base branch, the needs it lists
   against that file, the items it is blocked by, and its spec (an `outcome` and at least one
   named `acceptance` test; the rest is handed to the worker as written).
+- `replaces` (`admitItem`): an item that ended without merging whose work the admitted item
+  takes up (SY-V3-ESCALATION-FREES-SLOT). The items blocked by it are blocked by the new item
+  from then on. A kernel field, like the others of `admitItem`: items have no §3 schema.
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles

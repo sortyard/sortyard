@@ -1317,7 +1317,7 @@ def request_item_change(req: Request) -> Reply:
 
 
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")
-_ADMIT_OPTIONAL = {"risk_tier": "medium", "base": "main", "milestone_id": None}
+_ADMIT_OPTIONAL = {"risk_tier": "medium", "base": "main", "milestone_id": None, "replaces": None}
 _ADMIT_LISTS = ("needs", "blocked_by")
 
 
@@ -1356,6 +1356,7 @@ def admit_item(req: Request) -> Reply:
         blocked_by=tuple(lists["blocked_by"]),
         risk_tier=text["risk_tier"],
         milestone=text["milestone_id"],
+        replaces=text["replaces"],
     )
     try:
         created = admission.admit(req.conn, req.kernel.lanes, asked)
