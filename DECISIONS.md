@@ -867,7 +867,8 @@ provenance; where they conflict, the amendment wins.
     requests of those commits (GitHub's pull requests of a commit). A walk that reaches `walk-limit`
     before the last success fails the release as incomplete, before any dispatch; the last
     success does not move, so no item drops out of the records. A commit signalled again is
-    dropped from the merges taken; a newer one beside it still releases.
+    dropped from the merges taken; a newer one beside it still releases. Limit: when more merges queue
+    than `walk-limit`, every release fails as incomplete until `walk-limit` is raised.
   - The dispatch is `workflow_dispatch` on the configured ref with `stage` and `sha`, asking for
     the run's id (`return_run_details`): `ref` must be a branch or a tag, so the candidate goes
     in the `sha` input. One attempt: a second dispatch would start a second run.
