@@ -669,10 +669,15 @@ provenance; where they conflict, the amendment wins.
 - **Choice:** `default = { retry = 2, then = "decision", action = "review-failed" }` in
   `src/sortyard/kernel/item_states.toml`: the reviewer is dispatched again twice (each told the
   action), and a review still not given after three half hours goes to the decision with the
-  action `review-failed`. The decision's table default is `resume`, which dispatches the
-  reviewer again once; the same question a second time escalates to a person (SY-DEC-015).
-  A redispatch default is kept only for a wait on a named need (today `escalated`), which an
-  outside event ends; `tests/test_state_table.py` holds that invariant for the shipped table.
+  action `review-failed`. The decision's table default is `resume`, which starts a fresh stay
+  in `reviewing` with a fresh retry budget: three more dispatches. The same question then
+  reaches the decision a second time, and the table does not answer it again: the item is
+  escalated to a person (SY-DEC-015). With the shipped policy, a reviewer that never answers is
+  dispatched six times over three hours before a person is asked, and not again after.
+  A default that dispatches the owner again with no count (a redispatch, or a move back to the
+  state itself) is kept only for a wait on a named need (today `escalated`), which an outside
+  event ends; the table's header states that as a rule and `tests/test_state_table.py` holds
+  both for the shipped table.
 - **Departure, recorded:** section 3.1's wording has no count. The number 2 is the build team's
   and provisional; it is one value in the data file. No kernel code changed.
 - **Consequences:** a reviewer that fails once and answers on the redispatch moves on as before.

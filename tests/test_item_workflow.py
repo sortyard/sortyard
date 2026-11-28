@@ -1350,3 +1350,37 @@ def test_a_review_that_fails_once_and_passes_on_the_redispatch_moves_on() -> Non
     assert asyncio.run(scenario())["state"] == "merged"
     assert len(fakes.calls_for("reviewing")) == 2 and fakes.questions == []
     assert fakes.states()[-4:] == ["reviewing", "reviewing", "merging", "merged"]
+
+
+def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -> None:
+    """The shipped sequence for a reviewer that never answers: three dispatches, the decision
+    (the table's resume, given once), three more, and the same question again goes to a person.
+    Six dispatches over three hours, then none."""
+    fakes = Ruled(script={"reviewing": [SILENT] * 7})
+    half_hour = timedelta(minutes=30)
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for dispatched in range(1, 7):
+                one_timer(await k.idle_in(identifier, "reviewing"), half_hour)
+                assert len(fakes.calls_for("reviewing")) == dispatched
+                await k.clock.advance(half_hour)
+            await k.idle_in(identifier, "escalated")
+            await k.clock.advance(timedelta(hours=24))  # re-armed for the person, not the reviewer
+            await until(
+                lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
+                lambda calls: len(calls) == 2,
+                "the escalation re-armed",
+            )
+
+    asyncio.run(scenario())
+    assert len(fakes.calls_for("reviewing")) == 6
+    assert decided(fakes) == [
+        ("reviewing", "limit", "resume", "table"),
+        ("reviewing", "limit", "escalate", "escalation"),
+    ]
+    assert [c["action"] for c in fakes.calls_for("reviewing")] == [
+        *[None, "review-failed", "review-failed"],
+        *[None, "review-failed", "review-failed"],
+    ]
