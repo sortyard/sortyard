@@ -58,7 +58,15 @@ The `publish` workflow pushes, for every commit on `main`:
 
 Name both by digest. The digests are in the summary of the publish run of the commit you
 install (Actions, `publish`), or read them with
-`docker buildx imagetools inspect ghcr.io/sortyard/sortyard:<commit>`. The engine and
+`docker buildx imagetools inspect ghcr.io/sortyard/sortyard:<commit>`.
+
+**Both must be pullable by your cluster.** They are meant to be public, and the `publish` run
+checks that by pulling each back with no credential; its summary reports both digests only when
+that passed. Until an admin of the GitHub organisation has made the packages public (GHCR makes
+a new package private), that run fails at its pull. Then either wait for that, or give the
+cluster read access to ghcr.io (an image pull Secret for the Sortyard pods in `imagePullSecrets`
+and on the worker Jobs' service account, or a registry credential in the nodes' container
+runtime) and take the digests from `docker buildx imagetools inspect` with your own login. The engine and
 Postgres images are the upstream ones the chart pins.
 
 ## Secrets

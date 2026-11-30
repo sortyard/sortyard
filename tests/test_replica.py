@@ -172,6 +172,7 @@ def test_an_existing_cluster_needs_both_published_images_by_digest(tmp_path: pat
         {},
         {"SORTYARD_IMAGE": PUBLISHED["SORTYARD_IMAGE"]},
         {**PUBLISHED, "SORTYARD_IMAGE": "ghcr.io/sortyard/sortyard:0.1.0"},
+        {**PUBLISHED, "SORTYARD_REPLICA_WORKER_IMAGE": "ghcr.io/sortyard/w:0.1.0"},
     ):
         proc = run_script(path, "up", extra={**context, **given})
         assert proc.returncode != 0, given
@@ -193,6 +194,54 @@ def test_an_existing_cluster_needs_both_published_images_by_digest(tmp_path: pat
     assert "existing cluster: context some-cluster, namespace sortyard-smoke" in proc.stdout
 
 
+def test_up_in_an_existing_cluster_labels_its_namespace_and_installs_the_published_images(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`up` with a context: the namespace is made with its label in the one create request,
+    the fake GitHub's key is made with openssl (no docker on PATH), and the chart and the lane
+    get the two published images by digest. The stub cluster answers no HTTP, so `up` stops at
+    the smoke test, after the install."""
+    log = tmp_path / "calls.log"
+    log.touch()
+    record = f'echo "$(basename "$0") $*" >> {log}'
+    stubs = {
+        # `get namespace` (is it there?) fails until a `create -f -`, whose input is recorded;
+        # then the label reads true. Every other call succeeds and prints nothing.
+        "kubectl": f"""{record}
+case "$*" in
+  *"create -f -"*) cat >> {log}; touch {tmp_path}/made ;;
+  *"get namespace"*jsonpath*) [ -e {tmp_path}/made ] && echo true ;;
+  *"get namespace"*|*"get secret"*) exit 1 ;;
+  *"label --local"*) cat ;;
+  *"create namespace"*) printf 'apiVersion: v1\\nkind: Namespace\\n' ;;
+  *port-forward*) echo "Forwarding from 127.0.0.1:9 -> 8080"; exec sleep 30 ;;
+  *"version"*) echo 'Client Version: v1.31.4' ;;
+esac
+exit 0""",
+        "helm": f"""{record}
+for a in "$@"; do case "$a" in kernel.lanes.*=*) cat "${{a#*=}}" >> {log} ;; esac; done
+echo 'v3.16.3+gcfd0749'""",
+        "curl": f"{record}\nexit 7",
+    }
+    path = bare_path(tmp_path, stubs)
+    proc = run_script(path, "up", extra={"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED})
+    out = proc.stdout + proc.stderr
+    assert proc.returncode != 0 and "GET /healthz failed" in out, out
+    calls = log.read_text()
+    assert "sortyard.ai/replica=true" in calls
+    create = calls.index("create -f -")
+    assert "kind: Namespace" in calls[create:]
+    assert "create secret generic sortyard-replica-github-app" in calls
+    image, digest = PUBLISHED["SORTYARD_IMAGE"].split("@")
+    (install,) = [line for line in calls.splitlines() if " upgrade --install " in line]
+    assert "--kube-context some-cluster --namespace sortyard-smoke" in install
+    assert f"image.repository={image}" in install and f"image.digest={digest}" in install
+    assert "image.tag" not in install
+    worker = PUBLISHED["SORTYARD_REPLICA_WORKER_IMAGE"]
+    assert f'worker = "{worker}"' in calls and f'ci = "{worker}"' in calls
+    assert "docker" not in [line.split()[0] for line in calls.splitlines() if line.strip()]
+
+
 def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -209,7 +258,12 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
     assert all("--context some-cluster" in c for c in calls if c.startswith("kubectl")), calls
     # Labelled by `up`: the release is uninstalled and that namespace deleted, in that context.
     log.write_text("")
-    stubs["kubectl"] = f'echo "kubectl $*" >> {log}\necho true'
+    # The label and the uid are read together; the delete carries that uid as a precondition.
+    stubs["kubectl"] = (
+        f'echo "kubectl $*" >> {log}\n'
+        f'case "$*" in *"delete --raw"*) cat >> {log}; echo >> {log} ;; esac\n'
+        "echo true 1234-uid"
+    )
     (tmp_path / "labelled").mkdir()
     path = bare_path(tmp_path / "labelled", stubs)
     proc = run_script(path, "down", extra={"SORTYARD_REPLICA_CONTEXT": "some-cluster", **PUBLISHED})
@@ -219,13 +273,14 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
         c.startswith("helm --kube-context some-cluster --namespace sortyard-smoke uninstall")
         for c in calls
     ), calls
-    assert any(
-        c.startswith(
-            "kubectl --context some-cluster --namespace sortyard-smoke delete "
-            "namespace sortyard-smoke"
-        )
-        for c in calls
+    (delete,) = [c for c in calls if " delete " in c]
+    assert delete.startswith(
+        "kubectl --context some-cluster --namespace sortyard-smoke delete "
+        "--raw /api/v1/namespaces/sortyard-smoke -f -"
     ), calls
+    body = json.loads(calls[calls.index(delete) + 1])
+    assert body["preconditions"] == {"uid": "1234-uid"}
+    assert calls.index(delete) > next(i for i, c in enumerate(calls) if "uninstall" in c)
     assert not [c for c in calls if c.startswith("kind")], calls
 
 

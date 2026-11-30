@@ -137,6 +137,10 @@ check_prereqs() {
         say "prerequisites ok (existing cluster: context $CONTEXT, namespace $NAMESPACE)"
         return 0
     fi
+    if [[ -n $PUBLISHED_IMAGE ]] && ! command -v openssl >/dev/null 2>&1; then
+        echo "openssl: not found (it makes the fake GitHub's key with published images)"
+        problems=$((problems + 1))
+    fi
     if ! command -v docker >/dev/null 2>&1; then
         echo "docker: not found — install Docker ($DOCKER_URL)"
         problems=$((problems + 1))
@@ -201,8 +205,9 @@ ensure_cluster() {
     if ! $KIND; then
         if ! k get namespace "$NAMESPACE" >/dev/null 2>&1; then
             say "creating namespace '$NAMESPACE' in context $CONTEXT"
-            k create namespace "$NAMESPACE" >/dev/null
-            k label namespace "$NAMESPACE" "$OWNED_LABEL=true" >/dev/null
+            # Made with its label in one request: no namespace is ever left unlabelled.
+            k create namespace "$NAMESPACE" --dry-run=client -o yaml |
+                k label --local -f - "$OWNED_LABEL=true" -o yaml | k create -f - >/dev/null
         fi
         [[ $(k get namespace "$NAMESPACE" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
             die "namespace $NAMESPACE exists and was not made by this script: choose another (SORTYARD_REPLICA_NAMESPACE)"
@@ -271,15 +276,19 @@ worker_image_by_digest() {
 }
 
 # deploy_fake_github: GitHub's API and git hosting, behind a GitHub App key made for this
-# cluster. The key is made in a container and piped into the Secret: it is never printed.
+# cluster. The key is made in a container (or with openssl) and piped into the Secret: it is
+# never printed.
 deploy_fake_github() {
     say "deploying the fake GitHub (API + git hosting)"
-    if ! k get secret "$GITHUB_APP_SECRET" >/dev/null 2>&1 && ! $KIND; then
+    # With published images the key is made here with openssl, so nothing pulls an image on
+    # this host (the cluster may hold registry access this host lacks).
+    if k get secret "$GITHUB_APP_SECRET" >/dev/null 2>&1; then
+        :
+    elif [[ -n $PUBLISHED_IMAGE ]]; then
         openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null |
             k create secret generic "$GITHUB_APP_SECRET" --from-file=private-key.pem=/dev/stdin \
                 >/dev/null
-    fi
-    if ! k get secret "$GITHUB_APP_SECRET" >/dev/null 2>&1; then
+    else
         docker run --rm "$IMAGE" python -c '
 import sys
 from cryptography.hazmat.primitives import serialization as s
@@ -636,11 +645,18 @@ EOF
 
 down() {
     if ! $KIND; then
-        [[ $(k get namespace "$NAMESPACE" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
+        # The label is read with the namespace's uid, and the delete is bound to that uid: a
+        # namespace of the same name made in the meantime is not the one deleted.
+        local owned uid
+        read -r owned uid < <(k get namespace "$NAMESPACE" \
+            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" || true)
+        [[ $owned == true && -n $uid ]] ||
             die "namespace $NAMESPACE was not made by this script: not deleting it"
         say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
         h uninstall "$RELEASE" --wait >/dev/null 2>&1 || true
-        k delete namespace "$NAMESPACE" --wait=true
+        printf '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":"%s"}}' "$uid" |
+            k delete --raw "/api/v1/namespaces/$NAMESPACE" -f - >/dev/null
+        k wait --for=delete "namespace/$NAMESPACE" --timeout="${TIMEOUT}s" >/dev/null 2>&1 || true
         return 0
     fi
     command -v kind >/dev/null 2>&1 || die "kind: not found ($KIND_URL)"

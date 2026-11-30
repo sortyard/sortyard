@@ -12,7 +12,8 @@ deleted after it.
 
 **The packages were still private** (GHCR's default for a new package), so the node pulled them
 with a registry credential in its containerd configuration. An install pulls them with none
-once they are public; `publish.yml` checks exactly that, and its first run failed there.
+once they are public; `publish.yml` checks exactly that, and its first run failed there
+(docs/install.md, "Images", says what an operator does until then).
 
 ## 1. The smoke test (`replica.sh up` in an existing cluster)
 
