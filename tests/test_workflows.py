@@ -1,12 +1,14 @@
-"""Acceptance: the image is published from main only, by commit, with read-only permissions.
+"""Acceptance: the images are published from main only, by commit, to the owner's ghcr.io.
 
-`publish.yml` builds the repository Dockerfile and pushes it to the deployer's registry
-(SY-V3-ESTATE-DEPLOYED: "the image is published to the estate registry by the repository CI by
-digest"). It holds the push credentials, so these tests hold what keeps them safe: it never runs
-for a pull request, its token can only read, its secrets come from an environment limited to
-main and reach two steps only, the image is tagged with the commit and nothing else is pushed,
-the password reaches `docker login` on standard input, and the registry is named by a
-repository variable.
+`publish.yml` builds the repository Dockerfile and pushes it to the GitHub Container Registry
+of the repository's owner, then builds the replica worker image (replica/worker) on the pushed
+image by digest and pushes that too (the on-prem install, docs/install.md: every image an
+install needs is public and no registry credential is stored). It pushes with the job's own
+GITHUB_TOKEN, so these tests hold what keeps that safe: it never runs for a pull request, the
+token can read the repository and write packages and nothing else, the job names the
+environment limited to main and refuses any other ref, the token reaches two steps only, each
+image is tagged with the commit and nothing else is pushed, and the token reaches `docker login`
+on standard input.
 
 Where a step is a script, the test runs the script itself, as the runner would (`bash -eo
 pipefail`, the environment the job and the step give it), with a stand-in `docker` on PATH
@@ -33,14 +35,19 @@ PUBLISH = WORKFLOWS / "publish.yml"
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}")
 
 COMMIT = "c0ffee" + "0123456789abcdef" * 2 + "00"
-REGISTRY = "registry.test"
+REGISTRY = "ghcr.io"
+OWNER = "an-owner"
 USERNAME = "a-push-user"
-PASSWORD = "a-push-password"
-REPOSITORY = f"{REGISTRY}/sortyard/sortyard"
+PASSWORD = "a-push-token"
+REPOSITORY = f"{REGISTRY}/{OWNER}/sortyard"
+WORKER_REPOSITORY = f"{REGISTRY}/{OWNER}/sortyard-replica-worker"
+WORKER_TAGGED = f"{WORKER_REPOSITORY}:{COMMIT}"
+WORKER_DIGEST = "sha256:" + "fedcba9876543210" * 4
+WORKER_BY_DIGEST = f"{WORKER_REPOSITORY}@{WORKER_DIGEST}"
 TAGGED = f"{REPOSITORY}:{COMMIT}"
 DIGEST = "sha256:" + "0123456789abcdef" * 4
 BY_DIGEST = f"{REPOSITORY}@{DIGEST}"
-SECRETS = {"ACR_PUSH_USERNAME": USERNAME, "ACR_PUSH_PASSWORD": PASSWORD}
+SECRETS = {"GITHUB_TOKEN": PASSWORD}
 
 # The stand-in docker: records its arguments (and, for a login, its standard input), prints the
 # repo digests it is told to for `image inspect`, and fails the one subcommand it is told to.
@@ -106,8 +113,10 @@ class Runner:
         for path in (self.log, self.output, self.summary):
             path.write_text("")
         self.context = {
-            "vars.ACR_REGISTRY": REGISTRY,
             "github.sha": COMMIT,
+            "github.repository_owner": OWNER,
+            "github.repository": f"{OWNER}/sortyard",
+            "github.actor": USERNAME,
             "github.ref": "refs/heads/main",
             **{f"secrets.{name}": value for name, value in SECRETS.items()},
         }
@@ -179,7 +188,11 @@ def the_step(done: list[tuple[dict[str, Any], Run]], *first: str) -> tuple[dict[
     return found
 
 
-GOOD = {"FAKE_REPO_DIGESTS": f"other.test/sortyard/sortyard@sha256:{'f' * 64}\n{BY_DIGEST}\n"}
+GOOD = {
+    "FAKE_REPO_DIGESTS": (
+        f"other.test/sortyard/sortyard@sha256:{'f' * 64}\n{BY_DIGEST}\n{WORKER_BY_DIGEST}\n"
+    )
+}
 
 
 def test_publish_never_runs_for_a_pull_request() -> None:
@@ -190,8 +203,10 @@ def test_publish_never_runs_for_a_pull_request() -> None:
     assert not on["workflow_dispatch"], "no inputs: nothing a caller chooses reaches the job"
 
 
-def test_publish_can_only_read_the_repository_and_runs_one_job_on_the_hosted_runner() -> None:
-    assert workflow()["permissions"] == {"contents": "read"}
+def test_publish_reads_the_repository_writes_packages_and_runs_one_job_on_the_hosted_runner() -> (
+    None
+):
+    assert workflow()["permissions"] == {"contents": "read", "packages": "write"}
     assert len(workflow()["jobs"]) == 1
     made = job()
     assert "permissions" not in made
@@ -199,9 +214,8 @@ def test_publish_can_only_read_the_repository_and_runs_one_job_on_the_hosted_run
     assert not {"container", "services", "strategy", "if", "continue-on-error", "uses"} & set(made)
 
 
-def test_the_secrets_come_from_the_environment_limited_to_main() -> None:
-    """The two secrets exist only in the environment `publish` (a repository setting limits its
-    deployment branches to main): a job without it gets empty secrets on every branch."""
+def test_the_job_runs_in_the_environment_limited_to_main() -> None:
+    """The environment `publish` (a repository setting limits its deployment branches to main)."""
     assert job()["environment"] == "publish"
 
 
@@ -226,18 +240,22 @@ def test_values_reach_a_script_through_its_environment_only() -> None:
         assert "${{" not in step["run"], step.get("name")
         assert set(step) <= {"name", "id", "env", "run", "if"}, step.get("name")
         assert "shell" not in step and "working-directory" not in step
-    # The registry is the repository variable and nothing else; no other variable is read.
+    # No variable is read, the one secret is the job's own token, and the images go to the
+    # owner's ghcr.io and nowhere else.
     text = PUBLISH.read_text()
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     used = set(EXPRESSION.findall(code))
-    assert {e for e in used if e.startswith("vars.")} == {"vars.ACR_REGISTRY"}
-    assert {e for e in used if e.startswith("secrets.")} == {f"secrets.{name}" for name in SECRETS}
+    assert not {e for e in used if e.startswith("vars.")}
+    assert {e for e in used if e.startswith("secrets.")} == {"secrets.GITHUB_TOKEN"}
     assert not [e for e in used if e.startswith(("inputs.", "github.event", "github.head_ref"))]
-    assert job()["env"]["REGISTRY"] == "${{ vars.ACR_REGISTRY }}"
-    assert not re.search(r"[\w.-]+\.(io|com|net|azure\w*)/sortyard", code), "a registry by name"
+    env = job()["env"]
+    assert env["REGISTRY"] == "ghcr.io"
+    owner = "ghcr.io/${{ github.repository_owner }}"
+    assert env["REPOSITORY"] == f"{owner}/sortyard"
+    assert env["WORKER_REPOSITORY"] == f"{owner}/sortyard-replica-worker"
 
 
-def test_the_secrets_reach_the_settings_check_and_the_login_and_no_other_step(
+def test_the_token_reaches_the_settings_check_and_the_login_and_no_other_step(
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
@@ -245,7 +263,7 @@ def test_the_secrets_reach_the_settings_check_and_the_login_and_no_other_step(
     holders = [step for step in steps() if "secrets." in json.dumps(step)]
     assert holders == [steps()[0], login]
     for step in holders:
-        assert step["env"] == {name: f"${{{{ secrets.{name} }}}}" for name in SECRETS}
+        assert step["env"]["GITHUB_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
     assert "secrets." not in json.dumps({k: v for k, v in job().items() if k != "steps"})
     assert "secrets." not in json.dumps({k: v for k, v in workflow().items() if k != "jobs"})
 
@@ -261,51 +279,60 @@ def test_no_step_is_conditional_or_may_fail_except_the_logout(runner: Runner) ->
         assert not re.search(r"\|\|\s*(true|:)", step.get("run", "")), step.get("name")
 
 
-def test_the_settings_check_stops_the_job_before_anything_else_when_one_is_missing(
-    runner: Runner,
-) -> None:
+def test_the_settings_check_stops_the_job_before_anything_else(runner: Runner) -> None:
     check = steps()[0]
     assert "run" in check
     full = runner.run(check)
     assert full.code == 0 and not full.calls, full.said
-    for name in ("REGISTRY", *SECRETS):
-        missing = runner.run(check, **{name: ""})
-        assert missing.code != 0, name
-        assert "::error::" in missing.said and name.removeprefix("REGISTRY") in missing.said
-        assert not missing.calls
-    nothing = runner.run(check, REGISTRY="", ACR_PUSH_USERNAME="", ACR_PUSH_PASSWORD="")
-    assert nothing.code != 0 and nothing.said.count("::error::") == 3
-    # No value of a secret is ever printed, set or not.
-    assert USERNAME not in full.said + nothing.said and PASSWORD not in full.said + nothing.said
+    missing = runner.run(check, GITHUB_TOKEN="")
+    assert missing.code != 0 and "::error::" in missing.said and "GITHUB_TOKEN" in missing.said
+    assert not missing.calls
+    # No value of the token is ever printed.
+    assert PASSWORD not in full.said + missing.said
     # A run asked for by hand on another branch stops here too.
     runner.ref = "refs/heads/some-branch"
     other = runner.run(check)
     assert other.code != 0 and "::error::" in other.said and not other.calls
 
 
-def test_the_whole_job_builds_the_root_dockerfile_and_pushes_one_image_tagged_with_the_commit(
+def test_the_whole_job_builds_and_pushes_two_images_each_tagged_with_the_commit(
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
     assert [ran.code for _, ran in done] == [0] * len(scripts()), [r.said for _, r in done]
     calls = [call for _, ran in done for call in ran.calls]
     order = [call["argv"][0] for call in calls]
-    # Built from the repository root's Dockerfile, under one name: the commit's.
-    (build,) = [call["argv"] for call in calls if call["argv"][0] == "build"]
-    assert build[-1] == "." and not {"-f", "--file", "--push", "--build-arg"} & set(build)
-    assert not [word for word in build if word.startswith(("--file=", "-f=", "--tag=", "-t="))]
-    assert [build[i + 1] for i, word in enumerate(build) if word in ("-t", "--tag")] == [TAGGED]
-    # One push, of that name, and no other way of putting an image in a registry.
-    assert [call["argv"] for call in calls if "push" in call["argv"]] == [["push", TAGGED]]
+    builds = [call["argv"] for call in calls if call["argv"][0] == "build"]
+    assert len(builds) == 2
+    first, worker = builds
+
+    def tags(build: list[str]) -> list[str]:
+        return [build[i + 1] for i, word in enumerate(build) if word in ("-t", "--tag")]
+
+    # The repository root's Dockerfile, under one name: the commit's.
+    assert first[-1] == "." and not {"-f", "--file", "--push", "--build-arg"} & set(first)
+    assert tags(first) == [TAGGED]
+    # The replica worker, on the image pulled by its digest, under the commit's name.
+    assert worker[-1] == "replica/worker" and not {"-f", "--file", "--push"} & set(worker)
+    assert worker[worker.index("--build-arg") + 1] == f"BASE={BY_DIGEST}"
+    assert tags(worker) == [WORKER_TAGGED]
+    source = f"org.opencontainers.image.source=https://github.com/{OWNER}/sortyard"
+    for build in builds:
+        assert not [w for w in build if w.startswith(("--file=", "-f=", "--tag=", "-t="))]
+        assert source in build
+    # Two pushes, of those names, and no other way of putting an image in a registry.
+    pushes = [call["argv"] for call in calls if "push" in call["argv"]]
+    assert pushes == [["push", TAGGED], ["push", WORKER_TAGGED]]
     assert not {"tag", "buildx", "manifest", "import", "load", "commit"} & set(order)
     assert not [call for call in calls if "--push" in call["argv"] or "imagetools" in call["argv"]]
     assert set(order) == {"build", "login", "push", "image", "pull", "run", "logout"}
     assert order.index("build") < order.index("login") < order.index("push")
-    # Logged in to the variable's registry, and out of it at the end.
+    # The worker is built only after the pushed image was pulled and smoke-tested.
+    assert order.index("pull") < len(order) - 1 - order[::-1].index("build")
     assert order[-1] == "logout" and calls[-1]["argv"] == ["logout", REGISTRY]
 
 
-def test_the_login_password_is_read_from_standard_input_and_is_on_no_command_line(
+def test_the_login_token_is_read_from_standard_input_and_is_on_no_command_line(
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
@@ -315,7 +342,7 @@ def test_the_login_password_is_read_from_standard_input_and_is_on_no_command_lin
     assert login["argv"] == ["login", REGISTRY, "--username", USERNAME, "--password-stdin"]
     for call in calls:
         assert not [word for word in call["argv"] if PASSWORD in word], call["argv"]
-    assert not [ran.said for _, ran in done if PASSWORD in ran.said or USERNAME in ran.said]
+    assert not [ran.said for _, ran in done if PASSWORD in ran.said]
     assert PASSWORD not in runner.output.read_text() + runner.summary.read_text()
     # A refused login stops the job before the push.
     (runner.tmp / "refused").mkdir()
@@ -324,20 +351,34 @@ def test_the_login_password_is_read_from_standard_input_and_is_on_no_command_lin
     assert "push" not in [call["argv"][0] for call in after]
 
 
-def test_the_digest_is_the_pushed_images_and_the_job_fails_when_there_is_none(
+def test_the_digests_are_the_pushed_images_and_the_job_fails_when_there_is_none(
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
-    push, _ = the_step(done, "push")
-    step, ran = the_step(done, "image", "inspect")
-    assert scripts().index(step) == scripts().index(push) + 1, "right after the push"
-    # It asks for the digests of the name that was pushed, and takes this registry's.
+    push = [step for step, ran in done if ran.docker("push", TAGGED)]
+    step, ran = next((s, r) for s, r in done if r.docker("image", "inspect", "--format"))
+    assert scripts().index(step) == scripts().index(push[0]) + 1, "right after the push"
     (inspect,) = ran.docker("image", "inspect")
     assert inspect[-1] == TAGGED
-    assert runner.outputs() == {"image": BY_DIGEST, "digest": DIGEST, "commit": COMMIT}
+    assert runner.outputs() == {
+        "image": BY_DIGEST,
+        "digest": DIGEST,
+        "commit": COMMIT,
+        "worker": WORKER_BY_DIGEST,
+    }
     declared = {name: runner.value(text) for name, text in job()["outputs"].items()}
-    assert declared == {"image": BY_DIGEST, "digest": DIGEST, "commit": COMMIT}
-    assert runner.summary.read_text().splitlines() == [f"image={BY_DIGEST}", f"commit={COMMIT}"]
+    assert declared == {
+        "image": BY_DIGEST,
+        "digest": DIGEST,
+        "worker": WORKER_BY_DIGEST,
+        "commit": COMMIT,
+    }
+    assert runner.summary.read_text().splitlines() == [
+        f"image={BY_DIGEST}",
+        f"worker={WORKER_BY_DIGEST}",
+        f"commit={COMMIT}",
+    ]
+    (worker_step,) = [s for s in steps() if s.get("id") == "worker"]
 
     for none in (
         "",
@@ -346,10 +387,11 @@ def test_the_digest_is_the_pushed_images_and_the_job_fails_when_there_is_none(
         f"{REPOSITORY}@sha512:{'0' * 128}\n",
         f"{REPOSITORY}:{COMMIT}\n",  # a tag
     ):
-        runner.output.write_text("")
-        failed = runner.run(step, FAKE_REPO_DIGESTS=none)
-        assert failed.code != 0 and "::error::" in failed.said, none
-        assert runner.output.read_text() == "", none
+        for checked in (step, worker_step):
+            runner.output.write_text("")
+            failed = runner.run(checked, FAKE_REPO_DIGESTS=none)
+            assert failed.code != 0 and "::error::" in failed.said, none
+            assert runner.output.read_text() == "", none
     runner.output.write_text("")
     assert runner.run(step, FAKE_DOCKER_FAILS="image").code != 0
     assert runner.output.read_text() == ""
@@ -360,7 +402,7 @@ def test_the_pushed_image_is_pulled_by_its_digest_with_no_local_copy_and_smoke_t
 ) -> None:
     done = runner.run_all(**GOOD)
     step, ran = the_step(done, "pull")
-    digest_step, _ = the_step(done, "image", "inspect")
+    digest_step = next(s for s in steps() if s.get("id") == "published")
     assert scripts().index(step) > scripts().index(digest_step)
     calls = [call["argv"] for call in ran.calls]
     # The local name is removed first, so the pull is of what the registry holds.
@@ -372,16 +414,10 @@ def test_the_pushed_image_is_pulled_by_its_digest_with_no_local_copy_and_smoke_t
     # A pull, a removal or a smoke command that fails fails the step: nothing is swallowed.
     for failing in ("pull", "run", "image"):
         assert runner.run(step, FAKE_DOCKER_FAILS=failing).code != 0, failing
-    # ... and a job whose pull fails reports no image in its summary.
+    # ... and a job whose pull fails reports no image in its summary and builds no worker.
     runner.summary.write_text("")
     again = runner.run_all(**GOOD, FAKE_DOCKER_FAILS="pull")
     assert [r.code for _, r in again if r.docker("pull")] == [1]
     assert runner.summary.read_text() == ""
+    assert len([c for _, r in again for c in r.docker("build")]) == 1
     assert again[-1][1].docker("logout") == [["logout", REGISTRY]], "logged out all the same"
-
-
-def test_the_logout_never_names_an_empty_registry(runner: Runner) -> None:
-    """`docker logout ""` logs out of the default registry: with no registry there is none."""
-    done = runner.run_all(REGISTRY="", REPOSITORY="/sortyard/sortyard", TAGGED="")
-    assert [ran.code for _, ran in done] == [1, 0], "the settings check, then the logout only"
-    assert not [call for _, ran in done for call in ran.calls]
