@@ -947,3 +947,5 @@ provenance; where they conflict, the amendment wins.
   admission's defaults apply unless SORTYARD-274 adds them.
 - **To reverse:** stop routing the six operations; the table is unread by the kernel and can
   stay or be dropped by a later migration.
+- **Landed since:** admission from an entry (SORTYARD-274, `admitBacklogEntry`) and the
+  command line `sortyard-backlog` (SORTYARD-275; README, "Backlog").

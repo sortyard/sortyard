@@ -16,7 +16,14 @@ requires-python = ">=3.11"
 # (docs/decisions/workflow-engine.md).
 # cryptography: signs the GitHub App token (RS256), imported only by src/sortyard/lane/github.py
 # (DECISIONS.md SY-DEC-008).
-dependencies = ["cryptography>=42", "jsonschema>=4.21", "psycopg[binary]>=3.1", "temporalio>=1.36,<2"]
+# pyyaml: sortyard-backlog reads YAML entry files and shows an entry as YAML (SORTYARD-275).
+dependencies = [
+    "cryptography>=42",
+    "jsonschema>=4.21",
+    "psycopg[binary]>=3.1",
+    "pyyaml>=6",
+    "temporalio>=1.36,<2",
+]
 
 [project.optional-dependencies]
 dev = [
@@ -51,6 +58,8 @@ sortyard-exit-report = "sortyard.report.exit_report:main"
 # The release side (SY-DEC-018): `probe` is the independent prober (SY-V3-RELEASE-PROBER), `queue`
 # the release queue's worker and watcher (SY-V3-RELEASE-QUEUE, SY-DEC-020).
 sortyard-release = "sortyard.release.cli:main"
+# The backlog's command line (SORTYARD-275, SY-DEC-021): a client of the public API.
+sortyard-backlog = "sortyard.services.backlog:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
