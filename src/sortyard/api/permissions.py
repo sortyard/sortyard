@@ -94,6 +94,7 @@ _OPERATIONS = [
     _op("updateBacklogEntry", "PATCH", "/backlog/{backlog_entry_id}", "admin operator"),
     _op("rankBacklogEntry", "POST", "/backlog/{backlog_entry_id}/rank", "admin operator"),
     _op("dropBacklogEntry", "POST", "/backlog/{backlog_entry_id}/drop", "admin operator"),
+    _op("admitBacklogEntry", "POST", "/backlog/{backlog_entry_id}/admit", "admin operator"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

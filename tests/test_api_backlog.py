@@ -16,19 +16,35 @@ Sortyard before it is admitted, with no outside tracker.
   in its own project only; a viewer reads and never writes; a grooming agent creates but does
   not rank, change or drop.
 - Every write is in the audit log and on the ledger.
+- admitBacklogEntry (SORTYARD-274) admits an open entry through admitItem's admission, as the
+  item of the same id, and starts its workflow; the body may override lane, repository, base,
+  risk tier and needs. A refusal answers the kernel's reasons and leaves the entry open; a
+  second admit answers the same item; a dropped entry is not admitted. The backlog shows an
+  admitted entry with its item's current state.
 """
 
 from __future__ import annotations
 
+import functools
 import threading
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
+import psycopg
 import pytest
 
-from sortyard.api import auth
-from tests.api_harness import WS, Api, role_binding, running_api
+from sortyard.api import auth, handlers
+from sortyard.kernel import capabilities
+from sortyard.kernel.item import workflow_id
+from sortyard.kernel.ledger import Ledger
+from tests.api_harness import WS, Api, FakeStarts, role_binding, running_api
 from tests.pg import requires_postgres
+from tests.test_tracker_view import enter
+
+LANE = capabilities.load(capabilities.example_text())
+#: Every item workflow the service under test started (tenant, item, risk tier).
+STARTS = FakeStarts()
 
 SPEC = {
     "outcome": "the backlog holds an entry",
@@ -42,7 +58,7 @@ def entry(eid: str, project: str = "proj-a", **extra: Any) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def api() -> Iterator[Api]:
-    for handle in running_api():
+    for handle in running_api(kernel=handlers.Kernel({LANE.name: LANE}, STARTS)):
         handle.insert(
             "operator",
             {
@@ -390,3 +406,144 @@ def test_writes_are_refused_outside_the_token_scope(api: Api) -> None:
     other = api.call("GET", "/v1/workspaces/ws-b/backlog/sc-a", "viewer")
     assert other.status == 403
     assert api.ws("GET", "/backlog/sc-b", "viewer").body["state"] == "open"
+
+
+def admit(api: Api, eid: str, body: Any = None, role: str = "operator") -> Any:
+    return api.ws("POST", f"/backlog/{eid}/admit", role, body)
+
+
+@requires_postgres
+def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
+    create(api, entry("ad-1", lane="example", blocked_by=["item-1"], risk_tier="low"))
+    r = admit(api, "ad-1", {"repository": "example/app", "needs": ["secret:EXAMPLE_DEPLOY_TOKEN"]})
+    assert r.status == 201, r.body
+    assert r.body["item"] == {
+        "id": "ad-1",
+        "project_id": "proj-a",
+        "lane": "example",
+        "repository": "example/app",
+        "base": "main",
+        "needs": ["secret:EXAMPLE_DEPLOY_TOKEN"],
+        "blocked_by": ["item-1"],
+        "workflow_id": workflow_id(WS, "ad-1"),
+    }
+    assert r.body["entry"]["state"] == "admitted"
+    assert r.body["entry"]["item_id"] == "ad-1"
+    assert (WS, "ad-1", "low") in STARTS.started
+    item = api.ws("GET", "/items/ad-1", "viewer")
+    assert item.status == 200 and item.body["spec"] == SPEC
+    assert trail(api, "ad-1") == (["create", "update"], ["create", "admit"])
+    with api.db() as conn:
+        facts = conn.execute(
+            "SELECT doc -> 'facts' FROM sortyard.event"
+            " WHERE object_kind = 'backlog_entry' AND object_id = 'ad-1' AND transition = 'admit'"
+        ).fetchone()
+        entry_audit = conn.execute(
+            "SELECT doc -> 'before' ->> 'state', doc -> 'after' ->> 'state' FROM sortyard.audit_log"
+            " WHERE doc -> 'object' ->> 'kind' = 'backlog_entry'"
+            "   AND doc -> 'object' ->> 'id' = 'ad-1' AND doc ->> 'action' = 'update'"
+        ).fetchone()
+    assert facts is not None and facts[0] == {"item_id": "ad-1", "item": r.body["item"]}
+    assert entry_audit == ("open", "admitted")
+    with api.db() as conn:
+        audited = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log"
+            ' WHERE doc -> \'object\' = \'{"kind": "item", "id": "ad-1"}\'::jsonb'
+        ).fetchone()
+    assert audited is not None and audited[0] == 1
+    # Admitted: neither changed, ranked nor dropped any more.
+    assert api.ws("PATCH", "/backlog/ad-1", "operator", {"title": "x"}).status == 409
+    assert api.ws("POST", "/backlog/ad-1/drop", "operator", {"reason": "x"}).status == 409
+
+
+@requires_postgres
+def test_a_refused_admission_keeps_the_entry_open(api: Api) -> None:
+    create(api, entry("ad-refused", lane="example", blocked_by=["no-such-item"]))
+    before = api.ws("GET", "/backlog/ad-refused", "viewer").body
+    r = admit(api, "ad-refused", {"repository": "example/app", "lane": "no-such-lane"})
+    assert r.status == 422, r.body
+    assert r.body["reason_code"] == "admission" and len(r.body["reasons"]) >= 2
+    missing = admit(api, "ad-refused", {"lane": "example"})  # no repository anywhere
+    assert missing.status == 422, missing.body
+    assert admit(api, "ad-refused", {"title": "not overridable"}).status == 422
+    for nulled in ({"risk_tier": None}, {"base": None}, {"lane": ""}, {"needs": [1]}):
+        r = admit(api, "ad-refused", {"repository": "example/app", **nulled})
+        assert r.status == 422 and r.body["reason_code"] == "invalid", (nulled, r.body)
+    assert api.ws("GET", "/backlog/ad-refused", "viewer").body == before
+    assert api.ws("GET", "/items/ad-refused", "viewer").status == 404
+    assert not [s for s in STARTS.started if s[1] == "ad-refused"]
+    assert trail(api, "ad-refused")[1] == ["create"]
+
+
+@requires_postgres
+def test_a_second_admit_answers_the_same_item(api: Api) -> None:
+    create(api, entry("ad-twice", lane="example", repository="example/app", blocked_by=["item-1"]))
+    # Asked with the repository need spelled out: admission stores it once; the answer keeps
+    # what was asked, on the first call and on a retry alike.
+    needs = ["repository:example/app", "secret:EXAMPLE_DEPLOY_TOKEN"]
+    first = admit(api, "ad-twice", {"needs": needs})
+    assert first.status == 201, first.body
+    assert first.body["item"]["needs"] == needs
+    assert first.body["item"]["blocked_by"] == ["item-1"]
+    again = admit(api, "ad-twice", {"base": "ignored"})
+    assert again.status == 200, again.body
+    assert again.body["item"] == first.body["item"]
+    assert again.body["entry"]["state"] == "admitted"
+    assert [s for s in STARTS.started if s[1] == "ad-twice"] == [(WS, "ad-twice", "medium")]
+    assert trail(api, "ad-twice")[1] == ["create", "admit"]
+
+
+@requires_postgres
+def test_an_entry_whose_item_was_admitted_already_moves_to_admitted(api: Api) -> None:
+    create(api, entry("ad-pre", lane="example", repository="example/app"))
+    same = {
+        "id": "ad-pre",
+        "project_id": "proj-a",
+        "title": "Entry ad-pre",
+        "lane": "example",
+        "repository": "example/app",
+        "spec": SPEC,
+    }
+    assert api.ws("POST", "/items", "operator", same).status == 201
+    r = admit(api, "ad-pre")
+    assert r.status == 201, r.body
+    assert r.body["entry"]["state"] == "admitted"
+    assert admit(api, "ad-pre").status == 200
+
+
+@requires_postgres
+def test_a_dropped_entry_is_not_admitted(api: Api) -> None:
+    create(api, entry("ad-dropped", lane="example", repository="example/app"))
+    assert api.ws("POST", "/backlog/ad-dropped/drop", "operator", {"reason": "no"}).status == 200
+    r = admit(api, "ad-dropped")
+    assert r.status == 409 and r.body["reason_code"] == "state", r.body
+    assert api.ws("GET", "/items/ad-dropped", "viewer").status == 404
+    # Only admin and operator admit, in their scope.
+    create(api, entry("ad-scope", "proj-b", lane="example", repository="example/app"))
+    for role in ("viewer", "grooming-agent", "conductor", "a-operator"):
+        assert admit(api, "ad-scope", role=role).status == 403, role
+    assert api.ws("GET", "/backlog/ad-scope", "viewer").body["state"] == "open"
+
+
+@requires_postgres
+def test_the_backlog_shows_an_admitted_entry_with_its_item_state(api: Api) -> None:
+    create(api, entry("ad-state", "proj-b", lane="example", repository="example/app"))
+    create(api, entry("ad-open", "proj-b"))
+    assert admit(api, "ad-state").status == 201
+    shown = api.ws("GET", "/backlog/ad-state", "viewer").body
+    assert (shown["item_id"], shown["item_state"], shown["item_state_kind"]) == (
+        "ad-state",
+        None,
+        None,
+    ), "no state before the workflow records one"
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    enter(ledger, "ad-state", 1, "admitted", datetime.now(UTC))
+    listed = api.ws("GET", "/projects/proj-b/backlog?state=admitted", "viewer").body["items"]
+    (row,) = [each for each in listed if each["id"] == "ad-state"]
+    assert (row["item_id"], row["item_state"], row["item_state_kind"]) == (
+        "ad-state",
+        "admitted",
+        "queue",
+    )
+    still_open = api.ws("GET", "/backlog/ad-open", "viewer").body
+    assert (still_open["item_id"], still_open["item_state"]) == (None, None)

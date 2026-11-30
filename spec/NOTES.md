@@ -183,6 +183,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   only; once admitted, an item is ordered by its links alone.
 - `reason` (`dropBacklogEntry`): why an entry is dropped. Stored as the entry's `drop_reason` and carried by its audit-log entry and by its ledger
   Event's `facts.reason`.
+- `lane`, `repository`, `base`, `risk_tier`, `needs` (`admitBacklogEntry`): what the admission
+  of an entry takes instead of the entry's own fields, with the meaning they have in
+  `admitItem`. Nothing else of an entry is overridden at admission; it is changed with
+  `updateBacklogEntry` first.
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles

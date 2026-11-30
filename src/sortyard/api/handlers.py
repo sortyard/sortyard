@@ -1325,7 +1325,17 @@ _ADMIT_LISTS = ("needs", "blocked_by")
 
 @handles("admitItem")
 def admit_item(req: Request) -> Reply:
-    body = object_body(req)
+    text, lists, spec = admission_request(object_body(req))
+    in_project_scope(req.principal, text["project_id"])
+    created, admitted = admit(req, text, lists, spec)
+    return Reply(201 if created else 200, admitted)
+
+
+AdmissionRequest = tuple[dict[str, Any], dict[str, list[str]], Doc]
+
+
+def admission_request(body: Doc) -> AdmissionRequest:
+    """An admitItem body, checked: its text fields with their defaults, its lists, its spec."""
     closed(body, {*_ADMIT_TEXT, *_ADMIT_OPTIONAL, *_ADMIT_LISTS, "spec"}, [*_ADMIT_TEXT, "spec"])
     text: dict[str, Any] = {key: non_empty_string(body, key) for key in _ADMIT_TEXT}
     for key, default in _ADMIT_OPTIONAL.items():
@@ -1340,7 +1350,15 @@ def admit_item(req: Request) -> Reply:
         raise unprocessable("spec must be an object")
     if not re.match(store.ID_PATTERN, text["id"]):
         raise unprocessable("id is not a valid id")
-    in_project_scope(req.principal, text["project_id"])
+    return text, lists, body["spec"]
+
+
+def admit(
+    req: Request, text: Mapping[str, Any], lists: Mapping[str, list[str]], spec: Doc
+) -> tuple[bool, Doc]:
+    """Admit one item (admitItem, admitBacklogEntry): the kernel's check, the item's workflow
+    started in the same transaction, and the audit entry. Returns (created, the item as admitted).
+    The caller has checked the fields' types and the caller's project scope."""
     if text["replaces"] is not None and req.principal.project_id is not None:
         # The items whose links the replacement moves must be in this token's project too.
         req.conn.execute(
@@ -1370,7 +1388,7 @@ def admit_item(req: Request) -> Reply:
         title=text["title"],
         lane=text["lane"],
         repository=text["repository"],
-        spec=body["spec"],
+        spec=spec,
         base=text["base"],
         needs=tuple(lists["needs"]),
         blocked_by=tuple(lists["blocked_by"]),
@@ -1413,7 +1431,7 @@ def admit_item(req: Request) -> Reply:
         store.audit(
             req.conn, req.workspace_id, req.actor, "create", "item", asked.item, None, admitted
         )
-    return Reply(201 if created else 200, admitted)
+    return created, admitted
 
 
 # --- the backlog (SY-DEC-021) ----------------------------------------------------------------
@@ -1430,10 +1448,14 @@ RANK_STEP = 1024.0
 RANK_MIN_GAP = 1e-6
 _BACKLOG_OPTIONAL = ("lane", "repository", "base", "risk_tier")
 _BACKLOG_EDITABLE = {"title", "spec", "blocked_by", *_BACKLOG_OPTIONAL}
+#: An entry, and for an admitted one its item's id and current state (sortyard.item).
 _BACKLOG_ROW = (
-    "SELECT id, project_id, title, spec, lane, repository, base, risk_tier, blocked_by, rank,"
-    "       state, drop_reason, source, created_at, updated_at"
-    " FROM sortyard.backlog_entry"
+    "SELECT b.id, b.project_id, b.title, b.spec, b.lane, b.repository, b.base, b.risk_tier,"
+    "       b.blocked_by, b.rank, b.state, b.drop_reason, b.source, b.created_at, b.updated_at,"
+    "       CASE WHEN b.state = 'admitted' THEN b.id END AS item_id,"
+    "       i.state AS item_state, i.state_kind AS item_state_kind"
+    " FROM sortyard.backlog_entry AS b LEFT JOIN sortyard.item AS i"
+    "   ON (i.workspace_id, i.id) = (b.workspace_id, b.id) AND b.state = 'admitted'"
 )
 
 
@@ -1471,7 +1493,8 @@ def backlog_lock(req: Request, project_id: str) -> None:
 
 
 def read_entry(req: Request, entry_id: str, *, lock: bool = False) -> Doc | None:
-    query = _BACKLOG_ROW + " WHERE workspace_id = %s AND id = %s" + (" FOR UPDATE" if lock else "")
+    query = _BACKLOG_ROW + " WHERE b.workspace_id = %s AND b.id = %s"
+    query += " FOR UPDATE OF b" if lock else ""
     with req.conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(query, (req.workspace_id, entry_id)).fetchone()
     return None if row is None else entry_doc(row)
@@ -1597,9 +1620,9 @@ def list_backlog(req: Request) -> Reply:
     paging = store.Page.parse(req.query)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
-            _BACKLOG_ROW + " WHERE workspace_id = %s AND project_id = %s"
-            " AND (%s::text IS NULL OR state = %s::text)"
-            " ORDER BY state <> 'open', rank, id LIMIT %s OFFSET %s",
+            _BACKLOG_ROW + " WHERE b.workspace_id = %s AND b.project_id = %s"
+            " AND (%s::text IS NULL OR b.state = %s::text)"
+            " ORDER BY b.state <> 'open', b.rank, b.id LIMIT %s OFFSET %s",
             (req.workspace_id, project_id, state, state, paging.limit + 1, paging.offset),
         ).fetchall()
     items = [entry_doc(row) for row in rows[: paging.limit]]
@@ -1742,3 +1765,52 @@ def drop_backlog_entry(req: Request) -> Reply:
     changes = {"state": "dropped", "drop_reason": reason}
     record = {"reason": reason, "facts": {"reason": reason}}
     return Reply(200, save_entry(req, before, changes, "drop", **record))
+
+
+_ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs")
+
+
+@handles("admitBacklogEntry")
+def admit_backlog_entry(req: Request) -> Reply:
+    """Admit an open entry as the item of the same id, through admitItem's admission: the
+    entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
+    A refusal leaves the entry open. The item as admitted is kept on the entry's `admit`
+    ledger Event, and an admitted entry answers it again, unchanged."""
+    body = {} if req.body is None else object_body(req)
+    closed(body, set(_ADMIT_OVERRIDES))
+    for key, value in body.items():
+        valid = isinstance(value, list) and all(isinstance(each, str) for each in value)
+        if not (valid if key == "needs" else isinstance(value, str) and value):
+            raise unprocessable(
+                f"{key} must be a list of strings"
+                if key == "needs"
+                else f"{key} must be a non-empty string"
+            )
+    entry = load_entry(req, lock=True)
+    if entry["state"] == "dropped":
+        raise conflict("a dropped entry is not admitted", "state")
+    if entry["state"] == "admitted":
+        return Reply(200, {"item": admitted_item(req, entry["id"]), "entry": entry})
+    fields = ("id", "project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
+    asked = {**{key: entry[key] for key in fields}, "blocked_by": entry["blocked_by"], **body}
+    text, lists, spec = admission_request({k: v for k, v in asked.items() if v is not None})
+    # An item admitted before with the same content (through admitItem) is taken as it is:
+    # the entry still moves to admitted, so this call made a change and answers 201.
+    _, item = admit(req, text, lists, spec)
+    facts = {"item_id": entry["id"], "item": item}
+    after = save_entry(req, entry, {"state": "admitted"}, "admit", facts=facts)
+    return Reply(201, {"item": item, "entry": after})
+
+
+def admitted_item(req: Request, item_id: str) -> Doc:
+    """The item an entry was admitted as, as its admission answered: kept on the entry's
+    `admit` ledger Event, so a retry answers the same fields."""
+    row = req.conn.execute(
+        "SELECT doc -> 'facts' -> 'item' FROM sortyard.event WHERE object_kind = 'backlog_entry'"
+        " AND object_id = %s AND transition = 'admit' AND workspace_id = %s"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id, req.workspace_id),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise not_found("admission of entry", item_id)
+    return dict(row[0])

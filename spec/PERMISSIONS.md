@@ -54,6 +54,7 @@ claim tasks (§7).
 | `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` |  | ✓ | ✓ |  |  |  |  |  |
 | `rankBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/rank` |  | ✓ | ✓ |  |  |  |  |  |
 | `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` |  | ✓ | ✓ |  |  |  |  |  |
+| `admitBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit` |  | ✓ | ✓ |  |  |  |  |  |
 | `listMilestones` | GET | `/v1/workspaces/{workspace_id}/milestones` | `list_milestones` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `createMilestone` | POST | `/v1/workspaces/{workspace_id}/milestones` | `create_milestone` | ✓ | ✓ |  |  |  |  | ✓ |
 | `getMilestone` | GET | `/v1/workspaces/{workspace_id}/milestones/{milestone_id}` | `get_milestone` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
