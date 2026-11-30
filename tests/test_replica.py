@@ -262,7 +262,8 @@ def test_down_in_an_existing_cluster_deletes_only_a_namespace_up_made(
     stubs["kubectl"] = (
         f'echo "kubectl $*" >> {log}\n'
         f'case "$*" in *"delete --raw"*) cat >> {log}; echo >> {log} ;; esac\n'
-        "echo true 1234-uid"
+        # As kubectl prints jsonpath: no final newline.
+        "printf 'true 1234-uid'"
     )
     (tmp_path / "labelled").mkdir()
     path = bare_path(tmp_path / "labelled", stubs)
