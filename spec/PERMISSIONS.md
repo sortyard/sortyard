@@ -48,6 +48,12 @@ claim tasks (§7).
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | `get_item` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |
+| `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | `list_backlog` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | `create_backlog_entry` | ✓ | ✓ |  |  |  |  | ✓ |
+| `getBacklogEntry` | GET | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | `get_backlog_entry` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` |  | ✓ | ✓ |  |  |  |  |  |
+| `rankBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/rank` |  | ✓ | ✓ |  |  |  |  |  |
+| `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` |  | ✓ | ✓ |  |  |  |  |  |
 | `listMilestones` | GET | `/v1/workspaces/{workspace_id}/milestones` | `list_milestones` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `createMilestone` | POST | `/v1/workspaces/{workspace_id}/milestones` | `create_milestone` | ✓ | ✓ |  |  |  |  | ✓ |
 | `getMilestone` | GET | `/v1/workspaces/{workspace_id}/milestones/{milestone_id}` | `get_milestone` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |

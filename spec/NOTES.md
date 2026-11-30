@@ -169,6 +169,20 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `replaces` (`admitItem`): an item that ended without merging whose work the admitted item
   takes up (SY-V3-ESCALATION-FREES-SLOT). The items blocked by it are blocked by the new item
   from then on. A kernel field, like the others of `admitItem`: items have no §3 schema.
+- `project_id`, `title`, `spec`, `lane`, `repository`, `base`, `risk_tier`, `blocked_by`
+  (`createBacklogEntry`, `updateBacklogEntry`): what a backlog entry holds, the fields an
+  item is later admitted with (SY-DEC-021). Backlog entries, like items, have no §3 schema:
+  they are the tracker's own record of work before admission, not the Phase 1 Task. `lane`,
+  `repository`, `base` and `risk_tier` may be null until they are known; `blocked_by` names
+  entries or items, and becomes the item's links when it is admitted.
+- `source` (`createBacklogEntry`): where an entry came from, as free text: `native` (the
+  default) or an importer's reference such as `plane:WALWARDEN-12`. Fixed at creation. No
+  importer lives in this repository.
+- `before`, `after`, `to` (`rankBacklogEntry`): where to move an open entry: just before or
+  just after another open entry of its project, or `top` or `bottom`. Rank orders open entries
+  only; once admitted, an item is ordered by its links alone.
+- `reason` (`dropBacklogEntry`): why an entry is dropped. Stored as the entry's `drop_reason` and carried by its audit-log entry and by its ledger
+  Event's `facts.reason`.
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles

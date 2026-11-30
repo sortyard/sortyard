@@ -77,6 +77,23 @@ _OPERATIONS = [
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),
+    # The backlog (SY-DEC-021): entries written, ranked and read before they are admitted.
+    _op(
+        "listBacklog",
+        "GET",
+        "/projects/{project_id}/backlog",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    _op("createBacklogEntry", "POST", "/backlog", "admin operator grooming-agent"),
+    _op(
+        "getBacklogEntry",
+        "GET",
+        "/backlog/{backlog_entry_id}",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    _op("updateBacklogEntry", "PATCH", "/backlog/{backlog_entry_id}", "admin operator"),
+    _op("rankBacklogEntry", "POST", "/backlog/{backlog_entry_id}/rank", "admin operator"),
+    _op("dropBacklogEntry", "POST", "/backlog/{backlog_entry_id}/drop", "admin operator"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

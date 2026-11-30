@@ -31,7 +31,8 @@ APPEND_ONLY = {"event", "decision_log", "audit_log"}
 FIRST = ["installation", "workspace"]
 # Tables that hold no §3 object: the API's tokens, the workflow kernel's projection (items,
 # runs and links, typed columns written by the item workflow; migration 0003), and what the
-# lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004).
+# lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004),
+# and the backlog of entries not yet admitted (migration 0006).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -42,6 +43,7 @@ INFRASTRUCTURE = {
     "capability_gap",
     "capability_gap_item",
     "probe_result",
+    "backlog_entry",
 }
 
 

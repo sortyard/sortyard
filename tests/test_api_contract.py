@@ -175,6 +175,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "role_binding_id": "rb-sensor",
         "project_id": "proj-a",
         "item_id": "item-1",
+        "backlog_entry_id": "bl-contract",
     }
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
@@ -200,6 +201,20 @@ BODIES: dict[str, Any] = {
         },
     },
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
+    "createBacklogEntry": {
+        "id": "bl-contract",
+        "project_id": "proj-a",
+        "title": "A backlog entry",
+        "lane": "example",
+        "blocked_by": ["item-1"],
+        "spec": {
+            "outcome": "the contract test writes a backlog entry",
+            "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is listed"}],
+        },
+    },
+    "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
+    "rankBacklogEntry": {"to": "top"},
+    "dropBacklogEntry": {"reason": "the contract test drops it"},
     "createTask": task("task-new", origin="sensor", state="backlog"),
     "updateTask": {"title": "Renamed"},
     "claimTask": {"lane_id": "lane-a", "execution_binding_id": "eb-1"},
@@ -306,6 +321,12 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getItemTimeline", "viewer", 200),
     ("requestItemChange", "operator", 202),
     ("admitItem", "grooming-agent", 201),
+    ("createBacklogEntry", "grooming-agent", 201),
+    ("listBacklog", "viewer", 200),
+    ("getBacklogEntry", "conductor", 200),
+    ("updateBacklogEntry", "operator", 200),
+    ("rankBacklogEntry", "admin", 200),
+    ("dropBacklogEntry", "operator", 200),
     ("listTasks", "viewer", 200),
     ("getTask", "conductor", 200),
     ("createTask", "sensor", 201),
