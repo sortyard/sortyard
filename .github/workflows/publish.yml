@@ -1,19 +1,26 @@
-# Publishes the one Sortyard image (the repository Dockerfile) for every commit on main, and on
-# demand: <registry>/sortyard/sortyard:<full commit sha>. A deployment names it by the digest
-# this job reports, never by a tag (charts/sortyard: image.digest).
+# Publishes Sortyard's two images for every commit on main, and on demand, to the GitHub
+# Container Registry of the repository's owner:
 #
-# The registry is the repository variable ACR_REGISTRY and the login is the Actions secrets
-# ACR_PUSH_USERNAME and ACR_PUSH_PASSWORD: the registry belongs to whoever deploys, so its name
-# is not written in this repository.
+#   ghcr.io/<owner>/sortyard:<full commit sha>                 the repository Dockerfile
+#   ghcr.io/<owner>/sortyard-replica-worker:<full commit sha>  replica/worker on that image
 #
-# The two secrets are not repository secrets: they exist only in the environment `publish`,
-# whose deployment branches are limited to main (a repository setting), so a run on any other
-# branch is not given them, whatever its copy of this file says.
+# A deployment names an image by the digest this job reports, never by a tag (charts/sortyard:
+# image.digest). The replica worker image is the worker of the replica's scripted lane: the
+# install smoke test (docs/install.md) runs it on any cluster with no image build.
 #
-# Never on a pull request: a fork's pull request gets no secrets, and nothing unreviewed may
-# push. So this is the one job main runs that a pull request cannot run first. What it builds
-# is the Dockerfile that ci.yml's `test` built and smoke-tested on the pull request; the push
-# and the pull by digest are first run here. It is not a required check: `test` stays the one.
+# The push uses the job's own GITHUB_TOKEN with `packages: write`: no registry credential is
+# stored anywhere. The job names the environment `publish`, whose deployment branches are
+# limited to main (a repository setting), and its first step refuses any other ref.
+#
+# Both images must be public: an install pulls them with no credential. GHCR makes a new
+# package private, so the first publish to an owner fails at the anonymous pull below until an
+# owner admin sets each package's visibility to public (the package's settings page, "Change
+# visibility"); run the job again then. Every later publish keeps it.
+#
+# Never on a pull request: nothing unreviewed may push. So this is the one job main runs that a
+# pull request cannot run first. What it builds is the Dockerfile that ci.yml's `test` built
+# and smoke-tested on the pull request; the push and the pull by digest are first run here. It
+# is not a required check: `test` stays the one.
 name: publish
 
 on:
@@ -23,6 +30,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 # One publish per branch at a time; a publish that has started is never cancelled half-pushed.
 concurrency:
@@ -33,39 +41,34 @@ jobs:
   image:
     name: publish image
     runs-on: ubuntu-latest
-    # Where the push credentials are, and what limits them to main.
+    # What limits a run to main.
     environment: publish
     timeout-minutes: 20
     outputs:
       image: ${{ steps.published.outputs.image }}
       digest: ${{ steps.published.outputs.digest }}
+      worker: ${{ steps.worker.outputs.worker }}
       commit: ${{ steps.published.outputs.commit }}
     env:
-      REGISTRY: ${{ vars.ACR_REGISTRY }}
-      REPOSITORY: ${{ vars.ACR_REGISTRY }}/sortyard/sortyard
-      TAGGED: ${{ vars.ACR_REGISTRY }}/sortyard/sortyard:${{ github.sha }}
+      REGISTRY: ghcr.io
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/sortyard
+      TAGGED: ghcr.io/${{ github.repository_owner }}/sortyard:${{ github.sha }}
+      WORKER_REPOSITORY: ghcr.io/${{ github.repository_owner }}/sortyard-replica-worker
+      WORKER_TAGGED: ghcr.io/${{ github.repository_owner }}/sortyard-replica-worker:${{ github.sha }}
+      SOURCE: https://github.com/${{ github.repository }}
       COMMIT: ${{ github.sha }}
     steps:
-      - name: Only main is published, and the registry settings are there
+      - name: Only main is published, and the token is there
         env:
-          ACR_PUSH_USERNAME: ${{ secrets.ACR_PUSH_USERNAME }}
-          ACR_PUSH_PASSWORD: ${{ secrets.ACR_PUSH_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           missing=0
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then
             echo "::error::publish runs on main only, not on $GITHUB_REF"
             missing=1
           fi
-          if [ -z "$REGISTRY" ]; then
-            echo "::error::the repository variable ACR_REGISTRY is empty"
-            missing=1
-          fi
-          if [ -z "$ACR_PUSH_USERNAME" ]; then
-            echo "::error::the Actions secret ACR_PUSH_USERNAME is empty"
-            missing=1
-          fi
-          if [ -z "$ACR_PUSH_PASSWORD" ]; then
-            echo "::error::the Actions secret ACR_PUSH_PASSWORD is empty"
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::the job's GITHUB_TOKEN is empty"
             missing=1
           fi
           exit "$missing"
@@ -73,14 +76,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Container image build
-        run: docker build --label "org.opencontainers.image.revision=$COMMIT" -t "$TAGGED" .
+        # The source label links the package to this repository (and its visibility).
+        run: |
+          docker build --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.opencontainers.image.source=$SOURCE" -t "$TAGGED" .
       - name: Registry login
         env:
-          ACR_PUSH_USERNAME: ${{ secrets.ACR_PUSH_USERNAME }}
-          ACR_PUSH_PASSWORD: ${{ secrets.ACR_PUSH_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
         run: |
-          printf '%s' "$ACR_PUSH_PASSWORD" |
-            docker login "$REGISTRY" --username "$ACR_PUSH_USERNAME" --password-stdin
+          printf '%s' "$GITHUB_TOKEN" |
+            docker login "$REGISTRY" --username "$ACTOR" --password-stdin
       - name: Push
         run: docker push "$TAGGED"
       - name: Digest of the pushed image
@@ -104,21 +110,42 @@ jobs:
         env:
           IMAGE: ${{ steps.published.outputs.image }}
         run: |
-          # Nothing local is left to answer for the registry: the pull is of what was pushed.
+          # Nothing local is left to answer for the registry: the pull is of what was pushed, and
+          # with no credential (an empty configuration), as an install pulls it.
           docker image rm "$TAGGED"
-          docker pull "$IMAGE"
+          DOCKER_CONFIG=$(mktemp -d) docker pull "$IMAGE"
           docker run --rm "$IMAGE" sortyard-api --help
           # With no configuration the kernel names what is missing and exits 2 (as in ci.yml).
           docker run --rm "$IMAGE" sh -c 'sortyard-kernel; test $? -eq 2'
-      - name: Summary
+      - name: Replica worker image, on the pulled image by digest
+        id: worker
         env:
           IMAGE: ${{ steps.published.outputs.image }}
         run: |
+          docker build --build-arg "BASE=$IMAGE" --label "org.opencontainers.image.revision=$COMMIT" \
+            --label "org.opencontainers.image.source=$SOURCE" -t "$WORKER_TAGGED" replica/worker
+          docker push "$WORKER_TAGGED"
+          digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$WORKER_TAGGED")
+          digest=$(printf '%s\n' "$digests" |
+            awk -v p="$WORKER_REPOSITORY@" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }')
+          if ! printf '%s' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'; then
+            echo "::error::no sha256 digest found for the pushed worker image"
+            exit 1
+          fi
+          # The worker too is pulled back by its digest with no credential.
+          docker image rm "$WORKER_TAGGED"
+          DOCKER_CONFIG=$(mktemp -d) docker pull "$WORKER_REPOSITORY@$digest"
+          echo "worker=$WORKER_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.published.outputs.image }}
+          WORKER: ${{ steps.worker.outputs.worker }}
+        run: |
           {
             echo "image=$IMAGE"
+            echo "worker=$WORKER"
             echo "commit=$COMMIT"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Registry logout
         if: always()
-        # Never with an empty name: that would log out of the default registry instead.
-        run: if [ -n "$REGISTRY" ]; then docker logout "$REGISTRY" || true; fi
+        run: docker logout "$REGISTRY"
