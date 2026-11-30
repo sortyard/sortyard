@@ -834,15 +834,19 @@ def test_an_escalated_item_gives_its_slot_back_and_an_answer_waits_for_one(
                 await drive(w, service, lambda: slotted(w) == {"E", "H"}, "E and H slotted")
                 assert w.admit("X").status == 201
                 await drive(w, service, lambda: w.states()["E"] == "escalated", "E escalated")
-                # The scheduler writes X's grant, and X's workflow then records leaving the
-                # queue: under load a pass can read the grant before that record (SORTYARD-269).
+                # The scheduler writes a grant, and the item's workflow then records leaving the
+                # queue: under load a pass can read a grant before that record (SORTYARD-269).
+                # So H's dispatch is waited for too, not read the moment X's grant appears.
                 await drive(
                     w,
                     service,
-                    lambda: slotted(w) == {"H", "X"} and w.states()["X"] != "admitted",
-                    "X takes E's slot and is dispatched",
+                    lambda: (
+                        slotted(w) == {"H", "X"}
+                        and w.states()["X"] != "admitted"
+                        and w.states()["H"] == "building"
+                    ),
+                    "X takes E's slot and is dispatched, H building",
                 )
-                assert w.states()["H"] == "building"
                 assert request(w, "E", "recheck") == 202
                 await drive(w, service, lambda: w.states()["E"] == "admitted", "E queued again")
                 jobs = jobs_of(w, "E")
