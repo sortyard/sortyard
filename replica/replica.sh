@@ -648,8 +648,10 @@ down() {
         # The label is read with the namespace's uid, and the delete is bound to that uid: a
         # namespace of the same name made in the meantime is not the one deleted.
         local owned uid
+        # kubectl's jsonpath output has no final newline, so `read` meets end of input and
+        # returns 1 after it has set both names: that status is not a failure here.
         read -r owned uid < <(k get namespace "$NAMESPACE" \
-            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" || true)
+            -o "jsonpath={.metadata.labels.sortyard\\.ai/replica} {.metadata.uid}" || true) || true
         [[ $owned == true && -n $uid ]] ||
             die "namespace $NAMESPACE was not made by this script: not deleting it"
         say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
