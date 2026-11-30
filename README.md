@@ -31,6 +31,10 @@ holds requirement IDs, acceptance and provenance, not the build order, which SY-
 Its contracts describe planned capabilities; the code and runbooks below describe the
 existing Postgres implementation.
 
+**Installing on a cluster you keep** (k3s or any conformant Kubernetes): [`docs/install.md`](docs/install.md)
+— prerequisites, the Secrets to create, one `helm install`, and a smoke test that runs an item
+through review to merge on your cluster.
+
 ## Quickstart — a running, empty Sortyard on a local cluster
 
 **One command:** `./replica/replica.sh up` checks the tools listed below (and their
