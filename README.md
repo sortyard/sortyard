@@ -430,8 +430,10 @@ as `ghcr.io/sortyard/sortyard:<full commit sha>`. It then builds the replica wor
 test's scripted lane ([`docs/install.md`](docs/install.md)). It pushes with the job's own
 `GITHUB_TOKEN` (`packages: write`), so no registry credential is stored anywhere. The job names
 the environment `publish`, whose deployment branches are limited to `main`, refuses any other
-ref, and never runs for a pull request. After the push it pulls the image by digest,
-smoke-tests it, and writes `image=ghcr.io/sortyard/sortyard@sha256:...`, the worker image by
+ref, and never runs for a pull request. After the push it pulls the image by digest with no
+credential (both packages must be public: GHCR makes a new package private, so the first
+publish fails there until an admin of the owner sets each package's visibility to public, and
+the job is run again), smoke-tests it, and writes `image=ghcr.io/sortyard/sortyard@sha256:...`, the worker image by
 digest and the commit to the job summary (and as job outputs).
 
 A deployment names the image by that digest, never by a tag: set `image.repository` to

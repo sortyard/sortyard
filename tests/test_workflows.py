@@ -49,18 +49,24 @@ DIGEST = "sha256:" + "0123456789abcdef" * 4
 BY_DIGEST = f"{REPOSITORY}@{DIGEST}"
 SECRETS = {"GITHUB_TOKEN": PASSWORD}
 
-# The stand-in docker: records its arguments (and, for a login, its standard input), prints the
-# repo digests it is told to for `image inspect`, and fails the one subcommand it is told to.
+# The stand-in docker: records its arguments, the configuration directory it was given (and, for
+# a login, its standard input), prints for `image inspect NAME` the repo digests it is told to
+# that a daemon would list for NAME (NAME's own repository's, and any of another registry),
+# and fails the one subcommand it is told to.
 FAKE_DOCKER = """#!{python}
 import json, os, sys
 argv = sys.argv[1:]
-call = {{"argv": argv}}
+call = {{"argv": argv, "config": os.environ.get("DOCKER_CONFIG")}}
 if argv[:1] == ["login"]:
     call["stdin"] = sys.stdin.read()
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps(call) + "\\n")
 if argv[:2] == ["image", "inspect"]:
-    sys.stdout.write(os.environ.get("FAKE_REPO_DIGESTS", ""))
+    inspected = argv[-1].rsplit(":", 1)[0]
+    for line in os.environ.get("FAKE_REPO_DIGESTS", "").splitlines(keepends=True):
+        repository = line.split("@", 1)[0]
+        if repository == inspected or not repository.startswith("ghcr.io/"):
+            sys.stdout.write(line)
 sys.exit(1 if argv[:1] == [os.environ.get("FAKE_DOCKER_FAILS", "")] else 0)
 """
 
@@ -121,10 +127,15 @@ class Runner:
             **{f"secrets.{name}": value for name, value in SECRETS.items()},
         }
         self.ref = "refs/heads/main"
+        self.by_step: dict[str, dict[str, str]] = {}
 
     def outputs(self) -> dict[str, str]:
         lines = [line.split("=", 1) for line in self.output.read_text().splitlines()]
         return {name: value for name, value in lines}
+
+    def step_outputs(self, step_id: str) -> dict[str, str]:
+        """What the step with this id wrote to GITHUB_OUTPUT, as Actions keeps it per step."""
+        return self.by_step.get(step_id, {})
 
     def value(self, text: object) -> str:
         """A workflow value with its expressions resolved; an unknown expression is an error."""
@@ -134,7 +145,7 @@ class Runner:
             output = re.fullmatch(r"steps\.(\w+)\.outputs\.(\w+)", name)
             if output:
                 assert [s for s in steps() if s.get("id") == output[1]], name
-                return self.outputs().get(output[2], "")
+                return self.step_outputs(output[1]).get(output[2], "")
             return self.context[name]
 
         return EXPRESSION.sub(resolved, str(text))
@@ -152,6 +163,7 @@ class Runner:
             **env,
         }
         before = len(self.log.read_text().splitlines())
+        written = len(self.output.read_text().splitlines())
         done = subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
             env=environ,
@@ -161,6 +173,9 @@ class Runner:
             timeout=60,
         )
         calls = [json.loads(line) for line in self.log.read_text().splitlines()[before:]]
+        if "id" in step:
+            new = [line.split("=", 1) for line in self.output.read_text().splitlines()[written:]]
+            self.by_step[step["id"]] = {name: value for name, value in new}
         return Run(done.returncode, done.stdout + done.stderr, calls)
 
     def run_all(self, **env: str) -> list[tuple[dict[str, Any], Run]]:
@@ -401,12 +416,22 @@ def test_the_pushed_image_is_pulled_by_its_digest_with_no_local_copy_and_smoke_t
     runner: Runner,
 ) -> None:
     done = runner.run_all(**GOOD)
-    step, ran = the_step(done, "pull")
+    step, ran = the_step(done, "pull", BY_DIGEST)
     digest_step = next(s for s in steps() if s.get("id") == "published")
     assert scripts().index(step) > scripts().index(digest_step)
     calls = [call["argv"] for call in ran.calls]
-    # The local name is removed first, so the pull is of what the registry holds.
+    # The local name is removed first, so the pull is of what the registry holds, and it is
+    # pulled with an empty configuration: no credential, as an install pulls it.
     assert calls[:2] == [["image", "rm", TAGGED], ["pull", BY_DIGEST]]
+    (pull,) = [c for c in ran.calls if c["argv"][0] == "pull"]
+    assert pull["config"] and pull["config"] != str(runner.tmp / ".docker")
+    assert not [c for c in ran.calls if c["argv"][0] == "login"]
+    # The worker image too: its local name removed, then pulled by its digest with no credential.
+    (worker,) = [r for s, r in done if s.get("id") == "worker"]
+    order = [c["argv"] for c in worker.calls]
+    assert order.index(["image", "rm", WORKER_TAGGED]) < order.index(["pull", WORKER_BY_DIGEST])
+    (worker_pull,) = [c for c in worker.calls if c["argv"][0] == "pull"]
+    assert worker_pull["config"] and worker_pull["config"] != str(runner.tmp / ".docker")
     smokes = calls[2:]
     assert ["run", "--rm", BY_DIGEST, "sortyard-api", "--help"] in smokes
     assert ["run", "--rm", BY_DIGEST, "sh", "-c", "sortyard-kernel; test $? -eq 2"] in smokes

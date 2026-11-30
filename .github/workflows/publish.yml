@@ -12,6 +12,11 @@
 # stored anywhere. The job names the environment `publish`, whose deployment branches are
 # limited to main (a repository setting), and its first step refuses any other ref.
 #
+# Both images must be public: an install pulls them with no credential. GHCR makes a new
+# package private, so the first publish to an owner fails at the anonymous pull below until an
+# owner admin sets each package's visibility to public (the package's settings page, "Change
+# visibility"); run the job again then. Every later publish keeps it.
+#
 # Never on a pull request: nothing unreviewed may push. So this is the one job main runs that a
 # pull request cannot run first. What it builds is the Dockerfile that ci.yml's `test` built
 # and smoke-tested on the pull request; the push and the pull by digest are first run here. It
@@ -105,9 +110,10 @@ jobs:
         env:
           IMAGE: ${{ steps.published.outputs.image }}
         run: |
-          # Nothing local is left to answer for the registry: the pull is of what was pushed.
+          # Nothing local is left to answer for the registry: the pull is of what was pushed, and
+          # with no credential (an empty configuration), as an install pulls it.
           docker image rm "$TAGGED"
-          docker pull "$IMAGE"
+          DOCKER_CONFIG=$(mktemp -d) docker pull "$IMAGE"
           docker run --rm "$IMAGE" sortyard-api --help
           # With no configuration the kernel names what is missing and exits 2 (as in ci.yml).
           docker run --rm "$IMAGE" sh -c 'sortyard-kernel; test $? -eq 2'
@@ -126,6 +132,9 @@ jobs:
             echo "::error::no sha256 digest found for the pushed worker image"
             exit 1
           fi
+          # The worker too is pulled back by its digest with no credential.
+          docker image rm "$WORKER_TAGGED"
+          DOCKER_CONFIG=$(mktemp -d) docker pull "$WORKER_REPOSITORY@$digest"
           echo "worker=$WORKER_REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
       - name: Summary
         env:
