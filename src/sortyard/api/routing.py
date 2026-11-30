@@ -176,5 +176,6 @@ _BODY_REQUIRED = {
     "unblockTask", "cancelTask", "requeueTask", "createLane", "updateLane", "createPolicy",
     "proposePolicyVersion", "createDecision", "answerDecision", "submitStageRunResult",
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
-    "requestItemChange", "admitItem",
+    "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
+    "rankBacklogEntry", "dropBacklogEntry",
 }  # fmt: skip

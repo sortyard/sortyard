@@ -15858,6 +15858,122 @@
         "x-sortyard-mcp-tool": "list_items"
       }
     },
+    "/v1/workspaces/{workspace_id}/projects/{project_id}/backlog": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "project_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listBacklog",
+        "summary": "List a project's backlog: open entries first, in rank order",
+        "tags": [
+          "Work"
+        ],
+        "description": "Every backlog entry of the project, a page at a time: the open entries first, in rank order (ties by id), then the admitted and dropped ones. `state` keeps the entries in one state. Only entries of this workspace and this project are listed; a project with none, or one that does not exist, lists none.",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "Keep only the entries in this state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open",
+                "admitted",
+                "dropped"
+              ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/cursor"
+          },
+          {
+            "$ref": "#/components/parameters/limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/BacklogEntry"
+                      }
+                    },
+                    "next_cursor": {
+                      "$ref": "#/components/schemas/NextCursor"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_backlog"
+      }
+    },
     "/v1/workspaces/{workspace_id}/items": {
       "parameters": [
         {
@@ -16463,6 +16579,566 @@
         "x-sortyard-mcp-tool": "get_item_timeline"
       }
     },
+    "/v1/workspaces/{workspace_id}/backlog": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "createBacklogEntry",
+        "summary": "Write a backlog entry",
+        "tags": [
+          "Work"
+        ],
+        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again with the same body changes nothing and answers 200 with the entry as it is; with another body it is refused (409, `different`). A project-confined token creates in its own project only.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "project_id",
+                  "title",
+                  "spec"
+                ],
+                "properties": {
+                  "id": {
+                    "$ref": "common.schema.json#/$defs/id",
+                    "description": "The entry's id, and the id its item is admitted under."
+                  },
+                  "project_id": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The project whose backlog holds the entry.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "title": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The entry's title; the item admitted from it carries it.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "spec": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The spec, as admitItem takes it: an `outcome` and `acceptance` tests, each {test, name}; anything else is handed to the worker as written. Stored as written: admission checks it.",
+                    "type": "object"
+                  },
+                  "lane": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lane capability file the item will run on, if known.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "repository": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The one repository the change goes to, owner/name, if known.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "base": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The base branch, if not the admission default (main).",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "risk_tier": {
+                    "x-sortyard-api-defined": true,
+                    "description": "low, medium or high, if not the admission default (medium).",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "blocked_by": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Ids of entries or items this entry waits on. They become the item's links when it is admitted; an entry is not blocked by itself. Stored sorted, without repeats.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    }
+                  },
+                  "source": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Where the entry came from: `native` (the default), or an importer's reference such as plane:WALWARDEN-12. Free text, fixed at creation.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The entry was created before with the same body; nothing changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created, at the bottom of the project's backlog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "create_backlog_entry"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "backlog_entry_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getBacklogEntry",
+        "summary": "Read one backlog entry",
+        "tags": [
+          "Work"
+        ],
+        "description": "One entry, in whatever state it is.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "get_backlog_entry"
+      },
+      "patch": {
+        "operationId": "updateBacklogEntry",
+        "summary": "Change an open backlog entry",
+        "tags": [
+          "Work"
+        ],
+        "description": "Sets the fields the body names, each replaced whole (`spec` too); null clears `lane`, `repository`, `base` or `risk_tier`. Only an open entry is changed (409, `state`). `id`, `project_id`, `source`, `rank` and `state` are not changed here (409, `managed_field`): rank with rankBacklogEntry, drop with dropBacklogEntry.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "title": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The entry's title; the item admitted from it carries it.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "spec": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The spec, as admitItem takes it: an `outcome` and `acceptance` tests, each {test, name}; anything else is handed to the worker as written. Stored as written: admission checks it.",
+                    "type": "object"
+                  },
+                  "lane": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lane capability file the item will run on, if known.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "repository": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The one repository the change goes to, owner/name, if known.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "base": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The base branch, if not the admission default (main).",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "risk_tier": {
+                    "x-sortyard-api-defined": true,
+                    "description": "low, medium or high, if not the admission default (medium).",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1
+                  },
+                  "blocked_by": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Ids of entries or items this entry waits on. They become the item's links when it is admitted; an entry is not blocked by itself. Stored sorted, without repeats.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/rank": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "backlog_entry_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "rankBacklogEntry",
+        "summary": "Move an open backlog entry",
+        "tags": [
+          "Work"
+        ],
+        "description": "Moves the entry to just before or just after another open entry of its project, or to the top or the bottom of its project's open entries. Exactly one of `before`, `after` or `to`. Only open entries are ranked (409, `state`); an anchor that is not another open entry of the same project is refused (409, `anchor`). Moves are serialised per project, so the open entries always have one order.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "maxProperties": 1,
+                "properties": {
+                  "before": {
+                    "$ref": "common.schema.json#/$defs/id",
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the entry just before this open entry."
+                  },
+                  "after": {
+                    "$ref": "common.schema.json#/$defs/id",
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the entry just after this open entry."
+                  },
+                  "to": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the entry first or last.",
+                    "enum": [
+                      "top",
+                      "bottom"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "backlog_entry_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "dropBacklogEntry",
+        "summary": "Drop an open backlog entry, with the reason",
+        "tags": [
+          "Work"
+        ],
+        "description": "The entry leaves the open backlog for good: its state is `dropped` and its `drop_reason` is the reason given, which the audit log and the ledger carry too. Only an open entry is dropped (409, `state`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Why the entry is dropped.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacklogEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
     "/v1/workspaces/{workspace_id}/items/{item_id}/requests": {
       "parameters": [
         {
@@ -16904,6 +17580,104 @@
           },
           "unbound_reasons": {
             "$ref": "execution-binding.schema.json#/properties/unbound_reasons"
+          }
+        }
+      },
+      "BacklogEntry": {
+        "type": "object",
+        "description": "A backlog entry: work written down before it is admitted (SY-DEC-021). Its id is the id the item is admitted under.",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "project_id",
+          "title",
+          "spec",
+          "lane",
+          "repository",
+          "base",
+          "risk_tier",
+          "blocked_by",
+          "rank",
+          "state",
+          "drop_reason",
+          "source",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "project_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "spec": {
+            "type": "object"
+          },
+          "lane": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk_tier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "blocked_by": {
+            "type": "array",
+            "items": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          "rank": {
+            "type": "number",
+            "description": "The ordering key among the project's open entries, smaller first (ties by id). Opaque: a move may renumber the other open entries without changing their order."
+          },
+          "state": {
+            "enum": [
+              "open",
+              "admitted",
+              "dropped"
+            ]
+          },
+          "drop_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was dropped; null unless dropped."
+          },
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where it came from: `native`, or an importer's reference such as plane:WALWARDEN-12."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       }

@@ -904,3 +904,43 @@ provenance; where they conflict, the amendment wins.
     (SORTYARD-246 and 250 list the walwarden prerequisites).
 - **To reverse:** stop the service and terminate the product's release workflow; deploy.yml
   keeps deploying on push while `RELEASE_OWNER` is `deploy-yml`.
+
+## SY-DEC-021 — The backlog is its own record, ranked until admission (2026-11-30)
+
+- **Context:** SORTYARD-273 (SY-BACKLOG-ENTRIES; origin: owner, INTENTS I94, 2026-11-30:
+  Sortyard keeps its own backlog, and Plane is at most an optional import). The kernel holds
+  admitted items (`sortyard.item`, `item_spec`, `item_run`); work not yet admitted had no home
+  in Sortyard. Admitting an entry is SORTYARD-274.
+- **Choice** (migration `0006_backlog_entries.sql`; `src/sortyard/api/handlers.py`; six
+  operations in `spec/openapi.json`):
+  1. A backlog entry is its own pre-admission record, `sortyard.backlog_entry`, not the Phase-1
+     Task. Task's claim and execution-binding states belong to the conductor model the kernel
+     replaced, and its `lane_id` names Phase-1 Lane objects, not kernel lane capability files.
+     An entry holds what admission takes (title, spec, lane, repository, base, risk tier,
+     blocked_by) with lane, repository, base and risk tier allowed to be unknown yet; its id is
+     the id its item is admitted under, so it must be one an item can take and not an existing
+     item's. Like items, it has no §3 schema: typed columns, an API-defined response shape
+     (`BacklogEntry`).
+  2. Rank orders only a project's open entries. Links stay the only ordering of admitted items
+     (company/HARNESS-V3.md section 3.2 in noncelogic/meta-harness: "links are the only
+     ordering (owner, Nov 22)"); once admitted, an entry's rank orders nothing. Rank is a
+     number written under a per-project advisory lock (as admitItem locks links): a new entry
+     goes to the bottom, a move takes the midpoint of its new neighbours, and when they are
+     closer than 1e-6 the project's open entries are renumbered in their order first (the
+     ledger Event says how many). Ties, which the lock prevents among open entries, fall to the
+     id, so the order is total.
+  3. Every write is an AuditLog entry and a ledger Event (object kind `backlog_entry`). Admin and
+     operator write within their scope; every reader of items reads; a grooming agent creates
+     in its own project and does not rank, change or drop (the ticket's role rule, narrower
+     than a grooming agent's Task rights). Creating an id again with the same body answers 200
+     with the entry as it is; with another body, 409.
+  4. Plane import lives outside this repository (HARNESS-V3 section 4, rule 1: the kernel
+     imports nothing of ours). An imported entry names where it came from in `source` (free
+     text, `plane:WALWARDEN-12`); nothing in `src/` or `charts/` knows Plane.
+- **Not here:** admission from an entry (SORTYARD-274: it builds an `admission.Admission` from
+  the entry and marks it `admitted`; until then nothing sets that state). `blocked_by` is
+  stored as given and resolved at admission, so an import can name entries in any order.
+  The spec is stored as written; admission checks it. An entry has no `needs` or milestone:
+  admission's defaults apply unless SORTYARD-274 adds them.
+- **To reverse:** stop routing the six operations; the table is unread by the kernel and can
+  stay or be dropped by a later migration.

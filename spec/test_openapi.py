@@ -227,6 +227,40 @@ class PermissionMatrixTest(unittest.TestCase):
         self.assertTrue(jsonschema.Draft202012Validator(
             base, registry=registry).is_valid(forged), "the bypass the create schema closes")
 
+    def test_the_backlog_is_in_the_contract(self):
+        # SORTYARD-273 (SY-DEC-021): entries are created, ranked and read in Sortyard. Admin
+        # and operator write, every reader reads, a grooming agent creates but does not rank,
+        # change or drop.
+        ws = "/v1/workspaces/{workspace_id}"
+        entry = ws + "/backlog/{backlog_entry_id}"
+        expected = {
+            "listBacklog": ("get", ws + "/projects/{project_id}/backlog",
+                            {"admin", "operator", "viewer", "conductor", "grooming-agent"}),
+            "createBacklogEntry": ("post", ws + "/backlog",
+                                   {"admin", "operator", "grooming-agent"}),
+            "getBacklogEntry": ("get", entry,
+                                {"admin", "operator", "viewer", "conductor", "grooming-agent"}),
+            "updateBacklogEntry": ("patch", entry, {"admin", "operator"}),
+            "rankBacklogEntry": ("post", entry + "/rank", {"admin", "operator"}),
+            "dropBacklogEntry": ("post", entry + "/drop", {"admin", "operator"}),
+        }
+        found = {op["operationId"]: (method, path, set(op["x-sortyard-roles"]))
+                 for path, method, op in operations(self.api)
+                 if op["operationId"] in expected}
+        self.assertEqual(found, expected)
+        schema = self.api["components"]["schemas"]["BacklogEntry"]
+        self.assertEqual(schema["properties"]["state"]["enum"], ["open", "admitted", "dropped"])
+        for field in ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier",
+                      "blocked_by", "rank", "state", "source", "created_at", "updated_at"):
+            with self.subTest(field=field):
+                self.assertIn(field, schema["required"])
+        drop = self.api["paths"][entry + "/drop"]["post"]["requestBody"]
+        self.assertEqual(drop["content"]["application/json"]["schema"]["required"], ["reason"])
+        rank = self.api["paths"][entry + "/rank"]["post"]["requestBody"]
+        rank_schema = rank["content"]["application/json"]["schema"]
+        self.assertEqual(set(rank_schema["properties"]), {"before", "after", "to"})
+        self.assertEqual(rank_schema["properties"]["to"]["enum"], ["top", "bottom"])
+
     def test_no_role_may_both_create_and_claim_tasks(self):
         # The queue-poisoning vector, refused at token issuance (§7).
         self.assertEqual(roles_with(self.api, "task.create") & roles_with(self.api, "task.claim"),

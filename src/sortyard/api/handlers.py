@@ -18,7 +18,9 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from sortyard import models
 from sortyard.api import auth, store
@@ -1412,3 +1414,320 @@ def admit_item(req: Request) -> Reply:
             req.conn, req.workspace_id, req.actor, "create", "item", asked.item, None, admitted
         )
     return Reply(201 if created else 200, admitted)
+
+
+# --- the backlog (SY-DEC-021) ----------------------------------------------------------------
+#
+# Work written down before it is admitted: created, ranked and read here, so a deployment needs
+# no outside tracker (INTENTS I94). An entry's id is the id its item is admitted under. Rank
+# orders a project's open entries only; once admitted, links order the item (HARNESS-V3 section
+# 3.2). Rank is a number per entry, written under the project's advisory lock: a new entry goes
+# to the bottom, a move takes the midpoint of its new neighbours, and when two neighbours are too
+# close for a midpoint the project's open entries are renumbered in their order first.
+
+BACKLOG_STATES = ("open", "admitted", "dropped")
+RANK_STEP = 1024.0
+RANK_MIN_GAP = 1e-6
+_BACKLOG_OPTIONAL = ("lane", "repository", "base", "risk_tier")
+_BACKLOG_EDITABLE = {"title", "spec", "blocked_by", *_BACKLOG_OPTIONAL}
+#: What a create is compared on when the id exists: the same body answers the same entry.
+_BACKLOG_IDENTITY = ("project_id", "source", *sorted(_BACKLOG_EDITABLE))
+_BACKLOG_ROW = (
+    "SELECT id, project_id, title, spec, lane, repository, base, risk_tier, blocked_by, rank,"
+    "       state, drop_reason, source, created_at, updated_at"
+    " FROM sortyard.backlog_entry"
+)
+
+
+def backlog_fields(body: Doc) -> Doc:
+    """The entry fields a create or update body sets, each checked."""
+    fields: Doc = {}
+    if "title" in body:
+        fields["title"] = non_empty_string(body, "title")
+    if "spec" in body:
+        if not isinstance(body["spec"], dict):
+            raise unprocessable("spec must be an object")
+        fields["spec"] = body["spec"]
+    for key in _BACKLOG_OPTIONAL:
+        if key in body:
+            value = body[key]
+            if value is not None and not (isinstance(value, str) and value):
+                raise unprocessable(f"{key} must be a non-empty string or null")
+            fields[key] = value
+    if "blocked_by" in body:
+        value = body["blocked_by"]
+        if not isinstance(value, list) or not all(
+            isinstance(each, str) and re.match(store.ID_PATTERN, each) for each in value
+        ):
+            raise unprocessable("blocked_by must be a list of ids")
+        fields["blocked_by"] = sorted(set(value))
+    return fields
+
+
+def backlog_lock(req: Request, project_id: str) -> None:
+    """Serialise the writes that order one project's backlog."""
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"backlog:{req.workspace_id}:{project_id}",),
+    )
+
+
+def read_entry(req: Request, entry_id: str, *, lock: bool = False) -> Doc | None:
+    query = _BACKLOG_ROW + " WHERE workspace_id = %s AND id = %s" + (" FOR UPDATE" if lock else "")
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        row = cursor.execute(query, (req.workspace_id, entry_id)).fetchone()
+    return None if row is None else entry_doc(row)
+
+
+def entry_doc(row: Mapping[str, Any]) -> Doc:
+    return {
+        **row,
+        "blocked_by": list(row["blocked_by"]),
+        "created_at": row["created_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
+    }
+
+
+def load_entry(req: Request, *, lock: bool = False) -> Doc:
+    """The entry this request names, in the caller's scope; with `lock`, under its project's
+    lock and its own row lock."""
+    entry_id = req.params["backlog_entry_id"]
+    entry = found(read_entry(req, entry_id), "backlog entry", entry_id)
+    in_project_scope(req.principal, entry["project_id"])
+    if lock:
+        backlog_lock(req, entry["project_id"])
+        entry = found(read_entry(req, entry_id, lock=True), "backlog entry", entry_id)
+    return entry
+
+
+def open_entry(entry: Doc, action: str) -> None:
+    if entry["state"] != "open":
+        raise conflict(f"only an open entry is {action} (entry is {entry['state']})", "state")
+
+
+def rank_between(low: float | None, high: float | None) -> float | None:
+    """A rank strictly between two neighbours (None: no neighbour on that side), or None when
+    they are too close for one."""
+    if low is None and high is None:
+        return RANK_STEP
+    if low is None:
+        assert high is not None
+        return high - RANK_STEP
+    if high is None:
+        return low + RANK_STEP
+    middle = (low + high) / 2
+    return middle if high - low >= RANK_MIN_GAP and low < middle < high else None
+
+
+def place(
+    req: Request, project_id: str, entry_id: str, where: tuple[str, str]
+) -> tuple[float, int]:
+    """The rank that puts `entry_id` at `where` among the project's other open entries
+    (("to", "top"|"bottom") or ("before"|"after", anchor id)), and how many entries were
+    renumbered to make room. The caller holds the project's lock."""
+    rows = req.conn.execute(
+        "SELECT id, rank FROM sortyard.backlog_entry WHERE workspace_id = %s AND project_id = %s"
+        " AND state = 'open' AND id <> %s ORDER BY rank, id",
+        (req.workspace_id, project_id, entry_id),
+    ).fetchall()
+    order: list[tuple[str, float]] = [(row[0], row[1]) for row in rows]
+    how, anchor = where
+    if how == "to":
+        index = 0 if anchor == "top" else len(order)
+    else:
+        ids = [each for each, _ in order]
+        if anchor not in ids:
+            raise conflict(
+                f"{anchor!r} is not another open entry of project {project_id!r}", "anchor"
+            )
+        index = ids.index(anchor) + (how == "after")
+    renumbered = 0
+    while True:
+        low = order[index - 1][1] if index > 0 else None
+        high = order[index][1] if index < len(order) else None
+        rank = rank_between(low, high)
+        if rank is not None:
+            return rank, renumbered
+        order = [(each, RANK_STEP * (n + 1)) for n, (each, _) in enumerate(order)]
+        req.conn.execute(
+            "UPDATE sortyard.backlog_entry AS b SET rank = v.rank"
+            " FROM unnest(%s::text[], %s::float8[]) AS v (id, rank)"
+            " WHERE b.workspace_id = %s AND b.id = v.id",
+            ([each for each, _ in order], [rank for _, rank in order], req.workspace_id),
+        )
+        renumbered = len(order)
+
+
+def save_entry(req: Request, before: Doc, changes: Doc, transition: str, **record: Any) -> Doc:
+    """Write `changes` to an entry and record the write; returns the entry as stored."""
+    assignments = sql.SQL(", ").join(
+        sql.SQL("{} = %s").format(sql.Identifier(key)) for key in changes
+    )
+    values = [Jsonb(value) if key == "spec" else value for key, value in changes.items()]
+    req.conn.execute(
+        sql.SQL(
+            "UPDATE sortyard.backlog_entry SET {}, updated_at = now()"
+            " WHERE workspace_id = %s AND id = %s"
+        ).format(assignments),
+        [*values, req.workspace_id, before["id"]],
+    )
+    after = found(read_entry(req, before["id"]), "backlog entry", before["id"])
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "backlog_entry",
+        before["id"],
+        action="update",
+        transition=transition,
+        before=before,
+        after=after,
+        **record,
+    )
+    return after
+
+
+@handles("listBacklog")
+def list_backlog(req: Request) -> Reply:
+    """A project's entries a page at a time: the open ones first, in rank order, then the
+    others (admitted, dropped) by their last rank."""
+    project_id = req.params["project_id"]
+    in_project_scope(req.principal, project_id)
+    state = req.query.get("state")
+    if state is not None and state not in BACKLOG_STATES:
+        raise store.bad_request(f"unknown state {state!r}")
+    paging = store.Page.parse(req.query)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            _BACKLOG_ROW + " WHERE workspace_id = %s AND project_id = %s"
+            " AND (%s::text IS NULL OR state = %s::text)"
+            " ORDER BY state <> 'open', rank, id LIMIT %s OFFSET %s",
+            (req.workspace_id, project_id, state, state, paging.limit + 1, paging.offset),
+        ).fetchall()
+    items = [entry_doc(row) for row in rows[: paging.limit]]
+    more = len(rows) > paging.limit
+    return Reply(200, {"items": items, "next_cursor": paging.cursor_after(len(items), more)})
+
+
+@handles("getBacklogEntry")
+def get_backlog_entry(req: Request) -> Reply:
+    return Reply(200, load_entry(req))
+
+
+@handles("createBacklogEntry")
+def create_backlog_entry(req: Request) -> Reply:
+    body = object_body(req)
+    required = ["id", "project_id", "title", "spec"]
+    closed(body, {"id", "project_id", "source", *_BACKLOG_EDITABLE}, required)
+    entry_id = non_empty_string(body, "id")
+    if not re.match(store.ID_PATTERN, entry_id) or not admission.ref_safe(entry_id):
+        raise unprocessable("id is not a valid item id")
+    project_id = non_empty_string(body, "project_id")
+    asked: Doc = {
+        "project_id": project_id,
+        "source": non_empty_string(body, "source") if "source" in body else "native",
+        "blocked_by": [],
+        **dict.fromkeys(_BACKLOG_OPTIONAL),
+        **backlog_fields(body),
+    }
+    if entry_id in asked["blocked_by"]:
+        raise unprocessable("an entry is not blocked by itself")
+    in_project_scope(req.principal, project_id)
+    if not store.exists(req.conn, "project", req.workspace_id, project_id):
+        raise unprocessable(f"no project {project_id!r} in this workspace", "unknown_ref")
+    backlog_lock(req, project_id)
+
+    def same_or_conflict(existing: Doc) -> Reply:
+        in_project_scope(req.principal, existing["project_id"])
+        if any(existing[key] != asked[key] for key in _BACKLOG_IDENTITY):
+            raise conflict(f"backlog entry {entry_id!r} exists with other content", "different")
+        return Reply(200, existing)
+
+    existing = read_entry(req, entry_id)
+    if existing is not None:
+        return same_or_conflict(existing)
+    item = req.conn.execute(
+        "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+        (req.workspace_id, entry_id),
+    ).fetchone()
+    if item is not None:
+        raise conflict(f"an item {entry_id!r} exists: the id is taken", "item_exists")
+    rank, renumbered = place(req, project_id, entry_id, ("to", "bottom"))
+    inserted = req.conn.execute(
+        "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
+        " repository, base, risk_tier, blocked_by, rank, source)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT DO NOTHING RETURNING id",
+        (
+            req.workspace_id,
+            entry_id,
+            project_id,
+            asked["title"],
+            Jsonb(asked["spec"]),
+            *(asked[key] for key in _BACKLOG_OPTIONAL),
+            asked["blocked_by"],
+            rank,
+            asked["source"],
+        ),
+    ).fetchone()
+    entry = found(read_entry(req, entry_id), "backlog entry", entry_id)
+    if inserted is None:  # created at the same moment under another project's lock
+        return same_or_conflict(entry)
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "backlog_entry",
+        entry_id,
+        action="create",
+        transition="create",
+        before=None,
+        after=entry,
+        facts={"renumbered": renumbered} if renumbered else None,
+    )
+    return Reply(201, entry)
+
+
+@handles("updateBacklogEntry")
+def update_backlog_entry(req: Request) -> Reply:
+    body = object_body(req)
+    managed = sorted(set(body) - _BACKLOG_EDITABLE)
+    if managed:
+        raise conflict(f"not changed by an update: {managed}", "managed_field")
+    changes = backlog_fields(body)
+    if not changes:
+        raise unprocessable("the body changes nothing")
+    before = load_entry(req, lock=True)
+    open_entry(before, "updated")
+    if before["id"] in changes.get("blocked_by", ()):
+        raise unprocessable("an entry is not blocked by itself")
+    return Reply(200, save_entry(req, before, changes, "update"))
+
+
+@handles("rankBacklogEntry")
+def rank_backlog_entry(req: Request) -> Reply:
+    body = object_body(req)
+    closed(body, {"before", "after", "to"})
+    if len(body) != 1:
+        raise unprocessable("the body is one of {before: id}, {after: id}, {to: top|bottom}")
+    ((how, anchor),) = body.items()
+    if how == "to" and anchor not in ("top", "bottom"):
+        raise unprocessable("to is top or bottom")
+    if not isinstance(anchor, str) or not anchor:
+        raise unprocessable(f"{how} names an entry")
+    before = load_entry(req, lock=True)
+    open_entry(before, "ranked")
+    rank, renumbered = place(req, before["project_id"], before["id"], (how, anchor))
+    facts: Doc = {how: anchor, **({"renumbered": renumbered} if renumbered else {})}
+    return Reply(200, save_entry(req, before, {"rank": rank}, "rank", facts=facts))
+
+
+@handles("dropBacklogEntry")
+def drop_backlog_entry(req: Request) -> Reply:
+    body = object_body(req)
+    closed(body, {"reason"}, {"reason"})
+    reason = non_empty_string(body, "reason")
+    before = load_entry(req, lock=True)
+    open_entry(before, "dropped")
+    changes = {"state": "dropped", "drop_reason": reason}
+    return Reply(200, save_entry(req, before, changes, "drop", reason=reason))
