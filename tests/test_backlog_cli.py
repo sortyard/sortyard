@@ -9,11 +9,14 @@ public API only, with the URL, workspace and token from the environment:
   admitted; `show` prints an entry as YAML; `rank` moves one; `admit` prints the item or the
   admission's reasons; `drop` keeps the reason. Each refusal exits 1; usage exits 2.
 - `--json` prints the API's answers as JSON.
-- The token is never printed, not even when an error body echoes the request's headers.
+- Any answer but a 2xx is a refusal: a redirect is not followed and a cut-off body is not
+  read as one. An entry file that is not JSON-shaped (a date) is refused alone.
+- The token is never printed, not even when an error body or a usage error echoes it.
 """
 
 from __future__ import annotations
 
+import functools
 import http.server
 import io
 import json
@@ -22,16 +25,20 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
+import psycopg
 import pytest
 import yaml
 
 from sortyard.api import handlers
 from sortyard.kernel import capabilities
+from sortyard.kernel.ledger import Ledger
 from sortyard.services import backlog
 from tests.api_harness import WS, Api, FakeStarts, running_api
 from tests.pg import requires_postgres
+from tests.test_tracker_view import enter
 
 LANE = capabilities.load(capabilities.example_text())
 SPEC: dict[str, Any] = {
@@ -50,9 +57,11 @@ def cli(api: Api, monkeypatch: pytest.MonkeyPatch) -> Any:
     return lambda *argv: run(monkeypatch, api.base, api.tokens["operator"], *argv)
 
 
-def run(monkeypatch: pytest.MonkeyPatch, base: str, token: str, *argv: str) -> tuple[int, str, str]:
+def run(
+    monkeypatch: pytest.MonkeyPatch, base: str, token: str, *argv: str, workspace: str = WS
+) -> tuple[int, str, str]:
     monkeypatch.setenv("SORTYARD_URL", base)
-    monkeypatch.setenv("SORTYARD_WORKSPACE", WS)
+    monkeypatch.setenv("SORTYARD_WORKSPACE", workspace)
     monkeypatch.setenv("SORTYARD_TOKEN", token)
     out, err = io.StringIO(), io.StringIO()
     code = backlog.main(list(argv), stdout=out, stderr=err)
@@ -93,6 +102,12 @@ def test_add_creates_reports_same_and_refusals(cli: Any, tmp_path: pathlib.Path)
     code, out, _ = cli("--json", "add", toml_file)
     assert code == 0 and json.loads(out)[0]["result"] == "same"
     assert cli("add", str(tmp_path / "missing.yaml"))[0] == 2
+    dated = tmp_path / "dated.yaml"
+    dated.write_text("id: cli-dated\nproject: proj-b\ntitle: 2026-11-30\n")
+    code, out, _ = cli("add", str(dated), write(tmp_path, "cli-add-3"))
+    assert code == 2
+    assert out.splitlines()[0].startswith(f"{dated}: unreadable")
+    assert out.splitlines()[1].endswith("created cli-add-3")
 
 
 @requires_postgres
@@ -126,7 +141,7 @@ def test_list_follows_pages_in_rank_order_and_rank_moves(
 
 
 @requires_postgres
-def test_show_admit_and_drop(cli: Any, tmp_path: pathlib.Path) -> None:
+def test_show_admit_and_drop(cli: Any, api: Api, tmp_path: pathlib.Path) -> None:
     ready = write(tmp_path, "cli-ad-1", lane="example", repository="example/app")
     assert cli("add", ready, write(tmp_path, "cli-ad-2"), write(tmp_path, "cli-dr-1"))[0] == 0
     code, out, _ = cli("show", "cli-ad-1")
@@ -136,6 +151,8 @@ def test_show_admit_and_drop(cli: Any, tmp_path: pathlib.Path) -> None:
     code, out, err = cli("admit", "cli-ad-2", "--lane", "no-lane", "--repository", "example/app")
     assert (code, out) == (1, "")
     assert err.startswith("422 admission") and "  unknown-lane" in err
+    code, _, err = cli("admit", "cli-ad-1", "--lane=")  # forwarded, not dropped
+    assert code == 1 and err.startswith("422 invalid"), err
     code, out, _ = cli(
         "admit", "cli-ad-1", "--need", "secret:EXAMPLE_DEPLOY_TOKEN", "--base", "dev"
     )
@@ -148,6 +165,11 @@ def test_show_admit_and_drop(cli: Any, tmp_path: pathlib.Path) -> None:
     )
     code, out, _ = cli("--json", "admit", "cli-ad-1")
     assert code == 0 and json.loads(out)["entry"]["state"] == "admitted"
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    enter(ledger, "cli-ad-1", 1, "admitted", datetime.now(UTC))
+    code, out, _ = cli("list", "--project", "proj-b", "--state", "admitted")
+    assert code == 0 and "cli-ad-1  admitted  example" in out and "[item admitted]" in out
+    assert "cli-ad-2" not in out, "an open entry is not an admitted one"
     assert cli("drop", "cli-dr-1", "--reason", "a duplicate") == (0, "dropped cli-dr-1\n", "")
     assert yaml.safe_load(cli("show", "cli-dr-1")[1])["drop_reason"] == "a duplicate"
     code, _, err = cli("drop", "cli-dr-1", "--reason", "again")
@@ -162,35 +184,68 @@ def test_a_refused_token_is_not_printed(api: Api, monkeypatch: pytest.MonkeyPatc
     assert code == 1 and err.startswith("401")
 
 
-class Echo(http.server.BaseHTTPRequestHandler):
-    """A server whose errors echo the request's headers back, as a careless proxy might."""
+class StandIn(http.server.BaseHTTPRequestHandler):
+    """A server answering what the API never should: an error echoing the request's headers
+    (as a careless proxy might), a redirect, and a body cut off mid-way."""
+
+    seen: list[str] = []  # noqa: RUF012 (every request's path, the redirect target's included)
 
     def do_GET(self) -> None:
-        body = json.dumps(
-            {"title": "Echo", "detail": str(self.headers), "reasons": [str(self.headers)]}
-        )
+        self.seen.append(self.path)
+        if self.path.endswith("/redirect"):
+            self.send_response(302)
+            self.send_header("Location", "/landing")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        echoed = str(self.headers)
+        body = json.dumps({"title": "Echo", "detail": echoed, "reasons": [echoed]}).encode()
         self.send_response(502)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body) + 100 * self.path.endswith("/cut")))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body)
 
     def log_message(self, *args: Any) -> None:
         pass
 
 
-def test_the_token_is_masked_in_an_error_that_echoes_headers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    server = http.server.HTTPServer(("127.0.0.1", 0), Echo)
+@pytest.fixture
+def stand_in() -> Iterator[str]:
+    server = http.server.HTTPServer(("127.0.0.1", 0), StandIn)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
+    StandIn.seen.clear()
     try:
-        for argv in (["show", "x"], ["--json", "show", "x"], ["list", "--project", "p"]):
-            code, _, err = run(monkeypatch, base, "secret-token-275", *argv)
-            assert code == 1 and "Bearer [token]" in err, err
+        yield f"http://127.0.0.1:{server.server_address[1]}"
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_token_is_masked_in_errors_that_echo_it(
+    monkeypatch: pytest.MonkeyPatch, stand_in: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = "secret-token-275"
+    for argv in (["show", "x"], ["--json", "show", "x"], ["list", "--project", "p"]):
+        code, _, err = run(monkeypatch, stand_in, token, *argv)
+        assert code == 1 and "Bearer [token]" in err, err
+    with pytest.raises(SystemExit) as usage:
+        run(monkeypatch, stand_in, token, "show", "x", token)  # the token passed by mistake
+    assert usage.value.code == 2
+    err = capsys.readouterr().err
+    assert token not in err and "[token]" in err
+
+
+def test_a_redirect_or_a_cut_off_body_is_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, stand_in: str
+) -> None:
+    code, out, err = run(monkeypatch, stand_in, "tok-275", "show", "redirect")
+    assert (code, out) == (1, "") and err.startswith("302"), err
+    assert not [path for path in StandIn.seen if "landing" in path], "no redirect is followed"
+    code, out, err = run(monkeypatch, stand_in, "tok-275", "show", "cut")
+    assert (code, out) == (1, "") and "IncompleteRead" in err, err
+    assert run(monkeypatch, stand_in, "tok-275", "show", "x", workspace="ws/a")[0] == 1
+    assert StandIn.seen[-1] == "/v1/workspaces/ws%2Fa/backlog/x", "one path segment"
 
 
 def test_missing_settings_are_a_usage_error() -> None:

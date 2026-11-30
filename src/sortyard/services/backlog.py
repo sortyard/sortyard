@@ -24,6 +24,7 @@ Exit codes: 0 ok, 1 when the API refused (or could not be reached), 2 for usage.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -41,7 +42,7 @@ OK, REFUSED, USAGE = 0, 1, 2
 
 
 class Refused(Exception):
-    """The API answered a status of 400 or more (or did not answer)."""
+    """The API answered a status other than 2xx, a redirect included (or did not answer)."""
 
     def __init__(self, status: int, body: Any) -> None:
         super().__init__(status)
@@ -64,7 +65,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Client:
     def __init__(self, base: str, workspace: str, token: str) -> None:
-        self.prefix = f"{base.rstrip('/')}/v1/workspaces/{urllib.parse.quote(workspace)}"
+        self.prefix = f"{base.rstrip('/')}/v1/workspaces/{quote(workspace)}"
         self.token = token
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -75,17 +76,18 @@ class Client:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with self.opener.open(req, timeout=30) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as err:
-            status, raw = err.code, err.read()
-        except OSError as err:
-            raise Refused(0, f"cannot reach the API: {err}") from None
+            try:
+                with self.opener.open(req, timeout=30) as resp:
+                    status, raw = resp.status, resp.read()
+            except urllib.error.HTTPError as err:  # a redirect too: none is followed
+                status, raw = err.code, err.read()
+        except (OSError, http.client.HTTPException) as err:  # IncompleteRead is one
+            raise Refused(0, f"no whole answer from the API: {err!r}") from None
         try:
             answer = json.loads(raw) if raw else None
         except ValueError:
             answer = raw.decode(errors="replace")
-        if status >= 400:
+        if not 200 <= status < 300:
             raise Refused(status, answer)
         return status, answer
 
@@ -106,7 +108,9 @@ def read_entry(path: str) -> dict[str, Any]:
     doc = tomllib.loads(text) if path.endswith(".toml") else yaml.safe_load(text)
     if not isinstance(doc, dict) or "project" not in doc:
         raise ValueError("an entry is a mapping with id, project, title and spec")
-    return {("project_id" if key == "project" else key): value for key, value in doc.items()}
+    body = {("project_id" if key == "project" else key): value for key, value in doc.items()}
+    json.dumps(body)  # a TOML or YAML date is not JSON: TypeError, refused for this file alone
+    return body
 
 
 def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
@@ -117,7 +121,7 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
         for path in args.files:
             try:
                 body = read_entry(path)
-            except (OSError, ValueError, yaml.YAMLError) as err:
+            except (OSError, ValueError, TypeError, yaml.YAMLError) as err:
                 worst = USAGE
                 results.append({"file": path, "error": str(err)})
                 out.append(f"{path}: unreadable: {err}")
@@ -163,7 +167,7 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
             return OK
     elif args.command == "admit":
         names = ("lane", "repository", "base", "risk_tier", "needs")
-        body = {name: getattr(args, name) for name in names if getattr(args, name)}
+        body = {name: getattr(args, name) for name in names if getattr(args, name) is not None}
         answer = client.call("POST", f"/backlog/{eid}/admit", body)[1]
         answer = answer if asked else answer["item"]
     else:
@@ -176,8 +180,16 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
     return OK
 
 
+class _Parser(argparse.ArgumentParser):
+    """Usage errors echo arguments: a token passed by mistake is masked there too."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        token = os.environ.get("SORTYARD_TOKEN", "")
+        super()._print_message(message.replace(token, "[token]") if token else message, file)
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="sortyard-backlog", description=__doc__.split("\n")[0])
+    parser = _Parser(prog="sortyard-backlog", description=__doc__.split("\n")[0])
     parser.add_argument("--json", action="store_true", help="print the API's answers as JSON")
     commands = parser.add_subparsers(dest="command", required=True)
     add = commands.add_parser("add", help="create entries from TOML or YAML files")
