@@ -932,8 +932,11 @@ provenance; where they conflict, the amendment wins.
   3. Every write is an AuditLog entry and a ledger Event (object kind `backlog_entry`). Admin and
      operator write within their scope; every reader of items reads; a grooming agent creates
      in its own project and does not rank, change or drop (the ticket's role rule, narrower
-     than a grooming agent's Task rights). Creating an id again with the same body answers 200
-     with the entry as it is; with another body, 409.
+     than a grooming agent's Task rights); a grooming token confined to no project creates
+     nowhere. Creating an id again is compared with the body the entry was created with (its
+     sha256, stored as `created_hash`), not with the entry as since changed: the same body
+     answers 200 with the entry as it is now, any other body 409. A drop's reason is in the
+     audit entry and in the ledger Event's facts.
   4. Plane import lives outside this repository (HARNESS-V3 section 4, rule 1: the kernel
      imports nothing of ours). An imported entry names where it came from in `source` (free
      text, `plane:WALWARDEN-12`); nothing in `src/` or `charts/` knows Plane.

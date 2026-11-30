@@ -32,6 +32,10 @@ CREATE TABLE sortyard.backlog_entry (
     drop_reason text,
     -- Where the entry came from: `native`, or an importer's reference such as plane:WALWARDEN-12.
     source text NOT NULL CHECK (source <> ''),
+    -- The sha256 of the create body as the API read it (defaults filled in). A create of the
+    -- same id is compared with this, not with the entry as later changed: the same body
+    -- answers the entry as it is, any other body is refused.
+    created_hash text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (workspace_id, id),

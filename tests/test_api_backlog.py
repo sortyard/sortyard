@@ -167,6 +167,21 @@ def test_create_again_is_idempotent_and_a_different_body_conflicts(api: Api) -> 
 
 
 @requires_postgres
+def test_create_again_is_compared_with_the_body_it_was_created_with(api: Api) -> None:
+    body = entry("bl-edited", title="Original", lane="example")
+    create(api, body)
+    changed = api.ws("PATCH", "/backlog/bl-edited", "operator", {"title": "Renamed", "lane": None})
+    assert changed.status == 200, changed.body
+    retry = api.ws("POST", "/backlog", "operator", body)
+    assert retry.status == 200, retry.body
+    assert retry.body == changed.body, "the retry answers the entry as it is now"
+    as_now = api.ws("POST", "/backlog", "operator", {**body, "title": "Renamed", "lane": None})
+    assert as_now.status == 409, as_now.body
+    assert as_now.body["reason_code"] == "different"
+    assert trail(api, "bl-edited")[1] == ["create", "update"]
+
+
+@requires_postgres
 def test_list_is_open_entries_in_rank_order_paged_and_filtered(api: Api) -> None:
     ids = [f"bl-list-{n}" for n in range(5)]
     for eid in ids:
@@ -210,9 +225,15 @@ def test_rank_before_after_top_and_bottom(api: Api) -> None:
     assert mine() == ["rk-d", "rk-b", "rk-a", "rk-c"]
     assert [each for each in order(api, "proj-b") if not each.startswith("rk-")] == base
     # Refusals: no anchor, itself, another project's entry, a dropped one, bad bodies.
-    for body in ({"before": "rk-missing"}, {"after": "rk-b2"}, {"before": "rk-d"}):
+    for body in ({"before": "rk-missing"}, {"before": "rk-d"}):
         r = rank(api, "rk-d", body)
-        assert r.status in (404, 409), r.body
+        assert r.status == 409 and r.body["reason_code"] == "anchor", r.body
+    create(api, entry("rk-gone", "proj-b"))
+    assert api.ws("POST", "/backlog/rk-gone/drop", "operator", {"reason": "gone"}).status == 200
+    for body in ({"before": "rk-gone"}, {"after": "rk-gone"}):
+        r = rank(api, "rk-d", body)
+        assert r.status == 409 and r.body["reason_code"] == "anchor", r.body
+    assert mine() == ["rk-d", "rk-b", "rk-a", "rk-c"]
     create(api, entry("rk-other", "proj-a"))
     assert rank(api, "rk-d", {"before": "rk-other"}).body["reason_code"] == "anchor"
     for body in ({}, {"to": "middle"}, {"before": "rk-b", "after": "rk-a"}, {"over": "x"}):
@@ -320,11 +341,12 @@ def test_drop_needs_a_reason_and_keeps_it(api: Api) -> None:
             " WHERE doc -> 'object' ->> 'id' = 'dr-1' AND doc ->> 'action' = 'update'"
         ).fetchone()
         event = conn.execute(
-            "SELECT doc -> 'transition' FROM sortyard.event"
+            "SELECT doc -> 'transition', doc -> 'facts' FROM sortyard.event"
             " WHERE object_kind = 'backlog_entry' AND object_id = 'dr-1' AND transition = 'drop'"
         ).fetchone()
     assert row is not None and row[0] == "duplicate of dr-0"
     assert event is not None and event[0] == {"name": "drop", "from": "open", "to": "dropped"}
+    assert event[1] == {"reason": "duplicate of dr-0"}
 
 
 @requires_postgres
@@ -340,6 +362,19 @@ def test_writes_are_refused_outside_the_token_scope(api: Api) -> None:
         assert api.ws("GET", "/projects/proj-b/backlog", role).status == 403
         assert api.ws("GET", "/backlog/sc-a", role).status == 200
     assert api.ws("POST", "/backlog", "grooming-agent", entry("sc-groom")).status == 201
+    # A grooming token confined to no project creates nowhere.
+    wide = api.issue("grooming-agent")
+    assert wide.status == 201, wide.body
+    for project in ("proj-a", "proj-b"):
+        r = api.call(
+            "POST",
+            f"/v1/workspaces/{WS}/backlog",
+            body=entry(f"sc-wide-{project}", project),
+            token=wide.body["token"],
+        )
+        assert r.status == 403, (project, r.body)
+        assert r.body["reason_code"] == "project_scope"
+    assert api.ws("GET", "/backlog/sc-wide-proj-a", "viewer").status == 404
     scoped = api.call("POST", f"/v1/workspaces/{WS}/backlog/sc-b/rank", "a-operator", {"to": "top"})
     assert scoped.status == 403
     assert api.ws("POST", "/backlog/sc-b/drop", "a-operator", {"reason": "x"}).status == 403

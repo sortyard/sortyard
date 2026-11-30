@@ -1430,8 +1430,6 @@ RANK_STEP = 1024.0
 RANK_MIN_GAP = 1e-6
 _BACKLOG_OPTIONAL = ("lane", "repository", "base", "risk_tier")
 _BACKLOG_EDITABLE = {"title", "spec", "blocked_by", *_BACKLOG_OPTIONAL}
-#: What a create is compared on when the id exists: the same body answers the same entry.
-_BACKLOG_IDENTITY = ("project_id", "source", *sorted(_BACKLOG_EDITABLE))
 _BACKLOG_ROW = (
     "SELECT id, project_id, title, spec, lane, repository, base, risk_tier, blocked_by, rank,"
     "       state, drop_reason, source, created_at, updated_at"
@@ -1632,15 +1630,26 @@ def create_backlog_entry(req: Request) -> Reply:
     }
     if entry_id in asked["blocked_by"]:
         raise unprocessable("an entry is not blocked by itself")
+    if req.principal.role == "grooming-agent" and req.principal.project_id is None:
+        raise forbidden(
+            "a grooming agent creates entries in its own project: this token names none",
+            "project_scope",
+        )
     in_project_scope(req.principal, project_id)
+    created_hash = store.content_hash({"id": entry_id, **asked})
     if not store.exists(req.conn, "project", req.workspace_id, project_id):
         raise unprocessable(f"no project {project_id!r} in this workspace", "unknown_ref")
     backlog_lock(req, project_id)
 
     def same_or_conflict(existing: Doc) -> Reply:
+        """A create of an existing id: compared with the body it was created with."""
         in_project_scope(req.principal, existing["project_id"])
-        if any(existing[key] != asked[key] for key in _BACKLOG_IDENTITY):
-            raise conflict(f"backlog entry {entry_id!r} exists with other content", "different")
+        row = req.conn.execute(
+            "SELECT created_hash FROM sortyard.backlog_entry WHERE workspace_id = %s AND id = %s",
+            (req.workspace_id, entry_id),
+        ).fetchone()
+        if row is None or row[0] != created_hash:
+            raise conflict(f"backlog entry {entry_id!r} was created with another body", "different")
         return Reply(200, existing)
 
     existing = read_entry(req, entry_id)
@@ -1655,8 +1664,8 @@ def create_backlog_entry(req: Request) -> Reply:
     rank, renumbered = place(req, project_id, entry_id, ("to", "bottom"))
     inserted = req.conn.execute(
         "INSERT INTO sortyard.backlog_entry (workspace_id, id, project_id, title, spec, lane,"
-        " repository, base, risk_tier, blocked_by, rank, source)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+        " repository, base, risk_tier, blocked_by, rank, source, created_hash)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT DO NOTHING RETURNING id",
         (
             req.workspace_id,
@@ -1668,6 +1677,7 @@ def create_backlog_entry(req: Request) -> Reply:
             asked["blocked_by"],
             rank,
             asked["source"],
+            created_hash,
         ),
     ).fetchone()
     entry = found(read_entry(req, entry_id), "backlog entry", entry_id)
@@ -1730,4 +1740,5 @@ def drop_backlog_entry(req: Request) -> Reply:
     before = load_entry(req, lock=True)
     open_entry(before, "dropped")
     changes = {"state": "dropped", "drop_reason": reason}
-    return Reply(200, save_entry(req, before, changes, "drop", reason=reason))
+    record = {"reason": reason, "facts": {"reason": reason}}
+    return Reply(200, save_entry(req, before, changes, "drop", **record))

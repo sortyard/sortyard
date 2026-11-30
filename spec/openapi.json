@@ -16591,7 +16591,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again with the same body changes nothing and answers 200 with the entry as it is; with another body it is refused (409, `different`). A project-confined token creates in its own project only.",
+        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one.",
         "requestBody": {
           "required": true,
           "content": {
@@ -17068,7 +17068,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The entry leaves the open backlog for good: its state is `dropped` and its `drop_reason` is the reason given, which the audit log and the ledger carry too. Only an open entry is dropped (409, `state`).",
+        "description": "The entry leaves the open backlog for good: its state is `dropped` and its `drop_reason` is the reason given, which the audit log entry and the ledger Event (`facts.reason`) carry too. Only an open entry is dropped (409, `state`).",
         "requestBody": {
           "required": true,
           "content": {

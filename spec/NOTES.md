@@ -181,8 +181,8 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `before`, `after`, `to` (`rankBacklogEntry`): where to move an open entry: just before or
   just after another open entry of its project, or `top` or `bottom`. Rank orders open entries
   only; once admitted, an item is ordered by its links alone.
-- `reason` (`dropBacklogEntry`): why an entry is dropped. Stored as the entry's `drop_reason`
-  and carried by its audit-log entry and ledger Event.
+- `reason` (`dropBacklogEntry`): why an entry is dropped. Stored as the entry's `drop_reason` and carried by its audit-log entry and by its ledger
+  Event's `facts.reason`.
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles
