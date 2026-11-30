@@ -17073,7 +17073,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). Admitting an admitted entry again answers 200 with its item (the body is not read again). A dropped entry is refused (409, `state`).",
+        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). An override is a non-empty string (`needs`: a list of strings); null is refused (422), not taken as the default. The item as admitted is kept on the entry's `admit` ledger Event (`facts.item`): admitting an admitted entry again answers 200 with exactly that item (the body is not read again). An open entry whose item was admitted before with the same content (through admitItem) is admitted too, and answers 201: the entry changed. A dropped entry is refused (409, `state`).",
         "requestBody": {
           "required": false,
           "content": {
@@ -17121,7 +17121,7 @@
         },
         "responses": {
           "200": {
-            "description": "Admitted before; nothing changed.",
+            "description": "The entry was admitted before; nothing changed. The item is the one that admission answered.",
             "content": {
               "application/json": {
                 "schema": {
@@ -17144,7 +17144,7 @@
             }
           },
           "201": {
-            "description": "Admitted: the item is stored, its workflow started and the entry admitted.",
+            "description": "Admitted: the entry is admitted, and its item stored with its workflow started (or taken as it was, when admitItem admitted the same content before).",
             "content": {
               "application/json": {
                 "schema": {

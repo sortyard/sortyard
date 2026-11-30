@@ -28,7 +28,7 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
-from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.models import schema
 
@@ -1774,9 +1774,18 @@ _ADMIT_OVERRIDES = ("lane", "repository", "base", "risk_tier", "needs")
 def admit_backlog_entry(req: Request) -> Reply:
     """Admit an open entry as the item of the same id, through admitItem's admission: the
     entry's fields, with lane, repository, base, risk tier and needs overridable by the body.
-    A refusal leaves the entry open; an admitted entry answers its item again."""
+    A refusal leaves the entry open. The item as admitted is kept on the entry's `admit`
+    ledger Event, and an admitted entry answers it again, unchanged."""
     body = {} if req.body is None else object_body(req)
     closed(body, set(_ADMIT_OVERRIDES))
+    for key, value in body.items():
+        valid = isinstance(value, list) and all(isinstance(each, str) for each in value)
+        if not (valid if key == "needs" else isinstance(value, str) and value):
+            raise unprocessable(
+                f"{key} must be a list of strings"
+                if key == "needs"
+                else f"{key} must be a non-empty string"
+            )
     entry = load_entry(req, lock=True)
     if entry["state"] == "dropped":
         raise conflict("a dropped entry is not admitted", "state")
@@ -1785,20 +1794,23 @@ def admit_backlog_entry(req: Request) -> Reply:
     fields = ("id", "project_id", "title", "spec", "lane", "repository", "base", "risk_tier")
     asked = {**{key: entry[key] for key in fields}, "blocked_by": entry["blocked_by"], **body}
     text, lists, spec = admission_request({k: v for k, v in asked.items() if v is not None})
-    created, item = admit(req, text, lists, spec)
-    after = save_entry(req, entry, {"state": "admitted"}, "admit", facts={"item_id": entry["id"]})
-    return Reply(201 if created else 200, {"item": item, "entry": after})
+    # An item admitted before with the same content (through admitItem) is taken as it is:
+    # the entry still moves to admitted, so this call made a change and answers 201.
+    _, item = admit(req, text, lists, spec)
+    facts = {"item_id": entry["id"], "item": item}
+    after = save_entry(req, entry, {"state": "admitted"}, "admit", facts=facts)
+    return Reply(201, {"item": item, "entry": after})
 
 
 def admitted_item(req: Request, item_id: str) -> Doc:
-    """An admitted item as admitItem answers it, read back."""
-    with req.conn.cursor(row_factory=dict_row) as cursor:
-        row = cursor.execute(_ITEM, (req.workspace_id, item_id)).fetchone()
-    if row is None:
-        raise not_found("item", item_id)
-    keys = ("id", "project_id", "lane", "repository", "base", "needs", "blocked_by")
-    item = {key: row[key] for key in keys}
-    # The stored needs lead with the item's own repository, which admission adds (not asked).
-    own = f"{REPOSITORY}:{row['repository']}"
-    item["needs"] = [need for n, need in enumerate(row["needs"]) if n or need != own]
-    return {**item, "workflow_id": workflow_id(req.workspace_id, item_id)}
+    """The item an entry was admitted as, as its admission answered: kept on the entry's
+    `admit` ledger Event, so a retry answers the same fields."""
+    row = req.conn.execute(
+        "SELECT doc -> 'facts' -> 'item' FROM sortyard.event WHERE object_kind = 'backlog_entry'"
+        " AND object_id = %s AND transition = 'admit' AND workspace_id = %s"
+        " ORDER BY seq DESC LIMIT 1",
+        (item_id, req.workspace_id),
+    ).fetchone()
+    if row is None or row[0] is None:
+        raise not_found("admission of entry", item_id)
+    return dict(row[0])

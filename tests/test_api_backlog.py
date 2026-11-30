@@ -432,7 +432,19 @@ def test_admit_creates_the_item_and_starts_its_workflow(api: Api) -> None:
     assert (WS, "ad-1", "low") in STARTS.started
     item = api.ws("GET", "/items/ad-1", "viewer")
     assert item.status == 200 and item.body["spec"] == SPEC
-    assert trail(api, "ad-1")[1] == ["create", "admit"]
+    assert trail(api, "ad-1") == (["create", "update"], ["create", "admit"])
+    with api.db() as conn:
+        facts = conn.execute(
+            "SELECT doc -> 'facts' FROM sortyard.event"
+            " WHERE object_kind = 'backlog_entry' AND object_id = 'ad-1' AND transition = 'admit'"
+        ).fetchone()
+        entry_audit = conn.execute(
+            "SELECT doc -> 'before' ->> 'state', doc -> 'after' ->> 'state' FROM sortyard.audit_log"
+            " WHERE doc -> 'object' ->> 'kind' = 'backlog_entry'"
+            "   AND doc -> 'object' ->> 'id' = 'ad-1' AND doc ->> 'action' = 'update'"
+        ).fetchone()
+    assert facts is not None and facts[0] == {"item_id": "ad-1", "item": r.body["item"]}
+    assert entry_audit == ("open", "admitted")
     with api.db() as conn:
         audited = conn.execute(
             "SELECT count(*) FROM sortyard.audit_log"
@@ -454,6 +466,9 @@ def test_a_refused_admission_keeps_the_entry_open(api: Api) -> None:
     missing = admit(api, "ad-refused", {"lane": "example"})  # no repository anywhere
     assert missing.status == 422, missing.body
     assert admit(api, "ad-refused", {"title": "not overridable"}).status == 422
+    for nulled in ({"risk_tier": None}, {"base": None}, {"lane": ""}, {"needs": [1]}):
+        r = admit(api, "ad-refused", {"repository": "example/app", **nulled})
+        assert r.status == 422 and r.body["reason_code"] == "invalid", (nulled, r.body)
     assert api.ws("GET", "/backlog/ad-refused", "viewer").body == before
     assert api.ws("GET", "/items/ad-refused", "viewer").status == 404
     assert not [s for s in STARTS.started if s[1] == "ad-refused"]
@@ -462,15 +477,38 @@ def test_a_refused_admission_keeps_the_entry_open(api: Api) -> None:
 
 @requires_postgres
 def test_a_second_admit_answers_the_same_item(api: Api) -> None:
-    create(api, entry("ad-twice", lane="example", repository="example/app"))
-    first = admit(api, "ad-twice")
+    create(api, entry("ad-twice", lane="example", repository="example/app", blocked_by=["item-1"]))
+    # Asked with the repository need spelled out: admission stores it once; the answer keeps
+    # what was asked, on the first call and on a retry alike.
+    needs = ["repository:example/app", "secret:EXAMPLE_DEPLOY_TOKEN"]
+    first = admit(api, "ad-twice", {"needs": needs})
     assert first.status == 201, first.body
+    assert first.body["item"]["needs"] == needs
+    assert first.body["item"]["blocked_by"] == ["item-1"]
     again = admit(api, "ad-twice", {"base": "ignored"})
     assert again.status == 200, again.body
     assert again.body["item"] == first.body["item"]
     assert again.body["entry"]["state"] == "admitted"
     assert [s for s in STARTS.started if s[1] == "ad-twice"] == [(WS, "ad-twice", "medium")]
     assert trail(api, "ad-twice")[1] == ["create", "admit"]
+
+
+@requires_postgres
+def test_an_entry_whose_item_was_admitted_already_moves_to_admitted(api: Api) -> None:
+    create(api, entry("ad-pre", lane="example", repository="example/app"))
+    same = {
+        "id": "ad-pre",
+        "project_id": "proj-a",
+        "title": "Entry ad-pre",
+        "lane": "example",
+        "repository": "example/app",
+        "spec": SPEC,
+    }
+    assert api.ws("POST", "/items", "operator", same).status == 201
+    r = admit(api, "ad-pre")
+    assert r.status == 201, r.body
+    assert r.body["entry"]["state"] == "admitted"
+    assert admit(api, "ad-pre").status == 200
 
 
 @requires_postgres
