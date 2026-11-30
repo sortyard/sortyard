@@ -12,6 +12,18 @@
 #   ./replica/replica.sh down      delete the cluster and everything in it
 #   ./replica/replica.sh check     only check the prerequisites
 #
+# Published images, and any cluster (the install smoke test, docs/install.md):
+#
+#   SORTYARD_IMAGE=ghcr.io/sortyard/sortyard@sha256:...                         \
+#   SORTYARD_REPLICA_WORKER_IMAGE=ghcr.io/sortyard/sortyard-replica-worker@sha256:... \
+#   [SORTYARD_REPLICA_CONTEXT=<kube-context>] ./replica/replica.sh up
+#
+# With the two images given (each by digest, as `publish.yml` reports them) nothing is built or
+# loaded: the cluster pulls them. With SORTYARD_REPLICA_CONTEXT also given, the replica goes into
+# that existing cluster instead of a kind cluster, in its own namespace (default sortyard-smoke,
+# which `up` creates and labels; `down` then uninstalls the release and deletes that namespace
+# only, and refuses one `up` did not create). Docker and kind are then not needed; openssl is.
+#
 # What it deploys is charts/sortyard itself (with replica/values.yaml layered on): the API
 # Deployment + Service, Postgres StatefulSet + Service + password Secret, the migration Job,
 # the shadow conductor, the workflow engine server and the kernel service with its Role. Only
@@ -31,7 +43,21 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CLUSTER=${SORTYARD_REPLICA_CLUSTER:-sortyard}
-NAMESPACE=${SORTYARD_REPLICA_NAMESPACE:-sortyard}
+# The cluster: the replica's own kind cluster, or (SORTYARD_REPLICA_CONTEXT) an existing one.
+CONTEXT=${SORTYARD_REPLICA_CONTEXT:-}
+if [[ -n $CONTEXT ]]; then
+    KIND=false
+    NAMESPACE=${SORTYARD_REPLICA_NAMESPACE:-sortyard-smoke}
+else
+    KIND=true
+    CONTEXT=kind-$CLUSTER
+    NAMESPACE=${SORTYARD_REPLICA_NAMESPACE:-sortyard}
+fi
+# Published images by digest (both or neither): nothing is built, the cluster pulls them.
+PUBLISHED_IMAGE=${SORTYARD_IMAGE:-}
+PUBLISHED_WORKER=${SORTYARD_REPLICA_WORKER_IMAGE:-}
+# The label `up` puts on a namespace it creates in an existing cluster; `down` deletes only that.
+OWNED_LABEL=sortyard.ai/replica
 TIMEOUT=${SORTYARD_REPLICA_TIMEOUT:-300}
 RELEASE=sortyard
 IMAGE_REPO=ghcr.io/sortyard/sortyard
@@ -61,14 +87,14 @@ say() { printf '==> %s\n' "$*"; }
 die() { printf 'replica: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '3,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
     printf 'usage: %s {up|smoke|lane|forward|status|logs|down|check}\n' "$0" >&2
     exit 2
 }
 
 # The replica's own cluster, never the ambient kube-context.
-k() { kubectl --context "kind-$CLUSTER" --namespace "$NAMESPACE" "$@"; }
-h() { helm --kube-context "kind-$CLUSTER" --namespace "$NAMESPACE" "$@"; }
+k() { kubectl --context "$CONTEXT" --namespace "$NAMESPACE" "$@"; }
+h() { helm --kube-context "$CONTEXT" --namespace "$NAMESPACE" "$@"; }
 
 # version_ge A B: true when dotted version A >= B (leading "v" ignored).
 version_ge() {
@@ -90,6 +116,27 @@ semver() { grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n 1; }
 # check_prereqs: every problem is reported, then the script stops before changing anything.
 check_prereqs() {
     local problems=0 v
+    check_images || problems=$((problems + 1))
+    if ! $KIND; then
+        check_tool kubectl "$KUBECTL_MIN" "$KUBECTL_TESTED" "$KUBECTL_URL" version --client ||
+            problems=$((problems + 1))
+        check_tool helm "$HELM_MIN" "$HELM_TESTED" "$HELM_URL" version --short ||
+            problems=$((problems + 1))
+        local tool
+        for tool in curl openssl; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "$tool: not found"
+                problems=$((problems + 1))
+            fi
+        done
+        if ((problems > 0)); then
+            echo
+            echo "replica: $problems prerequisite problem(s); nothing was changed."
+            return 1
+        fi
+        say "prerequisites ok (existing cluster: context $CONTEXT, namespace $NAMESPACE)"
+        return 0
+    fi
     if ! command -v docker >/dev/null 2>&1; then
         echo "docker: not found — install Docker ($DOCKER_URL)"
         problems=$((problems + 1))
@@ -135,7 +182,32 @@ check_tool() {
     fi
 }
 
+# check_images: the published images are both given, each by digest, or neither (and then the
+# replica builds them, which only a kind cluster can be loaded with).
+check_images() {
+    local digest='^[^@[:space:]]+@sha256:[0-9a-f]{64}$'
+    if [[ -z $PUBLISHED_IMAGE && -z $PUBLISHED_WORKER ]]; then
+        $KIND && return 0
+        echo "SORTYARD_REPLICA_CONTEXT needs SORTYARD_IMAGE and SORTYARD_REPLICA_WORKER_IMAGE"
+        return 1
+    fi
+    if ! [[ $PUBLISHED_IMAGE =~ $digest && $PUBLISHED_WORKER =~ $digest ]]; then
+        echo "SORTYARD_IMAGE and SORTYARD_REPLICA_WORKER_IMAGE must both name an image by digest"
+        return 1
+    fi
+}
+
 ensure_cluster() {
+    if ! $KIND; then
+        if ! k get namespace "$NAMESPACE" >/dev/null 2>&1; then
+            say "creating namespace '$NAMESPACE' in context $CONTEXT"
+            k create namespace "$NAMESPACE" >/dev/null
+            k label namespace "$NAMESPACE" "$OWNED_LABEL=true" >/dev/null
+        fi
+        [[ $(k get namespace "$NAMESPACE" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
+            die "namespace $NAMESPACE exists and was not made by this script: choose another (SORTYARD_REPLICA_NAMESPACE)"
+        return 0
+    fi
     if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
         say "kind cluster '$CLUSTER' exists"
     else
@@ -148,6 +220,12 @@ ensure_cluster() {
 # build_image: builds the one Sortyard image and tags it by content, so a rebuilt image rolls
 # out (a fixed tag with pullPolicy IfNotPresent would keep the old one running).
 build_image() {
+    if [[ -n $PUBLISHED_IMAGE ]]; then
+        IMAGE=$PUBLISHED_IMAGE
+        WORKER_IMAGE=$PUBLISHED_WORKER
+        say "published images (pulled by the cluster): $IMAGE and $WORKER_IMAGE"
+        return 0
+    fi
     say "building $IMAGE_REPO"
     docker build -q -t "$IMAGE_REPO:replica" "$ROOT" >/dev/null
     local id
@@ -161,6 +239,7 @@ build_image() {
     id=$(docker image inspect -f '{{.Id}}' "$WORKER_REPO:replica")
     WORKER_TAG=replica-${id#sha256:}
     WORKER_TAG=${WORKER_TAG:0:20}
+    IMAGE=$IMAGE_REPO:$TAG
     docker tag "$WORKER_REPO:replica" "$WORKER_REPO:$WORKER_TAG"
     say "loading $IMAGE_REPO:$TAG and $WORKER_REPO:$WORKER_TAG into the cluster"
     kind load docker-image "$IMAGE_REPO:$TAG" "$WORKER_REPO:$WORKER_TAG" --name "$CLUSTER" \
@@ -195,8 +274,13 @@ worker_image_by_digest() {
 # cluster. The key is made in a container and piped into the Secret: it is never printed.
 deploy_fake_github() {
     say "deploying the fake GitHub (API + git hosting)"
+    if ! k get secret "$GITHUB_APP_SECRET" >/dev/null 2>&1 && ! $KIND; then
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null |
+            k create secret generic "$GITHUB_APP_SECRET" --from-file=private-key.pem=/dev/stdin \
+                >/dev/null
+    fi
     if ! k get secret "$GITHUB_APP_SECRET" >/dev/null 2>&1; then
-        docker run --rm "$IMAGE_REPO:$TAG" python -c '
+        docker run --rm "$IMAGE" python -c '
 import sys
 from cryptography.hazmat.primitives import serialization as s
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -213,7 +297,7 @@ sys.stdout.write(key.private_bytes(
         --dry-run=client -o yaml | k apply --server-side --force-conflicts -f - >/dev/null
     local sha
     sha=$(cat "${files[@]}" | cksum | cut -d ' ' -f 1)
-    sed -e "s|__IMAGE__|$IMAGE_REPO:$TAG|" -e "s|__FAKES_SHA__|$sha|" \
+    sed -e "s|__IMAGE__|$IMAGE|" -e "s|__FAKES_SHA__|$sha|" \
         "$ROOT/replica/fake-github.yaml" | k apply -f - >/dev/null
     k rollout status "deployment/$GITHUB" --timeout="${TIMEOUT}s"
 }
@@ -232,7 +316,7 @@ deploy_fakes() {
     local sha
     sha=$(cat "$ROOT/replica/fakes/fake_plane.py" "$ROOT/replica/fakes/fixtures.json" |
         od -An -tx1 | cksum | cut -d ' ' -f 1)
-    sed -e "s|__IMAGE__|$IMAGE_REPO:$TAG|" -e "s|__FAKES_SHA__|$sha|" "$ROOT/replica/fakes.yaml" |
+    sed -e "s|__IMAGE__|$IMAGE|" -e "s|__FAKES_SHA__|$sha|" "$ROOT/replica/fakes.yaml" |
         k apply -f - >/dev/null
     k rollout status "deployment/$FAKES" --timeout="${TIMEOUT}s"
 }
@@ -244,9 +328,15 @@ deploy_chart() {
     local lane_file
     lane_file=$(mktemp)
     sed "s|__WORKER_IMAGE__|$WORKER_IMAGE|g" "$ROOT/replica/lane.toml" >"$lane_file"
+    local image_values
+    if [[ -n $PUBLISHED_IMAGE ]]; then
+        image_values=(--set image.repository="${IMAGE%@*}" --set image.digest="${IMAGE#*@}")
+    else
+        image_values=(--set image.tag="$TAG")
+    fi
     h upgrade --install "$RELEASE" "$ROOT/charts/sortyard" \
         -f "$ROOT/replica/values.yaml" \
-        --set image.tag="$TAG" \
+        "${image_values[@]}" \
         --set-file "kernel.lanes.$LANE=$lane_file" \
         --timeout "${TIMEOUT}s"
     rm -f "$lane_file"
@@ -271,7 +361,7 @@ start_forward() {
     local log
     log=$(mktemp)
     # exec: $! must be kubectl itself, not a subshell that would orphan it when killed.
-    (exec kubectl --context "kind-$CLUSTER" --namespace "$NAMESPACE" port-forward "svc/$1" ":$2") \
+    (exec kubectl --context "$CONTEXT" --namespace "$NAMESPACE" port-forward "svc/$1" ":$2") \
         >"$log" 2>&1 &
     FORWARD_PID=$!
     local _
@@ -545,6 +635,14 @@ EOF
 }
 
 down() {
+    if ! $KIND; then
+        [[ $(k get namespace "$NAMESPACE" -o "jsonpath={.metadata.labels.sortyard\\.ai/replica}") == true ]] ||
+            die "namespace $NAMESPACE was not made by this script: not deleting it"
+        say "uninstalling release '$RELEASE' and deleting namespace '$NAMESPACE' (context $CONTEXT)"
+        h uninstall "$RELEASE" --wait >/dev/null 2>&1 || true
+        k delete namespace "$NAMESPACE" --wait=true
+        return 0
+    fi
     command -v kind >/dev/null 2>&1 || die "kind: not found ($KIND_URL)"
     say "deleting kind cluster '$CLUSTER'"
     kind delete cluster --name "$CLUSTER"

@@ -236,6 +236,15 @@ on your current kube-context. `SORTYARD_REPLICA_CLUSTER`, `SORTYARD_REPLICA_NAME
 `SORTYARD_REPLICA_TIMEOUT` override the defaults. Database shell:
 `kubectl --context kind-sortyard -n sortyard exec -it statefulset/sortyard-postgres -- psql -U sortyard sortyard`.
 
+**Published images, and an existing cluster** (the install smoke test, `docs/install.md`):
+`SORTYARD_IMAGE` and `SORTYARD_REPLICA_WORKER_IMAGE`, both by digest (the `publish` run's
+output), make `up` build and load nothing; the cluster pulls them. Adding
+`SORTYARD_REPLICA_CONTEXT=<kube-context>` puts the replica into that existing cluster instead of
+a kind cluster, in its own namespace (default `sortyard-smoke`), which `up` creates and labels
+`sortyard.ai/replica=true`; `down` then uninstalls the release and deletes that namespace, and
+refuses one without the label. That mode needs kubectl, helm, curl and openssl, not Docker or
+kind; the context is pinned the same way.
+
 The replica follows the chart. When the chart gains a component, the replica gets it for
 free. When a component gains a new **outside** dependency (a git host, model provider or
 object store), add a fake for it under `replica/fakes/` and wire it in
