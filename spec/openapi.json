@@ -16091,50 +16091,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "id",
-                    "project_id",
-                    "lane",
-                    "repository",
-                    "base",
-                    "needs",
-                    "blocked_by",
-                    "workflow_id"
-                  ],
-                  "properties": {
-                    "id": {
-                      "$ref": "common.schema.json#/$defs/id"
-                    },
-                    "project_id": {
-                      "$ref": "common.schema.json#/$defs/id"
-                    },
-                    "lane": {
-                      "type": "string"
-                    },
-                    "repository": {
-                      "type": "string"
-                    },
-                    "base": {
-                      "type": "string"
-                    },
-                    "needs": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "blocked_by": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "common.schema.json#/$defs/id"
-                      }
-                    },
-                    "workflow_id": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/AdmittedItem"
                 }
               }
             }
@@ -16144,50 +16101,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "id",
-                    "project_id",
-                    "lane",
-                    "repository",
-                    "base",
-                    "needs",
-                    "blocked_by",
-                    "workflow_id"
-                  ],
-                  "properties": {
-                    "id": {
-                      "$ref": "common.schema.json#/$defs/id"
-                    },
-                    "project_id": {
-                      "$ref": "common.schema.json#/$defs/id"
-                    },
-                    "lane": {
-                      "type": "string"
-                    },
-                    "repository": {
-                      "type": "string"
-                    },
-                    "base": {
-                      "type": "string"
-                    },
-                    "needs": {
-                      "type": "array",
-                      "items": {
-                        "type": "string"
-                      }
-                    },
-                    "blocked_by": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "common.schema.json#/$defs/id"
-                      }
-                    },
-                    "workflow_id": {
-                      "type": "string"
-                    }
-                  }
+                  "$ref": "#/components/schemas/AdmittedItem"
                 }
               }
             }
@@ -17139,6 +17053,188 @@
         ]
       }
     },
+    "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "backlog_entry_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "admitBacklogEntry",
+        "summary": "Admit an open backlog entry as the item of the same id",
+        "tags": [
+          "Work"
+        ],
+        "description": "Admits the entry through admitItem's admission, as the item of the same id: its project, title, spec, lane, repository, base, risk tier and blocked_by, with lane, repository, base, risk_tier and needs taken from the body when it names them. On success the item's workflow is started, the entry is `admitted` and its `item_id` is its id. A refused admission answers every reason (422, `reasons`) and leaves the entry open and unchanged; an entry that does not name a lane or a repository, and whose body does not either, is refused too (422). Admitting an admitted entry again answers 200 with its item (the body is not read again). A dropped entry is refused (409, `state`).",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "lane": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The lane to admit on, instead of the entry's.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "repository": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The repository to admit for, instead of the entry's.",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "base": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The base branch, instead of the entry's (default main).",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "risk_tier": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The risk tier, instead of the entry's (default medium).",
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "needs": {
+                    "x-sortyard-api-defined": true,
+                    "description": "The needs the item lists against its lane's capability file, as admitItem takes them.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Admitted before; nothing changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item",
+                    "entry"
+                  ],
+                  "properties": {
+                    "item": {
+                      "$ref": "#/components/schemas/AdmittedItem"
+                    },
+                    "entry": {
+                      "$ref": "#/components/schemas/BacklogEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Admitted: the item is stored, its workflow started and the entry admitted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "item",
+                    "entry"
+                  ],
+                  "properties": {
+                    "item": {
+                      "$ref": "#/components/schemas/AdmittedItem"
+                    },
+                    "entry": {
+                      "$ref": "#/components/schemas/BacklogEntry"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "description": "Refused: the body is malformed, or the item fails admission. For a failed admission `reasons` lists every failure as `rule: what`, and nothing was created.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The service runs without a workflow engine or lane capability files, or the engine did not answer. Nothing was created.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
     "/v1/workspaces/{workspace_id}/items/{item_id}/requests": {
       "parameters": [
         {
@@ -17602,7 +17698,10 @@
           "drop_reason",
           "source",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "item_id",
+          "item_state",
+          "item_state_kind"
         ],
         "properties": {
           "id": {
@@ -17678,8 +17777,76 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "item_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item the entry was admitted as (its own id); null until admitted."
+          },
+          "item_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The admitted item's current state, read from the item; null until admitted, and before the item's first transition."
+          },
+          "item_state_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The kind of the admitted item's current state (queue, work, need, decision, terminal); null as item_state is."
           }
         }
+      },
+      "AdmittedItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "project_id",
+          "lane",
+          "repository",
+          "base",
+          "needs",
+          "blocked_by",
+          "workflow_id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "project_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "lane": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "base": {
+            "type": "string"
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blocked_by": {
+            "type": "array",
+            "items": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          },
+          "workflow_id": {
+            "type": "string"
+          }
+        },
+        "description": "An item as admitted: admitItem's and admitBacklogEntry's answer."
       }
     },
     "responses": {

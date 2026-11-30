@@ -215,6 +215,7 @@ BODIES: dict[str, Any] = {
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
+    "admitBacklogEntry": {"repository": "example/app", "needs": []},
     "createTask": task("task-new", origin="sensor", state="backlog"),
     "updateTask": {"title": "Renamed"},
     "claimTask": {"lane_id": "lane-a", "execution_binding_id": "eb-1"},
@@ -327,6 +328,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("updateBacklogEntry", "operator", 200),
     ("rankBacklogEntry", "admin", 200),
     ("dropBacklogEntry", "operator", 200),
+    ("admitBacklogEntry", "operator", 201),  # run after the loop, on an entry of its own
     ("listTasks", "viewer", 200),
     ("getTask", "conductor", 200),
     ("createTask", "sensor", 201),
@@ -390,13 +392,20 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         method, _, op = SPEC_OPS[op_id]
         assert role in op["x-sortyard-roles"], (op_id, role)
         path, body = target(op_id, role)
-        if op_id == "instructIntegrator":
+        if op_id in ("instructIntegrator", "admitBacklogEntry"):
             continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
         r = api.call(method, path, role, body)
         assert r.status == expect, (op_id, r.status, r.body)
         check_response(op_id, r)
+    # The entry the loop admits is dropped by then: admit one of its own.
+    fresh = {**BODIES["createBacklogEntry"], "id": "bl-in"}
+    created = api.ws("POST", "/backlog", "operator", fresh)
+    assert created.status == 201, created.body
+    admitted = api.ws("POST", "/backlog/bl-in/admit", "operator", BODIES["admitBacklogEntry"])
+    assert admitted.status == 201, admitted.body
+    check_response("admitBacklogEntry", admitted)
     # The landing needs a task that reached merging, on its own chain.
     api.insert("task", task("task-m", state="todo", lane_id="lane-m"))
     api.insert(

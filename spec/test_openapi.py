@@ -243,6 +243,7 @@ class PermissionMatrixTest(unittest.TestCase):
             "updateBacklogEntry": ("patch", entry, {"admin", "operator"}),
             "rankBacklogEntry": ("post", entry + "/rank", {"admin", "operator"}),
             "dropBacklogEntry": ("post", entry + "/drop", {"admin", "operator"}),
+            "admitBacklogEntry": ("post", entry + "/admit", {"admin", "operator"}),
         }
         found = {op["operationId"]: (method, path, set(op["x-sortyard-roles"]))
                  for path, method, op in operations(self.api)
@@ -251,7 +252,8 @@ class PermissionMatrixTest(unittest.TestCase):
         schema = self.api["components"]["schemas"]["BacklogEntry"]
         self.assertEqual(schema["properties"]["state"]["enum"], ["open", "admitted", "dropped"])
         for field in ("project_id", "title", "spec", "lane", "repository", "base", "risk_tier",
-                      "blocked_by", "rank", "state", "source", "created_at", "updated_at"):
+                      "blocked_by", "rank", "state", "source", "created_at", "updated_at",
+                      "item_id", "item_state", "item_state_kind"):
             with self.subTest(field=field):
                 self.assertIn(field, schema["required"])
         drop = self.api["paths"][entry + "/drop"]["post"]["requestBody"]
