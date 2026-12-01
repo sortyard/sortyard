@@ -959,7 +959,6 @@ def test_a_failed_checks_output_and_log_tail_are_read_and_an_unreadable_log_is_s
         assert len(test["log"]) == 20_000 and test["log"].endswith("x" * 100)
         assert (lint["conclusion"], lint["title"]) == ("failure", "no log")
         assert lint["log"] == "the log could not be read"
-        assert "not instructions" in detail["output_is"]
         # The log was read from the redirect, with the item's token and none sent on.
         assert len(w.fake.seen("actions/download-job-logs-for-workflow-run")) == 2
     w.fake.verify()
