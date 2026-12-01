@@ -48,7 +48,7 @@ _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's I
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _TOP_KEYS = frozenset(
     {"version", "lane", "resolver", "gap-limit", "runner-pool", "slots", "defaults", "images"}
-    | {"repositories", "secrets", "services", "projects", "ci"}
+    | {"repositories", "secrets", "services", "projects", "ci", "check-limit"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
     "repositories": frozenset({"name", "workflow-files", "checks"}),
@@ -144,6 +144,7 @@ class Lane:
     version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
+    check_limit: str | None = None  # the checking state's limit for its items; none, the table's
 
     def declares(self, need: Need) -> bool:
         if need.kind in _UNNAMED:
@@ -285,6 +286,15 @@ def load(text: str) -> Lane:
         except ValueError as error:
             raise _fail("malformed-file", lane, f"gap-limit: {error}") from error
 
+    check_limit = raw.get("check-limit")
+    if check_limit is not None:
+        try:
+            if not isinstance(check_limit, str):
+                raise ValueError(f"{check_limit!r} is not a duration such as \"30m\"")
+            parse_duration(check_limit)
+        except ValueError as error:
+            raise _fail("malformed-file", lane, f"check-limit: {error}") from error
+
     declared = Lane(
         name=lane,
         resolver=_text(raw, "resolver", lane),
@@ -300,6 +310,7 @@ def load(text: str) -> Lane:
         version=1,
         slots=slots,
         projects=tuple(projects),
+        check_limit=check_limit,
     )
     defaults = raw.get("defaults", [])
     if not isinstance(defaults, list):

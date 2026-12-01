@@ -68,8 +68,8 @@ async def admitting(lanes: list[Lane] | None = None) -> AsyncIterator[tuple[Api,
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
-        def start(tenant: str, item: str, risk_tier: str) -> None:
-            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+        def start(tenant: str, item: str, risk_tier: str, check_limit: str | None) -> None:
+            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, check_limit=check_limit))
 
         apis = running_api(
             signal_item=blocking.signal,
@@ -531,8 +531,8 @@ def test_an_engine_that_does_not_take_the_start_leaves_no_item_behind() -> None:
     so does a service that runs without a kernel."""
     blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=5.0)  # nothing listens there
 
-    def start(tenant: str, item: str, risk_tier: str) -> None:
-        blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+    def start(tenant: str, item: str, risk_tier: str, check_limit: str | None) -> None:
+        blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, check_limit=check_limit))
 
     try:
         for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, start)):

@@ -152,8 +152,12 @@ class Server(ThreadingHTTPServer):
             self.signal_item = engine.signal
             if kernel is None and config.lanes_dir:
 
-                def start(tenant: str, item: str, risk_tier: str) -> None:
-                    engine.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+                def start(tenant: str, item: str, risk_tier: str, check_limit: str | None) -> None:
+                    engine.call(
+                        lambda e: start_item(
+                            e, item, tenant=tenant, risk_tier=risk_tier, check_limit=check_limit
+                        )
+                    )
 
                 self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start)
         super().__init__((config.host, config.port), Handler)

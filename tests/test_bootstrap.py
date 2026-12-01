@@ -220,8 +220,8 @@ def test_bootstrap_creates_what_a_file_declares_and_a_token_for_a_declared_bindi
         async with local_engine() as local:
             blocking = BlockingEngine(local.target)
 
-            def start(tenant: str, iid: str, risk_tier: str) -> None:
-                blocking.call(lambda e: start_item(e, iid, tenant=tenant, risk_tier=risk_tier))
+            def start(tenant: str, iid: str, risk_tier: str, check_limit: str | None) -> None:
+                blocking.call(lambda e: start_item(e, iid, tenant=tenant, risk_tier=risk_tier, check_limit=check_limit))
 
             kernel = handlers.Kernel({LANE.name: LANE}, start)
             try:

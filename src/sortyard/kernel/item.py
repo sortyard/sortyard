@@ -145,6 +145,7 @@ async def start_item(
     risk_tier: str = "medium",
     table: StateTable | None = None,
     decision_default: Payload | None = None,
+    check_limit: str | None = None,
 ) -> str:
     """Start the workflow of one item and return its workflow id.
 
@@ -172,6 +173,7 @@ async def start_item(
             "risk_tier": risk_tier,
             "table": to_record(table),
             "decision_default": dict(decision_default) if decision_default else None,
+            "check_limit": check_limit,
         },
     )
     return identifier
@@ -242,11 +244,15 @@ def _apply_default(state: State, default: Default, retries_used: dict[str, int])
     return default.to or state.name  # redispatch names no state: it stays
 
 
-def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timedelta | None:
+def _limit_for(
+    state: State, tier: str, detail: Payload, now: datetime, check_limit: timedelta | None = None
+) -> timedelta | None:
     """The time the item may stay in `state`: none for a queue, a decision and an end."""
     limit = state.limit
     if limit is None or state.terminal or state.decision:
         return None
+    if check_limit is not None and state.name == "checking":  # the lane declares it
+        return check_limit
     if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
         return limit.by_tier.get(tier) or min(limit.by_tier.values())
     if limit.kind == "by-need":
@@ -344,6 +350,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
     who = {"item": item, "tenant": tenant}
     item_default: Any = arg.get("decision_default")
+    declared = arg.get("check_limit")  # a started item of an older run has none
+    check_limit = parse_duration(declared) if declared else None
 
     state = table.state(table.initial)
     origin: State | None = None
@@ -377,7 +385,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             attempt[state.name] = attempt.get(state.name, 0) + 1
             dispatch = sequence
-            limit = _limit_for(state, tier, detail, entered)
+            limit = _limit_for(state, tier, detail, entered, check_limit)
             deadline = None if limit is None else entered + limit
         resume = None
         if not state.decision and not state.terminal:

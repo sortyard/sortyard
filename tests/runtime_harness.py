@@ -246,8 +246,8 @@ async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
-        def start(tenant: str, item: str, risk_tier: str) -> None:
-            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+        def start(tenant: str, item: str, risk_tier: str, check_limit: str | None) -> None:
+            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, check_limit=check_limit))
 
         door = handlers.Kernel(load_lanes(str(lanes)), start)
         apis = running_api(signal_item=blocking.signal, kernel=door)

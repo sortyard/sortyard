@@ -323,11 +323,13 @@ class FakeStarts:
 
     def __init__(self) -> None:
         self.started: list[tuple[str, str, str]] = []
+        self.check_limits: dict[str, str | None] = {}
 
-    def __call__(self, tenant: str, item: str, risk_tier: str) -> None:
+    def __call__(self, tenant: str, item: str, risk_tier: str, check_limit: str | None) -> None:
         if (tenant, item) in {started[:2] for started in self.started}:
             raise ValueError(f"workflow id {workflow_id(tenant, item)!r} is already used")
         self.started.append((tenant, item, risk_tier))
+        self.check_limits[item] = check_limit
 
 
 def example_kernel() -> handlers.Kernel:

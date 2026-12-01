@@ -353,3 +353,37 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
         assert dispatched_without_bound(looping) == ["reviewing"], default
     loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
     assert header_rule(loose) != header_rule(shipped_text())
+
+
+def test_a_lane_declared_check_limit_sets_the_checking_limit_and_ten_minutes_is_the_default() -> None:
+    """An item on a lane declaring check-limit 30m stays in checking past 10m; a lane that
+    declares none keeps the table's 10m."""
+    from datetime import datetime, timezone
+
+    from sortyard.kernel import capabilities
+    from sortyard.kernel.item import _limit_for
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    checking = shipped().state("checking")
+    text = capabilities.example_text()
+    assert capabilities.load(text).check_limit is None
+    declared = capabilities.load(text.replace("\nversion = 1\n", '\nversion = 1\ncheck-limit = "30m"\n'))
+    assert declared.check_limit == "30m"
+    assert _limit_for(checking, "medium", {}, now, None) == timedelta(minutes=10)
+    assert _limit_for(checking, "medium", {}, now, parse_duration(declared.check_limit)) == timedelta(
+        minutes=30
+    )
+    # another state is not touched by it
+    building = shipped().state("building")
+    assert _limit_for(building, "medium", {}, now, timedelta(minutes=30)) == timedelta(hours=1)
+
+
+@pytest.mark.parametrize("value", ['"soon"', '"0m"', "30", '""'])
+def test_a_malformed_check_limit_is_refused_when_the_lane_loads(value: str) -> None:
+    from sortyard.kernel import capabilities
+
+    text = capabilities.example_text().replace(
+        "\nversion = 1\n", f"\nversion = 1\ncheck-limit = {value}\n"
+    )
+    with pytest.raises(capabilities.CapabilityError, match="check-limit"):
+        capabilities.load(text)

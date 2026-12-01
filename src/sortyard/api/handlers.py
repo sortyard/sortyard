@@ -39,11 +39,11 @@ SignalItem = Callable[[str, str, Any], None]
 @dataclass(frozen=True)
 class Kernel:
     """What admission needs beyond the database: the lanes this deployment runs, and how to
-    start an item's workflow (tenant, item, risk tier). `start_item` raises `ValueError` when
+    start an item's workflow (tenant, item, risk tier, the lane's check limit or None). `start_item` raises `ValueError` when
     the item's workflow was started before."""
 
     lanes: Mapping[str, Lane]
-    start_item: Callable[[str, str, str], None]
+    start_item: Callable[[str, str, str, str | None], None]
 
 
 @dataclass
@@ -1455,7 +1455,8 @@ def admit(
         ) from None
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier)
+        lane = req.kernel.lanes[asked.lane]
+        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, lane.check_limit)
     except ValueError:
         pass  # started by an earlier admission of the same item
     except (EngineUnavailable, TimeoutError):
