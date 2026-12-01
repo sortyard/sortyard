@@ -140,7 +140,8 @@ def build(
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
-        return TaskNeeds(lanes[(spec := items.spec(tenant, item)).lane], spec.needs)
+        spec = items.spec(tenant, item)
+        return TaskNeeds(lanes[spec.lane], spec.needs)
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
@@ -168,7 +169,8 @@ def build(
     ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
-        if (reply := launcher.observe(stay)) is not None and reply["outcome"] in PUSHED:
+        reply = launcher.observe(stay)
+        if reply is not None and reply["outcome"] in PUSHED:
             ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
         return reply
 

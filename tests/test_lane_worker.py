@@ -378,7 +378,11 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
         fix = json.loads(
             w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
         )
-        assert (fix["mode"], fix["finding"], fix["agent"]) == ("fix", finding, ["agent", "--fix"])
+        once = {
+            key: each for key, each in finding.items() if key != "outputs"
+        }  # the text holds them
+        assert (fix["mode"], fix["finding"], fix["agent"]) == ("fix", once, ["agent", "--fix"])
+        assert fix["text"].count('"log": "L"') == 1 and '"log"' not in json.dumps(fix["finding"])
         assert "missing-fix-txt" in fix["text"] and "does not add fix.txt" in fix["text"]
         # SORTYARD-240: a finding the change does not cause (fixed on the base) is answered by a
         # fix that commits nothing, which the worker reports as no-change.

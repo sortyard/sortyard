@@ -196,8 +196,9 @@ class KubeJobs:
         labels = dict(job["metadata"].get("labels") or {})
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
-        config["data"] = {BRIEF_KEY: brief}
-        self._call("POST", f"{self._core}/configmaps", config, absent=409)
+        self._call(
+            "POST", f"{self._core}/configmaps", {**config, "data": {BRIEF_KEY: brief}}, absent=409
+        )
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}
@@ -206,9 +207,11 @@ class KubeJobs:
         return created is not None
 
     def status(self, name: str) -> JobStatus | None:
-        if (job := self._call("GET", f"{self._batch}/jobs/{name}", absent=404)) is None:
+        job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        if job is None:
             return None
-        if (phase := _phase(job)) == RUNNING:
+        phase = _phase(job)
+        if phase == RUNNING:
             return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
@@ -237,8 +240,8 @@ class KubeJobs:
                 self.delete(job["metadata"]["name"])
 
     def secret_minted(self, name: str) -> str | None:
-        path = f"{self._core}/secrets/{name}"
-        if (found := self._call("GET", path, absent=404, accept=METADATA_ONLY)) is None:
+        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
+        if found is None:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
 

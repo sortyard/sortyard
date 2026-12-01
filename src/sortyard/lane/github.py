@@ -73,11 +73,11 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
-# A finding's bounds (the brief is one 1 MiB ConfigMap): summary, log chars, log lines, checks.
-SUMMARY, LOG, LOG_LINES, OUTPUTS = 4000, 20000, 200, 8
+# A finding's bounds: summary, log chars and log lines of a check, and the chars of all of them
+# (the brief is one 1 MiB ConfigMap: the share of each failed check shrinks with their number).
+SUMMARY, LOG, LOG_LINES, TOTAL = 4000, 20000, 200, 100000
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
-LOGS = {**WRITES, "actions": "read"}  # the job logs need `actions`: asked for only when red
 _Read = TypeVar("_Read")
 
 
@@ -258,6 +258,7 @@ class HttpGitHub:
         bearer: str,
         body: Mapping[str, Any] | None = None,
         query: Mapping[str, Any] | None = None,
+        redirect: bool = False,
     ) -> Any:
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -278,7 +279,7 @@ class HttpGitHub:
             with self._opener.open(request, timeout=self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            if error.code == 302 and error.headers.get("Location"):  # a job log's address
+            if redirect and error.code == 302 and error.headers.get("Location"):  # a log's address
                 return error.headers["Location"]
             try:
                 said = json.loads(error.read())["message"]
@@ -379,7 +380,7 @@ class HttpGitHub:
 
     def job_log(self, token: Token, repository: str, job_id: int) -> str:
         path = f"/repos/{repository}/actions/jobs/{job_id}/logs"
-        where = self._call("GET", path, token.value)  # 302 to an address that takes no credential
+        where = self._call("GET", path, token.value, redirect=True)  # no credential for its target
         try:
             with self._opener.open(urllib.request.Request(where), timeout=self._timeout) as log:
                 return str(log.read().decode(errors="replace"))
@@ -497,11 +498,11 @@ class _Adapter:
         """Whether GitHub took a branch update from the base (422: nothing to do, a conflict)."""
         try:
             self._port.update_branch(token, repository, pull.number, pull.head)
+            return True
         except GitHubError as error:
             if error.status != 422:
                 raise
             return False
-        return True
 
     def _checks(
         self, token: Token, target: Target, pull: Pull
@@ -523,17 +524,19 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    def _output(self, target: Target, run: Check) -> dict[str, Any]:
+    def _output(self, target: Target, run: Check, share: int) -> dict[str, Any]:
         """What a failed check says, bounded: its conclusion, title and summary and the tail of
         its job's log (`log` says it is unreadable when it cannot be: the installation may lack
         `actions`)."""
         made = {"name": run.name, "conclusion": run.conclusion, "log": "log unreadable"}
-        made["title"], made["summary"] = (each[:SUMMARY] for each in run.output)
+        made["title"], made["summary"] = (each[: min(SUMMARY, share // 5)] for each in run.output)
         repo = target.repository
         with suppress(GitHubError):
-            token = self._port.token(repo, permissions_for(LOGS, target.workflow_files))
+            token = self._port.token(
+                repo, permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
+            )
             log = self._port.job_log(token, repo, run.id)
-            made["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-LOG:]
+            made["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-min(LOG, share) :]
         return made
 
     def _look(
@@ -545,7 +548,8 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            out = [self._output(target, latest[name]) for name in names[:OUTPUTS]]
+            share = TOTAL // len(names)
+            out = [self._output(target, latest[name], share) for name in names]
             finding = CHECKS_FAILED + ", ".join(names)  # the same on every look: it is a key
             return Observation("red", {**seen, "finding": finding, "failed": names, "outputs": out})
         if state == "pending":
