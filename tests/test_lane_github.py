@@ -542,13 +542,17 @@ class _MovesHead(_Wrapped):
 class _Refuses(_Wrapped):
     """The merge is refused (405); the pull request read again has the given mergeable_state."""
 
-    def __init__(self, port: GitHub, state: str) -> None:
+    def __init__(self, port: GitHub, state: str, world: World | None = None) -> None:
         super().__init__(port)
         self._state = state
+        self._world = world
         self.refused = False
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         self.refused = True
+        if self._world is not None:
+            # Another pull request merges into the strict base while this merge is attempted.
+            self._world.fake.push(self._world.repo, "main")
         raise GitHubError(405, "PUT", "merge", "Base branch was modified")
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Any:
@@ -561,10 +565,11 @@ class _Refuses(_Wrapped):
 def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
     """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
     with world() as w:
+        w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind"), w.target_of)
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
         behind = adapter.observe(merging)
         assert behind.outcome is None
         assert behind.detail["waiting"] == "base moved; the branch is updated next"
@@ -573,6 +578,11 @@ def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
         again = adapter.observe(merging)
         assert again.outcome is None
         assert w.calls("pulls/update-branch") == updates + 1
+        assert pull.updates == 1
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
         clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
         assert clean is not None and clean["outcome"] == "conflict"
         assert "merge refused" in clean["detail"]["finding"]
