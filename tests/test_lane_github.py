@@ -564,9 +564,15 @@ def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         merging = call("merging", head=pull.head)
-        behind = MergeAdapter(_Refuses(w.port, "behind"), w.target_of).observe(merging)
+        adapter = MergeAdapter(_Refuses(w.port, "behind"), w.target_of)
+        behind = adapter.observe(merging)
         assert behind.outcome is None
         assert behind.detail["waiting"] == "base moved; the branch is updated next"
+        # The next observation of the same stay updates the branch from its base.
+        updates = w.calls("pulls/update-branch")
+        again = adapter.observe(merging)
+        assert again.outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1
         clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
         assert clean is not None and clean["outcome"] == "conflict"
         assert "merge refused" in clean["detail"]["finding"]
