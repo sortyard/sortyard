@@ -637,10 +637,13 @@ def build(env: Mapping[str, str]) -> tuple[Observer, float]:
     def app(app_id: str, key: bytes) -> ActionsGitHub:
         return ActionsGitHub(app_id, key, base_url=url)
 
-    default = app(
-        env["SORTYARD_GITHUB_APP_ID"],
-        pathlib.Path(env["SORTYARD_GITHUB_APP_KEY_FILE"]).read_bytes(),
-    )
+    try:
+        default = app(
+            env["SORTYARD_GITHUB_APP_ID"],
+            pathlib.Path(env["SORTYARD_GITHUB_APP_KEY_FILE"]).read_bytes(),
+        )
+    except TypeError as error:  # a key that wants a password
+        raise ValueError(f"SORTYARD_GITHUB_APP_KEY_FILE: {error}") from None
     apps = apps_from(env.get("SORTYARD_GITHUB_APPS", ""), lambda at: pathlib.Path(at).read_bytes())
     github = Apps.build(default, apps, app)
     apis = {
