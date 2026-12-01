@@ -142,7 +142,7 @@ def test_the_default_store_uses_the_worker_cluster_when_one_is_named(
 
 
 def test_the_default_store_refuses_a_plaintext_remote_cluster(tmp_path: pathlib.Path) -> None:
-    from sortyard.secrets.kubernetes import CredentialStoreError, _connect
+    from sortyard.secrets.kubernetes import _connect
 
     token = tmp_path / "token"
     token.write_text("t0k\n")
