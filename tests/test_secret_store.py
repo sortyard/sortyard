@@ -132,13 +132,28 @@ def test_the_default_store_uses_the_worker_cluster_when_one_is_named(
     token.write_text("t0k\n")
     client = _connect(
         {
-            "SORTYARD_KUBE_URL": "http://kube.invalid/",
+            "SORTYARD_KUBE_URL": "https://kube.invalid/",
             "SORTYARD_KUBE_TOKEN_FILE": str(token),
             "SORTYARD_WORKER_NAMESPACE": "lanes",
         }
     )
-    assert client.base_url == "http://kube.invalid" and client.namespace == "lanes"
+    assert client.base_url == "https://kube.invalid" and client.namespace == "lanes"
     assert client.token() == "t0k"
+
+
+def test_the_default_store_refuses_a_plaintext_remote_cluster(tmp_path: pathlib.Path) -> None:
+    from sortyard.secrets.kubernetes import CredentialStoreError, _connect
+
+    token = tmp_path / "token"
+    token.write_text("t0k\n")
+    with pytest.raises(CredentialStoreError, match="https"):
+        _connect(
+            {
+                "SORTYARD_KUBE_URL": "http://kube.example.com/",
+                "SORTYARD_KUBE_TOKEN_FILE": str(token),
+                "SORTYARD_WORKER_NAMESPACE": "lanes",
+            }
+        )
 
 
 def test_open_store_uses_the_environment_it_is_given_and_the_kernels_namespace_name(

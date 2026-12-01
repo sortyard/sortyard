@@ -14,6 +14,7 @@ import os
 import pathlib
 import ssl
 import time
+import urllib.parse
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -99,6 +100,14 @@ def _connect(environ: Mapping[str, str]) -> KubeJobs:
         raise CredentialStoreError(
             "SORTYARD_KUBE_URL needs SORTYARD_KUBE_TOKEN_FILE and a namespace "
             "(SORTYARD_WORKER_NAMESPACE)"
+        )
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" and not (
+        parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1")
+    ):
+        raise CredentialStoreError(
+            "SORTYARD_KUBE_URL must be https: the bearer token and the credential "
+            "would cross the network in clear (plain http is only for loopback)"
         )
     ca_file = environ.get("SORTYARD_KUBE_CA_FILE")
     return KubeJobs(
