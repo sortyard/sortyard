@@ -1852,6 +1852,26 @@ def test_twelve_fix_rounds_that_all_fixed_reach_the_limit() -> None:
     assert limit is not None and (limit.rounds, limit.stalled) == (12, 2)  # from the table
 
 
+def test_a_granted_recheck_does_not_start_the_overall_cap_of_twelve_over() -> None:
+    fakes = no_change_rounds(*["fixed"] * 30)
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            await k.idle_in(identifier, "escalated")
+            fakes.decisions[:] = [{"answer": "recheck", "reverse": "Answer again."}]
+            await send_request(
+                k.engine, identifier, request_id="r1", answer="recheck", reason="", by=OPERATOR
+            )
+            await until(
+                lambda: asyncio.sleep(0, fakes.questions), lambda q: len(q) >= 3, "r1 decided"
+            )
+            await k.idle_in(identifier, "escalated")
+
+    asyncio.run(scenario())
+    assert len(fakes.calls_for("fixing")) == 12
+
+
 def test_the_caps_hold_for_red_outcomes_that_carry_no_finding() -> None:
     """Reviewing's findings outcome without a finding in its detail still counts: no-change
     twice in a row, and thirteen fixed rounds, each reach the limit."""

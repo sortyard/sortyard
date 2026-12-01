@@ -462,7 +462,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # A decision starts progress over: the findings seen before it no longer count.
                 findings.clear()
             elif source == "policy":
-                rounds = quiet = 0  # a person's request was granted: the round budget starts again
+                # A person's request was granted: the round budget starts again, except that
+                # version 4's cap on all the item's fix rounds is for its life.
+                rounds, quiet = rounds * (table.version > 3), 0
             target = state.next[answer]
             move = {
                 **here,
