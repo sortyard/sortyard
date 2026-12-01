@@ -500,20 +500,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # Evidence of repetition: the item enters with a finding it entered with before; or
         # it enters with a finding once more than its round budget allows.
         repeated, cause, unknown = False, "limit", None
-        if (
-            not resumed
-            and declared_limit.kind == "repeat-finding"
-            and isinstance(detail.get("finding"), str)
-        ):
+        tracked = not resumed and declared_limit.kind == "repeat-finding"
+        if tracked and table.version > 3:  # progress is a round that fixed, not a finding
+            spent = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
+            repeated = any(0 < cap <= used for cap, used in spent)
+        elif tracked and isinstance(detail.get("finding"), str):
             repeated = detail["finding"] in findings
             findings.append(detail["finding"])
-            if table.version > 3:  # progress is a round that fixed, not a finding that differs
-                spent = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
-                repeated = any(0 < cap <= used for cap, used in spent)
-            else:
-                rounds += 1
-                if 0 < declared_limit.rounds < rounds:
-                    repeated, cause = True, "rounds"
+            rounds += 1
+            if 0 < declared_limit.rounds < rounds:
+                repeated, cause = True, "rounds"
 
         outcome: tuple[str, dict[str, Any]] | None = None
         if resumed:
