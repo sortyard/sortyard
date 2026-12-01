@@ -362,7 +362,9 @@ def test_a_lane_may_set_the_checking_limit_and_a_malformed_one_is_refused() -> N
 
     base = capabilities.example_text().replace('check-limit = "30m"\n', "")
     assert capabilities.load(base).check_limit is None
-    lane = capabilities.load(base.replace('lane = "example"', 'lane = "example"\ncheck-limit = "30m"'))
+    lane = capabilities.load(
+        base.replace('lane = "example"', 'lane = "example"\ncheck-limit = "30m"')
+    )
     assert lane.check_limit == timedelta(minutes=30)
     assert lane.check_limit is not None
     table = with_duration_limit(shipped(), "checking", lane.check_limit)
@@ -371,4 +373,6 @@ def test_a_lane_may_set_the_checking_limit_and_a_malformed_one_is_refused() -> N
     assert from_record(to_record(table)).state("checking").limit.duration == timedelta(minutes=30)  # type: ignore[union-attr]
     for bad in ('"soon"', '"0m"', "30"):
         with pytest.raises(capabilities.CapabilityError, match="check-limit"):
-            capabilities.load(base.replace('lane = "example"', f'lane = "example"\ncheck-limit = {bad}'))
+            capabilities.load(
+                base.replace('lane = "example"', f'lane = "example"\ncheck-limit = {bad}')
+            )

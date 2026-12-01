@@ -47,7 +47,17 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _TOP_KEYS = frozenset(
-    {"version", "lane", "resolver", "gap-limit", "check-limit", "runner-pool", "slots", "defaults", "images"}
+    {
+        "version",
+        "lane",
+        "resolver",
+        "gap-limit",
+        "check-limit",
+        "runner-pool",
+        "slots",
+        "defaults",
+        "images",
+    }
     | {"repositories", "secrets", "services", "projects", "ci"}
 )
 _ENTRY_KEYS: Mapping[str, frozenset[str]] = {
