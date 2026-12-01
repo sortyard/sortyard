@@ -58,6 +58,13 @@ class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error, not a place to send the Authorization header."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 @dataclass(frozen=True)
 class JobStatus:
     """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`) and its result container's message."""
@@ -142,6 +149,13 @@ class KubeJobs:
             context=ssl.create_default_context(cafile=str(root / "ca.crt")),
         )
 
+    def _opener(self) -> urllib.request.OpenerDirector:
+        """No redirects: a 3xx is an error, never a place to send the bearer token."""
+        handlers: list[Any] = [_NoRedirect]
+        if self.context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self.context))
+        return urllib.request.build_opener(*handlers)
+
     def _call(
         self,
         method: str,
@@ -163,9 +177,7 @@ class KubeJobs:
             request.add_header("Content-Type", content)
         what = f"{method} {path.split('?')[0]}"
         try:
-            with urllib.request.urlopen(
-                request, timeout=self._timeout, context=self.context
-            ) as response:
+            with self._opener().open(request, timeout=self._timeout) as response:
                 answer = json.loads(response.read())
         except urllib.error.HTTPError as error:
             with error:

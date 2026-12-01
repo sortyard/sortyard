@@ -179,3 +179,45 @@ def test_a_bodyless_replace_is_refused_by_the_fake(cluster: FakeCluster) -> None
     path = f"{client._core}/secrets/sortyard-credential-byos-claude"
     with pytest.raises(Exception, match=r"422|Invalid|body"):
         client._call("PUT", path)
+
+
+def test_a_redirect_from_the_cluster_is_an_error_and_the_token_is_not_forwarded() -> None:
+    import http.server
+    import threading
+
+    seen: list[str | None] = []
+
+    class Target(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    target = http.server.HTTPServer(("127.0.0.1", 0), Target)
+
+    class Redirector(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/x")
+            self.end_headers()
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    front = http.server.HTTPServer(("127.0.0.1", 0), Redirector)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (target, front)]
+    for thread in threads:
+        thread.start()
+    try:
+        client = KubeJobs(f"http://127.0.0.1:{front.server_port}", "ns", token=lambda: "tok")
+        with pytest.raises(Exception, match="307"):
+            KubernetesCredentialStore(client).describe("byos/claude")
+        assert seen == []
+    finally:
+        for server in (target, front):
+            server.shutdown()
+            server.server_close()
