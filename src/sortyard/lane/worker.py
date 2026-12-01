@@ -175,7 +175,10 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         made["finding"] = detail
         lines += [
             "Fix each finding listed in findings, and nothing else; if one is not caused by this "
-            "change, say so for that finding and fix the others:",
+            "change, say so for that finding and fix the others:"
+            if detail.get("findings")
+            else "Fix this finding and nothing else; if the change does not cause it, commit "
+            "nothing:",
             json.dumps(detail, indent=2, sort_keys=True),
         ]
         # Failed checks reach the brief by name only (from checking, or as merging's finding).

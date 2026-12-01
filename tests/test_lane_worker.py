@@ -387,7 +387,11 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
         launcher = w.launcher()
         finding = {
             "finding": "missing-fix-txt",
-            "findings": [{"key": "missing-fix-txt", "text": "The change does not add fix.txt."}],
+            "findings": [
+                {"key": "missing-fix-txt", "text": "The change does not add fix.txt."},
+                {"key": "second-unrelated-one", "text": "Second distinct finding text."},
+                {"key": "third-one", "text": "Third distinct finding text."},
+            ],
             "head": HEAD,
         }
         launcher.launch(call("ITEM-1", "fixing", 5, detail=finding))
@@ -396,6 +400,8 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
         )
         assert (fix["mode"], fix["finding"], fix["agent"]) == ("fix", finding, ["agent", "--fix"])
         assert "missing-fix-txt" in fix["text"] and "does not add fix.txt" in fix["text"]
+        for key in ("second-unrelated-one", "Second distinct finding text.", "third-one"):
+            assert key in fix["text"]
         # A review with several findings: the fixer fixes each, and names any not caused by it.
         assert "Fix each finding listed in findings, and nothing else" in fix["text"]
         assert "say so for that finding and fix the others" in fix["text"]
@@ -949,6 +955,9 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
             )["text"]
             assert "run the steps of the repository's CI workflow (.github/workflows)" in text
             assert "starting with its install step" in text
+            if detail is checks:  # a single finding, not a list: the singular instruction
+                assert "Fix this finding and nothing else" in text
+                assert "Fix each finding listed" not in text
         assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
         text = json.loads(
             w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
