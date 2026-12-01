@@ -407,8 +407,9 @@ def probes(
         url = config.services.get(need.name)
         if not url:
             return ProbeResult(False, f"no URL is configured for service {need.name!r}")
-        # The URL may carry a credential in its userinfo or query; the output keeps neither.
-        pattern = r"^([a-z][a-z0-9+.-]*://)(?:[^/?#@]*@)?([^?#]*).*$"
+        # The URL may carry a credential in its userinfo, path or query; the output keeps
+        # only the scheme and host.
+        pattern = r"^([a-z][a-z0-9+.-]*://)(?:[^/?#@]*@)?([^/?#]*).*$"
         shown = re.sub(pattern, r"\1\2", url, flags=re.I)
         try:
             status = get(url, timeout)

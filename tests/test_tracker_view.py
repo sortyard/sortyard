@@ -85,7 +85,8 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
     enter(ledger, "THEIRS", 1, "admitted", now, {"branch": "theirs"}, OTHER_WS)
     closed = {
         "branch": "sortyard/r",
-        "probes": [{"output": "GET https://u:pw@svc.example/h?api_key=SECRET answered 200"}],
+        "probes": [{"output": "GET https://svc.example answered 200"}],
+        "findings": [{"text": "see [log](https://ci.example/run?id=3)", "path": "a.py"}],
     }
     enter(ledger, "R", 1, "admitted", now - timedelta(hours=2), closed)
     declared = shipped().state("building")
@@ -120,10 +121,7 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
         "admitted",
         "scheduler",
         "start",
-        {
-            "branch": "sortyard/r",
-            "probes": [{"output": "GET https://svc.example/h answered 200"}],
-        },
+        closed,
     )
     assert runs[0]["left_at"] is not None and runs[1]["left_at"] is None
     second = runs[1]
@@ -133,10 +131,16 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
     )
     assert second["detail"] == detail and second["deadline"] is not None
     # No recorded detail names a token.
+    def keys(value: Any) -> list[str]:
+        if isinstance(value, dict):
+            return [str(k) for k in value] + [n for v in value.values() for n in keys(v)]
+        if isinstance(value, list):
+            return [n for v in value for n in keys(v)]
+        return []
+
     for run in runs:
-        assert not any("token" in key.lower() for key in run["detail"])
+        assert not any("token" in key.lower() for key in keys(run["detail"]))
     assert api.ws("GET", "/items/RB/runs", "grooming-agent").status == 403
-    assert "SECRET" not in str(reply.body) and "pw" not in str(runs[0]["detail"])
     assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
     assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
 

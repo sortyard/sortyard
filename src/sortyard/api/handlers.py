@@ -1267,20 +1267,6 @@ _ITEM_RUNS = (
 )
 
 
-_URL = re.compile(r"(\b[a-z][a-z0-9+.-]*://)(?:[^\s/?#@]*@)?([^\s?#]*)(?:[?#]\S*)?", re.I)
-
-
-def _without_url_credentials(value: Any) -> Any:
-    """`value` with the userinfo, query and fragment of every URL in its strings removed."""
-    if isinstance(value, str):
-        return _URL.sub(r"\1\2", value)
-    if isinstance(value, list):
-        return [_without_url_credentials(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _without_url_credentials(v) for k, v in value.items()}
-    return value
-
-
 @handles("listItemRuns")
 def list_item_runs(req: Request) -> Reply:
     """Every stay of the item in a state, in sequence order, with its detail as stored."""
@@ -1288,7 +1274,6 @@ def list_item_runs(req: Request) -> Reply:
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
     for row in rows:
-        row["detail"] = _without_url_credentials(row["detail"])
         for key in ("entered_at", "left_at", "deadline"):
             row[key] = row[key].isoformat() if row[key] else None
     return Reply(200, {"items": rows})
