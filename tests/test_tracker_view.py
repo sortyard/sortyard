@@ -293,7 +293,7 @@ def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
 
 
 def test_no_endpoint_writes_item_state() -> None:
-    """Statically: the only item operations that are not reads are the request and admission,
+    """Statically: the only item operations that are not reads are the request, admission and rank,
     and no API code writes the item tables: admission creates an item, with no state, through
     the kernel (sortyard.kernel.admission). (The database refuses a direct write of state as
     well: tests/test_ledger_projection.py.)"""
@@ -309,6 +309,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "getItemTimeline": "GET",
         "requestItemChange": "POST",
         "admitItem": "POST",
+        "rankItem": "POST",
     }
     assert set(item_ops) <= set(handlers.HANDLERS)
     writes = re.compile(
@@ -323,7 +324,12 @@ def test_no_endpoint_writes_item_state() -> None:
             for node in ast.walk(tree)
             if isinstance(node, ast.Constant) and isinstance(node.value, str)
         ]
-        assert not [text for text in strings if writes.search(text)], path.name
+        # The queue rank (rankItem) is not item state: only it may be set from the API.
+        assert not [
+            text
+            for text in strings
+            if writes.search(text) and not re.search(r"\bSET rank = ", text)
+        ], path.name
         # The ledger's writer is not reachable from the API: only its two reads are used.
         used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
         used |= {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
