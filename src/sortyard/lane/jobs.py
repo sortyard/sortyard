@@ -196,9 +196,8 @@ class KubeJobs:
         labels = dict(job["metadata"].get("labels") or {})
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
-        self._call(
-            "POST", f"{self._core}/configmaps", {**config, "data": {BRIEF_KEY: brief}}, absent=409
-        )
+        config["data"] = {BRIEF_KEY: brief}
+        self._call("POST", f"{self._core}/configmaps", config, absent=409)
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
             secret["metadata"] = {**metadata, "annotations": {MINTED: stamp}}

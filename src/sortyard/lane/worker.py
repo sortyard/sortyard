@@ -83,9 +83,6 @@ CLONE, AGENT = "clone", "agent"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 TERMINATION_LOG, RESULT_LIMIT = "/dev/termination-log", 4096
 
-# The branch a worker pushes is the one the adapters find the pull request by.
-branch = branch_of
-
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -162,7 +159,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        "branch": branch(item),
+        "branch": branch_of(item),
         "spec": dict(work.spec),
         "agent": list(config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
@@ -286,8 +283,7 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
-    head = result.get("head")
-    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+    if not isinstance(head := result.get("head"), str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
@@ -362,8 +358,7 @@ class Launcher:
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         name = job_name(tenant, item, int(stay["dispatch"]))
-        status = self._jobs.status(name)
-        if status is not None and status.phase == RUNNING:
+        if (status := self._jobs.status(name)) is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if minted is not None and not (
                 minted.isdigit() and now - int(minted) < self._config.token_age
@@ -404,8 +399,7 @@ def probes(
         return ProbeResult(found, f"Secret {name!r} {'exists' if found else 'does not exist'}")
 
     def service(need: Need, lane: Lane) -> ProbeResult:
-        url = config.services.get(need.name)
-        if not url:
+        if not (url := config.services.get(need.name)):
             return ProbeResult(False, f"no URL is configured for service {need.name!r}")
         try:
             status = get(url, timeout)

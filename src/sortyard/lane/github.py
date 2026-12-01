@@ -49,6 +49,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from itertools import count
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -71,8 +72,6 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
-# What the adapter that updates or reads checks asks for: the job logs need `actions`.
-LOGS: Mapping[str, str] = {**WRITES, "actions": "read"}
 # The bounds of a failed check's output in a finding: summary, log characters and log lines.
 SUMMARY, LOG, LOG_LINES = 4000, 20000, 200
 # How many merges of the base on top of the reviewed commit are followed before giving up.
@@ -304,8 +303,7 @@ class HttpGitHub:
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         app = Token(self._app_token(), "", {})
-        installation = self._installations.get(repository)
-        if installation is None:
+        if (installation := self._installations.get(repository)) is None:
             path = f"/repos/{repository}/installation"
             installation = self._read(lambda r: int(r["id"]), "GET", path, app)
             self._installations[repository] = installation
@@ -368,15 +366,14 @@ class HttpGitHub:
             return int(reply["total_count"]), runs
 
         found: list[Check] = []
-        page = 1
-        while True:
+        path = f"/repos/{repository}/commits/{sha}/check-runs"
+        for page in count(1):
             query = {"per_page": 100, "page": page}
-            path = f"/repos/{repository}/commits/{sha}/check-runs"
             total, runs = self._read(shape, "GET", path, token, query=query)
             found += runs
             if not runs or len(found) >= total:
-                return tuple(found)
-            page += 1
+                break
+        return tuple(found)
 
     def job_log(self, token: Token, repository: str, job_id: int) -> str:
         path = f"/repos/{repository}/actions/jobs/{job_id}/logs"
@@ -467,14 +464,12 @@ def _waiting(why: str, **more: Any) -> Observation:
     return Observation(None, {"waiting": why, **more})
 
 
-_Checked = tuple[str, list[str], dict[str, Check]]
-
-
 class _Adapter:
     PERMISSIONS: ClassVar[Mapping[str, str]] = {}
+    _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
-    def __init__(self, port: GitHub, target_of: TargetLookup) -> None:
-        self._port, self._target_of = port, target_of
+    def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
+        self._port, self._target_of, self._method = port, target_of, method
 
     def __call__(self, call: Payload) -> Payload | None:
         return self.observe(call).reply()
@@ -483,10 +478,8 @@ class _Adapter:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
-        token = self._port.token(target.repository, permissions)
-        branch = branch_of(call["item"])
-        pull = self._port.find_pull(token, target.repository, branch)
-        if pull is None:
+        token, branch = self._port.token(target.repository, permissions), branch_of(call["item"])
+        if (pull := self._port.find_pull(token, target.repository, branch)) is None:
             return self._stuck(f"no pull request for branch {branch}")
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
@@ -495,9 +488,7 @@ class _Adapter:
             return self._stuck("pull request is closed unmerged", closed=pull.closed, **seen)
         return self._look(call, target, token, pull, seen)
 
-    def _stuck(self, why: str, **seen: Any) -> Observation:
-        """A wait nothing on GitHub's side will end."""
-        return _waiting(why, **seen)
+    _stuck = staticmethod(_waiting)  # a wait nothing on GitHub's side will end
 
     def _updated(self, token: Token, repository: str, pull: Pull) -> bool:
         """Whether GitHub took a branch update from the base (422: nothing to do, a conflict)."""
@@ -509,16 +500,12 @@ class _Adapter:
             return False
         return True
 
-    def _look(
-        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
-    ) -> Observation:
-        raise NotImplementedError
-
-    def _checks(self, token: Token, target: Target, pull: Pull) -> _Checked:
+    def _checks(
+        self, token: Token, target: Target, pull: Pull
+    ) -> tuple[str, list[str], dict[str, Check]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`) and the latest run of each name, the one that counts."""
-        names = target.checks
-        if names is None:
+        if (names := target.checks) is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         runs = self._port.checks(token, target.repository, pull.head)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
@@ -533,7 +520,8 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS = LOGS
+    # It updates a branch and reads checks: the job logs need `actions`.
+    PERMISSIONS: ClassVar[Mapping[str, str]] = {**WRITES, "actions": "read"}
 
     def _output(self, token: Token, repository: str, run: Check) -> dict[str, Any]:
         """What a failed check says, bounded: its conclusion, title and summary and the tail of
@@ -555,12 +543,10 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            outs = [self._output(token, target.repository, latest[name]) for name in names]
-            note = "".join(f" ({o['name']}: log unreadable)" for o in outs if o["log"] is None)
+            out = [self._output(token, target.repository, latest[name]) for name in names]
+            note = "".join(f" ({o['name']}: log unreadable)" for o in out if o["log"] is None)
             finding = CHECKS_FAILED + ", ".join(names) + note
-            return Observation(
-                "red", {**seen, "finding": finding, "failed": names, "outputs": outs}
-            )
+            return Observation("red", {**seen, "finding": finding, "failed": names, "outputs": out})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
@@ -577,10 +563,6 @@ class MergeAdapter(_Adapter):
 
     PERMISSIONS = WRITES
 
-    def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
-        super().__init__(port, target_of)
-        self._method = method
-
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
 
@@ -591,10 +573,8 @@ class MergeAdapter(_Adapter):
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
-                return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
+            parents = (port := self._port).parents(token, repository, sha)
+            if len(parents) != 2 or not port.on_branch(token, repository, pull.base, parents[1]):
                 return False
             sha = parents[0]
         return bool(sha == reviewed)
@@ -602,8 +582,7 @@ class MergeAdapter(_Adapter):
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
-        repository = target.repository
-        reviewed = (call.get("detail") or {}).get("head")
+        repository, reviewed = target.repository, (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
@@ -670,11 +649,9 @@ class RepositoryProbe:
         ref = self._prefix + self._unique()
         try:
             token = self._port.token(need.name, wanted)
-            short = sorted(k for k, level in wanted.items() if token.permissions.get(k) != level)
-            if short:
+            if short := sorted(k for k, lv in wanted.items() if token.permissions.get(k) != lv):
                 return ProbeResult(False, f"the token for {need.name} lacks {', '.join(short)}")
-            heads = self._port.refs(token, need.name, "heads")
-            if not heads:
+            if not (heads := self._port.refs(token, need.name, "heads")):
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
             self._port.create_ref(token, need.name, ref, heads[0].sha)
         except GitHubError as error:

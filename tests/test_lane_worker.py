@@ -27,6 +27,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.lane.github import branch_of
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -47,7 +48,6 @@ from sortyard.lane.worker import (
     Launcher,
     Work,
     WorkerConfig,
-    branch,
     item_label,
     job_name,
     outcome_of,
@@ -236,7 +236,7 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
         brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
         assert (brief["mode"], brief["item"], brief["dispatch"]) == ("build", "ITEM-1", 3)
         assert (brief["repository"], brief["base"]) == ("walwarden/app", "main")
-        assert brief["branch"] == "sortyard/ITEM-1" == branch("ITEM-1")
+        assert brief["branch"] == "sortyard/ITEM-1" == branch_of("ITEM-1")
         assert brief["clone_url"] == "https://github.com/walwarden/app.git"
         assert brief["spec"] == SPEC and brief["agent"] == ["agent", "--build"]
         assert "finding" not in brief
