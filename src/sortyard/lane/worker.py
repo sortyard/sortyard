@@ -182,6 +182,11 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "Fix this finding and nothing else; if the change does not cause it, commit nothing:",
             json.dumps(detail, indent=2, sort_keys=True),
         ]
+        if detail.get("failed"):  # only names reach the brief: the agent sees the failure itself
+            lines.append(
+                "Before changing anything, reproduce the failed checks here: run the steps of the "
+                "repository's CI workflow (.github/workflows) that they name, and read the output."
+            )
     if mode == REVIEW:
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
             f"Review the change on {made['branch']} against {work.base} and the spec. Change "
