@@ -463,8 +463,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 findings.clear()
             elif source == "policy":
                 # A person's request was granted: the round budget starts again, except that
-                # version 4's cap on all the item's fix rounds is for its life.
-                rounds, quiet = rounds * (table.version > 3), 0
+                # version 4's cap on all the item's fix rounds is for its life. The request
+                # completed no fix round, so the no-change streak stands.
+                rounds *= table.version > 3
             target = state.next[answer]
             move = {
                 **here,
