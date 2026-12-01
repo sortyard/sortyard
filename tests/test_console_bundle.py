@@ -86,6 +86,11 @@ def _initial_files(static: Path) -> set[str]:
     imports, resolved against the referencing file. Dynamic import() is not initial load."""
     html = (static / "index.html").read_text()
     pending = re.findall(r'(?:src|href)="/console/([^"]+)"', html)
+    for srcset in re.findall(r"""\b(?:image)?srcset\s*=\s*["']([^"']*)["']""", html, re.I):
+        for candidate in srcset.split(","):
+            url = candidate.split()[0] if candidate.split() else ""
+            if url.startswith("/console/"):
+                pending.append(url[len("/console/") :])
     assert pending, "index.html references no assets"
     seen = {"index.html"}
     while pending:
@@ -126,6 +131,22 @@ def test_initial_load_counts_assets_the_stylesheet_loads(tmp_path: Path) -> None
     (tmp_path / "assets" / "a.css").write_text("body{background:url(./bg.png)}")
     (tmp_path / "assets" / "bg.png").write_bytes(b"x")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/bg.png"}
+
+
+def test_initial_load_counts_srcset_images(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(
+        '<img srcset="/console/assets/a.webp 1x, /console/assets/b.webp 2x">'
+        '<link rel="preload" as="image" imagesrcset="/console/assets/c.webp 800w">'
+    )
+    for n in "abc":
+        (tmp_path / "assets" / f"{n}.webp").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {
+        "index.html",
+        "assets/a.webp",
+        "assets/b.webp",
+        "assets/c.webp",
+    }
 
 
 def test_initial_load_counts_bare_relative_stylesheet_urls(tmp_path: Path) -> None:
