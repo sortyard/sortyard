@@ -480,6 +480,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if target == ORIGIN and requested and interrupted is not None:
                 # The request changed nothing: the stay it interrupted carries on.
                 resume = interrupted
+            elif interrupted is not None and table.version > 3:
+                lost = table.state(interrupted[0]).limit
+                rounds += lost is not None and lost.kind == "repeat-finding"  # abandoned, yet spent
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
             slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)

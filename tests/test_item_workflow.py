@@ -1872,6 +1872,35 @@ def test_a_granted_recheck_does_not_start_the_overall_cap_of_twelve_over() -> No
     assert len(fakes.calls_for("fixing")) == 12
 
 
+def test_a_fix_a_granted_recheck_abandons_still_counts_toward_the_cap_of_twelve() -> None:
+    fakes = no_change_rounds(*[SILENT] * 30)  # type: ignore[arg-type]
+    fakes.script["fixing"] = [SILENT] * 30
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            for n in range(12):
+                await k.idle_in(identifier, "fixing")
+                fakes.decisions[:] = [{"answer": "recheck", "reverse": "Answer again."}]
+                await send_request(
+                    k.engine,
+                    identifier,
+                    request_id=f"r{n}",
+                    answer="recheck",
+                    reason="",
+                    by=OPERATOR,
+                )
+                await until(
+                    lambda: asyncio.sleep(0, fakes.questions),
+                    lambda q: len(q) > n,  # noqa: B023
+                    f"r{n} decided",
+                )
+            await k.idle_in(identifier, "escalated")
+
+    asyncio.run(scenario())
+    assert len(fakes.calls_for("fixing")) == 12
+
+
 def test_the_caps_hold_for_red_outcomes_that_carry_no_finding() -> None:
     """Reviewing's findings outcome without a finding in its detail still counts: no-change
     twice in a row, and thirteen fixed rounds, each reach the limit."""
