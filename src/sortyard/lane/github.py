@@ -536,7 +536,9 @@ class _Adapter:
         said = {"check": run.name, "conclusion": run.conclusion, "title": run.title}
         said["summary"] = (run.summary or "")[:SUMMARY_CHARS]
         try:
-            log = self._port.job_log(token, target.repository, run.id)
+            # Actions read is asked for only here, so an installation without it still checks.
+            logs = self._port.token(target.repository, {"actions": "read"})
+            log = self._port.job_log(logs, target.repository, run.id)
             return said | {"log": "\n".join(log.splitlines()[-LOG_LINES:])[-LOG_CHARS:]}
         except GitHubError as error:
             return said | {"unreadable": f"the job log could not be read (status {error.status})"}
@@ -545,7 +547,7 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS: ClassVar = {**WRITES, "actions": "read"}  # and the failed job's log
+    PERMISSIONS = WRITES
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
