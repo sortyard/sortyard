@@ -1260,6 +1260,25 @@ def get_item_timeline(req: Request) -> Reply:
     return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
 
 
+_ITEM_RUNS = (
+    "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+@handles("listItemRuns")
+def list_item_runs(req: Request) -> Reply:
+    """Every stay of the item in a state, in sequence order, with its detail as stored."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    for row in rows:
+        for key in ("entered_at", "left_at", "deadline"):
+            row[key] = row[key].isoformat() if row[key] else None
+    return Reply(200, {"items": rows})
+
+
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
     "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"

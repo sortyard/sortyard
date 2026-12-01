@@ -16743,6 +16743,189 @@
         "x-sortyard-mcp-tool": "get_item_timeline"
       }
     },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/runs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listItemRuns",
+        "summary": "Every stay of one item, in sequence order",
+        "tags": [
+          "Work"
+        ],
+        "description": "Each stay of the item in a state, from the item's runs: the owner, the limit, how it was entered and left, the dispatch, the attempt, the action handed to the owner, the deadline and the detail the lane runtime recorded (pull_request, branch, checks, verdict, findings), as stored. The detail names no credential.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "sequence",
+                          "state",
+                          "state_kind",
+                          "owner",
+                          "limit",
+                          "reason",
+                          "from_state",
+                          "cause",
+                          "entered_at",
+                          "left_at",
+                          "dispatch",
+                          "attempt",
+                          "action",
+                          "deadline",
+                          "detail"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "sequence": {
+                            "type": "integer"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "state_kind": {
+                            "type": "string"
+                          },
+                          "owner": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "limit": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string"
+                          },
+                          "from_state": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "cause": {
+                            "type": "string"
+                          },
+                          "entered_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "left_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "dispatch": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "attempt": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "action": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "deadline": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "detail": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_item_runs"
+      }
+    },
     "/v1/workspaces/{workspace_id}/backlog": {
       "parameters": [
         {

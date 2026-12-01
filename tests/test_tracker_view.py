@@ -66,6 +66,61 @@ def enter(ledger: Ledger, item: str, sequence: int, state: str, entered: datetim
 
 
 @requires_postgres
+def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="Runs")
+    ledger.create_item(tenant=WS, item="RB", project="proj-b", title="Elsewhere")
+    now = datetime.now(UTC)
+    enter(ledger, "RB", 1, "admitted", now)
+    enter(ledger, "R", 1, "admitted", now - timedelta(hours=2))
+    declared = shipped().state("building")
+    detail = {"pull_request": 7, "branch": "sortyard/r", "checks": "green", "findings": []}
+    ledger.record(
+        {
+            "item": "R",
+            "tenant": WS,
+            "sequence": 2,
+            "state": "building",
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": (now - timedelta(hours=1)).isoformat(),
+            "from_state": "admitted",
+            "from_kind": "queue",
+            "cause": "outcome",
+            "dispatch": 4,
+            "attempt": 2,
+            "action": "build",
+            "detail": detail,
+            "deadline": (now + timedelta(hours=1)).isoformat(),
+        }
+    )
+    reply = api.ws("GET", "/items/R/runs", "viewer")
+    assert reply.status == 200, reply.body
+    runs = reply.body["items"]
+    assert [r["sequence"] for r in runs] == [1, 2]
+    assert (runs[0]["state"], runs[0]["owner"], runs[0]["cause"], runs[0]["detail"]) == (
+        "admitted",
+        "scheduler",
+        "start",
+        {},
+    )
+    assert runs[0]["left_at"] is not None and runs[1]["left_at"] is None
+    second = runs[1]
+    assert (second["dispatch"], second["attempt"], second["action"]) == (4, 2, "build")
+    assert second["from_state"] == "admitted" and second["limit"] == declared.limit.text
+    assert second["detail"] == detail and second["deadline"] is not None
+    # No recorded detail names a token.
+    for run in runs:
+        assert not any("token" in key.lower() for key in run["detail"])
+    assert api.ws("GET", "/items/RB/runs", "grooming-agent").status == 403
+    assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
+    assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
+
+
+@requires_postgres
 def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(api: Api) -> None:
     """The project queue lists items in link order with state, owner and age."""
     ledger = books(api)
@@ -307,6 +362,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "listItemRuns": "GET",
         "requestItemChange": "POST",
         "admitItem": "POST",
     }

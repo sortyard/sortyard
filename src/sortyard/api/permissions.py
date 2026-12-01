@@ -82,6 +82,12 @@ _OPERATIONS = [
         "/items/{item_id}/timeline",
         "admin operator viewer conductor grooming-agent",
     ),
+    _op(
+        "listItemRuns",
+        "GET",
+        "/items/{item_id}/runs",
+        "admin operator viewer conductor grooming-agent",
+    ),
     _op("getItem", "GET", "/items/{item_id}", "admin operator viewer conductor grooming-agent"),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
