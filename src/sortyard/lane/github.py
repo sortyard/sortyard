@@ -3,28 +3,27 @@
 `GitHub` is the port: mint an installation token scoped to one repository with named
 permissions, find and open the pull request of a branch, read the required checks of a base
 branch and the check runs of a head commit, update a pull request branch, merge with the head
-commit matched, read a commit's parents and whether a commit is on a branch, and list, create
-and delete refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web
-token signed with `cryptography`: SY-DEC-008).
+commit matched, read a commit's parents and whether it is on a branch, and list, create and
+delete refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token
+signed with `cryptography`: SY-DEC-008).
 
 Built on the port:
 
 - `CiAdapter`, the `ci-adapter` owner of `checking`: `green` when every check the head must
-  pass has passed, `red` when one failed, nothing while one is pending or has not reported. The
-  finding is the failed check names with their failed step names and annotation lines (the
-  repeat-finding key). Which checks: `Target.checks`. A red head behind its base is updated
-  first, so a check fixed there runs again; when GitHub refuses the update it is red
-  (SY-V3-RED-FIXED-ON-BASE).
+  pass has passed, `red` when one failed (the finding is the check names with their failed step
+  names and annotation lines), nothing while one is pending. Which checks: `Target.checks`. A
+  red head behind its base is updated first, so a check fixed there runs again; when GitHub
+  refuses the update it is red (SY-V3-RED-FIXED-ON-BASE).
 - `MergeAdapter`, the `merge-adapter` owner of `merging`. It merges a pull request whose head
   is the commit the review approved (`detail["head"]`), or that commit with only merges of the
   base branch on top, once that head is green by the ci-adapter's rule, and answers `merged`;
-  it answers `merged` without merging again when it is already merged. A branch that is
-  behind is updated at once. A head with other new commits answers `moved`. What cannot clear
-  by itself (GitHub reports a conflict, the pull request is closed, a draft, missing, on
-  another base, blocked, or refused by the merge call) answers `conflict` with a finding.
+  it answers `merged` without merging again when it is already merged. A branch that is behind
+  is updated at once; a head with other new commits answers `moved`. What cannot clear by
+  itself (a conflict, a pull request closed, a draft, missing, on another base, blocked, or
+  refused by the merge call) answers `conflict` with a finding.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
-  ref with a token minted for that one repository, and for a repository declared with
-  workflow-files asks for, and checks it was given, the workflows permission.
+  ref with a token minted for that repository, and for one declared with workflow-files asks
+  for, and checks it was given, the workflows permission.
 
 There is no webhook receiver, so everything is poll-shaped. An owner answers at once when GitHub
 already knows the result, else nothing. `observe` is the same look for a poller: an
@@ -32,8 +31,8 @@ already knows the result, else nothing. `observe` is the same look for a poller:
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
 dispatch: nothing is remembered, and the pull request is found by its branch, `sortyard/<id>`.
 
-A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
-`GitHubError` carries only the status, the method, the path and GitHub's own message.
+A token is never printed or returned in an error: `Token` hides its value from `repr`, and
+a `GitHubError` carries only the status, method, path and GitHub's own message.
 """
 
 from __future__ import annotations
@@ -169,8 +168,7 @@ class GitHub(Protocol):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def failure(self, token: Token, repository: str, check_id: int) -> tuple[str, ...]:
-        """What a failed check run says failed: its failed CI step names, then the titles or
-        first lines of its annotations; bounded (`FAILURE_LINES`)."""
+        """A failed check run's failed step names, then its annotation lines (`FAILURE_LINES`)."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -562,7 +560,6 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            # What failed in each check is part of the key: a fix that changes it is progress.
             more = [
                 f"{name}: {line}"
                 for name in names
