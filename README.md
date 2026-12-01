@@ -313,6 +313,23 @@ helm upgrade sortyard charts/sortyard --reuse-values \
 kubectl logs -f deployment/sortyard-kernel
 ```
 
+A repository can be served by an App of its own (SY-DEC-022): `kernel.github.apps` lists more
+Apps, each with its id, key Secret (`appKeySecret`, `appKeySecretKey`, default
+`private-key.pem`) and the repositories it serves (`owner/name` or `owner/*`; an exact name
+beats `owner/*`). Every GitHub call for a repository it names, from the kernel and from the
+red-main observer, is made as that App; every other repository keeps the App above. The render
+and the services' start refuse a repository two Apps name and an App without its key.
+
+```yaml
+kernel:
+  github:
+    apps:
+      - name: sortyard
+        appId: "6000359"
+        appKeySecret: sortyard-kernel-app
+        repositories: ["sortyard/sortyard"]
+```
+
 Worker Jobs run in the release's cluster by default (`kernel.workers.namespace`, default the
 release namespace). To run them in another cluster, set `kernel.workers.sameCluster=false` and
 `kernel.workers.clusterSecret` to a Secret with the keys `server`, `token` and `ca.crt`: no

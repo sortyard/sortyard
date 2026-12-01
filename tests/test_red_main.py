@@ -24,6 +24,7 @@ import pytest
 
 from sortyard.kernel.capabilities import load as load_lane
 from sortyard.services import red_main
+from sortyard.services.github_apps import Apps
 from sortyard.services.red_main import Act, ActionsGitHub, KernelApi, Observer, Watch
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo
 from tests.fake_github import serving as serving_github
@@ -77,7 +78,7 @@ def world(since: datetime = SINCE) -> Iterator[World]:
         token = api.token("operator", PROJECT)
         watch = Watch(LANE, PROJECT, "rb-red-main", since, (REPO,))
         observer = Observer(
-            ActionsGitHub(APP_ID, PEM, base_url=github_url),
+            Apps(ActionsGitHub(APP_ID, PEM, base_url=github_url)),
             {LANE: KernelApi(api_url, WS, lambda: token)},
             [watch],
         )

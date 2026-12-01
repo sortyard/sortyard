@@ -199,3 +199,66 @@ API's, and with an external Postgres it must be named. */ -}}
 {{- define "sortyard.kernel.workers.namespace" -}}
 {{- .Values.kernel.workers.namespace | default .Release.Namespace -}}
 {{- end -}}
+
+{{- /*
+kernel.github.apps (SY-GITHUB-APP-PER-REPO): more GitHub Apps, each serving the repositories it
+names (owner/name, or owner/* for an owner's every repository); every other repository is
+served by the default App (kernel.github.appId). The value of SORTYARD_GITHUB_APPS, one entry
+per App (sortyard.services.github_apps reads it), and each App's key mounted from its Secret
+under /var/run/sortyard/github-apps/<name>/. Refused here as at the service's start: an App
+without its id, key Secret or key, or a repository two Apps name (an exact name beats owner/*,
+so only the same entry twice overlaps).
+*/ -}}
+{{- define "sortyard.github.apps" -}}
+{{- $list := list }}
+{{- $seen := dict }}
+{{- $names := dict }}
+{{- range .Values.kernel.github.apps }}
+{{- $name := toString (required "kernel.github.apps[].name is required" .name) }}
+{{- if or (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$" $name)) (hasKey $names $name) }}
+{{- fail (printf "kernel.github.apps: %q is not a unique name of lower-case letters, digits and dashes" $name) }}
+{{- end }}
+{{- $_ := set $names $name true }}
+{{- $id := required (printf "kernel.github.apps[%s].appId is required: the id of the GitHub App" $name) .appId }}
+{{- if not (kindIs "string" $id) }}{{- $id = int64 $id | toString }}{{- end }}
+{{- $secret := required (printf "kernel.github.apps[%s].appKeySecret is required: the name of a Secret holding the App's private key" $name) .appKeySecret }}
+{{- $key := "private-key.pem" }}
+{{- if hasKey . "appKeySecretKey" }}
+{{- $key = required (printf "kernel.github.apps[%s].appKeySecretKey is required: the key of the App's private key in its Secret" $name) .appKeySecretKey }}
+{{- end }}
+{{- if not .repositories }}
+{{- fail (printf "kernel.github.apps[%s].repositories is required: the repositories the App serves" $name) }}
+{{- end }}
+{{- range .repositories }}
+{{- if not (regexMatch "^[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+|\\*)$" .) }}
+{{- fail (printf "kernel.github.apps[%s]: %q is not owner/name or owner/*" $name .) }}
+{{- end }}
+{{- if and (hasKey $seen (lower .)) (ne (get $seen (lower .)) $name) }}
+{{- fail (printf "kernel.github.apps: %s is matched by two Apps: %s and %s" . (get $seen (lower .)) $name) }}
+{{- end }}
+{{- $_ := set $seen (lower .) $name }}
+{{- end }}
+{{- $list = append $list (dict "name" $name "app-id" $id "key-file" (printf "/var/run/sortyard/github-apps/%s/%s" $name $key) "repositories" .repositories) }}
+{{- end }}
+{{- toJson $list }}
+{{- end -}}
+
+{{- define "sortyard.github.appMounts" -}}
+{{- range .Values.kernel.github.apps }}
+- name: {{ printf "github-app-%s" .name }}
+  mountPath: {{ printf "/var/run/sortyard/github-apps/%s" .name }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "sortyard.github.appVolumes" -}}
+{{- range .Values.kernel.github.apps }}
+{{- $key := .appKeySecretKey | default "private-key.pem" }}
+- name: {{ printf "github-app-%s" .name }}
+  secret:
+    secretName: {{ .appKeySecret }}
+    items:
+      - key: {{ $key }}
+        path: {{ $key }}
+{{- end }}
+{{- end -}}

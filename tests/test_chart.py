@@ -1142,9 +1142,12 @@ RED_MAIN: dict[str, Any] = {
 }
 
 
-def red_main_values(tmp_path: pathlib.Path, **over: Any) -> tuple[str, ...]:
-    """A render with the kernel and the red-main observer on, `over` laid on redMain."""
-    args = kernel_values(tmp_path)
+def red_main_values(
+    tmp_path: pathlib.Path, github: dict[str, Any] | None = None, **over: Any
+) -> tuple[str, ...]:
+    """A render with the kernel and the red-main observer on, `over` laid on redMain and
+    `github` on kernel.github."""
+    args = kernel_values(tmp_path, **({"github": github} if github else {}))
     values = yaml.safe_load(pathlib.Path(args[-1]).read_text())
     values["redMain"] = merged(RED_MAIN, over)
     path = tmp_path / f"red-main-{len(list(tmp_path.glob('red-main-*')))}.yaml"
@@ -1220,6 +1223,94 @@ def test_red_main_needs_the_kernel_a_workspace_and_watched_lanes_the_kernel_decl
     }
     for message, over in refused.items():
         assert message in render_fails(*red_main_values(tmp_path, **over)), message
+
+
+APPS_DIR = "/var/run/sortyard/github-apps/"
+SORTYARD_APP: dict[str, Any] = {
+    "name": "sortyard",
+    "appId": 6000359,
+    "appKeySecret": "sortyard-app",
+    "repositories": ["sortyard/sortyard"],
+}
+ESTATE_APP: dict[str, Any] = {
+    "name": "estate",
+    "appId": "77",
+    "appKeySecret": "estate-app",
+    "appKeySecretKey": "key.pem",
+    "repositories": ["noncelogic/*"],
+}
+
+
+def test_more_github_apps_each_render_a_key_mount_and_an_entry_in_the_kernel_and_red_main(
+    tmp_path: pathlib.Path,
+) -> None:
+    """kernel.github.apps gives the kernel and red-main pods one key mount and one entry of
+    SORTYARD_GITHUB_APPS per App, and each service routes by them as it starts."""
+    docs = render(*red_main_values(tmp_path, github={"apps": [SORTYARD_APP, ESTATE_APP]}))
+    secrets = {
+        **APP_SECRET,
+        "sortyard-app": {"private-key.pem": PEM.decode()},
+        "estate-app": {"key.pem": PEM.decode()},
+        "sy-sortyard-postgres": {"password": "pw"},
+    }
+    for name, container in (("sy-sortyard-kernel", "kernel"), ("sy-sortyard-red-main", "red-main")):
+        deploy = named(docs, "Deployment", name)
+        made = container_of(deploy, container)
+        mounts = [m["name"] for m in made["volumeMounts"] if m["name"].startswith("github-app")]
+        assert mounts == ["github-app", "github-app-sortyard", "github-app-estate"], name
+        entries = json.loads(env_of(made)["SORTYARD_GITHUB_APPS"]["value"])
+        assert [(e["name"], e["app-id"], e["repositories"]) for e in entries] == [
+            ("sortyard", "6000359", ["sortyard/sortyard"]),
+            ("estate", "77", ["noncelogic/*"]),
+        ]
+        started = as_started(docs, deploy, container, tmp_path, secrets)
+        # The key files inside the JSON value, where the pod mounts them, on disk here.
+        mounted = f"{tmp_path}/{container}/github-app-"
+        started["SORTYARD_GITHUB_APPS"] = json.dumps(
+            [{**e, "key-file": e["key-file"].replace(APPS_DIR, mounted)} for e in entries]
+        )
+        github = (
+            kernel.github_apps(
+                kernel.Settings.from_env({**started, "KUBERNETES_SERVICE_HOST": "x"})
+            )
+            if container == "kernel"
+            else red_main.build(started)[0].github
+        )
+        served = [github.of(r) for r in ("sortyard/sortyard", "noncelogic/x", "other/y")]
+        assert len(set(map(id, served))) == 3 and served[2] is github.default, name
+    # None: the pods are as they were.
+    assert render(*red_main_values(tmp_path, github={"apps": []})) == render(
+        *red_main_values(tmp_path)
+    )
+
+
+def test_more_github_apps_that_overlap_or_lack_a_key_fail_the_render(
+    tmp_path: pathlib.Path,
+) -> None:
+    refused: dict[str, list[dict[str, Any]]] = {
+        "Sortyard/sortyard is matched by two Apps: sortyard and estate": [
+            SORTYARD_APP,
+            {**ESTATE_APP, "repositories": ["noncelogic/*", "Sortyard/sortyard"]},
+        ],
+        "kernel.github.apps[sortyard].appKeySecret is required": [
+            {**SORTYARD_APP, "appKeySecret": ""}
+        ],
+        "kernel.github.apps[estate].appKeySecretKey is required": [
+            {**ESTATE_APP, "appKeySecretKey": ""}
+        ],
+        "kernel.github.apps[estate].appId is required": [{**ESTATE_APP, "appId": ""}],
+        '"sortyard" is not owner/name or owner/*': [{**SORTYARD_APP, "repositories": ["sortyard"]}],
+        '"estate" is not a unique name': [ESTATE_APP, ESTATE_APP],
+    }
+    for message, apps in refused.items():
+        assert message in render_fails(*kernel_values(tmp_path, github={"apps": apps})), message
+    # An exact name and its owner's wildcard in two Apps do not overlap: the exact one wins.
+    render(
+        *kernel_values(
+            tmp_path,
+            github={"apps": [SORTYARD_APP, {**ESTATE_APP, "repositories": ["sortyard/*"]}]},
+        )
+    )
 
 
 def test_kernel_enabled_false_renders_the_same_manifests_as_before(tmp_path: pathlib.Path) -> None:

@@ -197,6 +197,14 @@ kernel:
     # Required: the name of an existing Secret holding the App's private key (PEM).
     appKeySecret: ""
     appKeySecretKey: private-key.pem
+    # More Apps, each serving the repositories it names; every other repository is served by
+    # the App above. An exact owner/name beats owner/*; two Apps naming one entry is refused.
+    # - name: sortyard            # lower-case letters, digits and dashes
+    #   appId: "6000359"
+    #   appKeySecret: sortyard-kernel-app
+    #   appKeySecretKey: private-key.pem   # the default
+    #   repositories: ["sortyard/sortyard"]   # owner/name or owner/*
+    apps: []
     # Empty: https://api.github.com
     apiUrl: ""
   workers:

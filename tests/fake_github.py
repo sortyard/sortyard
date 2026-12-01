@@ -20,7 +20,9 @@ GitHub refuses: a JSON web token it cannot verify with the App's public key or t
 than ten minutes, a token used on a repository it was not minted for or for a permission it
 does not carry (the permission each endpoint needs is the one GitHub's REST reference names,
 and `ALSO_NEEDS` adds what GitHub asks beyond it in practice),
-a merge whose `sha` is not the head, a merge of a merged pull request.
+a merge whose `sha` is not the head, a merge of a merged pull request. More Apps can be
+installed (`install`): an App's web token finds and mints only its own installations, and
+`minted_by` says which App minted each token.
 """
 
 from __future__ import annotations
@@ -303,7 +305,12 @@ class FakeGitHub:
         self, app_id: str, public_key: rsa.RSAPublicKey, clock: Callable[[], float] = time.time
     ) -> None:
         self.contract = Contract()
-        self.app_id, self._public_key, self._clock = app_id, public_key, clock
+        self.app_id, self._clock = app_id, clock
+        # The Apps by id, and the one installed on each owner (unnamed: `app_id`'s): an App's
+        # web token finds and mints only its own installations, as GitHub's does.
+        self.apps: dict[str, rsa.RSAPublicKey] = {app_id: public_key}
+        self.installed: dict[str, str] = {}
+        self.minted_by: dict[str, str] = {}  # token -> the App that minted it
         self.url = "http://fake.invalid"
         self.repos: dict[str, FakeRepo] = {}
         self.granted: dict[str, dict[str, str]] = {}  # by owner: the installation's grant
@@ -337,6 +344,10 @@ class FakeGitHub:
         repo = self.repos[full_name] = FakeRepo(full_name, {})
         repo.refs["refs/heads/main"] = self.commit(repo, [])
         return repo
+
+    def install(self, app_id: str, public_key: rsa.RSAPublicKey, owner: str) -> None:
+        """Install another App on an owner, in place of the first App."""
+        self.apps[app_id], self.installed[owner] = public_key, app_id
 
     def push(
         self,
@@ -568,11 +579,13 @@ class FakeGitHub:
         if scheme not in ("Bearer", "token") or not credential:
             raise Refused(401, "Requires authentication")
         if operation.id in APP_OPERATIONS:
-            self._app(credential)
+            app = self._app(credential)
             if operation.id == "apps/get-repo-installation":
                 self._repo(params)
+                if self.installed.get(params["owner"], self.app_id) != app:
+                    raise Refused(404, "Not Found")
                 return 200, self._installation(params["owner"])
-            return self._mint(int(params["installation_id"]), body)
+            return self._mint(app, int(params["installation_id"]), body)
         repo = self._repo(params)
         repos, permissions, expires = self.tokens.get(credential, (set(), {}, 0.0))
         if expires <= self._clock():
@@ -594,30 +607,29 @@ class FakeGitHub:
         )
         return handler(repo, params, query, body)
 
-    def _app(self, token: str) -> None:
-        """Refuse a JSON web token GitHub would refuse."""
+    def _app(self, token: str) -> str:
+        """The App of a JSON web token; refuse one GitHub would refuse."""
+        app = ""
         try:
             signed, _, signature = token.rpartition(".")
             header, claims = (
                 json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
                 for part in signed.split(".")
             )
-            self._public_key.verify(
+            app = str(claims["iss"])
+            self.apps[app].verify(
                 base64.urlsafe_b64decode(signature + "=" * (-len(signature) % 4)),
                 signed.encode(),
                 padding.PKCS1v15(),
                 hashes.SHA256(),
             )
             now = self._clock()
-            good = (
-                header["alg"] == "RS256"
-                and str(claims["iss"]) == self.app_id
-                and claims["iat"] <= now < claims["exp"] <= now + 600
-            )
+            good = header["alg"] == "RS256" and claims["iat"] <= now < claims["exp"] <= now + 600
         except (ValueError, KeyError, TypeError, InvalidSignature):
             good = False
         if not good:
             raise Refused(401, "A JSON web token could not be decoded")
+        return app
 
     def _repo(self, params: Mapping[str, str]) -> FakeRepo:
         repo = self.repos.get(f"{params['owner']}/{params['repo']}")
@@ -628,9 +640,9 @@ class FakeGitHub:
     def _installation_id(self, owner: str) -> int:
         return 7000 + sorted(self.granted).index(owner)
 
-    def _mint(self, installation: int, body: dict[str, Any]) -> tuple[int, Any]:
+    def _mint(self, app: str, installation: int, body: dict[str, Any]) -> tuple[int, Any]:
         owner = next((o for o in self.granted if self._installation_id(o) == installation), None)
-        if owner is None:
+        if owner is None or self.installed.get(owner, self.app_id) != app:
             raise Refused(404, "Not Found")
         granted = self.granted[owner]
         mine = {name for name in self.repos if name.split("/")[0] == owner}
@@ -647,6 +659,7 @@ class FakeGitHub:
         value = "ghs_" + hashlib.sha256(f"token {len(self.tokens)}".encode()).hexdigest()[:36]
         expires = self._clock() + 3600
         self.tokens[value] = (names, dict(asked), expires)
+        self.minted_by[value] = app
         return 201, {
             "token": value,
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
@@ -1283,7 +1296,7 @@ class FakeGitHub:
         url = f"{self.url}/app/installations/{identifier}"
         return {
             "id": identifier,
-            "app_id": 1,
+            "app_id": int(self.installed.get(owner, self.app_id)),
             "app_slug": "sortyard",
             "target_id": 1,
             "target_type": "Organization",
