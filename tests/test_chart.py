@@ -1399,7 +1399,8 @@ def exercised_port() -> set[tuple[str, str, str]]:
         operation["operationId"]
         for methods in json.loads(CONTRACT.read_text())["paths"].values()
         for operation in methods.values()
-    }
+    }  # The credential store's replace is held by tests/test_secret_store.py, not by this port.
+    vendored.discard("replaceCoreV1NamespacedSecret")
     assert {exchange.operation for exchange in exchanges} == vendored
     verbs = {"POST": "create", "PATCH": "patch", "PUT": "update"}
     calls = set()
