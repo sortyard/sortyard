@@ -501,7 +501,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             and declared_limit.kind == "repeat-finding"
             and isinstance(detail.get("finding"), str)
         ):
-            repeated = detail["finding"] in findings
             if (
                 table.version > 3
                 and findings
@@ -511,6 +510,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 and detail["head"] != head
             ):
                 rounds = 0  # a moved head with another failure is progress: a new count
+                findings.clear()  # and the findings before it no longer count
+            repeated = detail["finding"] in findings
             head = detail.get("head")
             findings.append(detail["finding"])
             rounds += 1

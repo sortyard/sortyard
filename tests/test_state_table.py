@@ -382,3 +382,7 @@ def test_fix_rounds_with_other_failures_and_a_moved_head_are_progress_not_repeat
         return fakes
 
     assert decided(asyncio.run(same()))[0][:2] == ("fixing", "limit")
+
+    # A, B, A on three heads: the second A follows a different failure on a moved head.
+    back = asyncio.run(run([red("a", "h1"), red("b", "h2"), red("a", "h3")]))
+    assert len(back.calls_for("fixing")) == 3 and decided(back) == []
