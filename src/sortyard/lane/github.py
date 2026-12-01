@@ -43,6 +43,7 @@ import base64
 import http.client
 import json
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -549,9 +550,10 @@ class MergeAdapter(_Adapter):
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
         super().__init__(port, target_of)
         self._method = method
-        # Refusals of one head in a row, per pull request: the observer keeps nothing of a
-        # waiting observation's detail, so the count lives here (and is shown in the detail).
-        self._refused: dict[tuple[str, int], tuple[str, int]] = {}
+        # Refusals of one head in a row, per stay: the observer keeps nothing of a waiting
+        # observation's detail, so the count lives here (and is shown in the detail).
+        self._refused: dict[tuple[str, str, Any, int], tuple[str, int]] = {}
+        self._lock = threading.Lock()
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
@@ -577,15 +579,17 @@ class MergeAdapter(_Adapter):
         repository = target.repository
         reviewed = (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
-        key = (repository, pull.number)
-        held = self._refused.get(key)
-        refusals = held[1] if held is not None and held[0] == pull.head else 0
+        key = (str(call.get("tenant")), str(call.get("item")), call.get("dispatch"), pull.number)
+        with self._lock:
+            held = self._refused.get(key)
+            refusals = held[1] if held is not None and held[0] == pull.head else 0
+            if not refusals:
+                self._refused.pop(key, None)
         if refusals:
             seen["refusals"] = {"head": pull.head, "count": refusals}
-        else:
-            self._refused.pop(key, None)
         if pull.merged:
-            self._refused.pop(key, None)
+            with self._lock:
+                self._refused.pop(key, None)
             return Observation("merged", {**seen, "sha": pull.merge_sha})
         if not self._reviewed(token, repository, pull, reviewed):
             return Observation("moved", seen)
@@ -596,11 +600,12 @@ class MergeAdapter(_Adapter):
         behind = pull.mergeable_state == "behind"
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
             fresh = {k: v for k, v in seen.items() if k != "refusals"}
-            self._refused.pop(key, None)
             if self._updated(token, repository, pull):
+                with self._lock:
+                    self._refused.pop(key, None)
                 return _waiting("branch updated from its base", **fresh)
             if behind:
-                return _waiting("branch update under way", **fresh)
+                return _waiting("branch update under way", **seen)
         state, names = self._checks(token, target, pull)
         if state == "red":
             return self._stuck(CHECKS_FAILED + ", ".join(names), **seen)
@@ -619,19 +624,22 @@ class MergeAdapter(_Adapter):
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if now is None or now.head != pull.head:
-                self._refused.pop(key, None)
+                with self._lock:
+                    self._refused.pop(key, None)
                 return _waiting("the head moved under the merge", **seen)
             # The head is the same: the next observation evaluates the pull request from the
             # start. Only the same head refused REFUSALS times in a row is reported.
-            count = refusals + 1
-            self._refused[key] = (pull.head, count)
+            with self._lock:
+                held = self._refused.get(key)
+                count = (held[1] if held is not None and held[0] == pull.head else 0) + 1
+                if count >= REFUSALS:
+                    self._refused.pop(key, None)
+                else:
+                    self._refused[key] = (pull.head, count)
+            seen["refusals"] = {"head": pull.head, "count": count}
             if count >= REFUSALS:
-                self._refused.pop(key, None)
                 return self._stuck(f"merge refused: {error.said}", **seen)
-            return _waiting(
-                "the merge was refused; the pull request is read again",
-                **{**seen, "refusals": {"head": pull.head, "count": count}},
-            )
+            return _waiting("the merge was refused; the pull request is read again", **seen)
         return Observation("merged", {**seen, "sha": merged})
 
 
