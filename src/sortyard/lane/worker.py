@@ -79,9 +79,8 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
-CLONE, AGENT = "clone", "agent"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
-TERMINATION_LOG, RESULT_LIMIT = "/dev/termination-log", 4096
+CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
@@ -233,14 +232,12 @@ def manifest(
         {"name": "github", "mountPath": TOKEN_DIR, "readOnly": True},
         {"name": "state", "mountPath": STATE_DIR},
     ]
-    shared = [
-        {"name": BRIEF_ENV, "value": f"{BRIEF_DIR}/{BRIEF_KEY}"},
-        {"name": WORK_ENV, "value": WORK_DIR},
-    ]
-    holds_token = [
-        {"name": TOKEN_FILE_ENV, "value": f"{TOKEN_DIR}/{TOKEN_KEY}"},
-        {"name": STATE_ENV, "value": STATE_DIR},
-    ]
+
+    def envs(values: dict[str, str]) -> list[dict[str, str]]:
+        return [{"name": name, "value": value} for name, value in values.items()]
+
+    shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
+    holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in lane.secrets

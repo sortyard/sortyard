@@ -955,6 +955,10 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
             )["text"]
             assert "run the steps of the repository's CI workflow (.github/workflows)" in text
             assert "starting with its install step" in text
+            assert "Before committing, run the steps" in text
+            assert "commit only when they pass, or when the finding explains why one cannot" in (
+                " ".join(text.split())
+            )
             if detail is checks:  # a single finding, not a list: the singular instruction
                 assert "Fix this finding and nothing else" in text
                 assert "Fix each finding listed" not in text
