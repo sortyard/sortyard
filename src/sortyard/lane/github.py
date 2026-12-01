@@ -48,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import count
 from typing import Any, ClassVar, Protocol, TypeVar
@@ -76,6 +77,7 @@ WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "che
 SUMMARY, LOG, LOG_LINES = 4000, 20000, 200
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
+LOGS = {**WRITES, "actions": "read"}  # the job logs need `actions`: asked for only when red
 _Read = TypeVar("_Read")
 
 
@@ -465,7 +467,7 @@ def _waiting(why: str, **more: Any) -> Observation:
 
 
 class _Adapter:
-    PERMISSIONS: ClassVar[Mapping[str, str]] = {}
+    PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES  # the job logs need more: see LOGS
     _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
@@ -520,19 +522,19 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    # It updates a branch and reads checks: the job logs need `actions`.
-    PERMISSIONS: ClassVar[Mapping[str, str]] = {**WRITES, "actions": "read"}
-
-    def _output(self, token: Token, repository: str, run: Check) -> dict[str, Any]:
+    def _output(self, target: Target, run: Check) -> dict[str, Any]:
         """What a failed check says, bounded: its conclusion, title and summary and the tail of
-        its job's log (`log` is none when it cannot be read)."""
+        its job's log (`log` is none when it cannot be read: the installation may lack
+        `actions`)."""
         title, summary = (each[:SUMMARY] for each in run.output)
         made = {"name": run.name, "conclusion": run.conclusion, "title": title, "summary": summary}
-        try:
-            log = self._port.job_log(token, repository, run.id)
-        except GitHubError:
-            return made | {"log": None}
-        return made | {"log": "\n".join(log.splitlines()[-LOG_LINES:])[-LOG:]}
+        made["log"] = None
+        repo = target.repository
+        with suppress(GitHubError):
+            token = self._port.token(repo, permissions_for(LOGS, target.workflow_files))
+            log = self._port.job_log(token, repo, run.id)
+            made["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-LOG:]
+        return made
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -543,7 +545,7 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            out = [self._output(token, target.repository, latest[name]) for name in names]
+            out = [self._output(target, latest[name]) for name in names]
             note = "".join(f" ({o['name']}: log unreadable)" for o in out if o["log"] is None)
             finding = CHECKS_FAILED + ", ".join(names) + note
             return Observation("red", {**seen, "finding": finding, "failed": names, "outputs": out})
@@ -560,8 +562,6 @@ class MergeAdapter(_Adapter):
     can clear answers `conflict` with a finding that is the same on every look, so the
     repeat-finding limit of `fixing` bounds it.
     """
-
-    PERMISSIONS = WRITES
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})

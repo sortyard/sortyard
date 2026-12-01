@@ -719,6 +719,28 @@ class _DropsWorkflows(_Wrapped):
         return replace(token, permissions={"contents": "write"})
 
 
+class _NoActions(_Wrapped):
+    def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
+        if "actions" in permissions:
+            raise GitHubError(422, "POST", "/access_tokens", "permissions not granted")
+        return self._port.token(repository, permissions)
+
+
+def test_without_actions_checks_still_read_and_red_says_its_log_is_unreadable() -> None:
+    with world() as w:
+        w.checks = ("pr-tests",)
+        ci = CiAdapter(_NoActions(w.port), w.target_of)
+        head = w.open().head
+        assert ci(call("checking")) is None
+        w.fake.check(w.repo, head, "pr-tests", "failure", output=("T", "S"), log="boom")
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert "log unreadable" in red["detail"]["finding"]
+        assert red["detail"]["outputs"][0]["log"] is None
+        w.fake.check(w.repo, head, "pr-tests", "success")
+        assert (ci(call("checking")) or {})["outcome"] == "green"
+
+
 class _CannotDelete(_Wrapped):
     def delete_ref(self, token: Token, repository: str, ref: str) -> None:
         raise GitHubError(422, "DELETE", ref, "Reference does not exist")
