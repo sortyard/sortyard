@@ -588,6 +588,46 @@ def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
         assert "merge refused" in clean["detail"]["finding"]
 
 
+class _RefusesThen(_Refuses):
+    """Refuses once; each later read answers the next state (the last repeats)."""
+
+    def __init__(self, port: GitHub, states: list[str], world: World | None = None) -> None:
+        super().__init__(port, states[-1], world)
+        self._states = list(states)
+
+    def find_pull(self, token: Token, repository: str, branch: str) -> Any:
+        found = self._port.find_pull(token, repository, branch)
+        if self.refused and found is not None:
+            state = self._states.pop(0) if len(self._states) > 1 else self._states[0]
+            mergeable = None if state == "unknown" else found.mergeable
+            return dataclasses.replace(found, mergeable_state=state, mergeable=mergeable)
+        return found
+
+
+def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_reported() -> None:
+    """A 405 whose reread is unknown stays in merging; a later behind updates the branch."""
+    with world() as w:
+        w.fake.protect(w.repo, "main", ["test"], strict=True)
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_RefusesThen(w.port, ["unknown", "behind"], w), w.target_of)
+        first = adapter.observe(merging)
+        assert first.outcome is None
+        updates = w.calls("pulls/update-branch")
+        again = adapter.observe(merging)
+        assert again.outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1
+        # The base moved when the merge was refused, so the fake applied the update.
+        assert pull.updates == 1
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
+        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
+        assert dirty is not None and dirty["outcome"] == "conflict"
+
+
 class _MergesTwice(_Wrapped):
     """Each merge call is made twice: what a call delivered twice at once does."""
 
