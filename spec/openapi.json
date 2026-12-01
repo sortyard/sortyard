@@ -17753,7 +17753,8 @@
           "operator",
           "viewer",
           "conductor"
-        ]
+        ],
+        "x-sortyard-mcp-tool": "get_provider_config"
       }
     },
     "/v1/workspaces/{workspace_id}/provider-config/{stage}": {
@@ -17800,11 +17801,13 @@
                     "enum": [
                       "claude",
                       "codex"
-                    ]
+                    ],
+                    "x-sortyard-api-defined": true
                   },
                   "model": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
+                    "x-sortyard-api-defined": true
                   },
                   "effort": {
                     "type": [
@@ -17816,7 +17819,8 @@
                       "medium",
                       "high",
                       null
-                    ]
+                    ],
+                    "x-sortyard-api-defined": true
                   }
                 }
               }
