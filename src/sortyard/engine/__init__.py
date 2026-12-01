@@ -4,16 +4,14 @@ This package is the only code in the repository that imports the workflow engine
 (`tests/test_engine_boundary.py` holds that). The kernel gets four things from it and nothing
 else:
 
-- **start a workflow**: `Engine.start` runs a function registered with `Registry.workflow`
-  under an id; its position, timers and history survive worker restarts and deploys;
-- **a durable timer**: `Context.timer` waits for a duration that is recorded by the engine, not
-  held in a worker's memory;
-- **a signal from outside**: `Engine.signal` delivers a named payload to a workflow, whether or
-  not a worker is running; the workflow reads it with `Context.wait_signal`;
-- **a step that is retried and recorded**: `Context.step` runs a function registered with
-  `Registry.step`. It is retried when it raises or when its worker dies, and once it has
-  finished its result is recorded and it never runs again for that workflow. A step can be
-  bounded by a durable timer (`limit`), which raises `LimitPassed` in the workflow.
+- **start a workflow**: `Engine.start` runs a function from `Registry.workflow` under an id;
+  its position, timers and history survive worker restarts and deploys;
+- **a durable timer**: `Context.timer` waits for a duration the engine records;
+- **a signal from outside**: `Engine.signal` delivers a named payload to a workflow, running
+  worker or not; the workflow reads it with `Context.wait_signal`;
+- **a step that is retried and recorded**: `Context.step` runs a function from `Registry.step`,
+  retried when it raises or its worker dies, never run again once finished. A durable timer
+  can bound it (`limit`), raising `LimitPassed` in the workflow.
 
 The engine is Temporal (docs/decisions/workflow-engine.md records why). Replacing it changes
 only this package: the kernel handles no Temporal type and catches no Temporal exception.

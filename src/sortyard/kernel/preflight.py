@@ -1,16 +1,13 @@
 """Preflight: every need of a task is exercised before any build is dispatched (HARNESS-V3 3.3).
 
-The state table gives `preflight` to the owner `capability-checker` and `waiting` to the owner
-`need`. This module is those two owners and what they stand on; the generic item workflow is
-unchanged.
-- `Preflight.check` (the capability-checker) looks up the item's lane and declared needs, runs
-  one probe per need, records each result, and answers `ready` only when every probe passed.
-  When one fails it opens a capability-gap item for the lane's declared resolver, naming the
-  need and the probe's output, or links the item to the gap item already open for that need,
-  and answers `gap`: the item goes to `waiting` and no build is dispatched.
-- `Preflight.wait` (the need) takes the wait: its outcome arrives when the gap item closes.
-- `close_gap` closes a gap item and sends `closed` to every item linked to it, so each returns
-  to preflight and is probed again, with no hand action.
+The state table gives `preflight` to the owner `capability-checker` and `waiting` to `need`;
+this module is those two owners and what they stand on.
+- `Preflight.check` looks up the item's lane and needs, runs one probe per need, records each
+  result, and answers `ready` only when every probe passed. When one fails it opens a gap item
+  for the lane's declared resolver (or links to the one open for that need) and answers `gap`:
+  the item goes to `waiting` and no build is dispatched.
+- `Preflight.wait` takes the wait, ending when the gap item closes; `close_gap` closes it and
+  sends `closed` to every linked item, which is probed again.
 A probe is an interface (`Probe`); the real GitHub, secret-store and cluster probes are adapters
 outside this module. Gap items live behind `GapRegistry`, which holds the rule that a need has
 at most one open gap item; `sortyard.kernel.store.PgGapRegistry` is the implementation the

@@ -63,7 +63,7 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     assert port.required_checks(token, REPO, "main") == ("test",)
     fake.check(repo, head, "test", "failure", steps=(("pytest", "failure"),), notes=(("t", "m"),))
     (run,) = port.checks(token, REPO, head)
-    assert port.failure(token, REPO, run.id) == ("pytest", "t")
+    assert port.failure(token, REPO, run.id) == ("pytest", "t m")
     fake.check(repo, head, "test")
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
         ("test", "completed", "success")

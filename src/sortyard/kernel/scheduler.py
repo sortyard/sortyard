@@ -7,17 +7,15 @@ is link order, since an item cannot be dispatched before what it is blocked by.
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
 is still to come keeps its place (for FIRST_RECORD_WINDOW), and a later one waits for it.
-`position` is taken at insert, not commit: an item whose admission has not committed is not
-seen, and is not admitted yet. For admissions whose transactions overlap, `position` may
-differ from the order they were answered in; it is the rule, since both were asked for at the
-same moment (SORTYARD-190).
+`position` is taken at insert, not commit, so an uncommitted admission is not seen; for
+overlapping transactions it may differ from the order answered in, since both were asked for at
+the same moment (SORTYARD-190).
 
 A lane's slot count is `slots` in its capability file. A slot is held from the grant until the
 item ends (merged or withdrawn), a wait on a need and a decision included; only a merge clears
 a link, so what a withdrawn item blocks stays queued.
 So a lane never has more than `slots` items out of the queue: a need that fails for the whole
-lane parks at most that many and the rest stay queued, and no build starts beside them. The
-cost is that an item waiting on a need of its own keeps one slot until its wait ends.
+lane parks at most that many, and an item waiting on a need of its own keeps its slot.
 
 The grant is a row (`sortyard.item_slot`), written under a lock on the lane, so answers given
 at the same moment by any number of workers cannot both take the last slot, and an answer

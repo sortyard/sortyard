@@ -17,21 +17,20 @@ whole stay. Nothing an owner, the decision service or a signal sends can stop th
 reply that is not understood counts as no reply, and the limit and its default still apply.
 These rules keep an item from spinning or churning between rounds for ever:
 
-- An outcome the state does not know is not acted on at once. The item stays until the limit
-  passes, then takes the default. So an owner that keeps answering nonsense is dispatched once
-  per limit, not in a loop.
-- A decision that repeats (the same question, straight after it got the same answer) does not
-  give that answer again. It gives the table's `on-repeat` answer, which leads to a wait on a
-  named need: "a different answer". That is a stop on evidence of repetition, not on a count.
+- An outcome the state does not know is not acted on at once: the item stays until the limit
+  passes, then takes the default, so nonsense is dispatched once per limit, not in a loop.
+- A decision that repeats (the same question straight after the same answer) gets the table's
+  `on-repeat` answer, which leads to a wait on "a different answer": a stop on evidence of
+  repetition, not on a count.
 - The table's own answer is given to a question (state, cause, outcome, action) once in the
-  item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
-  counted since a person last decided) or one from the wait on a different answer: those get
-  the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
-- On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
-  record step does), so an answer that sends the item back to work goes to the queue first
+  item's life, never to one of the round budget (a repeat-finding limit's `rounds`) or from the
+  wait on a different answer: those get `on-repeat` too, a person's in the shipped table
+  (SY-V3-CHURN-BOUNDED).
+- On a table of version 3 a person's stay gives the item's lane slot back (the record step
+  does), so an answer that sends it back to work goes to the queue first
   (SY-V3-ESCALATION-FREES-SLOT).
 - A round with a moved head (`detail["head"]`) and another finding than the round before is
-  progress: it starts a new count of the round budget (table version 4; older items keep theirs).
+  progress: a new count of the round budget (table version 4; older items keep theirs).
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -507,7 +506,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 table.version > 3
                 and findings
                 and findings[-1] != detail["finding"]
-                and detail.get("head") != head
+                and isinstance(head, str)
+                and isinstance(detail.get("head"), str)
+                and detail["head"] != head
             ):
                 rounds = 0  # a moved head with another failure is progress: a new count
             head = detail.get("head")

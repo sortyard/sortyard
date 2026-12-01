@@ -1,11 +1,10 @@
 """The kernel's projection in Postgres: items, runs, links and the event ledger.
 
-(company/HARNESS-V3.md section 3.2, SY-V3-LEDGER-AND-VIEW.) The item workflow owns item state.
-`Ledger.record` is the workflow's record step: for every transition it writes the item row, the
-run rows and one ledger Event in a single database call (`sortyard.record_item_transition`,
-migration 0003), so they land together or not at all. The tracker view (`queue`, `timeline`)
-reads this projection and nothing else. Nothing here, and no endpoint, writes item state any
-other way; the database refuses a direct update.
+(HARNESS-V3 3.2, SY-V3-LEDGER-AND-VIEW.) The item workflow owns item state. `Ledger.record` is
+its record step: for every transition it writes the item row, the run rows and one ledger Event
+in a single database call (`sortyard.record_item_transition`, migration 0003), so they land
+together or not at all. The tracker view (`queue`, `timeline`) reads only this projection;
+nothing else writes item state, and the database refuses a direct update.
 
 The tenant identifier is `workspace_id`, on every row. Each Event also says which
 harness.lifecycle.v1 kind it is (`lifecycle_kind`), so the measure job can score this kernel.

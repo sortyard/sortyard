@@ -1,12 +1,10 @@
 """The worker launcher: the executor and reviewer owners, on the jobs port (HARNESS-V3 3.3).
 
-The state table gives `building` and `fixing` to the owner `executor` and `reviewing` to the
-owner `reviewer`. `Launcher` is both. Each dispatch launches one worker Job and answers nothing;
-`Launcher.observe` later turns the finished Job into the state's outcome, for whoever polls the
-open stays and sends it on (`sortyard.kernel.item.send_outcome`).
-Nothing is remembered between calls. The Job's name is derived from the tenant, the item and
-the dispatch (`job_name`), so a repeated call finds the Job it made and the next process
-observes a Job that outlives this one. What a Job gets:
+`building` and `fixing` belong to the owner `executor`, `reviewing` to `reviewer`; `Launcher` is
+both. Each dispatch launches one worker Job and answers nothing; `Launcher.observe` later turns
+the finished Job into the state's outcome, for whoever polls the open stays and sends it on
+(`sortyard.kernel.item.send_outcome`). Nothing is remembered between calls: the Job's name is
+derived from the tenant, item and dispatch (`job_name`), so a repeat finds its Job. A Job gets:
 
 - the lane's worker image, by digest, in three containers that run `sortyard-worker`
   (`sortyard.services.worker`), so that the agent never shares a container with the token:
@@ -21,15 +19,15 @@ observes a Job that outlives this one. What a Job gets:
   Job ends.
 
 A launch first deletes the Jobs of the item's earlier dispatches with what they created. The
-Job's deadline is the stay's limit (`limit_seconds` of the call); its brief and the agent's
-`SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
+Job's deadline is the stay's limit (`limit_seconds`), also given in the brief and the agent's
+`SORTYARD_LIMIT_SECONDS`.
 
-`push` reports the result as its termination message. `observe` trusts that message only as
-far as the state can use it: an outcome the state has, a head commit, and for findings one
-finding key. Anything else, a failed Job and a vanished Job are no reply, so the state's limit
-and default apply. `capacity` (the model account is out of capacity) carries the time it resets,
-which sets the wait on the need model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
-`probes` gives the preflight its `secret`, `service` and `worker-image` probes.
+`push` reports the result as its termination message, which `observe` trusts only as far as the
+state can use it: an outcome the state has, a head commit, and for findings one finding key.
+Anything else, a failed Job and a vanished Job are no reply: the state's limit and default
+apply. `capacity` (the model account is out of capacity) carries its reset time, which sets
+the wait on model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT). `probes` gives the
+preflight its `secret`, `service` and `worker-image` probes.
 """
 
 from __future__ import annotations

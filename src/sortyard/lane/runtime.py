@@ -1,20 +1,19 @@
 """The lane runtime: every owner of the shipped table, and how each one's work is observed.
 
 `build` puts the pieces of a lane together on one database, one GitHub port and one jobs port
-(HARNESS-V3 section 6, phase 1): the scheduler, the preflight with its probes and its gap
-registry and result sink in Postgres, the worker launcher, the ci-adapter and the
-merge-adapter, the decision policy and the ledger recorder. Each owner finds an item's lane,
-repository, base branch, needs and spec in what admission stored. The result registers on an
-engine worker (`Runtime.register`, which refuses a table owner it has no function for) and
-gives the observer its looks (`Runtime.observer`).
+(HARNESS-V3 section 6, phase 1): the scheduler, the preflight with its probes, gap registry and
+result sink, the worker launcher, the ci- and merge-adapters, the decision policy and the ledger
+recorder. Each owner finds an item's lane, repository, base, needs and spec in what admission
+stored. The result registers on an engine worker (`Runtime.register`, which refuses a table
+owner it has no function for) and gives the observer its looks (`Runtime.observer`).
 
 Three things happen here that no single adapter owns:
 
 - **The pull request.** When a build or a fix is observed as done and the item's branch has no
-  open pull request, the runtime opens one, with the item's title and a body naming the item,
-  before the outcome is sent. Finding it first, and looking again when GitHub refuses the
-  create, keeps that to one. One found closed unmerged in checking or merging is opened again
-  in that pass, once; closed again or refused, a finding.
+  open pull request, the runtime opens one (the item's title, a body naming the item) before
+  the outcome is sent, finding it first and looking again when GitHub refuses the create. One
+  found closed unmerged in checking or merging is opened again once; closed again or refused,
+  a finding.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
   every gap item the item waits on has closed, so a lost `closed` still returns it to preflight.
 - **A model account out of capacity.** Entering a wait on model-capacity writes one escalation
@@ -23,11 +22,11 @@ Three things happen here that no single adapter owns:
   SY-DEC-017).
 - **An item that ends without merging** (withdrawn). A terminal state has no owner and no open
   stay, so the record step, retried until it succeeds, cleans up: it records what the item left
-  (its branch; its pull request open, merged, closed or none), then deletes its Jobs and per-job
-  secrets. When GitHub was not read it records after them, so that a retry reads again, until
-  `UNREAD_FIRST_AFTER`: then "not read" is recorded first, and the item ends and frees its slot.
-  A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
-  and the step stops (SY-V3-CLEANUP-ESCALATES).
+  (its branch; its pull request open, merged, closed or none), then deletes its Jobs and secrets.
+  When GitHub was not read it records after them, so a retry reads again, until
+  `UNREAD_FIRST_AFTER`: then "not read" is recorded first and the item frees its slot. A delete
+  refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event and the step stops
+  (SY-V3-CLEANUP-ESCALATES).
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay; a person
   answers with a decision request. On a table of version 3 (SY-V3-ESCALATION-FREES-SLOT) the

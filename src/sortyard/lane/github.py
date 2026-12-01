@@ -1,11 +1,8 @@
 """The GitHub port, and the three things a lane runs on it (HARNESS-V3 sections 3.1, 3.3).
 
-`GitHub` is the port: mint an installation token scoped to one repository with named
-permissions, find and open the pull request of a branch, read the required checks of a base
-branch and the check runs of a head commit, update a pull request branch, merge with the head
-commit matched, read a commit's parents and whether it is on a branch, and list, create and
-delete refs. `HttpGitHub` is the real client (standard library HTTP, the App's JSON web token
-signed with `cryptography`: SY-DEC-008).
+`GitHub` is the port: mint a repository-scoped installation token, find and open a branch's
+pull request, read check runs, update a branch, merge, read parents and refs. `HttpGitHub` is
+the real client (standard library HTTP, the App's JWT signed with `cryptography`: SY-DEC-008).
 
 Built on the port:
 
@@ -14,22 +11,19 @@ Built on the port:
   names and annotation lines), nothing while one is pending. Which checks: `Target.checks`. A
   red head behind its base is updated first, so a check fixed there runs again; when GitHub
   refuses the update it is red (SY-V3-RED-FIXED-ON-BASE).
-- `MergeAdapter`, the `merge-adapter` owner of `merging`. It merges a pull request whose head
-  is the commit the review approved (`detail["head"]`), or that commit with only merges of the
-  base branch on top, once that head is green by the ci-adapter's rule, and answers `merged`;
-  it answers `merged` without merging again when it is already merged. A branch that is behind
-  is updated at once; a head with other new commits answers `moved`. What cannot clear by
-  itself (a conflict, a pull request closed, a draft, missing, on another base, blocked, or
-  refused by the merge call) answers `conflict` with a finding.
+- `MergeAdapter`, the `merge-adapter` owner of `merging`: merges a pull request whose head is
+  the reviewed commit (`detail["head"]`), or that with only base-branch merges on top, once it
+  is green, and answers `merged` (also when already merged). A branch that is behind is updated
+  at once; other new commits answer `moved`; what cannot clear by itself answers `conflict`.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that repository, and for one declared with workflow-files asks
   for, and checks it was given, the workflows permission.
 
 There is no webhook receiver, so everything is poll-shaped. An owner answers at once when GitHub
 already knows the result, else nothing. `observe` is the same look for a poller: an
-`Observation` whose `outcome` is none while the stay is open (`detail["waiting"]` says why) and
-whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
-dispatch: nothing is remembered, and the pull request is found by its branch, `sortyard/<id>`.
+`Observation` whose `outcome` is none while the stay is open and whose `reply()` is what to send
+with `send_outcome`. Both are safe to call twice: nothing is remembered; the pull request is
+found by its branch, `sortyard/<id>`.
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and
 a `GitHubError` carries only the status, method, path and GitHub's own message.
@@ -64,18 +58,11 @@ MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
-# The `mergeable_state` values GitHub gives a pull request it would merge now.
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
-FAILURE_LINES = 10  # the most step names and annotation lines read of one failed check run
-# What the adapters that update or merge a pull request ask for.
-WRITES: Mapping[str, str] = {
-    "contents": "write",
-    "pull_requests": "write",
-    "checks": "read",
-}
-# How many merges of the base on top of the reviewed commit are followed before giving up.
+FAILURE_CHARS, FAILURE_LINES = 200, 10  # bounds on the lines read of one failed check run
+WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
 
@@ -167,7 +154,7 @@ class GitHub(Protocol):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def failure(self, token: Token, repository: str, check_id: int) -> tuple[str, ...]:
-        """A failed check run's failed step names, then its annotation lines (`FAILURE_LINES`)."""
+        """A failed check run's failed step names and annotation lines, sorted (`FAILURE_LINES`)."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -379,25 +366,21 @@ class HttpGitHub:
         base = f"/repos/{repository}"
 
         def steps(reply: Any) -> list[str]:
-            return [
-                str(step["name"])
-                for step in reply.get("steps") or ()
-                if step.get("conclusion") not in PASSED | {None}
-            ]
+            steps = reply.get("steps") or ()
+            return [str(s["name"]) for s in steps if s.get("conclusion") not in PASSED | {None}]
 
         def notes(reply: Any) -> list[str]:
-            texts = (str(each.get("title") or each.get("message") or "") for each in reply)
-            return [text.splitlines()[0] for text in texts if text]
+            return [f"{e.get('title') or ''} {e.get('message') or ''}".strip() for e in reply]
 
-        found: list[str] = []
-        query = {"per_page": FAILURE_LINES}
+        found: set[str] = set()
         for shape, path, more in (
             (steps, f"{base}/actions/jobs/{check_id}", {}),  # a job, when it is one
-            (notes, f"{base}/check-runs/{check_id}/annotations", {"query": query}),
+            (notes, f"{base}/check-runs/{check_id}/annotations", {"query": {"per_page": 10}}),
         ):
             with contextlib.suppress(GitHubError):  # the key is then the check names alone
-                found += self._read(shape, "GET", path, token, **more)
-        return tuple(found[:FAILURE_LINES])
+                got = self._read(shape, "GET", path, token, **more)
+                found |= {t.splitlines()[0][:FAILURE_CHARS] for t in got if t.strip()}
+        return tuple(sorted(found)[:FAILURE_LINES])
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
@@ -523,6 +506,14 @@ class _Adapter:
     ) -> Observation:
         raise NotImplementedError
 
+    def _finding(self, token: Token, target: Target, names: list[str], latest: Any) -> str:
+        with contextlib.suppress(GitHubError):  # without Actions read, the key is names-only
+            wide = permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
+            token = self._port.token(target.repository, wide)
+        lines = (self._port.failure(token, target.repository, latest[n].id) for n in names)
+        more = [f"{n}: {line}" for n, found in zip(names, lines, strict=True) for line in found]
+        return CHECKS_FAILED + ", ".join(names) + (f" [{'; '.join(more)}]" if more else "")
+
     def _checks(
         self, token: Token, target: Target, pull: Pull
     ) -> tuple[str, list[str], dict[str, Check]]:
@@ -559,12 +550,7 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            with contextlib.suppress(GitHubError):  # without Actions read, the key is names-only
-                wide = permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
-                token = self._port.token(target.repository, wide)
-            lines = (self._port.failure(token, target.repository, latest[n].id) for n in names)
-            more = [f"{n}: {line}" for n, found in zip(names, lines, strict=True) for line in found]
-            finding = CHECKS_FAILED + ", ".join(names) + (f" [{'; '.join(more)}]" if more else "")
+            finding = self._finding(token, target, names, latest)
             return Observation("red", {**seen, "finding": finding, "failed": names})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
@@ -624,9 +610,9 @@ class MergeAdapter(_Adapter):
                 return _waiting("branch updated from its base", **seen)
             if behind:
                 return _waiting("branch update under way", **seen)
-        state, names, _ = self._checks(token, target, pull)
+        state, names, latest = self._checks(token, target, pull)
         if state == "red":
-            return self._stuck(CHECKS_FAILED + ", ".join(names), **seen)
+            return self._stuck(self._finding(token, target, names, latest), **seen)
         if state == "pending":
             return _waiting("checks pending on the head to merge", **seen)
         if pull.mergeable_state not in MERGEABLE_STATES:
