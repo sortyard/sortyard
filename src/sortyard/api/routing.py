@@ -178,5 +178,5 @@ _BODY_REQUIRED = {
     "proposePolicyVersion", "createDecision", "answerDecision", "submitStageRunResult",
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
-    "rankBacklogEntry", "dropBacklogEntry",
+    "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig",
 }  # fmt: skip
