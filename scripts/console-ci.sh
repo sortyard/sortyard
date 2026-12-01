@@ -10,12 +10,20 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 paths=(console src/sortyard/console/static)
 
-branch="$(git rev-parse --abbrev-ref HEAD)"
-base=""
-if [ "$branch" = "main" ]; then
-  base="$(git rev-parse --verify -q 'HEAD^' || true)"
-else
-  base="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+find_base() {
+  if [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ]; then
+    git rev-parse --verify -q 'HEAD^' 2>/dev/null || true
+  else
+    git merge-base origin/main HEAD 2>/dev/null || true
+  fi
+}
+
+base="$(find_base)"
+# actions/checkout fetches one commit, so origin/main or HEAD^ may be missing: fetch the history
+# (and origin/main) before falling back to a build.
+if [ -z "$base" ] && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+  git fetch -q --no-tags --unshallow origin '+refs/heads/main:refs/remotes/origin/main' 2>/dev/null || true
+  base="$(find_base)"
 fi
 
 if [ -n "$base" ]; then
