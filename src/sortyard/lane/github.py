@@ -167,7 +167,6 @@ class GitHub(Protocol):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def job_log(self, token: Token, repository: str, job_id: int) -> str: ...  # the whole log
-
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
@@ -324,8 +323,7 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        owner = repository.split("/", 1)[0]
-        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
+        query = {"head": f"{repository.split('/')[0]}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -370,8 +368,8 @@ class HttpGitHub:
         found: list[Check] = []
         page = 1
         while True:
-            query = {"per_page": 100, "page": page}
             path = f"/repos/{repository}/commits/{sha}/check-runs"
+            query = {"per_page": 100, "page": page}
             total, runs = self._read(shape, "GET", path, token, query=query)
             found += runs
             if not runs or len(found) >= total:
@@ -389,7 +387,7 @@ class HttpGitHub:
             raise GitHubError(0, "GET", path, f"no log ({type(error).__name__})") from None
         if len(raw) > LOG_READ_BYTES:
             raise GitHubError(0, "GET", path, "the log is too large to read")
-        return raw.decode(errors="replace")
+        return str(raw.decode(errors="replace"))
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
@@ -504,27 +502,25 @@ class _Adapter:
         """Whether GitHub took a branch update from the base (422: nothing to do, a conflict)."""
         try:
             self._port.update_branch(token, repository, pull.number, pull.head)
+            return True
         except GitHubError as error:
             if error.status != 422:
                 raise
             return False
-        return True
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         raise NotImplementedError
 
-    def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str], dict]:
+    def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str], Any]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`) and the latest run of each name, the one that counts."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
-        latest: dict[str, Check] = {}
-        runs = self._port.checks(token, target.repository, pull.head)
-        for run in sorted(runs, key=lambda run: run.at):
-            latest[run.name] = run
+        runs = sorted(self._port.checks(token, target.repository, pull.head), key=lambda r: r.at)
+        latest = {run.name: run for run in runs}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
@@ -672,11 +668,9 @@ class RepositoryProbe:
         ref = self._prefix + self._unique()
         try:
             token = self._port.token(need.name, wanted)
-            short = sorted(k for k, level in wanted.items() if token.permissions.get(k) != level)
-            if short:
+            if short := sorted(k for k, v in wanted.items() if token.permissions.get(k) != v):
                 return ProbeResult(False, f"the token for {need.name} lacks {', '.join(short)}")
-            heads = self._port.refs(token, need.name, "heads")
-            if not heads:
+            if not (heads := self._port.refs(token, need.name, "heads")):
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
             self._port.create_ref(token, need.name, ref, heads[0].sha)
         except GitHubError as error:
