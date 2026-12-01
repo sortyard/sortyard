@@ -83,6 +83,7 @@ _OPERATIONS = [
         "admin operator viewer conductor grooming-agent",
     ),
     _op("getItem", "GET", "/items/{item_id}", "admin operator viewer conductor grooming-agent"),
+    _op("rankItem", "POST", "/items/{item_id}/rank", "admin operator"),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),

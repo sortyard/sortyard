@@ -1,8 +1,9 @@
 """The scheduler: the owner of `admitted`, the queue (HARNESS-V3 section 3.1).
 
 An item is dispatched when every item it is blocked by is merged and its lane has a free slot.
-Among a lane's queued items whose blockers are merged, the one admitted first goes first; that
-is link order, since an item cannot be dispatched before what it is blocked by.
+Among a lane's queued items whose blockers are merged, the one with the lowest `rank` goes
+first, ties by `position`; rank is the admission order until an operator changes it (rankItem),
+and it only orders what is startable: blocked_by still decides what can start.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
@@ -42,7 +43,7 @@ DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
 # two tries cover one that timed out. Past that the item is taken as stuck (no workflow, or a
 # dead one), so it cannot hold its lane: it no longer counts until it records.
 FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
-# The lane's queued items that hold no grant and whose blockers are all merged, oldest first;
+# The lane's queued items that hold no grant and whose blockers are all merged, lowest rank first;
 # an admitted item that has not recorded its first state within the window counts as queued.
 _READY = (
     "SELECT i.workspace_id, i.id FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
@@ -55,7 +56,7 @@ _READY = (
     "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
     "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
     "                     AND NOT COALESCE(b.state = ANY(%(merged)s), false))"
-    " ORDER BY i.position LIMIT %(free)s"
+    " ORDER BY i.rank, i.position LIMIT %(free)s"
 )
 # Grants whose item has not ended: a merged item and a withdrawn one both free their slot.
 _HELD = (

@@ -259,3 +259,37 @@ def test_missing_settings_are_a_usage_error() -> None:
     )
     assert proc.returncode == 2
     assert "SORTYARD_WORKSPACE, SORTYARD_TOKEN" in proc.stderr
+
+
+@requires_postgres
+def test_rank_item_calls_the_rank_endpoint_with_the_reason(
+    cli: Any, api: Api, tmp_path: pathlib.Path
+) -> None:
+    for item in ("cli-ri-1", "cli-ri-2"):
+        body = {
+            "id": item,
+            "project_id": "proj-b",
+            "title": item,
+            "lane": LANE.name,
+            "repository": next(iter(LANE.repositories)),
+            "spec": SPEC,
+        }
+        assert api.ws("POST", "/items", "operator", body).status == 201
+    assert cli("rank-item", "cli-ri-2", "--top", "--reason", "urgent") == (
+        0,
+        "ranked cli-ri-2\n",
+        "",
+    )
+    code, out, _ = cli("--json", "rank-item", "cli-ri-2", "--after", "cli-ri-1", "--reason", "r")
+    assert code == 0 and json.loads(out)["after"] == "cli-ri-1"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT doc ->> 'reason' FROM sortyard.audit_log WHERE doc -> 'object' ->> 'id' ="
+            " 'cli-ri-2' AND doc ->> 'action' = 'update' ORDER BY doc ->> 'ts' LIMIT 1"
+        ).fetchone()
+    assert row == ("urgent",)
+    code, _, err = cli("rank-item", "cli-ri-2", "--before", "nope", "--reason", "r")
+    assert code == 1 and err.startswith("409 anchor")
+    with pytest.raises(SystemExit) as usage:
+        cli("rank-item", "cli-ri-2", "--top")
+    assert usage.value.code == 2

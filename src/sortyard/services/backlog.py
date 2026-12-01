@@ -3,6 +3,7 @@
     sortyard-backlog add FILE...
     sortyard-backlog list --project P [--state open|admitted|dropped]
     sortyard-backlog show ID
+    sortyard-backlog rank-item ID (--before X | --after X | --top | --bottom) --reason TEXT
     sortyard-backlog rank ID (--before X | --after X | --top | --bottom)
     sortyard-backlog admit ID [--lane L] [--repository R] [--base B] [--risk-tier T] [--need N]...
     sortyard-backlog drop ID --reason TEXT
@@ -165,6 +166,13 @@ def run(args: argparse.Namespace, client: Client, out: list[str]) -> int:
         if not asked:
             out.append(f"ranked {answer['id']}")
             return OK
+    elif args.command == "rank-item":
+        where = {"top": True} if args.top else {"bottom": True} if args.bottom else {}
+        where = where or ({"before": args.before} if args.before else {"after": args.after})
+        answer = client.call("POST", f"/items/{eid}/rank", {**where, "reason": args.reason})[1]
+        if not asked:
+            out.append(f"ranked {answer['id']}")
+            return OK
     elif args.command == "admit":
         names = ("lane", "repository", "base", "risk_tier", "needs")
         body = {name: getattr(args, name) for name in names if getattr(args, name) is not None}
@@ -205,6 +213,14 @@ def _parser() -> argparse.ArgumentParser:
     where.add_argument("--after", metavar="X")
     where.add_argument("--top", action="store_true")
     where.add_argument("--bottom", action="store_true")
+    rank_item = commands.add_parser("rank-item", help="move an item that has not started")
+    rank_item.add_argument("id")
+    where_item = rank_item.add_mutually_exclusive_group(required=True)
+    where_item.add_argument("--before", metavar="X")
+    where_item.add_argument("--after", metavar="X")
+    where_item.add_argument("--top", action="store_true")
+    where_item.add_argument("--bottom", action="store_true")
+    rank_item.add_argument("--reason", required=True)
     admit = commands.add_parser("admit", help="admit an open entry as the item of its id")
     admit.add_argument("id")
     admit.add_argument("--lane")

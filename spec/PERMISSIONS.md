@@ -49,6 +49,7 @@ claim tasks (§7).
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | `admit_item` | ✓ | ✓ |  |  |  |  | ✓ |
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | `get_item` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `rankItem` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/rank` |  | ✓ | ✓ |  |  |  |  |  |
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |
 | `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | `list_backlog` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | `create_backlog_entry` | ✓ | ✓ |  |  |  |  | ✓ |

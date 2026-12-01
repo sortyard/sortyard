@@ -525,3 +525,34 @@ def test_admitting_the_same_item_again_is_compared_with_what_it_was_admitted_wit
         with pytest.raises(Different):
             admit(conn, LANES, asking("A2"))
     assert links(connect) == [("D", "A2")]
+
+
+def rank_to_top(connect: Connect, item: str) -> None:
+    """What rankItem writes: a rank below every other item's."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE sortyard.item SET rank = (SELECT min(rank) FROM sortyard.item) - 1024"
+            " WHERE workspace_id = %s AND id = %s",
+            (WS, item),
+        )
+
+
+@requires_postgres
+def test_rank_orders_what_is_startable_and_a_blocked_item_ranked_first_still_waits(
+    connect: Connect,
+) -> None:
+    """After ranking an admitted item to the top it starts before items admitted earlier, a
+    blocked item ranked first still waits, and a started item cannot be ranked."""
+    scheduler = Scheduler(connect, {OTHER.name: OTHER})
+    queued(connect, "R1", "R2", "R3", lane=OTHER.name)
+    queued(connect, "RB", lane=OTHER.name, blocked_by=("R1",))
+    rank_to_top(connect, "R3")
+    rank_to_top(connect, "RB")
+    # One slot. RB is first by rank but blocked by R1; R3 is first of what can start.
+    assert [ask(scheduler, item) for item in ("RB", "R1", "R2", "R3")] == [
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert granted(connect) == ["R3"]

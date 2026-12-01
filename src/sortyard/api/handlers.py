@@ -1363,6 +1363,125 @@ def request_item_change(req: Request) -> Reply:
     return Reply(202, {"id": request_id, "item_id": item_id, "answer": answer, "reason": reason})
 
 
+_RANKABLE = ("admitted", "waiting")
+_RANK_HOW = ("before", "after", "top", "bottom")
+
+
+@handles("rankItem")
+def rank_item(req: Request) -> Reply:
+    """Move an item that has not started within its lane's queue: just before or after another
+    item of its project and lane, or to the top or bottom. The scheduler starts startable items
+    in rank order; blocked_by still decides what can start. A reason is required; the audit
+    log entry and the item's timeline carry it, with the item's old and new neighbours."""
+    item_id = req.params["item_id"]
+    body = object_body(req)
+    closed(body, {*_RANK_HOW, "reason"}, ["reason"])
+    reason = non_empty_string(body, "reason")
+    asked = {key: value for key, value in body.items() if key != "reason"}
+    if len(asked) != 1:
+        raise unprocessable("exactly one of before, after, top or bottom is given")
+    ((how, anchor),) = asked.items()
+    if how in ("top", "bottom"):
+        if anchor is not True:
+            raise unprocessable(f"{how} is true")
+    elif not isinstance(anchor, str) or not anchor:
+        raise unprocessable(f"{how} names an item")
+    row = req.conn.execute(
+        "SELECT i.project_id, s.lane FROM sortyard.item AS i"
+        " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE i.workspace_id = %s AND i.id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    if row is None:
+        raise not_found("item", item_id)
+    project_id, lane = row
+    in_project_scope(req.principal, project_id)
+    if lane is None:
+        raise conflict(f"item {item_id!r} has no lane", "state")
+    # The scheduler's lock: a rank never changes while the lane is deciding who starts.
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane}",))
+    state_row = req.conn.execute(
+        "SELECT state, rank FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    assert state_row is not None
+    state, old_rank = state_row
+    if state is not None and state not in _RANKABLE:
+        raise conflict(f"item {item_id!r} is {state}: only an item that has not started is ranked", "state")
+    rows = req.conn.execute(
+        "SELECT i.id, i.rank FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE i.workspace_id = %s AND i.project_id = %s AND s.lane = %s"
+        "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+        " ORDER BY i.rank, i.position",
+        (req.workspace_id, project_id, lane),
+    ).fetchall()
+    order: list[tuple[str, float]] = [(r[0], r[1]) for r in rows]
+    ids = [each for each, _ in order]
+
+    def neighbours() -> Doc:
+        at = ids.index(item_id)
+        return {
+            "before": ids[at + 1] if at + 1 < len(ids) else None,
+            "after": ids[at - 1] if at > 0 else None,
+        }
+
+    old = {"rank": old_rank, **neighbours()}
+    others = [(each, rank) for each, rank in order if each != item_id]
+    other_ids = [each for each, _ in others]
+    if how in ("before", "after"):
+        if anchor == item_id or anchor not in other_ids:
+            raise conflict(
+                f"{anchor!r} is not another item of project {project_id!r} on lane {lane!r}",
+                "anchor",
+            )
+        index = other_ids.index(anchor) + (how == "after")
+    else:
+        index = 0 if how == "top" else len(others)
+    renumbered = 0
+    while True:
+        low = others[index - 1][1] if index > 0 else None
+        high = others[index][1] if index < len(others) else None
+        rank = rank_between(low, high)
+        if rank is not None:
+            break
+        others = [(each, RANK_STEP * (n + 1)) for n, (each, _) in enumerate(others)]
+        req.conn.execute(
+            "UPDATE sortyard.item AS i SET rank = v.rank"
+            " FROM unnest(%s::text[], %s::float8[]) AS v (id, rank)"
+            " WHERE i.workspace_id = %s AND i.id = v.id",
+            ([e for e, _ in others], [r for _, r in others], req.workspace_id),
+        )
+        renumbered = len(others)
+    req.conn.execute(
+        "UPDATE sortyard.item SET rank = %s WHERE workspace_id = %s AND id = %s",
+        (rank, req.workspace_id, item_id),
+    )
+    ids = [*other_ids[:index], item_id, *other_ids[index:]]
+    new = {"rank": rank, **neighbours()}
+    facts: Doc = {
+        "reason": reason,
+        "moved": {how: anchor},
+        "old": old,
+        "new": new,
+        **({"renumbered": renumbered} if renumbered else {}),
+    }
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "item",
+        item_id,
+        action="update",
+        transition="rank",
+        before={"state": state, **old},
+        after={"state": state, **new},
+        reason=reason,
+        facts=facts,
+    )
+    return Reply(200, {"id": item_id, "state": state, "reason": reason, **new})
+
+
 _ADMIT_TEXT = ("id", "project_id", "title", "lane", "repository")
 _ADMIT_OPTIONAL = {"risk_tier": "medium", "base": "main", "milestone_id": None, "replaces": None}
 _ADMIT_LISTS = ("needs", "blocked_by")

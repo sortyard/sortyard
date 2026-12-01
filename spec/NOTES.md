@@ -178,9 +178,14 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `source` (`createBacklogEntry`): where an entry came from, as free text: `native` (the
   default) or an importer's reference such as `plane:WALWARDEN-12`. Fixed at creation. No
   importer lives in this repository.
+- `before`, `after`, `top`, `bottom`, `reason` (`rankItem`): where to move an item that has not
+  started (state `admitted` or `waiting`) in its lane's queue: just before or after another item
+  of its project and lane, or first or last; `reason` is required and is carried by the audit-log
+  entry and the item's timeline. The scheduler starts startable items in this rank order, ties
+  by admission order; `blocked_by` still decides what can start.
 - `before`, `after`, `to` (`rankBacklogEntry`): where to move an open entry: just before or
   just after another open entry of its project, or `top` or `bottom`. Rank orders open entries
-  only; once admitted, an item is ordered by its links alone.
+  only; once admitted, an item is ordered by its rank (`rankItem`), and links decide what can start.
 - `reason` (`dropBacklogEntry`): why an entry is dropped. Stored as the entry's `drop_reason` and carried by its audit-log entry and by its ledger
   Event's `facts.reason`.
 - `lane`, `repository`, `base`, `risk_tier`, `needs` (`admitBacklogEntry`): what the admission

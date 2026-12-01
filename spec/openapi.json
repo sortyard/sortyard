@@ -17613,6 +17613,167 @@
           "operator"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/rank": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "rankItem",
+        "summary": "Move an item that has not started within its lane's queue",
+        "tags": [
+          "Work"
+        ],
+        "description": "Moves the item to just before or just after another item of its project and lane, or to the top or the bottom of them. Exactly one of `before`, `after`, `top: true` or `bottom: true`, and a `reason`. The scheduler starts a lane's startable items in rank order (ties by admission order); `blocked_by` still decides what can start, so a blocked item ranked first still waits. Only an item that has not started is ranked: state `admitted` or `waiting` (409, `state`); a target that is not another item of the same project and lane is refused (409, `anchor`). Moves are serialised with the lane's scheduler. One audit log entry (the item, its old and new neighbours, the reason) and one event on the item's timeline are written.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "before": {
+                    "$ref": "common.schema.json#/$defs/id",
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the item just before this item."
+                  },
+                  "after": {
+                    "$ref": "common.schema.json#/$defs/id",
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the item just after this item."
+                  },
+                  "top": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the item first.",
+                    "const": true
+                  },
+                  "bottom": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Place the item last.",
+                    "const": true
+                  },
+                  "reason": {
+                    "x-sortyard-api-defined": true,
+                    "description": "Why the item is moved.",
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK: the item as ranked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "state",
+                    "reason",
+                    "rank",
+                    "before",
+                    "after"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    },
+                    "state": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "rank": {
+                      "type": "number"
+                    },
+                    "before": {
+                      "description": "The item now just behind this one in the queue, or null.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "after": {
+                      "description": "The item now just ahead of this one, or null.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "The service runs without a workflow engine, or the engine did not answer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
     }
   },
   "components": {
