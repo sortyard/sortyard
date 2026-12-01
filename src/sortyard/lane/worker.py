@@ -83,6 +83,9 @@ CLONE, AGENT = "clone", "agent"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 TERMINATION_LOG = "/dev/termination-log"
 
+# The branch a worker pushes is the one the adapters find the pull request by.
+branch = branch_of
+
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -161,7 +164,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        "branch": branch_of(item),
+        "branch": branch(item),
         "spec": dict(work.spec),
         "agent": list(config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
