@@ -27,6 +27,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -47,7 +48,6 @@ from sortyard.lane.worker import (
     Launcher,
     Work,
     WorkerConfig,
-    branch,
     item_label,
     job_name,
     outcome_of,
@@ -396,12 +396,9 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
         )
         assert (fix["mode"], fix["finding"], fix["agent"]) == ("fix", finding, ["agent", "--fix"])
         assert "missing-fix-txt" in fix["text"] and "does not add fix.txt" in fix["text"]
-        # SORTYARD-240: a finding the change does not cause (fixed on the base) is answered by a
-        # fix that commits nothing, which the worker reports as no-change.
-        assert (
-            "Fix this finding and nothing else; if the change does not cause it, commit nothing:"
-            in (fix["text"])
-        )
+        # A review with several findings: the fixer fixes each, and names any not caused by it.
+        assert "Fix each finding listed in findings, and nothing else" in fix["text"]
+        assert "say so for that finding and fix the others" in fix["text"]
         # A review finding is shown whole: nothing to reproduce.
         assert "reproduce the failed checks" not in fix["text"]
 
@@ -930,3 +927,30 @@ def test_an_item_whose_build_meets_a_model_capacity_limit_waits_for_the_reset_th
         head = remote_head(bare, "sortyard/ITEM-1")
         assert head is not None and events[6]["detail"] == {"head": head}
         assert [event["attempt"] for event in events if event["state"] == "building"] == [1, 2]
+
+
+def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_review_does_not() -> (
+    None
+):
+    """A commit that fails the repository's CI costs a round (sy-secret-store, 2026-12-01)."""
+    with world() as w:
+        launcher = w.launcher()
+        checks = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD}
+        review = {"finding": "k", "findings": [{"key": "k", "text": "t"}], "head": HEAD}
+        for item, state, dispatch, detail in (
+            ("ITEM-1", "building", 3, None),
+            ("ITEM-2", "fixing", 4, review),
+            ("ITEM-3", "fixing", 5, checks),
+        ):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, state, dispatch, detail=detail))
+            text = json.loads(
+                w.cluster.get("configmap", job_name(TENANT, item, dispatch))["data"][BRIEF_KEY]
+            )["text"]
+            assert "run the steps of the repository's CI workflow (.github/workflows)" in text
+            assert "starting with its install step" in text
+        assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
+        text = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
+        )["text"]
+        assert "CI workflow" not in text

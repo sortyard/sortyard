@@ -83,9 +83,6 @@ CLONE, AGENT = "clone", "agent"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 TERMINATION_LOG, RESULT_LIMIT = "/dev/termination-log", 4096
 
-# The branch a worker pushes is the one the adapters find the pull request by.
-branch = branch_of
-
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -130,9 +127,7 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        missing = sorted(
-            {BUILD, FIX, REVIEW} - {mode for mode, argv in self.agents.items() if argv}
-        )
+        missing = sorted({BUILD, FIX, REVIEW} - {m for m, argv in self.agents.items() if argv})
         if missing:
             raise ValueError(f"no agent command for {missing}")
 
@@ -164,7 +159,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        "branch": branch(item),
+        "branch": branch_of(item),
         "spec": dict(work.spec),
         "agent": list(config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
@@ -179,7 +174,8 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
     if mode == FIX:
         made["finding"] = detail
         lines += [
-            "Fix this finding and nothing else; if the change does not cause it, commit nothing:",
+            "Fix each finding listed in findings, and nothing else; if one is not caused by this "
+            "change, say so for that finding and fix the others:",
             json.dumps(detail, indent=2, sort_keys=True),
         ]
         # Failed checks reach the brief by name only (from checking, or as merging's finding).
@@ -204,7 +200,12 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "lists is not an approval."
         ]
     else:
-        lines += ["Commit your work on the checked-out branch. Do not push; the worker pushes."]
+        lines += [
+            "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
+            "that your work can affect, starting with its install step; commit only when they "
+            "pass, or when the finding explains why one cannot. Commit your work on the "
+            "checked-out branch. Do not push; the worker pushes."
+        ]
     made["text"] = "\n".join(lines) + "\n"
     return made
 
@@ -265,8 +266,7 @@ def manifest(
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
-            {"name": "work", "emptyDir": {}},
-            {"name": "state", "emptyDir": {}},
+            *({"name": n, "emptyDir": {}} for n in ("work", "state")),
         ],
     }
     return {
