@@ -238,3 +238,35 @@ def test_a_disabled_operators_token_is_refused_and_none_is_issued_for_it(api: Ap
     # Enabled again, its token is honoured again.
     set_state(api, "op-leaving", "active")
     assert api.call("GET", f"/v1/workspaces/{WS}/decisions", token=token).status == 200
+
+
+@requires_postgres
+def test_get_session_reports_the_token_and_never_the_token(api: Api) -> None:
+    """getSession: workspace, role, actor, scope and expiry for operator and project-scoped
+    tokens; 401 for a revoked or unknown one."""
+    admin = api.call("GET", "/v1/session", "admin")
+    assert admin.status == 200, admin.body
+    assert admin.body["workspace_id"] == WS
+    assert admin.body["role"] == "admin"
+    assert admin.body["actor"]["kind"] == "operator"
+    assert admin.body["project_id"] is None
+    assert admin.body["expires_at"]
+    assert api.tokens["admin"] not in str(admin.body)
+    assert auth.hash_token(api.tokens["admin"]) not in str(admin.body)
+
+    issued = api.issue("sensor", project_id="proj-a")
+    assert issued.status == 201, issued.body
+    scoped = api.call("GET", "/v1/session", token=issued.body["token"])
+    assert scoped.status == 200, scoped.body
+    assert scoped.body["role"] == "sensor"
+    assert scoped.body["actor"]["kind"] == "agent"
+    assert scoped.body["project_id"] == "proj-a"
+
+    assert api.call("GET", "/v1/session", token="sy_unknown").status == 401
+    assert api.call("GET", "/v1/session").status == 401
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+            [auth.hash_token(issued.body["token"])],
+        )
+    assert api.call("GET", "/v1/session", token=issued.body["token"]).status == 401

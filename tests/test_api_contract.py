@@ -316,6 +316,7 @@ def test_unauthenticated_calls_are_refused(api: Api, op_id: str) -> None:
 # A successful call of every routed operation, in an order the state machines accept; each
 # response is checked against the spec. Roles are the matrix's; ``expect`` is the success code.
 SCENARIO: list[tuple[str, str, int]] = [
+    ("getSession", "viewer", 200),
     ("getProjectQueue", "grooming-agent", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),

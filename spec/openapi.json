@@ -211,6 +211,133 @@
         ]
       }
     },
+    "/v1/session": {
+      "get": {
+        "operationId": "getSession",
+        "summary": "The workspace, role, actor and scope of the calling token",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Answers from the bearer token alone, so it lives outside /v1/workspaces/{workspace_id}: the token names its workspace. 200 for a live token of any role, 401 for an unknown, expired or revoked one (or one whose role binding no longer grants it). project_id is null when the token is workspace-wide. Neither the token nor its hash is ever returned.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "workspace_id",
+                    "role",
+                    "actor",
+                    "project_id",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "workspace_id": {
+                      "$ref": "common.schema.json#/$defs/id"
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "admin",
+                        "operator",
+                        "viewer",
+                        "conductor",
+                        "build-worker",
+                        "sensor",
+                        "grooming-agent"
+                      ]
+                    },
+                    "actor": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "operator",
+                            "agent"
+                          ]
+                        },
+                        "id": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "build-worker"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "sensor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "build-worker",
+          "sensor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "get_session"
+      }
+    },
     "/v1/workspaces": {
       "get": {
         "operationId": "listWorkspaces",

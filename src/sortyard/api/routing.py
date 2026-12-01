@@ -139,7 +139,8 @@ def _authorized(
                 "role",
             )
         )
-    workspace_id = params.pop("workspace_id")
+    # Operations outside /v1/workspaces/{workspace_id} (getSession) take it from the token.
+    workspace_id = params.pop("workspace_id", principal.workspace_id)
     if principal.workspace_id != workspace_id:
         return problem(
             ApiError(403, "Forbidden", "the token belongs to another workspace", "workspace")

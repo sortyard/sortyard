@@ -16,6 +16,7 @@ import copy
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC
 from typing import Any
 
 from psycopg import sql
@@ -1247,6 +1248,24 @@ _ITEM = (
     "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
     " WHERE i.workspace_id = %s AND i.id = %s"
 )
+
+
+@handles("getSession")
+def get_session(req: Request) -> Reply:
+    """What the bearer token is: its workspace, role, actor and scope. Never the token."""
+    principal = req.principal
+    expires = principal.expires_at
+    assert expires is not None
+    return Reply(
+        200,
+        {
+            "workspace_id": principal.workspace_id,
+            "role": principal.role,
+            "actor": dict(principal.actor),
+            "project_id": principal.project_id,
+            "expires_at": expires.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        },
+    )
 
 
 @handles("getItem")
