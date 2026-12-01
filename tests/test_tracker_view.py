@@ -132,6 +132,17 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
         row["id"] for row in api.ws("GET", "/projects/proj-b/queue", "admin").body["items"]
     ] == ["ELSEWHERE"]
 
+    # The projects with their items counted by state kind; unstarted items count as queue.
+    projects = api.ws("GET", "/item-projects", "viewer")
+    assert projects.status == 200, projects.body
+    counts = {row["project_id"]: row["counts"] for row in projects.body["items"]}
+    assert [row["project_id"] for row in projects.body["items"]] == sorted(counts)
+    assert counts["proj-a"]["work"] == 1 and counts["proj-a"]["terminal"] == 1
+    assert sum(counts["proj-a"].values()) == 6  # item-1, A, B, C, D, DONE; not proj-b or the other tenant's
+    assert counts["proj-b"]["queue"] == 1
+    confined = api.ws("GET", "/item-projects", "grooming-agent")
+    assert [row["project_id"] for row in confined.body["items"]] == ["proj-a"]
+
     # The timeline of one item: its events in ledger order.
     timeline = api.ws("GET", "/items/A/timeline", "viewer")
     assert timeline.status == 200, timeline.body

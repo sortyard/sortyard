@@ -15632,6 +15632,129 @@
         "x-sortyard-capability": "token.issue"
       }
     },
+    "/v1/workspaces/{workspace_id}/item-projects": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listItemProjects",
+        "summary": "The projects that have items, with their items counted by state kind",
+        "tags": [
+          "Work"
+        ],
+        "description": "A read of the projection the tracker view reads (HARNESS-V3 section 3.2), for a console's project picker: each project of this workspace that has items, ordered by project_id, with its items counted by state kind (`queue`, `work`, `need`, `decision`, `terminal`). An item not yet started counts under `queue`. A token confined to a project sees only that project.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "project_id",
+                          "counts"
+                        ],
+                        "properties": {
+                          "project_id": {
+                            "type": "string"
+                          },
+                          "counts": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "queue",
+                              "work",
+                              "need",
+                              "decision",
+                              "terminal"
+                            ],
+                            "properties": {
+                              "queue": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "work": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "need": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "decision": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "terminal": {
+                                "type": "integer",
+                                "minimum": 0
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_item_projects"
+      }
+    },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/queue": {
       "parameters": [
         {
