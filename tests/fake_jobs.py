@@ -245,6 +245,21 @@ class FakeCluster:
             orphan = (request or {}).get("propagationPolicy") == "Orphan"
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
+        if method == "PUT":
+            # A replace of a Secret: the body is the whole object; identity is kept.
+            replaced = copy.deepcopy(request)
+            if (replaced.get("metadata") or {}).get("name") != name:
+                return self._status(422, "Invalid", "metadata.name: does not match the path")
+            keep = ("namespace", "uid", "creationTimestamp")
+            replaced["metadata"].update({k: current["metadata"][k] for k in keep})
+            self._serial += 1
+            replaced["metadata"]["resourceVersion"] = str(self._serial)
+            data = dict(replaced.get("data") or {})
+            for key, value in (replaced.pop("stringData", None) or {}).items():
+                data[key] = base64.b64encode(value.encode()).decode()
+            replaced["data"] = data
+            self.objects[(resource, name)] = replaced
+            return 200, copy.deepcopy(replaced)
         if method == "PATCH":
             # A JSON merge patch (RFC 7386) of a Secret, as far as the port uses one.
             merged = copy.deepcopy(current)

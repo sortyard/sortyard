@@ -43,6 +43,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.kernel.enabled }}
+      serviceAccountName: {{ $name }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -78,6 +81,9 @@ spec:
             # Admission checks an item against the lane capability files the kernel reads.
             - name: SORTYARD_LANES_DIR
               value: /etc/sortyard/lanes
+            # Where the credential store (sortyard.secrets) keeps a slot's Secret.
+            - name: SORTYARD_WORKER_NAMESPACE
+              value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
             {{- end }}
           readinessProbe:
             httpGet:
@@ -106,3 +112,55 @@ spec:
           configMap:
             name: {{ include "sortyard.lanes.fullname" . }}
           {{- end }}
+{{- if .Values.kernel.enabled }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+{{- if .Values.kernel.workers.sameCluster }}
+---
+# The credential store (src/sortyard/secrets) in the worker namespace: get, update and delete
+# on exactly the four credential Secrets, and create on Secrets (a create cannot be limited by
+# name). The API never reads a value back: describe asks for metadata only. Nothing else.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      {{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
+      - sortyard-credential-{{ $slot }}
+      {{- end }}
+    verbs: ["get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

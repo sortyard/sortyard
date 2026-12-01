@@ -45,7 +45,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import __version__
+from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
@@ -316,6 +316,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--issue-operator-token needs a role binding id")
         return issue_operator_token(Config.from_env(), args.issue_operator_token, args.ttl)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    try:
+        secrets.resolve()  # an unknown SORTYARD_CREDENTIAL_STORE stops the service here
+    except secrets.CredentialStoreError as error:
+        print(f"sortyard-api: {error}", file=sys.stderr)
+        return 2
     server = make_server(Config.from_env())
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:

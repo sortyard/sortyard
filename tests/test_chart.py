@@ -913,6 +913,9 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("ServiceAccount", "sy-sortyard-kernel"),
         ("Role", "sy-sortyard-kernel"),
         ("RoleBinding", "sy-sortyard-kernel"),
+        ("ServiceAccount", "sy-sortyard-api"),
+        ("Role", "sy-sortyard-api"),
+        ("RoleBinding", "sy-sortyard-api"),
         ("ConfigMap", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-lanes"),
     }
@@ -1557,3 +1560,32 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
     nothing = run("127.0.0.1:9")  # the discard port: nothing answers there
     assert nothing.returncode != 0 and "127.0.0.1:9" in nothing.stderr
     assert time.monotonic() - began < 60
+
+
+def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_namespace(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The API's Role: create on Secrets, get/update/delete on the four credential Secrets."""
+    from sortyard.secrets.slots import secret_names
+
+    for namespace in ("", "lanes"):
+        over = {"workers": {"namespace": namespace}} if namespace else {}
+        on = keyed(render(*kernel_values(tmp_path, **over)))
+        role = on[("Role", "sy-sortyard-api")]
+        assert role["metadata"]["namespace"] == (namespace or NAMESPACE)
+        assert on[("RoleBinding", "sy-sortyard-api")]["metadata"]["namespace"] == (
+            namespace or NAMESPACE
+        )
+        by_verbs = {tuple(rule["verbs"]): rule for rule in role["rules"]}
+        assert len(role["rules"]) == 2
+        for rule in role["rules"]:
+            assert rule["apiGroups"] == [""] and rule["resources"] == ["secrets"]
+        assert "resourceNames" not in by_verbs[("create",)]
+        named_rule = by_verbs[("get", "update", "delete")]
+        assert sorted(named_rule["resourceNames"]) == sorted(secret_names())
+        subject = on[("RoleBinding", "sy-sortyard-api")]["subjects"][0]
+        assert subject["name"] == "sy-sortyard-api"
+        api = on[("Deployment", "sy-sortyard-api")]
+        assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
+        env = env_of(container_of(api, "api"))
+        assert env["SORTYARD_WORKER_NAMESPACE"]["value"] == (namespace or NAMESPACE)

@@ -105,6 +105,8 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         for template, methods in document["paths"].items()
         for method, operation in methods.items()
     }
+    # The credential store's replace is held by tests/test_secret_store.py, not by this port.
+    documented.pop("replaceCoreV1NamespacedSecret")
     # The client used every vendored operation and nothing else.
     assert {exchange.operation for exchange in exchanges} == set(documented)
     kinds: set[str] = set()

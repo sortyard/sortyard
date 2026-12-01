@@ -6,8 +6,8 @@
 
 - Source: <https://raw.githubusercontent.com/kubernetes/kubernetes/v1.31.4/api/openapi-spec/swagger.json>
 - Version: Kubernetes v1.31.4 (the version the local replica is tested with).
-- Contents: the eleven operations the port uses (create, read, list and delete a batch/v1
-  Job; create and delete a core/v1 ConfigMap; create, read, patch and delete a core/v1 Secret;
+- Contents: the twelve operations the ports use (create, read, list and delete a batch/v1
+  Job; create and delete a core/v1 ConfigMap; create, read, replace, patch and delete a core/v1 Secret;
   list core/v1 Pods) with their parameters and the media types they consume, and every
   definition those operations reach.
 - Changes: `description` texts are dropped. Nothing else is edited.
