@@ -1009,3 +1009,30 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_a_nul_is_dropped_many_failed_checks_keep_their_bounds_and_a_missing_output_is_read() -> (
+    None
+):
+    with world() as w:
+        w.checks = tuple(f"t{n}" for n in range(6))
+        ci = CiAdapter(w.port, w.target_of)
+        head = w.open().head
+        lines = "\n".join(f"line {n}\0" for n in range(300))
+        for name in w.checks:
+            w.fake.check(w.repo, head, name, "failure", output=("T\0", "S" * 4000), log=lines)
+        red = ci(call("checking"))
+        assert red is not None and len(red["detail"]["outputs"]) == 6
+        for out in red["detail"]["outputs"]:
+            assert len(out["summary"]) == 4000 and "\0" not in out["title"] + out["log"]
+            assert out["log"].splitlines()[-1] == "line 299" and out["log"].count("\n") == 199
+
+        def no_output(path: str, reply: Any) -> Any:
+            if "check-runs" not in path:
+                return reply
+            runs = [{k: v for k, v in r.items() if k != "output"} for r in reply["check_runs"]]
+            return {**reply, "check_runs": runs}
+
+        w.fake.mutate = no_output
+        red = ci(call("checking"))
+        assert red is not None and red["detail"]["failed"] == sorted(w.checks)

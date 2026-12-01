@@ -47,6 +47,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -73,9 +74,8 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
-# A finding's bounds: summary, log chars and log lines of a check, and the chars of all of them
-# (the brief is one 1 MiB ConfigMap: the share of each failed check shrinks with their number).
-SUMMARY, LOG, LOG_LINES, TOTAL = 4000, 20000, 200, 100000
+# A finding's bounds: a check's summary, log chars and log lines; how many checks (of 1 MiB).
+SUMMARY, LOG, LOG_LINES, OUTPUTS = 4000, 20000, 200, 20
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
@@ -133,7 +133,7 @@ class Check:
     conclusion: str | None
     at: str = ""  # when it completed, else when it started: the latest run of a name counts
     id: int = 0  # of a GitHub Actions check, the id of its job
-    output: tuple[str, str] = ("", "")  # its title and summary
+    output: tuple[str, ...] = ("", "")  # its title and summary
 
     @property
     def done(self) -> bool:
@@ -261,9 +261,8 @@ class HttpGitHub:
         redirect: bool = False,
     ) -> Any:
         path = urllib.parse.quote(path, safe="/")
-        url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
         request = urllib.request.Request(
-            url,
+            self._base + path + ("?" + urllib.parse.urlencode(query) if query else ""),
             data=None if body is None else json.dumps(body).encode(),
             method=method,
             headers={
@@ -355,26 +354,24 @@ class HttpGitHub:
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         def shape(reply: Any) -> tuple[int, list[Check]]:
-            runs = [
+            return int(reply["total_count"]), [
                 Check(
                     str(run["name"]),
                     str(run["status"]),
                     run["conclusion"],
                     str(run.get("completed_at") or run.get("started_at") or ""),
                     int(run["id"]),
-                    (run["output"]["title"] or "", run["output"]["summary"] or ""),
+                    tuple((run.get("output") or {}).get(k) or "" for k in ("title", "summary")),
                 )
                 for run in reply["check_runs"]
             ]
-            return int(reply["total_count"]), runs
 
         found: list[Check] = []
-        path = f"/repos/{repository}/commits/{sha}/check-runs"
+        url = f"/repos/{repository}/commits/{sha}/check-runs"
         for page in count(1):
-            query = {"per_page": 100, "page": page}
-            total, runs = self._read(shape, "GET", path, token, query=query)
-            found += runs
-            if not runs or len(found) >= total:
+            total, new = self._read(shape, "GET", url, token, query={"per_page": 100, "page": page})
+            found += new
+            if not new or len(found) >= total:
                 break
         return tuple(found)
 
@@ -383,7 +380,8 @@ class HttpGitHub:
         where = self._call("GET", path, token.value, redirect=True)  # no credential for its target
         try:
             with self._opener.open(urllib.request.Request(where), timeout=self._timeout) as log:
-                return str(log.read().decode(errors="replace"))
+                ends = deque(iter(lambda: log.read(4 * LOG), b""), maxlen=2)  # not all of a big log
+                return b"".join(ends)[-4 * LOG :].decode(errors="replace")
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise GitHubError(0, "GET", path, f"no log ({type(error).__name__})") from None
 
@@ -458,9 +456,7 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        if self.outcome is None:
-            return None
-        return {"outcome": self.outcome, "detail": dict(self.detail)}
+        return {"outcome": self.outcome, "detail": dict(self.detail)} if self.outcome else None
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -468,7 +464,7 @@ def _waiting(why: str, **more: Any) -> Observation:
 
 
 class _Adapter:
-    PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES  # the job logs need more: see LOGS
+    PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES  # the job logs ask for more
     _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
@@ -524,19 +520,16 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    def _output(self, target: Target, run: Check, share: int) -> dict[str, Any]:
-        """What a failed check says, bounded: its conclusion, title and summary and the tail of
-        its job's log (`log` says it is unreadable when it cannot be: the installation may lack
-        `actions`)."""
+    def _output(self, target: Target, run: Check) -> dict[str, Any]:
+        """What a failed check says, bounded: conclusion, title, summary and the tail of its job's
+        log (`log` says it is unreadable: the installation may lack `actions`). No NUL: jsonb."""
         made = {"name": run.name, "conclusion": run.conclusion, "log": "log unreadable"}
-        made["title"], made["summary"] = (each[: min(SUMMARY, share // 5)] for each in run.output)
+        made["title"], made["summary"] = (each[:SUMMARY].replace("\0", "") for each in run.output)
         repo = target.repository
         with suppress(GitHubError):
-            token = self._port.token(
-                repo, permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
-            )
-            log = self._port.job_log(token, repo, run.id)
-            made["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-min(LOG, share) :]
+            wanted = permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
+            log = self._port.job_log(self._port.token(repo, wanted), repo, run.id)
+            made["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-LOG:].replace("\0", "")
         return made
 
     def _look(
@@ -548,8 +541,7 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            share = TOTAL // len(names)
-            out = [self._output(target, latest[name], share) for name in names]
+            out = [self._output(target, latest[n]) for n in names[:OUTPUTS]]
             finding = CHECKS_FAILED + ", ".join(names)  # the same on every look: it is a key
             return Observation("red", {**seen, "finding": finding, "failed": names, "outputs": out})
         if state == "pending":

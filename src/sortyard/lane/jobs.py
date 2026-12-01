@@ -207,8 +207,7 @@ class KubeJobs:
         return created is not None
 
     def status(self, name: str) -> JobStatus | None:
-        job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
-        if job is None:
+        if (job := self._call("GET", f"{self._batch}/jobs/{name}", absent=404)) is None:
             return None
         phase = _phase(job)
         if phase == RUNNING:
@@ -240,8 +239,8 @@ class KubeJobs:
                 self.delete(job["metadata"]["name"])
 
     def secret_minted(self, name: str) -> str | None:
-        found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)
-        if found is None:
+        path = f"{self._core}/secrets/{name}"
+        if (found := self._call("GET", path, absent=404, accept=METADATA_ONLY)) is None:
             return None
         return str((found["metadata"].get("annotations") or {}).get(MINTED, ""))
 
