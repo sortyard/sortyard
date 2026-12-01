@@ -604,6 +604,10 @@ class MergeAdapter(_Adapter):
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if error.status == 409 or now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
+            if now.mergeable_state == "behind":
+                # Another pull request merged into a strict base after this one was found
+                # mergeable: the next observation updates the branch.
+                return _waiting("base moved; the branch is updated next", **seen)
             return self._stuck(f"merge refused: {error.said}", **seen)
         return Observation("merged", {**seen, "sha": merged})
 

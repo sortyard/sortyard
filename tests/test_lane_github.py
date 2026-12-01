@@ -10,6 +10,7 @@ asking it for violations. No test waits a fixed time.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import traceback
 from collections.abc import Callable, Iterator, Mapping
@@ -536,6 +537,39 @@ class _MovesHead(_Wrapped):
         for name in ("test", "lint"):
             self._world.fake.check(self._world.repo, moved, name)
         return self._port.merge(token, repository, number, head, method)
+
+
+class _Refuses(_Wrapped):
+    """The merge is refused (405); the pull request read again has the given mergeable_state."""
+
+    def __init__(self, port: GitHub, state: str) -> None:
+        super().__init__(port)
+        self._state = state
+        self.refused = False
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        self.refused = True
+        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+
+    def find_pull(self, token: Token, repository: str, branch: str) -> Any:
+        found = self._port.find_pull(token, repository, branch)
+        if self.refused and found is not None:
+            return dataclasses.replace(found, mergeable_state=self._state)
+        return found
+
+
+def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
+    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
+        behind = MergeAdapter(_Refuses(w.port, "behind"), w.target_of).observe(merging)
+        assert behind.outcome is None
+        assert behind.detail["waiting"] == "base moved; the branch is updated next"
+        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
+        assert clean is not None and clean["outcome"] == "conflict"
+        assert "merge refused" in clean["detail"]["finding"]
 
 
 class _MergesTwice(_Wrapped):
