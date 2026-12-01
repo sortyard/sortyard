@@ -360,7 +360,7 @@ def test_a_lane_may_set_the_checking_limit_and_a_malformed_one_is_refused() -> N
     from sortyard.kernel import capabilities
     from sortyard.kernel.states import with_duration_limit
 
-    base = capabilities.example_text()
+    base = capabilities.example_text().replace('check-limit = "30m"\n', "")
     assert capabilities.load(base).check_limit is None
     lane = capabilities.load(base.replace('lane = "example"', 'lane = "example"\ncheck-limit = "30m"'))
     assert lane.check_limit == timedelta(minutes=30)
