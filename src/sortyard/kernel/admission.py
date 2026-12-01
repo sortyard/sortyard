@@ -24,13 +24,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import psycopg
 from psycopg.types.json import Jsonb
 
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
-
-Conn = psycopg.Connection[Any]
+from sortyard.kernel.store import Conn
 
 
 @dataclass(frozen=True)
@@ -115,12 +113,8 @@ def check(
         reasons.append(
             "no-acceptance-test: the spec names no acceptance test (each is {test, name})"
         )
-    tiers = [
-        set(state.limit.by_tier)
-        for state in (table or shipped()).states.values()
-        if state.limit and state.limit.by_tier
-    ]
-    if any(asked.risk_tier not in known for known in tiers):
+    limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
+    if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
     lane = lanes.get(asked.lane)
     if lane is None:
@@ -142,9 +136,11 @@ def check(
         (asked.tenant, list(asked.blocked_by)),
     ).fetchall()
     found = {row[0] for row in known} - {asked.item}
-    for link in asked.blocked_by:
-        if link not in found:
-            reasons.append(f"unresolved-link: blocked_by {link!r} is not an item it can wait on")
+    reasons += [
+        f"unresolved-link: blocked_by {link!r} is not an item it can wait on"
+        for link in asked.blocked_by
+        if link not in found
+    ]
     if asked.replaces is not None:
         links, old = list(asked.blocked_by), asked.replaces
         # The link writers' lock (Ledger.link): no other rewrite can pass its own check meanwhile.

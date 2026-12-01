@@ -130,9 +130,8 @@ def register(
 def _is_answer(candidate: Any, state: State) -> bool:
     """A decision answer counts only if it names one of the state's answers and says how to
     reverse it."""
-    if not isinstance(candidate, Mapping):
-        return False
-    answer, reverse = candidate.get("answer"), candidate.get("reverse")
+    given = candidate if isinstance(candidate, Mapping) else {}
+    answer, reverse = given.get("answer"), given.get("reverse")
     named = isinstance(answer, str) and answer in state.next
     return named and isinstance(reverse, str) and bool(reverse.strip())
 
@@ -157,9 +156,8 @@ async def start_item(
     for state in table.states.values():
         if state.limit and state.limit.by_tier and risk_tier not in state.limit.by_tier:
             raise ValueError(f"state {state.name!r} has no limit for risk tier {risk_tier!r}")
-    decisions = [state for state in table.states.values() if state.decision]
     if decision_default is not None and not any(
-        _is_answer(decision_default, state) for state in decisions
+        _is_answer(decision_default, state) for state in table.states.values() if state.decision
     ):
         raise ValueError("decision_default must name an answer of the table and how to reverse it")
     identifier = workflow_id(tenant, item)
@@ -418,10 +416,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 **who,
                 "state": origin.name if origin else None,
                 "cause": move["cause"],
-                "outcome": move.get("outcome"),
-                "default": move.get("default"),
-                "action": move.get("action"),
-                "request": move.get("request"),
+                **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
                 "detail": detail,
             }
             try:
@@ -435,8 +430,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]
             source, chosen = next(c for c in candidates if _is_answer(c[1], state))
-            answer: str = chosen["answer"]
-            reverse: str = chosen["reverse"]
+            answer, reverse = chosen["answer"], chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
@@ -528,17 +522,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 if deadline is None
                 else (deadline - ctx.now()).total_seconds(),
             }
-            answered = True
-            reply = None
             try:
                 reply = await ctx.step(
                     OWNER_STEP, call, limit=None if deadline is None else deadline - ctx.now()
                 )
-            except LimitPassed:
-                answered = False
-            except StepFailed:
-                answered, cause = False, "owner-failed"
-            if answered:
+            except (LimitPassed, StepFailed) as error:
+                cause = "owner-failed" if isinstance(error, StepFailed) else cause
+            else:
                 outcome = _outcome(reply)
                 if outcome is not None and outcome[0] not in state.next:
                     # Not an outcome this state has. Keep it for the record and wait out the

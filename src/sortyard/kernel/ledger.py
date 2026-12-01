@@ -20,14 +20,12 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel.item import Payload
 from sortyard.kernel.states import merged_states
-
-Conn = psycopg.Connection[Any]
-Payload = Mapping[str, Any]
+from sortyard.kernel.store import Conn
 
 LIFECYCLE_RECORD_TYPE = "harness.lifecycle.v1"
 #: The kinds of harness.lifecycle.v1 (k3s-harness control-plane/conductor/lifecycle_events.py).

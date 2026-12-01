@@ -105,15 +105,8 @@ class State:
     def kind(self) -> str:
         """What kind of state this is: terminal, decision, queue, need (a wait on a named
         need) or work."""
-        if self.terminal:
-            return "terminal"
-        if self.decision:
-            return "decision"
-        if self.queue:
-            return "queue"
-        if self.limit is not None and self.limit.kind == "by-need":
-            return "need"
-        return "work"
+        flag = next((name for name in ("terminal", "decision", "queue") if getattr(self, name)), "")
+        return flag or ("need" if self.limit and self.limit.kind == "by-need" else "work")
 
 
 @dataclass(frozen=True)
@@ -260,10 +253,9 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, 'only a decision state has limit "same-pass", and it must')
     if (default.kind == "answer") != flags["decision"]:
         raise _fail(name, "only a decision state has a default answer, and it must")
-    if flags["decision"] and default.answer not in transitions:
-        raise _fail(name, f"default answer {default.answer!r} is not one of its answers")
-    if flags["decision"] and default.on_repeat not in transitions:
-        raise _fail(name, f"on-repeat answer {default.on_repeat!r} is not one of its answers")
+    for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
+        if flags["decision"] and answer not in transitions:
+            raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
     if limit.kind == "repeat-finding" and (default.kind != "to" or default.to == name):
         # The limit passes at once when a finding repeats, so a default that stays in the
         # state would spin.
@@ -332,26 +324,21 @@ def load(text: str) -> StateTable:
             if repeat_target == ORIGIN or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
 
+    def closure(start: str) -> set[str]:
+        """The states `start` leads to, itself included; an ORIGIN answer leads nowhere."""
+        seen, frontier = {start}, [start]
+        while frontier:
+            for target in _targets(states[frontier.pop()]) - seen - {ORIGIN}:
+                seen.add(target)
+                frontier.append(target)
+        return seen
+
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
-    reaches_end = {state.name for state in states.values() if state.terminal}
-    grew = True
-    while grew:
-        grew = False
-        for state in states.values():
-            if state.name not in reaches_end and _targets(state) & reaches_end:
-                reaches_end.add(state.name)
-                grew = True
     for state in states.values():
-        if state.name not in reaches_end:
+        if not any(states[name].terminal for name in closure(state.name)):
             raise _fail(state.name, "has no exit: no path from it reaches a terminal state")
-
-    reachable, frontier = {initial[0]}, [initial[0]]
-    while frontier:
-        for target in _targets(states[frontier.pop()]):
-            if target != ORIGIN and target not in reachable:
-                reachable.add(target)
-                frontier.append(target)
+    reachable = closure(initial[0])
     for state in states.values():
         if state.name not in reachable:
             raise _fail(state.name, "cannot be reached from the initial state")
@@ -365,10 +352,6 @@ def to_record(table: StateTable) -> dict[str, Any]:
     with `from_record`, which checks nothing. So an item is never refused, mid-flight, by rules
     the loader gained after the item started.
     """
-
-    def seconds(value: timedelta | None) -> float | None:
-        return None if value is None else value.total_seconds()
-
     states: dict[str, Any] = {}
     for state in table.states.values():
         limit, default = state.limit, state.default
@@ -378,8 +361,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
             "limit": limit
             and {
                 **asdict(limit),  # its durations as seconds:
-                "duration": seconds(limit.duration),
-                "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
+                "duration": limit.duration and limit.duration.total_seconds(),
+                "by_tier": {tier: value.total_seconds() for tier, value in limit.by_tier.items()},
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
@@ -389,10 +372,6 @@ def to_record(table: StateTable) -> dict[str, Any]:
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
     """Rebuild a table from `to_record`'s output. Nothing is checked: it was, when it was made."""
-
-    def duration(value: float | None) -> timedelta | None:
-        return None if value is None else timedelta(seconds=value)
-
     states: dict[str, State] = {}
     for name, raw in record["states"].items():
         limit, default = raw["limit"], raw["default"]
@@ -403,7 +382,13 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             name,
             **{key: raw[key] for key in _PLAIN},
             limit=limit  # a record made before the round budget has no rounds: 0
-            and Limit(**{**limit, "duration": duration(limit["duration"]), "by_tier": by_tier}),
+            and Limit(
+                **{
+                    **limit,
+                    "duration": limit["duration"] and timedelta(seconds=limit["duration"]),
+                    "by_tier": by_tier,
+                }
+            ),
             default=default and Default(**default),
             next=raw["next"],
             lifecycle=raw.get("lifecycle"),

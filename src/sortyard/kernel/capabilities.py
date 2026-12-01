@@ -141,18 +141,12 @@ class Lane:
     defaults: tuple[Need, ...]
     gap_limit: timedelta | None = None
     gap_limit_text: str | None = None
-    version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
 
     def declares(self, need: Need) -> bool:
-        if need.kind in _UNNAMED:
-            return not need.name
-        if need.kind == REPOSITORY:
-            return need.name in self.repositories
-        if need.kind == SECRET:
-            return need.name in self.secrets
-        return need.kind == SERVICE and need.name in self.services
+        named = {REPOSITORY: self.repositories, SECRET: self.secrets, SERVICE: self.services}
+        return not need.name if need.kind in _UNNAMED else need.name in named.get(need.kind, ())
 
     def check(self, need: Need | str) -> Need:
         """The need, if this lane declares it; `CapabilityError` (`undeclared-need`) if not."""
@@ -297,7 +291,6 @@ def load(text: str) -> Lane:
         defaults=(),
         gap_limit=gap_limit,
         gap_limit_text=None if gap_limit_text is None else str(gap_limit_text),
-        version=1,
         slots=slots,
         projects=tuple(projects),
     )

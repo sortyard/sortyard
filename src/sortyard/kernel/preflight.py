@@ -86,10 +86,8 @@ class ProbeResult:
     output: str = ""
 
 
-class Probe(Protocol):
-    """Exercises one need of a lane: push a scratch ref, read the named secret, call the API."""
-
-    def __call__(self, need: Need, lane: Lane) -> ProbeResult: ...
+# Exercises one need of a lane: push a scratch ref, read the named secret, call the API.
+Probe = Callable[[Need, Lane], ProbeResult]
 
 
 @dataclass(frozen=True)
@@ -256,14 +254,11 @@ class Preflight:
         tenant, item = str(call["tenant"]), str(call["item"])
         dispatch = int(call["dispatch"])
         task = self._task(tenant, item)
-        records: list[ProbeRecord] = []
         lane_name, resolver = self._where(task)
         limit: str | None = None
         if isinstance(task, str):
             # No lane, so no need can be exercised: the preflight itself is the failed need.
-            records.append(
-                ProbeRecord(tenant, item, lane_name, dispatch, PREFLIGHT_NEED, False, task)
-            )
+            results = {PREFLIGHT_NEED: ProbeResult(False, task)}
         else:
             lane, limit = task.lane, task.lane.gap_limit_text
             # The lane's defaults, then the task's own needs, each once. A task need is kept
@@ -272,13 +267,11 @@ class Preflight:
             texts = dict.fromkeys([need.text for need in lane.defaults])
             for listed in task.needs:
                 texts.setdefault(listed if isinstance(listed, str) else repr(listed))
-            for text in texts:
-                result = self._probe(text, lane)
-                records.append(
-                    ProbeRecord(
-                        tenant, item, lane_name, dispatch, text, result.passed, result.output
-                    )
-                )
+            results = {text: self._probe(text, lane) for text in texts}
+        records = [
+            ProbeRecord(tenant, item, lane_name, dispatch, need, found.passed, found.output)
+            for need, found in results.items()
+        ]
         if self._sink is not None:
             for record in records:
                 self._sink(record)
@@ -328,19 +321,16 @@ class Preflight:
             self._open(tenant, item, task, PREFLIGHT_NEED, output)
             return None
         detail = call.get("detail")
-        named = detail.get("gaps") if isinstance(detail, Mapping) else None
-        named = [gap_id for gap_id in named if isinstance(gap_id, str)] if named else []
+        listed = detail.get("gaps") if isinstance(detail, Mapping) else None
+        named = [gap_id for gap_id in listed or () if isinstance(gap_id, str)]
         linked = self._gaps.for_item(tenant, item)
         # What the registry links the item to decides; the detail's names decide only when
         # the registry links it to nothing (it lost the gap items, or never had them).
-        if linked:
-            if any(gap.open for gap in linked):
-                return None
-            closed = [gap.id for gap in linked]
-        elif named and all(self._closed(gap_id) for gap_id in named):
-            closed = named
-        else:
+        if linked and any(gap.open for gap in linked):
             return None
+        if not linked and not (named and all(self._closed(gap_id) for gap_id in named)):
+            return None
+        closed = [gap.id for gap in linked] or named
         return {"outcome": "closed", "detail": {"closed_gaps": closed}}
 
     def _closed(self, gap_id: str) -> bool:
