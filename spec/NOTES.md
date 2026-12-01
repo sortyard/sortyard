@@ -187,6 +187,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   of an entry takes instead of the entry's own fields, with the meaning they have in
   `admitItem`. Nothing else of an entry is overridden at admission; it is changed with
   `updateBacklogEntry` first.
+- `provider`, `model`, `effort` (`updateProviderConfig`): what a stage's Jobs run on: provider
+  `claude` (Claude Code) or `codex` (Codex CLI), a model name token, and an effort of `low`,
+  `medium`, `high` or null. Stored per workspace and stage; a stage with nothing stored runs on
+  its policy default (`getProviderConfig` says which, as `source`).
 - `agent_role` (`issueServiceAccountToken`): the §7 agent role (`conductor`, `build-worker`,
   `sensor`, `grooming-agent`) the issued service-account token carries. It is a property of the
   token, not of a §3 object: the RoleBinding's `role` names human roles only, and agent roles

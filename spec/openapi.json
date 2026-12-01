@@ -17613,6 +17613,315 @@
           "operator"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/provider-config": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getProviderConfig",
+        "summary": "The provider, model and effort each stage runs on",
+        "tags": [
+          "Admin"
+        ],
+        "description": "One entry per stage (`build`, `fix`, `review`, `view`), in that order. `source` is `stored` when an admin has set it (updateProviderConfig), else `default`: build, fix and view on provider `claude` model `opus`; review on provider `codex` model `gpt-6.2-sol` effort `high`. A default carries no `updated_by` or `updated_at`.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "stage",
+                          "provider",
+                          "model",
+                          "effort",
+                          "source",
+                          "updated_by",
+                          "updated_at"
+                        ],
+                        "properties": {
+                          "stage": {
+                            "type": "string",
+                            "enum": [
+                              "build",
+                              "fix",
+                              "review",
+                              "view"
+                            ]
+                          },
+                          "provider": {
+                            "type": "string",
+                            "enum": [
+                              "claude",
+                              "codex"
+                            ]
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "effort": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "low",
+                              "medium",
+                              "high",
+                              null
+                            ]
+                          },
+                          "source": {
+                            "type": "string",
+                            "enum": [
+                              "stored",
+                              "default"
+                            ]
+                          },
+                          "updated_by": {
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          },
+                          "updated_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ],
+        "x-sortyard-mcp-tool": "get_provider_config"
+      }
+    },
+    "/v1/workspaces/{workspace_id}/provider-config/{stage}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "stage",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "build",
+              "fix",
+              "review",
+              "view"
+            ]
+          }
+        }
+      ],
+      "put": {
+        "operationId": "updateProviderConfig",
+        "summary": "Set the provider, model and effort a stage runs on",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only: it decides which credentials and spend every Job uses. Replaces the stage's entry whole; `effort` omitted or null means the provider's own. The change is audited (object kind `provider_config`). An unknown provider, an effort outside low/medium/high, an empty or non-token model, or an unknown stage is 422.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "model"
+                ],
+                "properties": {
+                  "provider": {
+                    "x-sortyard-api-defined": true,
+                    "type": "string",
+                    "enum": [
+                      "claude",
+                      "codex"
+                    ]
+                  },
+                  "model": {
+                    "x-sortyard-api-defined": true,
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$"
+                  },
+                  "effort": {
+                    "x-sortyard-api-defined": true,
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      null
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "stage",
+                    "provider",
+                    "model",
+                    "effort",
+                    "source",
+                    "updated_by",
+                    "updated_at"
+                  ],
+                  "properties": {
+                    "stage": {
+                      "type": "string",
+                      "enum": [
+                        "build",
+                        "fix",
+                        "review",
+                        "view"
+                      ]
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "claude",
+                        "codex"
+                      ]
+                    },
+                    "model": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "effort": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        null
+                      ]
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "stored",
+                        "default"
+                      ]
+                    },
+                    "updated_by": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "updated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
     }
   },
   "components": {

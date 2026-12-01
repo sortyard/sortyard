@@ -1241,6 +1241,97 @@ def list_item_projects(req: Request) -> Reply:
     )
 
 
+PROVIDER_STAGES = ("build", "fix", "review", "view")
+PROVIDERS = ("claude", "codex")
+EFFORTS = ("low", "medium", "high")
+#: What a stage runs on when nothing is stored (policy defaults).
+PROVIDER_DEFAULTS: dict[str, Doc] = {
+    "build": {"provider": "claude", "model": "opus", "effort": None},
+    "fix": {"provider": "claude", "model": "opus", "effort": None},
+    "review": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+    "view": {"provider": "claude", "model": "opus", "effort": None},
+}
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
+
+
+def provider_entry(stage: str, row: Doc | None) -> Doc:
+    if row is None:
+        return {
+            "stage": stage,
+            **PROVIDER_DEFAULTS[stage],
+            "source": "default",
+            "updated_by": None,
+            "updated_at": None,
+        }
+    return {
+        "stage": stage,
+        "provider": row["provider"],
+        "model": row["model"],
+        "effort": row["effort"],
+        "source": "stored",
+        "updated_by": row["updated_by"],
+        "updated_at": row["updated_at"].astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def stored_provider_rows(req: Request, stage: str | None = None) -> dict[str, Doc]:
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(
+            "SELECT * FROM sortyard.provider_config WHERE workspace_id = %s"
+            " AND (%s::text IS NULL OR stage = %s::text)",
+            (req.workspace_id, stage, stage),
+        ).fetchall()
+    return {row["stage"]: row for row in rows}
+
+
+@handles("getProviderConfig")
+def get_provider_config(req: Request) -> Reply:
+    """One entry per stage: what is stored, else the policy default."""
+    stored = stored_provider_rows(req)
+    return Reply(200, {"items": [provider_entry(s, stored.get(s)) for s in PROVIDER_STAGES]})
+
+
+@handles("updateProviderConfig")
+def update_provider_config(req: Request) -> Reply:
+    stage = req.params["stage"]
+    if stage not in PROVIDER_STAGES:
+        raise unprocessable(f"stage must be one of {list(PROVIDER_STAGES)}")
+    body = object_body(req)
+    closed(body, {"provider", "model", "effort"}, {"provider", "model"})
+    provider = body["provider"]
+    if provider not in PROVIDERS:
+        raise unprocessable(f"provider must be one of {list(PROVIDERS)}")
+    model = body["model"]
+    if not isinstance(model, str) or not _MODEL.match(model):
+        raise unprocessable("model must be a non-empty token")
+    effort = body.get("effort")
+    if effort is not None and effort not in EFFORTS:
+        raise unprocessable(f"effort must be one of {list(EFFORTS)} or null")
+    before = provider_entry(stage, stored_provider_rows(req, stage).get(stage))
+    req.conn.execute(
+        "INSERT INTO sortyard.provider_config"
+        " (workspace_id, stage, provider, model, effort, updated_by)"
+        " VALUES (%s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT (workspace_id, stage) DO UPDATE SET provider = excluded.provider,"
+        " model = excluded.model, effort = excluded.effort,"
+        " updated_by = excluded.updated_by, updated_at = now()",
+        (req.workspace_id, stage, provider, model, effort, Jsonb(req.actor)),
+    )
+    after = provider_entry(stage, stored_provider_rows(req, stage)[stage])
+    facts = ("provider", "model", "effort")
+    store.audit(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "update",
+        "provider_config",
+        stage,
+        {k: before[k] for k in facts},
+        {k: after[k] for k in facts},
+    )
+    return Reply(200, after)
+
+
 def load_item(req: Request) -> str:
     """The item this request names, checked to exist in the workspace and the caller's scope."""
     item_id = req.params["item_id"]

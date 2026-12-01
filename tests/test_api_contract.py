@@ -176,6 +176,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "project_id": "proj-a",
         "item_id": "item-1",
         "backlog_entry_id": "bl-contract",
+        "stage": "build",
     }
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
@@ -213,6 +214,7 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
+    "updateProviderConfig": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "low"},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
     "admitBacklogEntry": {"repository": "example/app", "needs": []},
@@ -317,6 +319,8 @@ def test_unauthenticated_calls_are_refused(api: Api, op_id: str) -> None:
 # response is checked against the spec. Roles are the matrix's; ``expect`` is the success code.
 SCENARIO: list[tuple[str, str, int]] = [
     ("getSession", "viewer", 200),
+    ("getProviderConfig", "viewer", 200),
+    ("updateProviderConfig", "admin", 200),
     ("listItemProjects", "grooming-agent", 200),
     ("getProjectQueue", "grooming-agent", 200),
     ("listItems", "viewer", 200),
