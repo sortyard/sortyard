@@ -121,9 +121,7 @@ def test_initial_load_is_within_the_gzip_budget() -> None:
 
 def test_initial_load_counts_assets_the_stylesheet_loads(tmp_path: Path) -> None:
     (tmp_path / "assets").mkdir()
-    (tmp_path / "index.html").write_text(
-        '<link rel="stylesheet" href="/console/assets/a.css">'
-    )
+    (tmp_path / "index.html").write_text('<link rel="stylesheet" href="/console/assets/a.css">')
     (tmp_path / "assets" / "a.css").write_text("body{background:url(./bg.png)}")
     (tmp_path / "assets" / "bg.png").write_bytes(b"x")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/bg.png"}
