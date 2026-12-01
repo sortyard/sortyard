@@ -324,21 +324,26 @@ def load(text: str) -> StateTable:
             if repeat_target == ORIGIN or states[repeat_target].kind != "need":
                 raise _fail(state.name, "on-repeat must lead to a wait on a named need")
 
-    def closure(start: str) -> set[str]:
-        """The states `start` leads to, itself included; an ORIGIN answer leads nowhere."""
-        seen, frontier = {start}, [start]
-        while frontier:
-            for target in _targets(states[frontier.pop()]) - seen - {ORIGIN}:
-                seen.add(target)
-                frontier.append(target)
-        return seen
-
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
+    reaches_end = {state.name for state in states.values() if state.terminal}
+    grew = True
+    while grew:
+        grew = False
+        for state in states.values():
+            if state.name not in reaches_end and _targets(state) & reaches_end:
+                reaches_end.add(state.name)
+                grew = True
     for state in states.values():
-        if not any(states[name].terminal for name in closure(state.name)):
+        if state.name not in reaches_end:
             raise _fail(state.name, "has no exit: no path from it reaches a terminal state")
-    reachable = closure(initial[0])
+
+    reachable, frontier = {initial[0]}, [initial[0]]
+    while frontier:
+        for target in _targets(states[frontier.pop()]):
+            if target != ORIGIN and target not in reachable:
+                reachable.add(target)
+                frontier.append(target)
     for state in states.values():
         if state.name not in reachable:
             raise _fail(state.name, "cannot be reached from the initial state")
@@ -352,6 +357,10 @@ def to_record(table: StateTable) -> dict[str, Any]:
     with `from_record`, which checks nothing. So an item is never refused, mid-flight, by rules
     the loader gained after the item started.
     """
+
+    def seconds(value: timedelta | None) -> float | None:
+        return None if value is None else value.total_seconds()
+
     states: dict[str, Any] = {}
     for state in table.states.values():
         limit, default = state.limit, state.default
@@ -361,8 +370,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
             "limit": limit
             and {
                 **asdict(limit),  # its durations as seconds:
-                "duration": limit.duration and limit.duration.total_seconds(),
-                "by_tier": {tier: value.total_seconds() for tier, value in limit.by_tier.items()},
+                "duration": seconds(limit.duration),
+                "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
@@ -372,6 +381,10 @@ def to_record(table: StateTable) -> dict[str, Any]:
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
     """Rebuild a table from `to_record`'s output. Nothing is checked: it was, when it was made."""
+
+    def duration(value: float | None) -> timedelta | None:
+        return None if value is None else timedelta(seconds=value)
+
     states: dict[str, State] = {}
     for name, raw in record["states"].items():
         limit, default = raw["limit"], raw["default"]
@@ -382,13 +395,7 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             name,
             **{key: raw[key] for key in _PLAIN},
             limit=limit  # a record made before the round budget has no rounds: 0
-            and Limit(
-                **{
-                    **limit,
-                    "duration": limit["duration"] and timedelta(seconds=limit["duration"]),
-                    "by_tier": by_tier,
-                }
-            ),
+            and Limit(**{**limit, "duration": duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
             next=raw["next"],
             lifecycle=raw.get("lifecycle"),

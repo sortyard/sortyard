@@ -430,7 +430,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]
             source, chosen = next(c for c in candidates if _is_answer(c[1], state))
-            answer, reverse = chosen["answer"], chosen["reverse"]
+            answer: str = chosen["answer"]
+            reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
