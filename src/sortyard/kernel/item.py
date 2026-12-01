@@ -558,6 +558,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = deciders[0]
             continue
         if outcome is None:
+            if table.version > 3 and declared_limit.kind == "repeat-finding" and not repeated:
+                rounds += 1  # a fix round that timed out or failed still spent budget
             move = {
                 **here,
                 "cause": cause,
