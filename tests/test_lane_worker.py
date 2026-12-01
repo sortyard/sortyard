@@ -477,7 +477,7 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             launcher.launch(made)
         w.cluster.finish(
             job_name(TENANT, "ITEM-1", 6),
-            result("approved", checked=["a", "b" * 5000], evidence=["e"] * 60),
+            result("approved", checked=["a", "b" * 2500], evidence=["e"] * 60),
         )
         w.cluster.finish(
             job_name(TENANT, "ITEM-2", 6),

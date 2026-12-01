@@ -287,10 +287,7 @@ def _bounded(value: Any) -> list[str]:
 
 def _bounded_findings(value: list[Any]) -> list[Any]:
     """The findings of a worker, each string in them bounded like `_bounded`."""
-
-    def cut(v: Any) -> Any:
-        return v[:VERDICT_TEXT] if isinstance(v, str) else v
-
+    cut = lambda v: v[:VERDICT_TEXT] if isinstance(v, str) else v  # noqa: E731
     return [
         {k: cut(v) for k, v in f.items()} if isinstance(f, Mapping) else cut(f)
         for f in value[:VERDICT_ENTRIES]
