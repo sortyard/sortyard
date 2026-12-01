@@ -13,6 +13,7 @@ claim tasks (§7).
 | `getInstallation` | GET | `/v1/installation` |  | ✓ | ✓ | ✓ |  |  |  |  |
 | `updateInstallation` | PATCH | `/v1/installation` |  | ✓ |  |  |  |  |  |  |
 | `getDeploymentConfig` | GET | `/v1/deployment-config` |  | ✓ | ✓ | ✓ |  |  |  |  |
+| `getSession` | GET | `/v1/session` | `get_session` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `listWorkspaces` | GET | `/v1/workspaces` |  | ✓ | ✓ | ✓ |  |  |  |  |
 | `createWorkspace` | POST | `/v1/workspaces` |  | ✓ |  |  |  |  |  |  |
 | `getWorkspace` | GET | `/v1/workspaces/{workspace_id}` |  | ✓ | ✓ | ✓ |  |  |  |  |

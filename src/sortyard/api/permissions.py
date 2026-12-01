@@ -53,6 +53,9 @@ def _op(
 
 
 _OPERATIONS = [
+    # The token's own workspace, role and scope: outside the workspace path, because the
+    # token names its workspace.
+    Operation("getSession", "GET", "/v1/session", frozenset(ROLES), None),
     # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(

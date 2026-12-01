@@ -89,7 +89,8 @@ class SpecStructureTest(unittest.TestCase):
                 self.assertEqual(op["security"], [{SCHEME_FOR[r]: [r]} for r in roles])
                 self.assertTrue(op.get("summary"))
                 self.assertIn("401", op["responses"])
-                self.assertIn("403", op["responses"])
+                if op["operationId"] != "getSession":  # every role may: nothing to forbid
+                    self.assertIn("403", op["responses"])
 
     def test_every_domain_schema_is_served(self):
         # Resource shapes are the frozen §3 schemas, referenced, never re-declared. Embedded
@@ -165,10 +166,10 @@ class PermissionMatrixTest(unittest.TestCase):
 
     def test_build_worker_reads_its_packet_and_submits_its_result_nothing_else(self):
         self.assertEqual(self.by_role["build-worker"],
-                         {"getStageRunContextPacket", "submitStageRunResult"})
+                         {"getStageRunContextPacket", "submitStageRunResult", "getSession"})
 
     def test_sensor_files_findings_and_tasks_nothing_else(self):
-        self.assertEqual(self.by_role["sensor"], {"createTask", "createAlert"})
+        self.assertEqual(self.by_role["sensor"], {"createTask", "createAlert", "getSession"})
 
     def test_only_the_conductor_claims_hands_back_or_instructs_the_integrator(self):
         for capability in ("task.claim", "task.hand_back", "integrator.instruct"):

@@ -53,6 +53,7 @@ class Principal:
     project_id: str | None = None
     stage_run_id: str | None = None
     token_id: str = ""
+    expires_at: datetime | None = None
 
     @property
     def is_agent(self) -> bool:
@@ -323,14 +324,14 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
     binding no longer grants it."""
     row: Any = conn.execute(
         "SELECT t.id, t.workspace_id, t.principal, t.role, t.project_id, t.stage_run_id,"
-        " rb.doc FROM sortyard.api_token AS t"
+        " rb.doc, t.expires_at FROM sortyard.api_token AS t"
         " JOIN sortyard.role_binding AS rb ON rb.id = t.role_binding_id"
         " WHERE t.token_sha256 = %s AND t.revoked_at IS NULL AND t.expires_at > now()",
         [hash_token(token)],
     ).fetchone()
     if row is None:
         return None
-    token_id, workspace_id, principal, role, project_id, stage_run_id, binding = row
+    token_id, workspace_id, principal, role, project_id, stage_run_id, binding, expires_at = row
     if binding.get("principal") != principal or unnamed_project(binding):
         return None
     if role in permissions.AGENT_ROLES:
@@ -352,4 +353,5 @@ def authenticate(conn: Conn, token: str) -> Principal | None:
         project_id=project_id,
         stage_run_id=stage_run_id,
         token_id=token_id,
+        expires_at=expires_at,
     )
