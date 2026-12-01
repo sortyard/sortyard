@@ -139,3 +139,28 @@ def test_the_default_store_uses_the_worker_cluster_when_one_is_named(
     )
     assert client.base_url == "http://kube.invalid" and client.namespace == "lanes"
     assert client.token() == "t0k"
+
+
+def test_open_store_uses_the_environment_it_is_given_and_the_kernels_namespace_name(
+    cluster: FakeCluster, tmp_path: pathlib.Path
+) -> None:
+    from sortyard.secrets import open_store
+
+    token = tmp_path / "token"
+    token.write_text(cluster.token + "\n")
+    environ = {
+        "SORTYARD_KUBE_URL": cluster.url,
+        "SORTYARD_KUBE_TOKEN_FILE": str(token),
+        "SORTYARD_JOBS_NAMESPACE": cluster.namespace,
+    }
+    store = open_store(environ)
+    store.put("byos/claude", CLAUDE)
+    assert store.read("byos/claude") == CLAUDE
+
+
+def test_a_bodyless_replace_is_refused_by_the_fake(cluster: FakeCluster) -> None:
+    store_for(cluster).put("byos/claude", CLAUDE)
+    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    path = f"{client._core}/secrets/sortyard-credential-byos-claude"
+    with pytest.raises(Exception, match=r"422|Invalid|body"):
+        client._call("PUT", path)

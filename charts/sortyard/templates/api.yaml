@@ -2,7 +2,7 @@
 {{- $selector := dict "root" . "component" "api" }}
 {{- $clusterSecret := "" }}
 {{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) }}
-{{- $clusterSecret = .Values.kernel.workers.clusterSecret }}
+{{- $clusterSecret = required "kernel.workers.apiClusterSecret is required when kernel.workers.sameCluster=false: the name of a Secret with the keys server, token and ca.crt for the credential store's access to the worker cluster (not the kernel's)" .Values.kernel.workers.apiClusterSecret }}
 {{- end }}
 apiVersion: v1
 kind: Service
@@ -89,7 +89,7 @@ spec:
             - name: SORTYARD_WORKER_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
             {{- if $clusterSecret }}
-            # The worker Secrets live in another cluster: its API server, a token and its CA.
+            # The worker Secrets live in another cluster: its API server, the API's own token and the CA.
             - name: SORTYARD_KUBE_URL
               valueFrom:
                 secretKeyRef:

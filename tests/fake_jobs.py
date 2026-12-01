@@ -221,7 +221,7 @@ class FakeCluster:
             if headers.get("Content-Type", "").split(";")[0].strip() not in accepted:
                 self.violations.append(f"{what}: Content-Type {headers.get('Content-Type')!r}")
                 return self._status(415, "UnsupportedMediaType", "unsupported media type")
-        if request is not None or method == "POST":
+        if request is not None or method in ("POST", "PUT"):
             errors = (
                 self.contract.errors(body_schema, request) if body_schema else ["a body was sent"]
             )

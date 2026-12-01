@@ -59,8 +59,9 @@ def resolve(environ: Mapping[str, str] = os.environ) -> Callable[[], CredentialS
         )
     if not callable(loaded):
         raise CredentialStoreError(f"credential store {name!r} is not callable")
-    return loaded  # type: ignore[no-any-return]
+    return loaded  # type: ignore[no-any-return]  # called with environ= by open_store
 
 
 def open_store(environ: Mapping[str, str] = os.environ) -> CredentialStore:
-    return resolve(environ)()
+    """Open the named store; its factory is called with `environ=` (the same mapping)."""
+    return resolve(environ)(environ=environ)  # type: ignore[call-arg]

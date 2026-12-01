@@ -1074,14 +1074,18 @@ def test_rendering_fails_when_a_required_secret_reference_is_missing(
         "SORTYARD_DATABASE_PASSWORD"
     ]
     assert password["valueFrom"]["secretKeyRef"] == {"name": "pg", "key": "password"}
-    render(*kernel_values(tmp_path, workers={"sameCluster": False, "clusterSecret": "lanes"}))
+    remote = {"sameCluster": False, "clusterSecret": "lanes"}
+    assert "kernel.workers.apiClusterSecret is required" in render_fails(
+        *kernel_values(tmp_path, workers=remote)
+    )
+    render(*kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "api"}))
 
     # No credential is optional, and none is a value: in every render above that succeeds, each
     # Secret the kernel pod uses is named, and nothing marks one optional.
     for over in (
         {},
         external,
-        {"workers": {"sameCluster": False, "clusterSecret": "lanes"}},
+        {"workers": {"sameCluster": False, "clusterSecret": "lanes", "apiClusterSecret": "api"}},
     ):
         deploy = named(render(*kernel_values(tmp_path, **over)), "Deployment", "sy-sortyard-kernel")
         pod = deploy["spec"]["template"]["spec"]
@@ -1483,7 +1487,12 @@ def test_worker_jobs_on_another_cluster_are_reached_through_a_secret_reference(
 ) -> None:
     """must_allow: worker Jobs on another cluster reached through a Secret reference."""
     over = {
-        "workers": {"sameCluster": False, "clusterSecret": "lane-cluster", "namespace": "lanes"}
+        "workers": {
+            "sameCluster": False,
+            "clusterSecret": "lane-cluster",
+            "apiClusterSecret": "api-cluster",
+            "namespace": "lanes",
+        }
     }
     docs = render(*kernel_values(tmp_path, **over))
     # Nothing is granted in the release's own cluster, and the pod holds no token of it.
@@ -1599,18 +1608,24 @@ def test_the_apis_credential_store_reaches_the_cluster_the_workers_run_in(
     tmp_path: pathlib.Path,
 ) -> None:
     """With sameCluster=false the API gets the cluster Secret, not a Role in its own cluster."""
-    over = {"workers": {"sameCluster": False, "clusterSecret": "lane-cluster"}}
+    over = {
+        "workers": {
+            "sameCluster": False,
+            "clusterSecret": "lane-cluster",
+            "apiClusterSecret": "api-cluster",
+        }
+    }
     docs = render(*kernel_values(tmp_path, **over))
     api = named(docs, "Deployment", "sy-sortyard-api")
     env = env_of(container_of(api, "api"))
     assert env["SORTYARD_KUBE_URL"]["valueFrom"]["secretKeyRef"] == {
-        "name": "lane-cluster",
+        "name": "api-cluster",
         "key": "server",
     }
     assert env["SORTYARD_KUBE_TOKEN_FILE"]["value"] == "/var/run/sortyard/cluster/token"
     assert env["SORTYARD_KUBE_CA_FILE"]["value"] == "/var/run/sortyard/cluster/ca.crt"
     volumes = {v["name"]: v for v in api["spec"]["template"]["spec"]["volumes"]}
-    assert volumes["cluster"]["secret"]["secretName"] == "lane-cluster"
+    assert volumes["cluster"]["secret"]["secretName"] == "api-cluster"
     same = render(*kernel_values(tmp_path))
     same_env = env_of(container_of(named(same, "Deployment", "sy-sortyard-api"), "api"))
     assert "SORTYARD_KUBE_URL" not in same_env

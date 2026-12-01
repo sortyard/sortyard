@@ -82,6 +82,7 @@ reads a credential from values.
 | Postgres password (optional) | `password` | Only for `postgres.auth.existingSecret`; otherwise the chart generates one and keeps it across upgrades | `postgres.auth.existingSecret` |
 | Engine database password (optional) | `password` | Only for an engine on its own external server | `engine.database.existingSecret` |
 | Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster | `kernel.workers.clusterSecret` |
+| API credential-store access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster; its token may only create Secrets and get, update, delete the `sortyard-credential-*` ones | `kernel.workers.apiClusterSecret` |
 | Image pull secret (optional) | `.dockerconfigjson` | Only for a private mirror or a private worker image | `imagePullSecrets` (Sortyard pods); the worker Jobs' service account |
 
 ```sh

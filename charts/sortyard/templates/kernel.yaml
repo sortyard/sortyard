@@ -29,6 +29,9 @@ nothing else.
 {{- if $k.workers.clusterSecret }}
 {{- fail "kernel.workers.clusterSecret applies only with kernel.workers.sameCluster=false; with it true the kernel uses its own service account" }}
 {{- end }}
+{{- if $k.workers.apiClusterSecret }}
+{{- fail "kernel.workers.apiClusterSecret applies only with kernel.workers.sameCluster=false" }}
+{{- end }}
 {{- else }}
 {{- $clusterSecret = required "kernel.workers.clusterSecret is required when kernel.workers.sameCluster=false: the name of a Secret with the keys server, token and ca.crt for the cluster the worker Jobs run in" $k.workers.clusterSecret }}
 {{- end }}

@@ -33,7 +33,8 @@ class KubernetesCredentialStore:
         clock: Callable[[], float] = time.time,
         environ: Mapping[str, str] = os.environ,
     ) -> None:
-        # The worker namespace (kernel.jobs): SORTYARD_WORKER_NAMESPACE, else the pod's own.
+        # The worker namespace (kernel.jobs): SORTYARD_WORKER_NAMESPACE or the kernel's
+        # SORTYARD_JOBS_NAMESPACE, else the pod's own.
         self._client = client or _connect(environ)
         self._clock = clock
         self._path = f"{self._client._core}/secrets"
@@ -89,14 +90,15 @@ class KubernetesCredentialStore:
 def _connect(environ: Mapping[str, str]) -> KubeJobs:
     """The worker cluster's client: SORTYARD_KUBE_URL (with a token file, and a CA file for
     https) when the workers run in another cluster, else the pod's own service account."""
-    namespace = environ.get("SORTYARD_WORKER_NAMESPACE")
+    namespace = environ.get("SORTYARD_WORKER_NAMESPACE") or environ.get("SORTYARD_JOBS_NAMESPACE")
     url = environ.get("SORTYARD_KUBE_URL")
     if not url:
-        return KubeJobs.in_cluster(namespace)
+        return KubeJobs.in_cluster(namespace, environ=environ)
     token_file = environ.get("SORTYARD_KUBE_TOKEN_FILE")
     if not token_file or not namespace:
         raise CredentialStoreError(
-            "SORTYARD_KUBE_URL needs SORTYARD_KUBE_TOKEN_FILE and SORTYARD_WORKER_NAMESPACE"
+            "SORTYARD_KUBE_URL needs SORTYARD_KUBE_TOKEN_FILE and a namespace "
+            "(SORTYARD_WORKER_NAMESPACE)"
         )
     ca_file = environ.get("SORTYARD_KUBE_CA_FILE")
     return KubeJobs(

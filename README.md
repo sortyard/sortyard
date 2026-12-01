@@ -332,7 +332,7 @@ kernel:
 
 Worker Jobs run in the release's cluster by default (`kernel.workers.namespace`, default the
 release namespace). To run them in another cluster, set `kernel.workers.sameCluster=false` and
-`kernel.workers.clusterSecret` to a Secret with the keys `server`, `token` and `ca.crt`: no
+`kernel.workers.clusterSecret` to a Secret with the keys `server`, `token` and `ca.crt` (and `kernel.workers.apiClusterSecret` to another, with a token limited to the API's credential Secrets): no
 Role is rendered and the pod holds no token of its own cluster. One replica runs; a pod that
 is deleted loses nothing, since the engine and Postgres hold every item's state.
 
