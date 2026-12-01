@@ -4,6 +4,7 @@ as it is (SY-DEC-023). No node needed: this runs on every pytest run."""
 import gzip
 import hashlib
 import json
+import posixpath
 import re
 from pathlib import Path
 
@@ -80,11 +81,49 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     assert source_digest(copy) != _manifest()["source_digest"]
 
 
+def _initial_files(static: Path) -> set[str]:
+    """index.html plus everything it loads, transitively: stylesheet url()/@import and static JS
+    imports, resolved against the referencing file. Dynamic import() is not initial load."""
+    html = (static / "index.html").read_text()
+    pending = re.findall(r'(?:src|href)="/console/([^"]+)"', html)
+    assert pending, "index.html references no assets"
+    seen = {"index.html"}
+    while pending:
+        name = pending.pop().split("#")[0].split("?")[0]
+        if name in seen:
+            continue
+        seen.add(name)
+        path = static / name
+        assert path.is_file(), f"initial load references missing {name}"
+        if path.suffix not in (".css", ".js", ".mjs"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix == ".css":
+            found = re.findall(r"url\(\s*['\"]?([^'\")\s]+)", text)
+            found += re.findall(r"@import\s*['\"]([^'\"]+)", text)
+        else:
+            found = re.findall(r"""(?:\bfrom|\bimport)\s*['"]([^'"]+)['"]""", text)
+        for ref in found:
+            if re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|#)", ref, re.I):
+                continue
+            if ref.startswith("/console/"):
+                pending.append(ref[len("/console/") :])
+            elif ref.startswith("."):
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(name), ref))
+                pending.append(target)
+    return seen
+
+
 def test_initial_load_is_within_the_gzip_budget() -> None:
-    html = (STATIC / "index.html").read_text()
-    refs = re.findall(r'(?:src|href)="/console/([^"]+)"', html)
-    assert refs, "index.html references no assets"
-    total = len((STATIC / "index.html.gz").read_bytes())
-    for ref in refs:
-        total += len((STATIC / f"{ref}.gz").read_bytes())
+    total = sum(len((STATIC / f"{n}.gz").read_bytes()) for n in _initial_files(STATIC))
     assert total <= BUDGET, f"initial load is {total} bytes gzipped; budget {BUDGET}"
+
+
+def test_initial_load_counts_assets_the_stylesheet_loads(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(
+        '<link rel="stylesheet" href="/console/assets/a.css">'
+    )
+    (tmp_path / "assets" / "a.css").write_text("body{background:url(./bg.png)}")
+    (tmp_path / "assets" / "bg.png").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/bg.png"}
