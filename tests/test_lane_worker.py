@@ -359,6 +359,25 @@ def test_a_running_jobs_token_is_replaced_when_it_is_older_than_the_configured_a
         assert len(w.tokens.minted) == 4 and w.job_secrets() == [other]
 
 
+def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them() -> None:
+    """Failed checks reach the brief by name only, so the fixer reproduces them from the
+    repository's CI workflow before it changes anything (break-glass sortyard-down, 2026-12-01:
+    fix rounds that saw only "checks failed: test" committed nothing and escalated)."""
+    with world() as w:
+        launcher = w.launcher()
+        # From checking: the names in `failed`. From merging: the names in the finding only.
+        checking = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD}
+        merging = {"finding": "checks failed: test", "head": HEAD}
+        for dispatch, detail in ((5, checking), (6, merging)):
+            launcher.launch(call("ITEM-1", "fixing", dispatch, detail=detail))
+            red = json.loads(
+                w.cluster.get("configmap", job_name(TENANT, "ITEM-1", dispatch))["data"][BRIEF_KEY]
+            )
+            assert "reproduce the failed checks here" in red["text"]
+            assert "run every step of that job" in red["text"]
+            assert ".github/workflows" in red["text"]
+
+
 def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_work_needs() -> (
     None
 ):
@@ -383,6 +402,8 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
             "Fix this finding and nothing else; if the change does not cause it, commit nothing:"
             in (fix["text"])
         )
+        # A review finding is shown whole: nothing to reproduce.
+        assert "reproduce the failed checks" not in fix["text"]
 
         assert launcher.owners()["reviewer"](call("ITEM-4", "reviewing", 6)) is None
         review = json.loads(
