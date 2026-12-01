@@ -31,7 +31,7 @@ These rules keep an item from spinning or churning between rounds for ever:
   record step does), so an answer that sends the item back to work goes to the queue first
   (SY-V3-ESCALATION-FREES-SLOT).
 - A round with a moved head (`detail["head"]`) and another finding than the round before is
-  progress: it starts a new count of the round budget.
+  progress: it starts a new count of the round budget (table version 4; older items keep theirs).
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -503,7 +503,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             and isinstance(detail.get("finding"), str)
         ):
             repeated = detail["finding"] in findings
-            if findings and findings[-1] != detail["finding"] and detail.get("head") != head:
+            if (
+                table.version > 3
+                and findings
+                and findings[-1] != detail["finding"]
+                and detail.get("head") != head
+            ):
                 rounds = 0  # a moved head with another failure is progress: a new count
             head = detail.get("head")
             findings.append(detail["finding"])
