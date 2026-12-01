@@ -547,3 +547,48 @@ def test_a_red_run_of_a_commit_the_branch_moved_past_waits_for_the_new_head_to_r
         now[0] += 1
         assert [a.what for a in w.observe()] == ["admitted"]
         w.verify()
+
+
+def test_a_password_protected_default_app_key_is_a_settings_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An encrypted PEM is refused like any settings error: named on stderr, exit 2."""
+    from cryptography.hazmat.primitives import serialization
+
+    from tests.fake_github import KEY
+
+    lanes = tmp_path / "lanes"
+    lanes.mkdir()
+    (lanes / "canary.toml").write_text(
+        'version = 1\nlane = "canary"\nresolver = "p"\nrunner-pool = "aks"\n[images]\n'
+        'worker = "r/w@sha256:' + "0" * 64 + '"\nci = "r/w@sha256:' + "0" * 64 + '"\n'
+        f'[[repositories]]\nname = "{REPO}"\n'
+    )
+    config = tmp_path / "red-main.toml"
+    config.write_text(
+        'version = 1\n[[lanes]]\nlane = "canary"\nproject = "canary"\n'
+        'role-binding = "rb-red-main"\nsince = 2026-11-24T22:00:00Z\nrisk-tier = "low"\n'
+    )
+    key = tmp_path / "key.pem"
+    key.write_bytes(
+        KEY.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.BestAvailableEncryption(b"secret"),
+        )
+    )
+    for name, value in {
+        "SORTYARD_RED_MAIN_CONFIG": str(config),
+        "SORTYARD_LANES_DIR": str(lanes),
+        "SORTYARD_API_URL": "http://127.0.0.1:1",
+        "SORTYARD_WORKSPACE": "ws",
+        "SORTYARD_DATABASE_HOST": "localhost",
+        "SORTYARD_DATABASE_NAME": "db",
+        "SORTYARD_DATABASE_USER": "u",
+        "SORTYARD_DATABASE_PASSWORD": "p",
+        "SORTYARD_GITHUB_APP_ID": "1",
+        "SORTYARD_GITHUB_APP_KEY_FILE": str(key),
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert red_main.main(["--once"]) == 2
+    assert "sortyard-red-main: SORTYARD_GITHUB_APP_KEY_FILE: " in capsys.readouterr().err
