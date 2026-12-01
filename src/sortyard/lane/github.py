@@ -534,7 +534,7 @@ class CiAdapter(_Adapter):
 
 
 REFUSALS = 3
-REFUSAL_STAYS = 1024
+Stay = tuple[str, str, Any, int]  # tenant, item, dispatch, pull request number
 
 
 class MergeAdapter(_Adapter):
@@ -552,12 +552,17 @@ class MergeAdapter(_Adapter):
         super().__init__(port, target_of)
         self._method = method
         # Refusals of one head in a row, per stay: the observer keeps nothing of a waiting
-        # observation's detail, so the count lives here (and is shown in the detail).
-        # Entry: (head, count, epoch); the epoch moves with each accepted branch update, so a
-        # refusal begun before the update is not counted after it. Bounded: a stay that ends
-        # without an observation (a timeout) leaves its entry, and the oldest are dropped.
-        self._refused: dict[tuple[str, str, Any, int], tuple[str, int, int]] = {}
+        # observation's detail, so the count lives here (and is shown in the detail). An accepted
+        # branch update resets it; a stay that ends without an observation (a timeout) leaves its
+        # entry, so the oldest are dropped.
+        self._refused: dict[Stay, tuple[str, int]] = {}
         self._lock = threading.Lock()
+
+    def _streak(self, key: Stay, head: str, said: Any) -> int:
+        """Refusals of this head in a row: the larger of what is kept and what the detail says."""
+        held = self._refused.get(key)
+        given = said.get("count") if isinstance(said, dict) and said.get("head") == head else 0
+        return max(held[1] if held and held[0] == head else 0, given or 0)
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
@@ -583,36 +588,20 @@ class MergeAdapter(_Adapter):
         key = (str(call.get("tenant")), str(call.get("item")), call.get("dispatch"), pull.number)
         observed = self._evaluate(call, target, token, pull, seen, key)
         if observed.outcome is not None:
-            with self._lock:
-                self._refused.pop(key, None)
+            self._refused.pop(key, None)
         return observed
 
     def _evaluate(
-        self,
-        call: Payload,
-        target: Target,
-        token: Token,
-        pull: Pull,
-        seen: dict[str, Any],
-        key: tuple[str, str, Any, int],
+        self, call: Payload, target: Target, token: Token, pull: Pull, seen: Payload, key: Stay
     ) -> Observation:
         repository = target.repository
         reviewed = (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
         said = (call.get("detail") or {}).get("refusals")
-        given = 0
-        if isinstance(said, dict) and said.get("head") == pull.head:
-            given = said["count"] if isinstance(said.get("count"), int) else 0
-        with self._lock:
-            held = self._refused.get(key)
-            epoch = held[2] if held is not None else 0
-            kept = held[1] if held is not None and held[0] == pull.head else 0
-            refusals = max(kept, given)
-        if refusals:
-            seen["refusals"] = {"head": pull.head, "count": refusals}
+        fresh = seen
+        if refusals := self._streak(key, pull.head, said):
+            seen = {**seen, "refusals": {"head": pull.head, "count": refusals}}
         if pull.merged:
-            with self._lock:
-                self._refused.pop(key, None)
             return Observation("merged", {**seen, "sha": pull.merge_sha})
         if not self._reviewed(token, repository, pull, reviewed):
             return Observation("moved", seen)
@@ -622,11 +611,8 @@ class MergeAdapter(_Adapter):
             return _waiting("GitHub has not said yet whether it merges", **seen)
         behind = pull.mergeable_state == "behind"
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
-            fresh = {k: v for k, v in seen.items() if k != "refusals"}
             if self._updated(token, repository, pull):
-                with self._lock:
-                    held = self._refused.get(key)
-                    self._refused[key] = (pull.head, 0, (held[2] if held else 0) + 1)
+                self._refused[key] = (pull.head, 0)
                 return _waiting("branch updated from its base", **fresh)
             if behind:
                 return _waiting("branch update under way", **seen)
@@ -652,16 +638,8 @@ class MergeAdapter(_Adapter):
             # The head is the same: the next observation evaluates the pull request from the
             # start. Only the same head refused REFUSALS times in a row is reported.
             with self._lock:
-                held = self._refused.get(key)
-                if held is not None and held[2] != epoch:
-                    # A branch update was accepted while this merge was under way: this
-                    # refusal belongs to the old streak.
-                    fresh = {k: v for k, v in seen.items() if k != "refusals"}
-                    return _waiting("the branch was updated; read again", **fresh)
-                kept = held[1] if held is not None and held[0] == pull.head else 0
-                count = max(kept, given) + 1
-                self._refused[key] = (pull.head, count, epoch)
-                while len(self._refused) > REFUSAL_STAYS:
+                self._refused[key] = (pull.head, count := self._streak(key, pull.head, said) + 1)
+                while len(self._refused) > 1024:  # refusal counts kept at once
                     del self._refused[next(iter(self._refused))]
             seen["refusals"] = {"head": pull.head, "count": count}
             if count >= REFUSALS:
