@@ -1,11 +1,12 @@
-// After `vite build`: write a .gz sibling for every built file, then MANIFEST.json with the
+// After `vite build`: write a .gz sibling (fflate, pure JS and pinned, so the bytes do not depend
+// on the host Node's zlib or OS header byte) for every built file, then MANIFEST.json with the
 // sha256 of every built file and source_digest (SY-DEC-023). tests/test_console_bundle.py
 // recomputes both; keep sourceDigest() and its Python twin identical.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync } from "node:zlib";
+import { gzipSync } from "fflate";
 
 const consoleDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const staticDir = join(consoleDir, "..", "src", "sortyard", "console", "static");
@@ -64,7 +65,7 @@ writeFileSync(
 
 for (const path of walk(staticDir)) {
   if (path.endsWith(".gz") || path.endsWith("MANIFEST.json")) continue;
-  writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9 }));
+  writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9, mtime: 0 }));
 }
 
 const files = {};
