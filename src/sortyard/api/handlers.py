@@ -1215,6 +1215,32 @@ def list_items(req: Request) -> Reply:
     )
 
 
+_ITEM_PROJECTS = (
+    "SELECT project_id, COALESCE(state_kind, 'queue') AS kind, count(*) AS n"
+    " FROM sortyard.item WHERE workspace_id = %s"
+    "  AND (%s::text IS NULL OR project_id = %s::text)"
+    " GROUP BY project_id, COALESCE(state_kind, 'queue') ORDER BY project_id"
+)
+
+
+@handles("listItemProjects")
+def list_item_projects(req: Request) -> Reply:
+    """The projects that have items, each with its items counted by state kind (an item not
+    yet started counts as queued): what a console offers as a project picker. A
+    project-confined token sees only its own project."""
+    only = req.principal.project_id
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_PROJECTS, (req.workspace_id, only, only)).fetchall()
+    projects: dict[str, dict[str, int]] = {}
+    for row in rows:
+        counts = projects.setdefault(row["project_id"], dict.fromkeys(STATE_KINDS, 0))
+        if row["kind"] in counts:
+            counts[row["kind"]] += row["n"]
+    return Reply(
+        200, {"items": [{"project_id": p, "counts": c} for p, c in sorted(projects.items())]}
+    )
+
+
 def load_item(req: Request) -> str:
     """The item this request names, checked to exist in the workspace and the caller's scope."""
     item_id = req.params["item_id"]

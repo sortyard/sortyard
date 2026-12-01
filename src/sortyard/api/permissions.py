@@ -59,6 +59,12 @@ _OPERATIONS = [
     # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(
+        "listItemProjects",
+        "GET",
+        "/item-projects",
+        "admin operator viewer conductor grooming-agent",
+    ),
+    _op(
         "getProjectQueue",
         "GET",
         "/projects/{project_id}/queue",
