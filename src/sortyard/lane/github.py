@@ -71,9 +71,7 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
-# The ci-adapter also reads a failed check's job log. A red answer carries the log's last
-# lines, each part bounded; a log is read whole up to LOG_READ_BYTES.
-CI_PERMISSIONS: Mapping[str, str] = {**WRITES, "actions": "read"}
+# A red answer carries a failed check's output and its job log's last lines, each bounded.
 LOG_LINES, SUMMARY_CHARS, LOG_CHARS, LOG_READ_BYTES = 200, 4_000, 20_000, 16 << 20
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
@@ -383,13 +381,11 @@ class HttpGitHub:
     def job_log(self, token: Token, repository: str, job_id: int) -> str:
         path = f"/repos/{repository}/actions/jobs/{job_id}/logs"
         where = self._call("GET", path, token.value)  # a 302 to the log, read without the token
-        if not (isinstance(where, str) and where.startswith(("https://", "http://"))):
-            raise GitHubError(0, "GET", path, "the reply does not have the shape")
         try:
             plain = urllib.request.Request(where, headers={"User-Agent": "sortyard"})
             with self._opener.open(plain, timeout=self._timeout) as response:
                 raw = response.read(LOG_READ_BYTES + 1)
-        except (OSError, http.client.HTTPException) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise GitHubError(0, "GET", path, f"no log ({type(error).__name__})") from None
         if len(raw) > LOG_READ_BYTES:
             raise GitHubError(0, "GET", path, "the log is too large to read")
@@ -538,32 +534,22 @@ class _Adapter:
             return "pending", wanted, latest
         return ("pending" if names is None and not wanted else "green"), wanted, latest
 
-    def _output(self, token: Token, target: Target, runs: list[Check]) -> list[Any]:
-        """What each failed check says, bounded: conclusion, title, summary and the end of its
+    def _said(self, token: Token, target: Target, run: Check) -> dict[str, Any]:
+        """What a failed check says, bounded: conclusion, title, summary and the end of its
         job's log, or why the log could not be read."""
-        found: list[Any] = []
-        for run in runs:
-            summary = (run.summary or "")[:SUMMARY_CHARS]
-            found.append(
-                {
-                    "check": run.name,
-                    "conclusion": run.conclusion,
-                    "title": run.title,
-                    "summary": summary,
-                }
-            )
-            try:
-                log = self._port.job_log(token, target.repository, run.id)
-                found[-1]["log"] = "\n".join(log.splitlines()[-LOG_LINES:])[-LOG_CHARS:]
-            except GitHubError as error:
-                found[-1]["unreadable"] = f"the job log could not be read (status {error.status})"
-        return found
+        said = {"check": run.name, "conclusion": run.conclusion, "title": run.title}
+        said["summary"] = (run.summary or "")[:SUMMARY_CHARS]
+        try:
+            log = self._port.job_log(token, target.repository, run.id)
+            return said | {"log": "\n".join(log.splitlines()[-LOG_LINES:])[-LOG_CHARS:]}
+        except GitHubError as error:
+            return said | {"unreadable": f"the job log could not be read (status {error.status})"}
 
 
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS = CI_PERMISSIONS
+    PERMISSIONS: ClassVar = {**WRITES, "actions": "read"}  # and the failed job's log
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -574,11 +560,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            output = self._output(token, target, [latest[name] for name in names])
-            finding = CHECKS_FAILED + ", ".join(names)
-            return Observation(
-                "red", {**seen, "finding": finding, "failed": names, "output": output}
-            )
+            output = [self._said(token, target, latest[name]) for name in names]
+            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
+            return Observation("red", {**seen, **found, "output": output})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
