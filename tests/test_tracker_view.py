@@ -110,7 +110,9 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
     assert runs[0]["left_at"] is not None and runs[1]["left_at"] is None
     second = runs[1]
     assert (second["dispatch"], second["attempt"], second["action"]) == (4, 2, "build")
-    assert second["from_state"] == "admitted" and second["limit"] == declared.limit.text
+    assert second["from_state"] == "admitted" and second["limit"] == (
+        declared.limit and declared.limit.text
+    )
     assert second["detail"] == detail and second["deadline"] is not None
     # No recorded detail names a token.
     for run in runs:
