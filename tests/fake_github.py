@@ -54,6 +54,14 @@ PEM = KEY.private_bytes(
     serialization.PrivateFormat.TraditionalOpenSSL,
     serialization.NoEncryption(),
 )
+# A second App, for the tests of a deployment with more than one (SY-GITHUB-APP-PER-REPO).
+OTHER_APP_ID = "6000359"
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_PEM = OTHER_KEY.private_bytes(
+    serialization.Encoding.PEM,
+    serialization.PrivateFormat.TraditionalOpenSSL,
+    serialization.NoEncryption(),
+)
 FRAGMENT = pathlib.Path(__file__).parent / "contracts" / "github" / "fragment.json"
 DOCS = "https://docs.github.com/rest"
 WHEN = "2026-01-01T00:00:00Z"

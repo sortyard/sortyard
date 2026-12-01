@@ -26,7 +26,16 @@ from sortyard.kernel.capabilities import load as load_lane
 from sortyard.services import red_main
 from sortyard.services.github_apps import Apps
 from sortyard.services.red_main import Act, ActionsGitHub, KernelApi, Observer, Watch
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo
+from tests.fake_github import (
+    APP_ID,
+    KEY,
+    OTHER_APP_ID,
+    OTHER_KEY,
+    OTHER_PEM,
+    PEM,
+    FakeGitHub,
+    FakeRepo,
+)
 from tests.fake_github import serving as serving_github
 from tests.fake_kernel_api import FakeKernelApi
 from tests.fake_kernel_api import serving as serving_api
@@ -67,8 +76,12 @@ class World:
 
 
 @contextmanager
-def world(since: datetime = SINCE) -> Iterator[World]:
+def world(since: datetime = SINCE, routed: bool = False) -> Iterator[World]:
+    """`routed`: the lane's repository is served by a second App, the only one installed on
+    its owner (SY-GITHUB-APP-PER-REPO)."""
     github = FakeGitHub(APP_ID, KEY.public_key())
+    if routed:
+        github.install(OTHER_APP_ID, OTHER_KEY.public_key(), REPO.split("/")[0])
     api = FakeKernelApi(WS, {LANE: {REPO}})
     with serving_github(github) as github_url, serving_api(api) as api_url:
         repo, other = github.repo(REPO), github.repo(OTHER)
@@ -77,8 +90,12 @@ def world(since: datetime = SINCE) -> Iterator[World]:
         github.workflow_run(other, github.workflow(other, CI, "ci"), "failure")
         token = api.token("operator", PROJECT)
         watch = Watch(LANE, PROJECT, "rb-red-main", since, (REPO,))
+        own = ActionsGitHub(OTHER_APP_ID, OTHER_PEM, base_url=github_url)
         observer = Observer(
-            Apps(ActionsGitHub(APP_ID, PEM, base_url=github_url)),
+            Apps(
+                ActionsGitHub(APP_ID, PEM, base_url=github_url),
+                {"own": ([REPO], own)} if routed else {},
+            ),
             {LANE: KernelApi(api_url, WS, lambda: token)},
             [watch],
         )
@@ -88,6 +105,16 @@ def world(since: datetime = SINCE) -> Iterator[World]:
 def triage(api: FakeKernelApi) -> list[str]:
     """Every triage item ever admitted."""
     return [i for i in api.items if i.startswith(red_main.PREFIX)]
+
+
+def test_a_repository_served_by_its_own_app_is_read_as_that_app() -> None:
+    """A pass reads a repository that only its routed App can reach, as that App."""
+    with world(routed=True) as w:
+        w.github.push(w.repo, "main")
+        run = w.github.workflow_run(w.repo, w.workflow, "failure")
+        assert [(a.what, a.run) for a in w.observe()] == [("admitted", run)]
+        assert set(w.github.minted_by.values()) == {OTHER_APP_ID}
+        w.verify()
 
 
 def test_a_red_push_run_on_a_lane_repository_admits_one_triage_item_on_that_lane() -> None:

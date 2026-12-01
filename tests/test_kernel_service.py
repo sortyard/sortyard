@@ -22,21 +22,31 @@ from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
 
 from sortyard.engine import Registry
 from sortyard.engine.testing import local_engine, time_skipping_engine
 from sortyard.kernel import policy
+from sortyard.kernel.capabilities import Need
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
 from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items
-from sortyard.lane.github import HttpGitHub
+from sortyard.lane.github import HttpGitHub, RepositoryProbe
+from sortyard.lane.runtime import build as runtime_build
 from sortyard.services import kernel
 from sortyard.services.github_apps import Apps
 from tests.api_harness import WS
-from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, serving
+from tests.fake_github import (
+    APP_ID,
+    KEY,
+    OTHER_APP_ID,
+    OTHER_KEY,
+    OTHER_PEM,
+    PEM,
+    FakeGitHub,
+    serving,
+)
 from tests.kernel_db import Connect, admitted, database
 from tests.kernel_harness import SILENT, Owners, until
 from tests.pg import requires_postgres
@@ -170,46 +180,53 @@ def test_the_service_registers_every_owner_of_the_shipped_table_and_refuses_one_
         assert owner in str(refused.value)
 
 
-SORTYARD_APP = "6000359"
-SORTYARD_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-
 def with_apps(root: pathlib.Path, *apps: dict[str, Any]) -> dict[str, str]:
     """A complete configuration with more Apps; a key file is written for each that names
     none."""
     root.mkdir(exist_ok=True)
     for app in apps:
         if "key-file" not in app:
-            pem = SORTYARD_KEY.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.TraditionalOpenSSL,
-                serialization.NoEncryption(),
-            )
             app["key-file"] = str(root / f"{app['name']}.pem")
-            pathlib.Path(app["key-file"]).write_bytes(pem)
+            pathlib.Path(app["key-file"]).write_bytes(OTHER_PEM)
     return {**environment(root), "SORTYARD_GITHUB_APPS": json.dumps(apps)}
 
 
 def app(name: str, *repositories: str, **more: str) -> dict[str, Any]:
-    return {"name": name, "app-id": SORTYARD_APP, "repositories": list(repositories), **more}
+    return {"name": name, "app-id": OTHER_APP_ID, "repositories": list(repositories), **more}
 
 
 def test_each_repository_is_served_by_the_app_that_names_it_and_the_rest_by_the_default(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A routed repository's token is minted by its own App, through the App's own
     installation; another owner's by the default App. The default App is not installed on the
-    routed owner, so a token from the wrong App is refused by the fake."""
+    routed owner, so a token from the wrong App is refused by the fake. The port is the one
+    the assembled kernel hands its lane runtime, and a lane operation (the preflight probe of
+    a repository need) runs on it."""
     fake = FakeGitHub(APP_ID, KEY.public_key())
-    fake.install(SORTYARD_APP, SORTYARD_KEY.public_key(), "sortyard")
+    fake.install(OTHER_APP_ID, OTHER_KEY.public_key(), "sortyard")
+    handed: dict[str, Any] = {}
+
+    def build(**given: Any) -> Any:
+        handed.update(given)
+        return runtime_build(**given)
+
+    monkeypatch.setattr(kernel, "build", build)
     with serving(fake) as url:
         for name in ("sortyard/sortyard", "noncelogic/walwarden", "noncelogic/walwarden-ui"):
             fake.repo(name)
         env = with_apps(tmp_path, app("sortyard", "sortyard/sortyard"))
         settings = kernel.Settings.from_env({**env, "SORTYARD_GITHUB_API_URL": url})
-        github = kernel.github_apps(settings)
+        kernel.assemble(settings)
+        github = handed["github"]
+        lane = settings.lanes["walwarden"]
+        routed = replace(
+            lane, repositories={"sortyard/sortyard": next(iter(lane.repositories.values()))}
+        )
+        probed = RepositoryProbe(github)(Need.parse("repository:sortyard/sortyard"), routed)
+        assert probed.passed, probed
         for repository, minter in (
-            ("sortyard/sortyard", SORTYARD_APP),
+            ("sortyard/sortyard", OTHER_APP_ID),
             ("noncelogic/walwarden", APP_ID),
             ("noncelogic/walwarden-ui", APP_ID),
         ):
@@ -228,6 +245,12 @@ def test_an_overlapping_app_or_one_without_its_key_stops_the_service(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tmp_path / "bad.pem").write_text("not a key")
+    locked = serialization.BestAvailableEncryption(b"a-password")
+    (tmp_path / "locked.pem").write_bytes(
+        OTHER_KEY.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, locked
+        )
+    )
     refused = {
         "sortyard/* is matched by two Apps: a and b": (
             app("a", "sortyard/*"),
@@ -241,7 +264,11 @@ def test_an_overlapping_app_or_one_without_its_key_stops_the_service(
         "SORTYARD_GITHUB_APPS: App a: ": (
             app("a", "x/y", **{"key-file": str(tmp_path / "bad.pem")}),
         ),
+        "App a: its key: Password was not given": (
+            app("a", "x/y", **{"key-file": str(tmp_path / "locked.pem")}),
+        ),
         "App a needs app-id, key-file and repositories": (app("a"),),
+        "'sortyard/x\\n' is not owner/name or owner/*": (app("a", "sortyard/x\n"),),
         "'sortyard' is not owner/name or owner/*": (app("a", "sortyard"),),
     }
     for number, (message, apps) in enumerate(refused.items()):

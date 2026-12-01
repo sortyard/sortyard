@@ -256,9 +256,9 @@ so only the same entry twice overlaps).
 {{- $key := .appKeySecretKey | default "private-key.pem" }}
 - name: {{ printf "github-app-%s" .name }}
   secret:
-    secretName: {{ .appKeySecret }}
+    secretName: {{ .appKeySecret | toString | quote }}
     items:
-      - key: {{ $key }}
-        path: {{ $key }}
+      - key: {{ $key | toString | quote }}
+        path: {{ $key | toString | quote }}
 {{- end }}
 {{- end -}}

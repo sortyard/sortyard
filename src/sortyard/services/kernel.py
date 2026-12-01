@@ -249,7 +249,7 @@ def github_apps(settings: Settings) -> Apps[HttpGitHub]:
 
     try:
         default = app(settings.github_app_id, settings.github_app_key)
-    except ValueError as error:
+    except (ValueError, TypeError) as error:  # TypeError: a key that wants a password
         raise SettingsError(f"SORTYARD_GITHUB_APP_KEY_FILE: {error}") from None
     try:
         return Apps.build(default, settings.github_apps, app)

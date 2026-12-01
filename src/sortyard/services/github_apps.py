@@ -55,7 +55,7 @@ def apps_from(text: str, read: Callable[[str], bytes]) -> tuple[App, ...]:
     apps: list[App] = []
     for each in listed:
         name = str(each.get("name", "")) if isinstance(each, dict) else ""
-        if not NAME.match(name) or name in {app.name for app in apps}:
+        if not NAME.fullmatch(name) or name in {app.name for app in apps}:
             raise ValueError(f"{ENV}: {name!r} is not a unique App name of a-z, 0-9 and dashes")
         app_id, path = str(each.get("app-id") or ""), str(each.get("key-file") or "")
         repositories = each.get("repositories")
@@ -83,7 +83,7 @@ class Apps(Generic[C]):
         self._routes: dict[str, tuple[str, C]] = {}
         for name, (repositories, client) in (routed or {}).items():
             for pattern in repositories:
-                if not PATTERN.match(pattern):
+                if not PATTERN.fullmatch(pattern):
                     raise ValueError(f"App {name}: {pattern!r} is not owner/name or owner/*")
                 key = pattern.lower()
                 other = self._routes.setdefault(key, (name, client))[0]
@@ -97,8 +97,8 @@ class Apps(Generic[C]):
         for app in apps:
             try:
                 routed[app.name] = (app.repositories, make(app.app_id, app.key))
-            except ValueError as error:
-                raise ValueError(f"{ENV}: App {app.name}: {error}") from None
+            except (ValueError, TypeError) as error:  # TypeError: a key that wants a password
+                raise ValueError(f"{ENV}: App {app.name}: its key: {error}") from None
         return cls(default, routed)
 
     def of(self, repository: str) -> C:

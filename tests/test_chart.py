@@ -1278,6 +1278,18 @@ def test_more_github_apps_each_render_a_key_mount_and_an_entry_in_the_kernel_and
         )
         served = [github.of(r) for r in ("sortyard/sortyard", "noncelogic/x", "other/y")]
         assert len(set(map(id, served))) == 3 and served[2] is github.default, name
+    # A Secret name and key that read as a number and a boolean render as strings.
+    odd = {**ESTATE_APP, "appKeySecret": "123", "appKeySecretKey": "true"}
+    found = []
+    for doc in render(*red_main_values(tmp_path, github={"apps": [odd]})):
+        for volume in doc.get("spec", {}).get("template", {}).get("spec", {}).get("volumes", []):
+            if volume["name"] == "github-app-estate":
+                assert volume["secret"] == {
+                    "secretName": "123",
+                    "items": [{"key": "true", "path": "true"}],
+                }, doc["metadata"]["name"]
+                found.append(doc["metadata"]["name"])
+    assert sorted(found) == ["sy-sortyard-kernel", "sy-sortyard-red-main"]
     # None: the pods are as they were.
     assert render(*red_main_values(tmp_path, github={"apps": []})) == render(
         *red_main_values(tmp_path)
