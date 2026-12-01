@@ -13,28 +13,25 @@ Three things happen here that no single adapter owns:
 - **The pull request.** When a build or a fix is observed as done and the item's branch has no
   open pull request, the runtime opens one, with the item's title and a body naming the item,
   before the outcome is sent. Finding it first, and looking again when GitHub refuses the
-  create, keeps that to one pull request however often it runs. One found closed unmerged in
-  checking or merging is opened again in that pass, once; closed again or refused, a finding.
+  create, keeps that to one. One found closed unmerged in checking or merging is opened again
+  in that pass, once; closed again or refused, a finding.
 - **A wait that closed while no one was told.** The need's look asks the gap registry whether
-  every gap item the item waits on has closed, so an item whose `closed` was lost (the service
-  stopped between closing the gap item and telling the item) still returns to preflight.
+  every gap item the item waits on has closed, so a lost `closed` still returns it to preflight.
 - **A model account out of capacity.** Entering a wait on model-capacity writes one escalation
   Event for the lane's capacity episode (its lane and the reset its worker gave, or the hour the
-  wait ends when none was given), naming the reset, whichever of the lane's items records it
-  first (SY-V3-MODEL-CAPACITY-WAIT, SY-DEC-017).
+  wait ends), whichever of the lane's items records it first (SY-V3-MODEL-CAPACITY-WAIT,
+  SY-DEC-017).
 - **An item that ends without merging** (withdrawn). A terminal state has no owner and no open
   stay, so the record step, retried until it succeeds, cleans up: it records what the item left
   (its branch; its pull request open, merged, closed or none), then deletes its Jobs and per-job
   secrets. When GitHub was not read it records after them, so that a retry reads again, until
   `UNREAD_FIRST_AFTER`: then "not read" is recorded first, and the item ends and frees its slot.
-  No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
-  and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+  and the step stops (SY-V3-CLEANUP-ESCALATES).
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
-  owned by a person (escalated) is recorded with one escalation Event per stay. The person's
-  owner dispatches nothing: a person answers with a decision request. On a table of version 3
-  (SY-V3-ESCALATION-FREES-SLOT) the item also gives its lane slot back as it enters, so the next
-  queued item can be dispatched; an answer takes it back through the scheduler.
+  owned by a person (escalated) is recorded with one escalation Event per stay; a person
+  answers with a decision request. On a table of version 3 (SY-V3-ESCALATION-FREES-SLOT) the
+  item also gives its lane slot back as it enters; an answer takes it back through the scheduler.
 """
 
 from __future__ import annotations

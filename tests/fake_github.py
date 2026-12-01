@@ -102,6 +102,7 @@ NEEDS = {
     "actions/get-workflow-run": ("actions", "read"),
     "actions/list-jobs-for-workflow-run": ("actions", "read"),
     "checks/list-annotations": ("checks", "read"),
+    "actions/get-job-for-workflow-run": ("actions", "read"),
     "repos/list-pull-requests-associated-with-commit": ("pull_requests", "read"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
@@ -415,14 +416,21 @@ class FakeGitHub:
         *,
         again: bool = False,
         listed_first: bool = False,
+        steps: tuple[tuple[str, str], ...] = (),
+        notes: tuple[tuple[str, str], ...] = (),
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress.
+        As a CI job it has `steps`, (name, conclusion) pairs, and it wrote `notes`, (title,
+        message) pairs, as annotations.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
         """
         self._count += 1
         run = {
+            "id": 80_000 + self._count,
+            "steps": list(steps),
+            "notes": list(notes),
             "name": name,
             "status": "in_progress" if conclusion is None else "completed",
             "conclusion": conclusion,
@@ -777,11 +785,11 @@ class FakeGitHub:
         sha, url = params["ref"], f"{self.url}/repos/{repo.full_name}"
         runs = [
             {
-                "id": index,
-                "node_id": f"CR_{index}",
+                "id": run["id"],
+                "node_id": f"CR_{run['id']}",
                 "head_sha": sha,
                 "name": run["name"],
-                "url": f"{url}/check-runs/{index}",
+                "url": f"{url}/check-runs/{run['id']}",
                 "html_url": None,
                 "details_url": None,
                 "status": run["status"],
@@ -795,12 +803,12 @@ class FakeGitHub:
                     "summary": None,
                     "text": None,
                     "annotations_count": 0,
-                    "annotations_url": f"{url}/check-runs/{index}/annotations",
+                    "annotations_url": f"{url}/check-runs/{run['id']}/annotations",
                 },
                 "app": None,
                 "pull_requests": [],
             }
-            for index, run in enumerate(repo.runs.get(sha, []), start=1)
+            for run in repo.runs.get(sha, [])
         ]
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, {"total_count": len(runs), "check_runs": runs[(page - 1) * size : page * size]}
@@ -1066,10 +1074,52 @@ class FakeGitHub:
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
 
+    def _actions_get_job_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
+    ) -> Any:
+        """A check run that is a CI job, with its steps."""
+        found = [(sha, run) for sha, group in repo.runs.items() for run in group]
+        found = [
+            each for each in found if str(each[1]["id"]) == params["job_id"] and each[1]["steps"]
+        ]
+        if not found:
+            raise Refused(404, "Not Found")
+        sha, run = found[0]
+        url, job_id = f"{self.url}/repos/{repo.full_name}", run["id"]
+        steps = [
+            {"name": name, "status": "completed", "conclusion": conclusion, "number": number}
+            for number, (name, conclusion) in enumerate(run["steps"], start=1)
+        ]
+        return 200, {
+            "id": job_id,
+            "node_id": f"J_{job_id}",
+            "run_id": 1,
+            "run_url": f"{url}/actions/runs/1",
+            "head_sha": sha,
+            "workflow_name": "ci",
+            "head_branch": "main",
+            "name": run["name"],
+            "url": f"{url}/actions/jobs/{job_id}",
+            "html_url": f"{url}/actions/runs/1/job/{job_id}",
+            "status": run["status"],
+            "conclusion": run["conclusion"],
+            "created_at": run["at"],
+            "started_at": run["at"],
+            "completed_at": run["at"] if run["conclusion"] else None,
+            "check_run_url": f"{url}/check-runs/{job_id}",
+            "labels": [],
+            "runner_id": None,
+            "runner_name": None,
+            "runner_group_id": None,
+            "runner_group_name": None,
+            "steps": steps,
+        }
+
     def _checks_list_annotations(
         self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
     ) -> Any:
         jobs = [job for run in repo.actions for job in run["jobs"]]
+        jobs += [run for runs in repo.runs.values() for run in runs]  # a check run's notes
         found = [job for job in jobs if str(job["id"]) == params["check_run_id"]]
         if not found:
             raise Refused(404, "Not Found")

@@ -4,12 +4,9 @@ The state table gives `building` and `fixing` to the owner `executor` and `revie
 owner `reviewer`. `Launcher` is both. Each dispatch launches one worker Job and answers nothing;
 `Launcher.observe` later turns the finished Job into the state's outcome, for whoever polls the
 open stays and sends it on (`sortyard.kernel.item.send_outcome`).
-
 Nothing is remembered between calls. The Job's name is derived from the tenant, the item and
-the dispatch (`job_name`), so a repeated call finds the Job it already made and a Job that
-outlives this process is observed by the next one.
-
-What a Job gets:
+the dispatch (`job_name`), so a repeated call finds the Job it made and the next process
+observes a Job that outlives this one. What a Job gets:
 
 - the lane's worker image, by digest, in three containers that run `sortyard-worker`
   (`sortyard.services.worker`), so that the agent never shares a container with the token:
@@ -23,10 +20,9 @@ What a Job gets:
   the Job runs once it is older than `WorkerConfig.token_age`, and deletes the secret when the
   Job ends.
 
-A launch first deletes the Jobs of the item's earlier dispatches with what they created, so a
-Job whose stay closed before it ended (its limit passed) leaves nothing behind once the item
-is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call), and
-its brief and the agent's `SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
+A launch first deletes the Jobs of the item's earlier dispatches with what they created. The
+Job's deadline is the stay's limit (`limit_seconds` of the call); its brief and the agent's
+`SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
 
 `push` reports the result as its termination message. `observe` trusts that message only as
 far as the state can use it: an outcome the state has, a head commit, and for findings one

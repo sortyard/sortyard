@@ -15,16 +15,15 @@ else:
   finished its result is recorded and it never runs again for that workflow. A step can be
   bounded by a durable timer (`limit`), which raises `LimitPassed` in the workflow.
 
-The engine is Temporal (docs/decisions/workflow-engine.md records why, the versions tested and
-the failure-test results). Replacing it changes only this package: the kernel handles no
-Temporal type and catches no Temporal exception. Failures cross the boundary as `StepFailed`,
-`LimitPassed`, `WorkflowFailed`, `WorkflowNotFound` and `EngineUnavailable`.
+The engine is Temporal (docs/decisions/workflow-engine.md records why). Replacing it changes
+only this package: the kernel handles no Temporal type and catches no Temporal exception.
+Failures cross the boundary as `StepFailed`, `LimitPassed`, `WorkflowFailed`,
+`WorkflowNotFound` and `EngineUnavailable`.
 
-Rules for workflow functions. A workflow function is replayed from its recorded history when a
-worker restarts, so it must be deterministic: every side effect goes in a step, every wait in
-`Context.timer` or `Context.wait_signal`, and the time comes from `Context.now`. Step functions
-have no such rule; they may be changed and redeployed freely while workflows are in flight.
-Arguments, results and signal payloads are JSON values.
+A workflow function is replayed from its recorded history when a worker restarts, so it must be
+deterministic: every side effect goes in a step, every wait in `Context.timer` or
+`Context.wait_signal`, and the time comes from `Context.now`. Steps have no such rule. Arguments,
+results and signal payloads are JSON values.
 """
 
 from __future__ import annotations

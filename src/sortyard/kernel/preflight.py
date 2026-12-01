@@ -3,7 +3,6 @@
 The state table gives `preflight` to the owner `capability-checker` and `waiting` to the owner
 `need`. This module is those two owners and what they stand on; the generic item workflow is
 unchanged.
-
 - `Preflight.check` (the capability-checker) looks up the item's lane and declared needs, runs
   one probe per need, records each result, and answers `ready` only when every probe passed.
   When one fails it opens a capability-gap item for the lane's declared resolver, naming the
@@ -12,20 +11,16 @@ unchanged.
 - `Preflight.wait` (the need) takes the wait: its outcome arrives when the gap item closes.
 - `close_gap` closes a gap item and sends `closed` to every item linked to it, so each returns
   to preflight and is probed again, with no hand action.
-
 A probe is an interface (`Probe`); the real GitHub, secret-store and cluster probes are adapters
 outside this module. Gap items live behind `GapRegistry`, which holds the rule that a need has
 at most one open gap item; `sortyard.kernel.store.PgGapRegistry` is the implementation the
 kernel runs (the tests hold an in-memory one, `tests/gap_registry.py`, as the contract's reference).
 
-What cannot be exercised does not pass. A need the lane does not declare, a need that cannot be
-read, a probe that raises and a probe that returns something other than a `ProbeResult` are all
-failed results, so each ends in a gap item with a resolver and never in a build. So does a
-lookup of the item's needs that raises: the gap item then names the preflight itself.
-
-What is not known does not hold an item. A gap item the registry does not know counts as
-closed: an item waiting on it returns to preflight and is probed again.
-
+What cannot be exercised does not pass. A need the lane does not declare or that cannot be
+read, a probe that raises or returns something other than a `ProbeResult`, and a lookup of the
+item's needs that raises, are all failed results: each ends in a gap item (the last names the
+preflight itself) and never in a build. A gap item the registry does not know counts as closed:
+an item waiting on it returns to preflight and is probed again.
 A worker whose model account is out of capacity waits on the need `model-capacity`
 (`capacity_wait`), which closes when its limit passes: no gap item, no decision (SY-DEC-017).
 """

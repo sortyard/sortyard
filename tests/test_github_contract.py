@@ -32,7 +32,7 @@ from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 
 REPO = "walwarden/app"
-ALL = {"contents": "write", "pull_requests": "write", "checks": "read"}
+ALL = {"actions": "read", "contents": "write", "pull_requests": "write", "checks": "read"}
 
 
 @contextmanager
@@ -61,6 +61,9 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
+    fake.check(repo, head, "test", "failure", steps=(("pytest", "failure"),), notes=(("t", "m"),))
+    (run,) = port.checks(token, REPO, head)
+    assert port.failure(token, REPO, run.id) == ("pytest", "t")
     fake.check(repo, head, "test")
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
         ("test", "completed", "success")

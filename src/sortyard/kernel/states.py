@@ -6,9 +6,8 @@ an owner, a limit, a default at the limit and a typed reason; no state is called
 state has an exit and a way to a terminal state. A state that fails those checks cannot be
 declared, so the rule needs no sweep to enforce it later.
 
-Loading is a pure function of the text. The item workflow is started with the table's text and
-loads it again on every replay, so an item keeps the table it started with while the shipped
-file changes under it.
+Loading is a pure function of the text: the item workflow loads the text it started with on
+every replay, so an item keeps its table while the shipped file changes.
 """
 
 from __future__ import annotations

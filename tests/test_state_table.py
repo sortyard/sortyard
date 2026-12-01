@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -353,3 +354,31 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
         assert dispatched_without_bound(looping) == ["reviewing"], default
     loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
     assert header_rule(loose) != header_rule(shipped_text())
+
+
+def test_fix_rounds_with_other_failures_and_a_moved_head_are_progress_not_repeats() -> None:
+    """must_allow: eight rounds, each with another failure key on a moved head, never reach the
+    round budget of six. must_catch: the same key on every round still does."""
+    import asyncio
+
+    from tests.test_item_workflow import Fakes, decided, kernel
+
+    def red(key: str, head: str) -> dict[str, Any]:
+        return {"outcome": "findings", "detail": {"finding": key, "head": head}}
+
+    async def run(script: list[Any]) -> Fakes:
+        fakes = Fakes(script={"reviewing": script})
+        async with kernel(fakes) as k:
+            await k.result(await k.start())
+        return fakes
+
+    progress = asyncio.run(run([red(f"checks failed: lint [{n}]", f"h{n}") for n in range(8)]))
+    assert len(progress.calls_for("fixing")) == 8 and decided(progress) == []
+
+    async def same() -> Fakes:
+        fakes = Fakes(script={"reviewing": [red("checks failed: lint", f"h{n}") for n in range(8)]})
+        async with kernel(fakes) as k:
+            await k.idle_in(await k.start(), "escalated")
+        return fakes
+
+    assert decided(asyncio.run(same()))[0][:2] == ("fixing", "limit")

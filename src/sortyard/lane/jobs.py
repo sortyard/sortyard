@@ -17,9 +17,8 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - read when a Secret's token was minted, from its metadata only (never its data), and
   **refresh** the token of a per-job secret that exists.
 
-Nothing here keeps state: every answer is read from the cluster, so a Job launched by one
-process is observed by the next. An error (`JobsError`) names the request and the status the
-server gave, and never a request or response body, so no secret value can reach a log.
+Nothing here keeps state: every answer is read from the cluster. An error (`JobsError`) names
+the request and the status, never a body, so no secret value can reach a log.
 """
 
 from __future__ import annotations

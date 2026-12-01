@@ -125,6 +125,9 @@ class Apps(Generic[C]):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         return self.of(repository).checks(token, repository, sha)
 
+    def failure(self, token: Token, repository: str, check_id: int) -> tuple[str, ...]:
+        return self.of(repository).failure(token, repository, check_id)
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
 

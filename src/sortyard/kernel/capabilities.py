@@ -14,11 +14,9 @@ turned into typed values here, and refused when it breaks one of the section's t
 A task lists its needs against the file as references (`secret:NAME`, `repository:owner/name`,
 `service:NAME`, `runner-pool`, `worker-image`). A need the lane does not declare is refused:
 `Lane.check` refuses one need, and `Lane.needs_for` turns a task's whole list into the needs to
-exercise, lane defaults first. `sortyard.kernel.preflight` exercises them; it checks a task's
-needs one at a time with `Lane.check`, so that a refused need is named in a gap item.
-
-Loading is a pure function of the text, as the state table's is. `lane_example.toml`, shipped
-next to this module, shows the format.
+exercise, lane defaults first. `sortyard.kernel.preflight` checks them one at a time with
+`Lane.check`, so a refused need is named in a gap item. Loading is a pure function of the text;
+`lane_example.toml` shows the format.
 """
 
 from __future__ import annotations

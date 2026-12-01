@@ -7103,6 +7103,41 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/actions/jobs/{job_id}": {
+   "get": {
+    "operationId": "actions/get-job-for-workflow-run",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "job_id",
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/job"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/actions/runs/{run_id}": {
    "get": {
     "operationId": "actions/get-workflow-run",

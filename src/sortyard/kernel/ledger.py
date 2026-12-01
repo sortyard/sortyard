@@ -7,10 +7,8 @@ migration 0003), so they land together or not at all. The tracker view (`queue`,
 reads this projection and nothing else. Nothing here, and no endpoint, writes item state any
 other way; the database refuses a direct update.
 
-The tenant identifier is `workspace_id`, on every row.
-
-Each Event also says which harness.lifecycle.v1 kind it is (`lifecycle_kind`), so the measure
-job that scores the legacy conductor can score this kernel from the same kinds.
+The tenant identifier is `workspace_id`, on every row. Each Event also says which
+harness.lifecycle.v1 kind it is (`lifecycle_kind`), so the measure job can score this kernel.
 """
 
 from __future__ import annotations

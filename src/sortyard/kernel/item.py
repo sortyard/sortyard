@@ -8,16 +8,14 @@ with an answer in the same pass: the policy's, else the item's own default, else
 recorded with the question and how to reverse it.
 
 Behaviour lives in three steps the worker supplies (`register`): the owners that do the work,
-the decision service, and the recorder that persists each transition. The workflow itself is
-replayed from history, so it holds no I/O and reads no clock but the engine's.
+the decision service, and the recorder that persists each transition. The workflow is replayed
+from history, so it holds no I/O and reads no clock but the engine's.
 
-An owner replies in one of two ways. It returns an outcome at once, or it returns none and the
-outcome arrives later as an input signal (`send_outcome`), which is how a webhook reports that
-a build, a check or a review finished. Either way the limit covers the whole stay.
-
-Nothing an owner, the decision service or a signal sends can stop the workflow: a reply that is
-not understood counts as no reply, and the limit and its default still apply. These rules keep
-an item from spinning between rounds with no timer, or churning between rounds for ever:
+An owner returns an outcome at once, or none, and the outcome arrives later as an input signal
+(`send_outcome`), as a webhook reports a finished build, check or review. The limit covers the
+whole stay. Nothing an owner, the decision service or a signal sends can stop the workflow: a
+reply that is not understood counts as no reply, and the limit and its default still apply.
+These rules keep an item from spinning or churning between rounds for ever:
 
 - An outcome the state does not know is not acted on at once. The item stays until the limit
   passes, then takes the default. So an owner that keeps answering nonsense is dispatched once
@@ -30,15 +28,16 @@ an item from spinning between rounds with no timer, or churning between rounds f
   counted since a person last decided) or one from the wait on a different answer: those get
   the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
-  record step does), so an answer that sends the item back to work goes to the queue first and
-  on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
+  record step does), so an answer that sends the item back to work goes to the queue first
+  (SY-V3-ESCALATION-FREES-SLOT).
+- A round with a moved head (`detail["head"]`) and another finding than the round before is
+  progress: it starts a new count of the round budget.
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
-request as the question, and the decision service answers it like any other decision. A request
-does not cost the item its place: when the answer is to carry on, the stay it interrupted
-resumes with the same dispatch and the same deadline, and outcomes that arrived meanwhile are
-kept. A request is applied once, however many times it is delivered.
+request as the question. When the answer is to carry on, the stay it interrupted resumes with
+the same dispatch and deadline, and outcomes that arrived meanwhile are kept. A request is
+applied once, however many times it is delivered.
 """
 
 from __future__ import annotations
@@ -350,7 +349,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds = 0  # stays entered with a finding since a person last decided
+    rounds, head = 0, None  # entries with a finding since a person last decided or progress
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -504,6 +503,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             and isinstance(detail.get("finding"), str)
         ):
             repeated = detail["finding"] in findings
+            if findings and findings[-1] != detail["finding"] and detail.get("head") != head:
+                rounds = 0  # a moved head with another failure is progress: a new count
+            head = detail.get("head")
             findings.append(detail["finding"])
             rounds += 1
             if 0 < declared_limit.rounds < rounds:

@@ -1,7 +1,6 @@
 """What the lane runtime keeps in Postgres (migration 0004; HARNESS-V3 sections 3.1, 3.3).
 
-Nothing here is held in a process: a kernel service that restarts reads all of it back.
-
+Nothing here is held in a process: a restarted kernel service reads it all back.
 - `Items` reads an admitted item's spec (`ItemSpec`: lane, repository, base branch, needs, the
   spec itself) and the **open stays**: every item that is in a state an owner can move it out
   of, with the dispatch number, action, detail and deadline its workflow recorded on entering.

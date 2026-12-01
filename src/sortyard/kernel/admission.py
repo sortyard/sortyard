@@ -6,15 +6,13 @@ acceptance test, the lane is known, names the item's project if it names any, an
 item's repository and every need, every blocked_by link resolves to an item of the same tenant,
 and the risk tier is one the state table has limits for. `check` gives every reason an item
 fails, not the first. `admit` writes the item, its links and its spec in the caller's
-transaction, or nothing: a refused item leaves no row. Admitting an id again with the same
-content changes nothing; with other content it is refused, since a spec is written once; so is
-an id that was withdrawn. An item admitted with `replaces` (an item that ended without merging,
-whose work it takes up) is what the items blocked by that one wait on from then on: their links
-move to it, in the same transaction, unless that would make it wait on itself
-(SY-V3-ESCALATION-FREES-SLOT).
-
-Starting the item's workflow is the caller's next step (`sortyard.kernel.item.start_item`),
-inside the same transaction, so an item is never stored without one being started.
+transaction, or nothing. Admitting an id again with the same content changes nothing; with other
+content it is refused, since a spec is written once; so is an id that was withdrawn. An item
+admitted with `replaces` (an item that ended without merging, whose work it takes up) is what
+the items blocked by that one wait on from then on: their links move to it, in the same
+transaction, unless that would make it wait on itself (SY-V3-ESCALATION-FREES-SLOT). Starting
+the item's workflow is the caller's next step (`sortyard.kernel.item.start_item`), inside the
+same transaction.
 """
 
 from __future__ import annotations

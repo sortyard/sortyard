@@ -168,6 +168,17 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
         both = ci(checking)
         assert both is not None and both["detail"]["failed"] == ["lint", "test"]
         assert both["detail"]["finding"] != red["detail"]["finding"]
+        # The key holds the failed step names and the annotations of the check run, read
+        # through the port: other steps failing is another finding on the same check names.
+        w.fake.check(w.repo, head, "test", "skipped")
+        steps = (("setup", "success"), ("ruff", "failure"), ("pytest", "skipped"))
+        w.fake.check(w.repo, head, "lint", "failure", steps=steps, notes=(("E501", "too long"),))
+        keyed = (ci(checking) or {})["detail"]
+        assert "ruff" in keyed["finding"] and "E501" in keyed["finding"]
+        assert "setup" not in keyed["finding"] and keyed["failed"] == ["lint"]
+        w.fake.check(w.repo, head, "lint", "failure", steps=(("mypy", "failure"),))
+        other = (ci(checking) or {})["detail"]
+        assert "mypy" in other["finding"] and other["finding"] != keyed["finding"]
         # Skipped and neutral count as passed.
         w.fake.check(w.repo, head, "test", "skipped")
         w.fake.check(w.repo, head, "lint", "neutral")
