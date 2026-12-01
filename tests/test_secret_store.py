@@ -121,3 +121,21 @@ def test_the_api_never_calls_read() -> None:
             path.read_text()
         ), path
     _: Any = None
+
+
+def test_the_default_store_uses_the_worker_cluster_when_one_is_named(
+    tmp_path: pathlib.Path,
+) -> None:
+    from sortyard.secrets.kubernetes import _connect
+
+    token = tmp_path / "token"
+    token.write_text("t0k\n")
+    client = _connect(
+        {
+            "SORTYARD_KUBE_URL": "http://kube.invalid/",
+            "SORTYARD_KUBE_TOKEN_FILE": str(token),
+            "SORTYARD_WORKER_NAMESPACE": "lanes",
+        }
+    )
+    assert client.base_url == "http://kube.invalid" and client.namespace == "lanes"
+    assert client.token() == "t0k"

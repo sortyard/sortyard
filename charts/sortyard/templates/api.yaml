@@ -1,5 +1,9 @@
 {{- $name := printf "%s-api" (include "sortyard.fullname" .) }}
 {{- $selector := dict "root" . "component" "api" }}
+{{- $clusterSecret := "" }}
+{{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) }}
+{{- $clusterSecret = .Values.kernel.workers.clusterSecret }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -84,6 +88,20 @@ spec:
             # Where the credential store (sortyard.secrets) keeps a slot's Secret.
             - name: SORTYARD_WORKER_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
+            {{- if $clusterSecret }}
+            # The worker Secrets live in another cluster: its API server, a token and its CA.
+            - name: SORTYARD_KUBE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $clusterSecret }}
+                  key: server
+            - name: SORTYARD_KUBE_TOKEN_FILE
+              value: /var/run/sortyard/cluster/token
+            {{- if .Values.kernel.workers.clusterCA }}
+            - name: SORTYARD_KUBE_CA_FILE
+              value: /var/run/sortyard/cluster/ca.crt
+            {{- end }}
+            {{- end }}
             {{- end }}
           readinessProbe:
             httpGet:
@@ -107,10 +125,27 @@ spec:
             - name: lanes
               mountPath: /etc/sortyard/lanes
               readOnly: true
+            {{- if $clusterSecret }}
+            - name: cluster
+              mountPath: /var/run/sortyard/cluster
+              readOnly: true
+            {{- end }}
       volumes:
         - name: lanes
           configMap:
             name: {{ include "sortyard.lanes.fullname" . }}
+        {{- if $clusterSecret }}
+        - name: cluster
+          secret:
+            secretName: {{ $clusterSecret }}
+            items:
+              - key: token
+                path: token
+              {{- if .Values.kernel.workers.clusterCA }}
+              - key: ca.crt
+                path: ca.crt
+              {{- end }}
+        {{- end }}
           {{- end }}
 {{- if .Values.kernel.enabled }}
 ---

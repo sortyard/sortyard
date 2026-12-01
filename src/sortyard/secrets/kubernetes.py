@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import base64
 import os
+import pathlib
+import ssl
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -32,7 +34,7 @@ class KubernetesCredentialStore:
         environ: Mapping[str, str] = os.environ,
     ) -> None:
         # The worker namespace (kernel.jobs): SORTYARD_WORKER_NAMESPACE, else the pod's own.
-        self._client = client or KubeJobs.in_cluster(environ.get("SORTYARD_WORKER_NAMESPACE"))
+        self._client = client or _connect(environ)
         self._clock = clock
         self._path = f"{self._client._core}/secrets"
 
@@ -82,6 +84,27 @@ class KubernetesCredentialStore:
             raise CredentialStoreError(f"credential slot {slot!r} is not set")
         data = found.get("data") or {}
         return {key: base64.b64decode(value) for key, value in data.items()}
+
+
+def _connect(environ: Mapping[str, str]) -> KubeJobs:
+    """The worker cluster's client: SORTYARD_KUBE_URL (with a token file, and a CA file for
+    https) when the workers run in another cluster, else the pod's own service account."""
+    namespace = environ.get("SORTYARD_WORKER_NAMESPACE")
+    url = environ.get("SORTYARD_KUBE_URL")
+    if not url:
+        return KubeJobs.in_cluster(namespace)
+    token_file = environ.get("SORTYARD_KUBE_TOKEN_FILE")
+    if not token_file or not namespace:
+        raise CredentialStoreError(
+            "SORTYARD_KUBE_URL needs SORTYARD_KUBE_TOKEN_FILE and SORTYARD_WORKER_NAMESPACE"
+        )
+    ca_file = environ.get("SORTYARD_KUBE_CA_FILE")
+    return KubeJobs(
+        url,
+        namespace,
+        token=lambda: pathlib.Path(token_file).read_text().strip(),
+        context=ssl.create_default_context(cafile=ca_file) if ca_file else None,
+    )
 
 
 def _iso(stamp: str | None) -> str | None:

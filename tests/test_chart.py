@@ -1593,3 +1593,24 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
         assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
         env = env_of(container_of(api, "api"))
         assert env["SORTYARD_WORKER_NAMESPACE"]["value"] == (namespace or NAMESPACE)
+
+
+def test_the_apis_credential_store_reaches_the_cluster_the_workers_run_in(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With sameCluster=false the API gets the cluster Secret, not a Role in its own cluster."""
+    over = {"workers": {"sameCluster": False, "clusterSecret": "lane-cluster"}}
+    docs = render(*kernel_values(tmp_path, **over))
+    api = named(docs, "Deployment", "sy-sortyard-api")
+    env = env_of(container_of(api, "api"))
+    assert env["SORTYARD_KUBE_URL"]["valueFrom"]["secretKeyRef"] == {
+        "name": "lane-cluster",
+        "key": "server",
+    }
+    assert env["SORTYARD_KUBE_TOKEN_FILE"]["value"] == "/var/run/sortyard/cluster/token"
+    assert env["SORTYARD_KUBE_CA_FILE"]["value"] == "/var/run/sortyard/cluster/ca.crt"
+    volumes = {v["name"]: v for v in api["spec"]["template"]["spec"]["volumes"]}
+    assert volumes["cluster"]["secret"]["secretName"] == "lane-cluster"
+    same = render(*kernel_values(tmp_path))
+    same_env = env_of(container_of(named(same, "Deployment", "sy-sortyard-api"), "api"))
+    assert "SORTYARD_KUBE_URL" not in same_env
