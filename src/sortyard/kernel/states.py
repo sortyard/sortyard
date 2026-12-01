@@ -327,26 +327,20 @@ def load(text: str) -> StateTable:
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
     reaches_end = {state.name for state in states.values() if state.terminal}
-    grew = True
-    while grew:
-        grew = False
-        for state in states.values():
-            if state.name not in reaches_end and _targets(state) & reaches_end:
-                reaches_end.add(state.name)
-                grew = True
-    for state in states.values():
-        if state.name not in reaches_end:
-            raise _fail(state.name, "has no exit: no path from it reaches a terminal state")
-
+    while more := {s.name for s in states.values() if _targets(s) & reaches_end} - reaches_end:
+        reaches_end |= more
     reachable, frontier = {initial[0]}, [initial[0]]
     while frontier:
-        for target in _targets(states[frontier.pop()]):
-            if target != ORIGIN and target not in reachable:
-                reachable.add(target)
-                frontier.append(target)
-    for state in states.values():
-        if state.name not in reachable:
-            raise _fail(state.name, "cannot be reached from the initial state")
+        for target in _targets(states[frontier.pop()]) - {ORIGIN} - reachable:
+            reachable.add(target)
+            frontier.append(target)
+    for seen, why in (
+        (reaches_end, "has no exit: no path from it reaches a terminal state"),
+        (reachable, "cannot be reached from the initial state"),
+    ):
+        for name in states:
+            if name not in seen:
+                raise _fail(name, why)
     return StateTable(version, reasons, states, initial[0], text)
 
 

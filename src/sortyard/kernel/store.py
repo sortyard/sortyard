@@ -115,9 +115,7 @@ class PgGapRegistry:
             "SELECT item_id FROM sortyard.capability_gap_item WHERE gap_id = %s ORDER BY position",
             (row[0],),
         ).fetchall()
-        gap_id, tenant, lane, need, resolver, output, is_open = row
-        linked = tuple(each[0] for each in items)
-        return GapItem(gap_id, tenant, lane, need, resolver, output, linked, is_open)
+        return GapItem(*row[:6], tuple(each[0] for each in items), row[6])
 
     def open_or_link(
         self, *, tenant: str, lane: str, need: str, resolver: str, output: str, item: str

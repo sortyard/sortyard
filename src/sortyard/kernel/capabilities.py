@@ -141,6 +141,7 @@ class Lane:
     defaults: tuple[Need, ...]
     gap_limit: timedelta | None = None
     gap_limit_text: str | None = None
+    version: int = 1
     slots: int = 1  # how many of the lane's items may be in work at once
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
 
@@ -291,6 +292,7 @@ def load(text: str) -> Lane:
         defaults=(),
         gap_limit=gap_limit,
         gap_limit_text=None if gap_limit_text is None else str(gap_limit_text),
+        version=1,
         slots=slots,
         projects=tuple(projects),
     )
