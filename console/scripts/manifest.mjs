@@ -35,6 +35,33 @@ function sourceDigest() {
   return h.digest("hex");
 }
 
+// Third-party notices: the license text of every runtime dependency the bundle ships (MIT and
+// Apache-2.0 require it to travel with copies). Each package's own LICENSE file, as installed.
+function thirdPartyNotices() {
+  const seen = new Map();
+  const visit = (name) => {
+    if (seen.has(name)) return;
+    const dir = join(consoleDir, "node_modules", name);
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const file = readdirSync(dir).find((f) => /^licen[sc]e(\.md|\.txt)?$/i.test(f));
+    const text = file
+      ? readFileSync(join(dir, file), "utf8").trim()
+      : `No license file ships with the package; declared license: ${pkg.license}.`;
+    seen.set(name, { version: pkg.version, license: pkg.license, text });
+    for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
+  };
+  const root = JSON.parse(readFileSync(join(consoleDir, "package.json"), "utf8"));
+  for (const name of Object.keys(root.dependencies)) visit(name);
+  return [...seen.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([n, d]) => `${n} ${d.version} (${d.license})\n${"-".repeat(40)}\n${d.text}\n`)
+    .join("\n\n");
+}
+writeFileSync(
+  join(staticDir, "THIRD-PARTY-NOTICES.txt"),
+  `Third-party software in the Sortyard console bundle\n\n${thirdPartyNotices()}`,
+);
+
 for (const path of walk(staticDir)) {
   if (path.endsWith(".gz") || path.endsWith("MANIFEST.json")) continue;
   writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9 }));
