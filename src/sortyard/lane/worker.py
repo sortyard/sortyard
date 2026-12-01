@@ -51,7 +51,7 @@ from typing import Any
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import Owner, Payload
 from sortyard.kernel.preflight import Probe, ProbeResult, capacity_wait
-from sortyard.lane.github import branch_of, permissions_for
+from sortyard.lane.github import CHECKS_FAILED, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -182,10 +182,12 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "Fix this finding and nothing else; if the change does not cause it, commit nothing:",
             json.dumps(detail, indent=2, sort_keys=True),
         ]
-        if detail.get("failed"):  # only names reach the brief: the agent sees the failure itself
+        # Failed checks reach the brief by name only (from checking, or as merging's finding).
+        if detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED):
             lines.append(
-                "Before changing anything, reproduce the failed checks here: run the steps of the "
-                "repository's CI workflow (.github/workflows) that they name, and read the output."
+                "Before changing anything, reproduce the failed checks here: for each check named, "
+                "run every step of that job in the repository's CI workflow (.github/workflows) in "
+                "order, and read the output."
             )
     if mode == REVIEW:
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)

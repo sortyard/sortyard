@@ -364,13 +364,18 @@ def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them(
     repository's CI workflow before it changes anything (break-glass sortyard-down, 2026-12-01:
     fix rounds that saw only "checks failed: test" committed nothing and escalated)."""
     with world() as w:
-        failed = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD}
-        w.launcher().launch(call("ITEM-1", "fixing", 5, detail=failed))
-        red = json.loads(
-            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
-        )
-        assert "reproduce the failed checks here" in red["text"]
-        assert ".github/workflows" in red["text"]
+        launcher = w.launcher()
+        # From checking: the names in `failed`. From merging: the names in the finding only.
+        checking = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD}
+        merging = {"finding": "checks failed: test", "head": HEAD}
+        for dispatch, detail in ((5, checking), (6, merging)):
+            launcher.launch(call("ITEM-1", "fixing", dispatch, detail=detail))
+            red = json.loads(
+                w.cluster.get("configmap", job_name(TENANT, "ITEM-1", dispatch))["data"][BRIEF_KEY]
+            )
+            assert "reproduce the failed checks here" in red["text"]
+            assert "run every step of that job" in red["text"]
+            assert ".github/workflows" in red["text"]
 
 
 def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_work_needs() -> (
