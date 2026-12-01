@@ -18,7 +18,6 @@ from sortyard.secrets.slots import SLOTS, secret_name
 from tests.fake_jobs import FakeCluster
 
 
-
 class Mine:
     """A store an estate would register."""
 

@@ -34,11 +34,11 @@ class KubernetesCredentialStore:
         # The worker namespace (kernel.jobs): SORTYARD_WORKER_NAMESPACE, else the pod's own.
         self._client = client or KubeJobs.in_cluster(environ.get("SORTYARD_WORKER_NAMESPACE"))
         self._clock = clock
-        self._path = f"{self._client._core}/secrets"  # noqa: SLF001
+        self._path = f"{self._client._core}/secrets"
 
     def _call(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
         try:
-            return self._client._call(*args, **kwargs)  # noqa: SLF001
+            return self._client._call(*args, **kwargs)
         except JobsError as error:
             raise CredentialStoreError(str(error)) from None
 
@@ -62,10 +62,14 @@ class KubernetesCredentialStore:
 
     def remove(self, slot: str) -> None:
         name = secret_name(slot)
-        self._call("DELETE", f"{self._path}/{name}", {"propagationPolicy": "Background"}, absent=404)
+        self._call(
+            "DELETE", f"{self._path}/{name}", {"propagationPolicy": "Background"}, absent=404
+        )
 
     def describe(self, slot: str) -> dict[str, Any]:
-        found = self._call("GET", f"{self._path}/{secret_name(slot)}", absent=404, accept=METADATA_ONLY)
+        found = self._call(
+            "GET", f"{self._path}/{secret_name(slot)}", absent=404, accept=METADATA_ONLY
+        )
         if found is None:
             return {"set": False, "keys": [], "updated_at": None}
         # The keys are the slot's own: a stored Secret only ever has them (put enforces it).
