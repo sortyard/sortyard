@@ -41,7 +41,9 @@ def test_defaults_then_an_admins_change_is_stored_audited_and_read_back(api: Api
     assert got["build"]["provider"] == "codex" and got["build"]["source"] == "stored"
     assert got["build"]["updated_by"] is not None
     assert got["fix"]["source"] == "default"
-    again = api.ws("PUT", "/provider-config/build", "admin", {"provider": "claude", "model": "opus"})
+    again = api.ws(
+        "PUT", "/provider-config/build", "admin", {"provider": "claude", "model": "opus"}
+    )
     assert again.status == 200 and again.body["effort"] is None
     with api.db() as conn:
         rows = conn.execute(
