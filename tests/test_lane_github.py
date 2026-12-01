@@ -553,8 +553,11 @@ class _MovesHead(_Wrapped):
 class _Refuses(_Wrapped):
     """The merge is refused (405); the pull request read again has the given mergeable_state."""
 
-    def __init__(self, port: GitHub, state: str, world: World | None = None) -> None:
+    def __init__(
+        self, port: GitHub, state: str, world: World | None = None, status: int = 405
+    ) -> None:
         super().__init__(port)
+        self._status = status
         self._state = state
         self._world = world
         self.refused = False
@@ -564,7 +567,7 @@ class _Refuses(_Wrapped):
         if self._world is not None:
             # Another pull request merges into the strict base while this merge is attempted.
             self._world.fake.push(self._world.repo, "main")
-        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+        raise GitHubError(self._status, "PUT", "merge", "Base branch was modified")
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Any:
         found = self._port.find_pull(token, repository, branch)
@@ -595,15 +598,49 @@ def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
         w.fake.check(w.repo, pull.head, "test")
         merging = call("merging", head=pull.head)
         adapter = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)
-        detail: dict[str, Any] = merging["detail"]
         for count in (1, 2):
-            waited = adapter.observe({**merging, "detail": detail})
+            waited = adapter.observe(merging)
             assert waited.outcome is None
-            detail = {**detail, **waited.detail}
-            assert detail["refusals"]["count"] == count
-        third = adapter.observe({**merging, "detail": detail})
+            assert waited.detail["refusals"]["count"] == count
+        third = adapter.observe(merging)
         assert third.outcome == "conflict"
         assert third.detail["finding"] == "merge refused: Base branch was modified"
+
+
+class _RefusesOnce(_Wrapped):
+    """The first merge is refused (status given); the next goes through."""
+
+    def __init__(self, port: GitHub, status: int = 405) -> None:
+        super().__init__(port)
+        self._status, self._done = status, False
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        if not self._done:
+            self._done = True
+            raise GitHubError(self._status, "PUT", "merge", "Base branch was modified")
+        return self._port.merge(token, repository, number, head, method)
+
+
+def test_one_refusal_then_a_clean_reread_waits_and_merges_next_time() -> None:
+    for status in (405, 409):
+        with world() as w:
+            pull = w.open()
+            w.fake.check(w.repo, pull.head, "test")
+            merging = call("merging", head=pull.head)
+            adapter = MergeAdapter(_RefusesOnce(w.port, status), w.target_of)
+            assert adapter.observe(merging).outcome is None
+            assert adapter.observe(merging).outcome == "merged"
+
+
+def test_three_same_head_409_refusals_report_merge_refused() -> None:
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_Refuses(w.port, "clean", status=409), w.target_of)
+        assert adapter.observe(merging).outcome is None
+        assert adapter.observe(merging).outcome is None
+        assert adapter.observe(merging).outcome == "conflict"
 
 
 class _RefusesThen(_Refuses):

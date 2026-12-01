@@ -549,6 +549,9 @@ class MergeAdapter(_Adapter):
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
         super().__init__(port, target_of)
         self._method = method
+        # Refusals of one head in a row, per pull request: the observer keeps nothing of a
+        # waiting observation's detail, so the count lives here (and is shown in the detail).
+        self._refused: dict[tuple[str, int], tuple[str, int]] = {}
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
@@ -574,12 +577,15 @@ class MergeAdapter(_Adapter):
         repository = target.repository
         reviewed = (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
-        before = (call.get("detail") or {}).get("refusals")
-        refusals = 0
-        if isinstance(before, dict) and before.get("head") == pull.head:
-            refusals = int(before.get("count") or 0)
-            seen["refusals"] = before
+        key = (repository, pull.number)
+        held = self._refused.get(key)
+        refusals = held[1] if held is not None and held[0] == pull.head else 0
+        if refusals:
+            seen["refusals"] = {"head": pull.head, "count": refusals}
+        else:
+            self._refused.pop(key, None)
         if pull.merged:
+            self._refused.pop(key, None)
             return Observation("merged", {**seen, "sha": pull.merge_sha})
         if not self._reviewed(token, repository, pull, reviewed):
             return Observation("moved", seen)
@@ -590,6 +596,7 @@ class MergeAdapter(_Adapter):
         behind = pull.mergeable_state == "behind"
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
             fresh = {k: v for k, v in seen.items() if k != "refusals"}
+            self._refused.pop(key, None)
             if self._updated(token, repository, pull):
                 return _waiting("branch updated from its base", **fresh)
             if behind:
@@ -611,12 +618,15 @@ class MergeAdapter(_Adapter):
             now = self._port.find_pull(token, repository, branch_of(call["item"]))
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
-            if error.status == 409 or now is None or now.head != pull.head:
+            if now is None or now.head != pull.head:
+                self._refused.pop(key, None)
                 return _waiting("the head moved under the merge", **seen)
             # The head is the same: the next observation evaluates the pull request from the
             # start. Only the same head refused REFUSALS times in a row is reported.
             count = refusals + 1
+            self._refused[key] = (pull.head, count)
             if count >= REFUSALS:
+                self._refused.pop(key, None)
                 return self._stuck(f"merge refused: {error.said}", **seen)
             return _waiting(
                 "the merge was refused; the pull request is read again",
