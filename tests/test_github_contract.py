@@ -32,7 +32,7 @@ from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 
 REPO = "walwarden/app"
-ALL = {"contents": "write", "pull_requests": "write", "checks": "read"}
+ALL = {"contents": "write", "pull_requests": "write", "checks": "read", "actions": "read"}
 
 
 @contextmanager
@@ -61,10 +61,13 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
-    fake.check(repo, head, "test")
+    job = fake.check(repo, head, "test", log="all green\n")
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
         ("test", "completed", "success")
     ]
+    # A job's log is a redirect to a URL read without the token; no log is a 404.
+    assert port.job_log(token, REPO, job) == "all green\n"
+    assert refused(lambda: port.job_log(token, REPO, job + 1)) == 404
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (

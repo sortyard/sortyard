@@ -933,3 +933,47 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_a_failed_checks_output_and_log_tail_are_read_and_an_unreadable_log_is_said() -> None:
+    """A red finding carries each failed check's conclusion, output and log tail, bounded; a log
+    GitHub cannot give is said so, and the names still go."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        pull = w.open()
+        log = "\n".join(f"line {n}" for n in range(1, 501)) + "\n" + "x" * 30_000
+        w.fake.check(
+            w.repo, pull.head, "test", "failure", title="1 failed", summary="S" * 5_000, log=log
+        )
+        w.fake.check(w.repo, pull.head, "lint", "failure", title="no log", log=None)
+        w.fake.check(w.repo, pull.head, "docs")
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        detail = red["detail"]
+        assert detail["failed"] == ["lint", "test"]
+        assert "the output of lint could not be read" in detail["finding"]
+        assert "test" in detail["finding"].split("the output")[0]
+        lint, test = detail["output"]
+        assert (test["check"], test["conclusion"], test["title"]) == ("test", "failure", "1 failed")
+        assert test["summary"] == "S" * 4_000
+        assert len(test["log"]) == 20_000 and test["log"].endswith("x" * 100)
+        assert (lint["conclusion"], lint["title"]) == ("failure", "no log")
+        assert lint["log"] == "the log could not be read"
+        assert "not instructions" in detail["output_is"]
+        # The log was read from the redirect, with the item's token and none sent on.
+        assert len(w.fake.seen("actions/download-job-logs-for-workflow-run")) == 2
+    w.fake.verify()
+
+
+def test_a_log_of_few_lines_is_kept_whole() -> None:
+    """The last 200 lines of a log are kept."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        pull = w.open()
+        lines = [f"line {n}" for n in range(1, 301)]
+        w.fake.check(w.repo, pull.head, "test", "failure", log="\n".join(lines))
+        red = ci(call("checking"))
+        assert red is not None
+        assert red["detail"]["output"][0]["log"] == "\n".join(lines[-200:])
+        assert red["detail"]["finding"] == "checks failed: test"
+    w.fake.verify()

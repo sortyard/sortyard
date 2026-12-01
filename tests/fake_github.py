@@ -100,6 +100,7 @@ NEEDS = {
     # permissions each endpoint needs (docs: permissions required for GitHub Apps).
     "actions/create-workflow-dispatch": ("actions", "write"),
     "actions/get-workflow-run": ("actions", "read"),
+    "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "actions/list-jobs-for-workflow-run": ("actions", "read"),
     "checks/list-annotations": ("checks", "read"),
     "repos/list-pull-requests-associated-with-commit": ("pull_requests", "read"),
@@ -242,7 +243,7 @@ class Contract:
         else:
             schema = operation.responses[str(status)]
         if schema is None:
-            if status < 300:
+            if status < 400:
                 return [] if payload is None else ["a body where none is documented"]
             schema = {"$ref": "#/components/schemas/basic-error"}
         return self.errors(schema, payload)
@@ -326,6 +327,7 @@ class FakeGitHub:
         self.requests: list[Seen] = []
         self.replies: list[tuple[str, int, Any]] = []
         self.violations: list[str] = []
+        self.logs: dict[str, str] = {}  # job id -> the log its redirect leads to
         # Changes a reply before it is checked and sent: how a test makes the fake wrong.
         self.mutate: Callable[[str, Any], Any] | None = None
         # update-branch answers 202 and the head moves only when the test calls `land`.
@@ -415,14 +417,23 @@ class FakeGitHub:
         *,
         again: bool = False,
         listed_first: bool = False,
-    ) -> None:
+        title: str | None = None,
+        summary: str | None = None,
+        log: str | None = "",
+    ) -> int:
         """A check run reports on a commit; with no conclusion it is still in progress.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
-        listed after them, or before them when `listed_first`.
+        listed after them, or before them when `listed_first`. `title` and `summary` are the
+        run's output; `log` is the log of its job, whose id is the run's (returned); None: GitHub
+        has no log to give. Unless a test says otherwise the log is empty.
         """
         self._count += 1
         run = {
+            "id": 80_000 + self._count,
+            "title": title,
+            "summary": summary,
+            "log": log,
             "name": name,
             "status": "in_progress" if conclusion is None else "completed",
             "conclusion": conclusion,
@@ -430,6 +441,7 @@ class FakeGitHub:
         }
         runs = [each for each in repo.runs.get(sha, []) if again or each["name"] != name]
         repo.runs[sha] = [run, *runs] if listed_first else [*runs, run]
+        return int(run["id"])
 
     def workflow(
         self,
@@ -777,11 +789,11 @@ class FakeGitHub:
         sha, url = params["ref"], f"{self.url}/repos/{repo.full_name}"
         runs = [
             {
-                "id": index,
-                "node_id": f"CR_{index}",
+                "id": run["id"],
+                "node_id": f"CR_{run['id']}",
                 "head_sha": sha,
                 "name": run["name"],
-                "url": f"{url}/check-runs/{index}",
+                "url": f"{url}/check-runs/{run['id']}",
                 "html_url": None,
                 "details_url": None,
                 "status": run["status"],
@@ -791,16 +803,16 @@ class FakeGitHub:
                 "external_id": None,
                 "check_suite": {"id": 1},
                 "output": {
-                    "title": None,
-                    "summary": None,
+                    "title": run["title"],
+                    "summary": run["summary"],
                     "text": None,
                     "annotations_count": 0,
-                    "annotations_url": f"{url}/check-runs/{index}/annotations",
+                    "annotations_url": f"{url}/check-runs/{run['id']}/annotations",
                 },
                 "app": None,
                 "pull_requests": [],
             }
-            for index, run in enumerate(repo.runs.get(sha, []), start=1)
+            for run in repo.runs.get(sha, [])
         ]
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, {"total_count": len(runs), "check_runs": runs[(page - 1) * size : page * size]}
@@ -1065,6 +1077,16 @@ class FakeGitHub:
         ]
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
+
+    def _actions_download_job_logs_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        runs = [run for each in repo.runs.values() for run in each]
+        found = [run for run in runs if str(run["id"]) == params["job_id"]]
+        if not found or found[0]["log"] is None:
+            raise Refused(404, "Not Found")
+        self.logs[params["job_id"]] = found[0]["log"]
+        return 302, None
 
     def _checks_list_annotations(
         self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
@@ -1404,12 +1426,29 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.startswith("/_logs/"):  # the signed URL a log redirect leads to
+            self._log()
+            return
         status, payload = self.fake.handle(self.command, self.path, dict(self.headers), raw)
         data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
+        if status == 302:
+            job = self.path.split("/jobs/")[1].split("/")[0]
+            self.send_header("Location", f"{self.fake.url}/_logs/{job}")
         self.send_header("Content-Type", "application/json")
         cut, self.fake.truncate = self.fake.truncate, False
         self.send_header("Content-Length", str(len(data) + (64 if cut else 0)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _log(self) -> None:
+        job = self.path.rsplit("/", 1)[1]
+        if "Authorization" in self.headers:  # a signed URL is read with no credential
+            self.fake.violations.append("the log URL was sent the token")
+        data = self.fake.logs.get(job, "").encode()
+        self.send_response(200 if job in self.fake.logs else 404)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
