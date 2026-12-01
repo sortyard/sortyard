@@ -250,7 +250,15 @@ def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_wi
 
     fixed = push_branch(tmp_path, bare, "fix.txt")
     status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": fixed})
+    assert (status, json.loads(text)) == (
+        0,
+        {
+            "outcome": "approved",
+            "head": fixed,
+            "checked": ["the change against the spec"],
+            "evidence": ["git diff: read"],
+        },
+    )
     assert remote_head(bare, BRANCH) == fixed  # a review pushes nothing
 
 
@@ -756,7 +764,15 @@ def test_a_review_that_runs_the_repository_tests_reports_what_the_reviewer_answe
     assert (status, json.loads(text)) == (0, real_findings(head))
     fixed = push_branch(tmp_path, bare, "fix.txt")
     status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": fixed})
+    assert (status, json.loads(text)) == (
+        0,
+        {
+            "outcome": "approved",
+            "head": fixed,
+            "checked": ["the change against the spec"],
+            "evidence": ["git diff: read"],
+        },
+    )
 
 
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(

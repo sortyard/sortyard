@@ -275,6 +275,28 @@ def manifest(
     }
 
 
+VERDICT_TEXT, VERDICT_ENTRIES = 2000, 50
+
+
+def _bounded(value: Any) -> list[str]:
+    """A worker's list of strings, cut to `VERDICT_ENTRIES` entries of `VERDICT_TEXT`
+    characters; anything that is not a string is left out."""
+    items = value if isinstance(value, list) else []
+    return [item[:VERDICT_TEXT] for item in items if isinstance(item, str)][:VERDICT_ENTRIES]
+
+
+def _bounded_findings(value: list[Any]) -> list[Any]:
+    """The findings of a worker, each string in them bounded like `_bounded`."""
+
+    def cut(v: Any) -> Any:
+        return v[:VERDICT_TEXT] if isinstance(v, str) else v
+
+    return [
+        {k: cut(v) for k, v in f.items()} if isinstance(f, Mapping) else cut(f)
+        for f in value[:VERDICT_ENTRIES]
+    ]
+
+
 def outcome_of(state: str, message: str, now: float) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
@@ -296,7 +318,20 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
-        detail.update(finding=key, findings=findings)
+        detail.update(
+            finding=key,
+            findings=_bounded_findings(findings),
+            verdict="findings",
+            worker_output=True,
+        )
+    if result["outcome"] == "approved":
+        # What the review looked at and ran, kept on the item as the worker's words.
+        detail.update(
+            verdict="approve",
+            checked=_bounded(result.get("checked")),
+            evidence=_bounded(result.get("evidence")),
+            worker_output=True,
+        )
     return {"outcome": result["outcome"], "detail": detail}
 
 

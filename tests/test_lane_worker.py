@@ -475,7 +475,10 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
         approved, found, keyless, cut = (call(f"ITEM-{n}", "reviewing", 6) for n in (1, 2, 3, 4))
         for made in (approved, found, keyless, cut):
             launcher.launch(made)
-        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"))
+        w.cluster.finish(
+            job_name(TENANT, "ITEM-1", 6),
+            result("approved", checked=["a", "b" * 5000], evidence=["e"] * 60),
+        )
         w.cluster.finish(
             job_name(TENANT, "ITEM-2", 6),
             result("findings", finding="missing-fix-txt", findings=findings),
@@ -487,10 +490,24 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             job_name(TENANT, "ITEM-4", 6), result("findings", finding="k", findings=long)
         )
         # Approved names the head that was reviewed: the merge adapter refuses a moved one.
-        assert launcher.observe(approved) == {"outcome": "approved", "detail": {"head": HEAD}}
+        seen = launcher.observe(approved)
+        assert seen is not None and seen["outcome"] == "approved"
+        assert seen["detail"] == {
+            "head": HEAD,
+            "verdict": "approve",
+            "checked": ["a", "b" * 2000],
+            "evidence": ["e"] * 50,
+            "worker_output": True,
+        }
         assert launcher.observe(found) == {
             "outcome": "findings",
-            "detail": {"head": HEAD, "finding": "missing-fix-txt", "findings": findings},
+            "detail": {
+                "head": HEAD,
+                "finding": "missing-fix-txt",
+                "findings": findings,
+                "verdict": "findings",
+                "worker_output": True,
+            },
         }
         assert launcher.observe(keyless) is None
         assert launcher.observe(cut) is None
@@ -776,9 +793,12 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         assert head is not None and reported[2]["detail"]["head"] == head
         assert reported[0]["detail"]["head"] != head
         # The review that approved read that head, and the item entered merging with it.
-        assert reported[3]["detail"] == {"head": head}
+        assert reported[3]["detail"]["head"] == head
         merging = next(event for event in events if event["state"] == "merging")
-        assert merging["detail"] == {"head": head}
+        assert merging["detail"]["head"] == head
+        # What the review checked and ran went with the approval, as the worker's words.
+        assert merging["detail"]["verdict"] == "approve" and merging["detail"]["worker_output"]
+        assert merging["detail"]["checked"] and merging["detail"]["evidence"]
         # The finding entered fixing as one key, and the fix's brief carried it to the agent.
         fixing = next(event for event in events if event["state"] == "fixing")
         assert fixing["detail"]["finding"] == "missing-fix-txt"

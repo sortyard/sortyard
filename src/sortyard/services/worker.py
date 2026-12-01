@@ -210,7 +210,24 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
                 raise WorkerError(f"the review approves with no {part}: it is not an approval")
             if not all(isinstance(entry, str) and entry.strip() for entry in said):
                 raise WorkerError(f"the review approves with an empty {part}: not an approval")
-        return {"outcome": "approved", "head": head}
+        result: dict[str, Any] = {"outcome": "approved", "head": head}
+        for part in APPROVAL_EVIDENCE:
+            result[part] = [entry.strip() for entry in verdict[part]]
+
+        def fits_approval() -> bool:
+            return len(json.dumps(result).encode()) <= RESULT_BUDGET
+
+        # The kubelet cuts a long message: shed entries, then text, until it fits.
+        while not fits_approval():
+            longest = max(APPROVAL_EVIDENCE, key=lambda part: sum(map(len, result[part])))
+            entries = result[longest]
+            if len(entries) > 1:
+                entries.pop()
+            elif len(entries[0]) > 1:
+                entries[0] = entries[0][: len(entries[0]) * 9 // 10]
+            else:
+                break
+        return result
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept: list[dict[str, str]] = []
