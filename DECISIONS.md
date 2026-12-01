@@ -949,3 +949,23 @@ provenance; where they conflict, the amendment wins.
   stay or be dropped by a later migration.
 - **Landed since:** admission from an entry (SORTYARD-274, `admitBacklogEntry`) and the
   command line `sortyard-backlog` (SORTYARD-275; README, "Backlog").
+
+## SY-DEC-022 — A repository's GitHub calls are made as the App that names it (2026-12-01)
+
+- **Context:** SY-GITHUB-APP-PER-REPO (backlog entry `sy-github-app-per-repo`, project
+  sortyard). The on-prem kernel must act on sortyard/sortyard as the sortyard org's own App
+  (`sortyard-kernel`, installed only there), while the estate lanes keep the conductor App.
+  The kernel had one App.
+- **Choice:**
+  1. `kernel.github.apps` (and `SORTYARD_GITHUB_APPS`, the JSON the chart renders from it)
+     names more Apps, each with the repositories it serves: `owner/name` or `owner/*`. A
+     repository's calls go to the App whose entry matches it, an exact name before `owner/*`
+     (names compare without case, as GitHub's do), else to the default App. Two Apps naming
+     the same entry is refused at render and at start; so is an App without its id or key.
+  2. The router (`sortyard.services.github_apps.Apps`) implements the lane's `GitHub` port and
+     holds one client per App. It lives in `sortyard.services`, not in a counted package
+     (SY-DEC-010): it is deployment wiring, and the lane adapters see only the port.
+  3. The default App's settings and values are unchanged: with no `apps` the chart renders
+     the same manifests and the services behave as before.
+- **Not here:** the release queue (`sortyard-release`) keeps one App.
+- **To reverse:** leave `kernel.github.apps` empty.

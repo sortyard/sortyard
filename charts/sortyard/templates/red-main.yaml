@@ -108,6 +108,10 @@ spec:
               value: {{ required "kernel.github.appId is required" $k.github.appId | quote }}
             - name: SORTYARD_GITHUB_APP_KEY_FILE
               value: {{ printf "/var/run/sortyard/github-app/%s" $k.github.appKeySecretKey | quote }}
+            {{- with $k.github.apps }}
+            - name: SORTYARD_GITHUB_APPS
+              value: {{ include "sortyard.github.apps" $ | quote }}
+            {{- end }}
             {{- with $k.github.apiUrl }}
             - name: SORTYARD_GITHUB_API_URL
               value: {{ . | quote }}
@@ -129,6 +133,9 @@ spec:
             - name: github-app
               mountPath: /var/run/sortyard/github-app
               readOnly: true
+            {{- with $k.github.apps }}
+            {{- include "sortyard.github.appMounts" $ | nindent 12 }}
+            {{- end }}
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -144,6 +151,9 @@ spec:
             items:
               - key: {{ $k.github.appKeySecretKey }}
                 path: {{ $k.github.appKeySecretKey }}
+        {{- with $k.github.apps }}
+        {{- include "sortyard.github.appVolumes" $ | nindent 8 }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
 {{- end }}

@@ -29,6 +29,9 @@ optional credentials.
   SORTYARD_WORKER_CONFIG            required  the worker configuration file (TOML, below)
   SORTYARD_GITHUB_APP_ID            required  the GitHub App the lanes' tokens come from
   SORTYARD_GITHUB_APP_KEY_FILE      required  path of the App's private key (PEM)
+  SORTYARD_GITHUB_APPS                        more Apps, each for the repositories it names
+                                              (sortyard.services.github_apps); the rest use
+                                              the App above
   SORTYARD_GITHUB_API_URL                     (default https://api.github.com)
   SORTYARD_JOBS_NAMESPACE           required  the namespace worker Jobs run in
   SORTYARD_KUBE_URL                           the Kubernetes API; unset, the pod's own service
@@ -83,6 +86,7 @@ from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.api import load_lanes
+from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
 
@@ -141,6 +145,7 @@ class Settings:
     worker: WorkerConfig
     github_app_id: str
     github_app_key: bytes = field(repr=False)
+    github_apps: tuple[App, ...]
     github_api_url: str
     jobs_namespace: str
     kube_url: str | None
@@ -175,6 +180,9 @@ class Settings:
             )
             interval = float(env.get("SORTYARD_OBSERVER_INTERVAL_SECONDS", 15))
             port = int(env.get("SORTYARD_DATABASE_PORT", 5432))
+            apps = apps_from(
+                env.get("SORTYARD_GITHUB_APPS", ""), lambda at: pathlib.Path(at).read_bytes()
+            )
         except (CapabilityError, ValueError, OSError) as error:
             raise SettingsError(str(error)) from None
         if not lanes:
@@ -195,6 +203,7 @@ class Settings:
             worker=worker_config(read("SORTYARD_WORKER_CONFIG").decode()),
             github_app_id=env["SORTYARD_GITHUB_APP_ID"],
             github_app_key=read("SORTYARD_GITHUB_APP_KEY_FILE"),
+            github_apps=apps,
             github_api_url=env.get("SORTYARD_GITHUB_API_URL", API),
             jobs_namespace=env["SORTYARD_JOBS_NAMESPACE"],
             kube_url=kube_url,
@@ -232,15 +241,26 @@ def runner_pool_probe(jobs: Jobs) -> Probe:
     return probe
 
 
-def assemble(settings: Settings) -> Runtime:
-    """Every owner of the shipped table on this deployment's database, GitHub App and cluster.
-    Nothing is contacted here."""
+def github_apps(settings: Settings) -> Apps[HttpGitHub]:
+    """The GitHub port: each repository's calls as the App that serves it, else the default."""
+
+    def app(app_id: str, key: bytes) -> HttpGitHub:
+        return HttpGitHub(app_id, key, base_url=settings.github_api_url)
+
     try:
-        github = HttpGitHub(
-            settings.github_app_id, settings.github_app_key, base_url=settings.github_api_url
-        )
-    except ValueError as error:
+        default = app(settings.github_app_id, settings.github_app_key)
+    except (ValueError, TypeError) as error:  # TypeError: a key that wants a password
         raise SettingsError(f"SORTYARD_GITHUB_APP_KEY_FILE: {error}") from None
+    try:
+        return Apps.build(default, settings.github_apps, app)
+    except ValueError as error:
+        raise SettingsError(str(error)) from None
+
+
+def assemble(settings: Settings) -> Runtime:
+    """Every owner of the shipped table on this deployment's database, GitHub Apps and
+    cluster. Nothing is contacted here."""
+    github = github_apps(settings)
     jobs = settings.jobs()
     return build(
         connect=functools.partial(psycopg.connect, settings.conninfo),

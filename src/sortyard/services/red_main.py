@@ -48,6 +48,7 @@ status 2 and names it.
                                               PASSWORD required): where operator tokens are issued
   SORTYARD_GITHUB_APP_ID            required  the GitHub App the read tokens are minted from
   SORTYARD_GITHUB_APP_KEY_FILE      required  path of the App's private key (PEM)
+  SORTYARD_GITHUB_APPS                        more Apps by repository, as for sortyard-kernel
   SORTYARD_GITHUB_API_URL                     (default https://api.github.com)
   SORTYARD_RED_MAIN_INTERVAL_SECONDS          seconds between passes (default 60)
 
@@ -90,6 +91,7 @@ from sortyard.api import auth
 from sortyard.kernel.capabilities import Lane
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
 from sortyard.services import api as api_service
+from sortyard.services.github_apps import Apps, apps_from
 
 log = logging.getLogger("sortyard.red_main")
 
@@ -424,7 +426,7 @@ class Act:
 
 @dataclass
 class Observer:
-    github: ActionsGitHub
+    github: Apps[ActionsGitHub]  # each repository is read as the App that serves it
     apis: Mapping[str, KernelApi]  # by lane
     watches: Sequence[Watch]
     # Requests sent and not yet seen on the timeline: (item, what). Only saves a repeat.
@@ -488,16 +490,17 @@ class Observer:
         repository: str,
         opened: Mapping[tuple[str, str], Open],
     ) -> list[Act]:
-        token = self.github.token(repository, READ)
-        branch = self.github.default_branch(token, repository)
+        github = self.github.of(repository)
+        token = github.token(repository, READ)
+        branch = github.default_branch(token, repository)
         # Read after the open items: a fix the queue already shows merged has moved the head.
         try:
-            head = self.github.head(token, repository, branch)
+            head = github.head(token, repository, branch)
             settled = self.settled(repository, head)
         except GitHubError:  # unknown: no admission of an older commit's run this pass
             head, settled = "", False
         acts: list[Act] = []
-        for workflow in self.github.live_workflows(token, repository, branch):
+        for workflow in github.live_workflows(token, repository, branch):
             try:
                 acts += self.workflow(
                     api, watch, repository, workflow, token, branch, opened, head, settled
@@ -518,7 +521,7 @@ class Observer:
         head: str,
         settled: bool,
     ) -> list[Act]:
-        run = self.github.newest_verdict(token, repository, workflow, branch)
+        run = self.github.of(repository).newest_verdict(token, repository, workflow, branch)
         if run is None:
             return []
         here = opened.get((repository, workflow.path))
@@ -629,11 +632,17 @@ def build(env: Mapping[str, str]) -> tuple[Observer, float]:
     # release named sortyard (the API Service's link variable), which is no port number.
     database = {name: value for name, value in env.items() if name.startswith("SORTYARD_DATABASE_")}
     conninfo = api_service.Config.from_env(database).conninfo()
-    github = ActionsGitHub(
+    url = env.get("SORTYARD_GITHUB_API_URL") or "https://api.github.com"
+
+    def app(app_id: str, key: bytes) -> ActionsGitHub:
+        return ActionsGitHub(app_id, key, base_url=url)
+
+    default = app(
         env["SORTYARD_GITHUB_APP_ID"],
         pathlib.Path(env["SORTYARD_GITHUB_APP_KEY_FILE"]).read_bytes(),
-        base_url=env.get("SORTYARD_GITHUB_API_URL") or "https://api.github.com",
     )
+    apps = apps_from(env.get("SORTYARD_GITHUB_APPS", ""), lambda at: pathlib.Path(at).read_bytes())
+    github = Apps.build(default, apps, app)
     apis = {
         watch.lane: KernelApi(
             env["SORTYARD_API_URL"],
