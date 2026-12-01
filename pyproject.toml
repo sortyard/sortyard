@@ -64,7 +64,7 @@ sortyard-backlog = "sortyard.services.backlog:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "release/contracts/*.toml", "release/products/*.toml"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "release/contracts/*.toml", "release/products/*.toml", "console/static/*", "console/static/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

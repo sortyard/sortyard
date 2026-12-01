@@ -969,3 +969,42 @@ provenance; where they conflict, the amendment wins.
      the same manifests and the services behave as before.
 - **Not here:** the release queue (`sortyard-release`) keeps one App.
 - **To reverse:** leave `kernel.github.apps` empty.
+
+## SY-DEC-023 — The console renders A2UI views with shadcn/ui components (2026-12-01)
+
+- **Context:** DESIGN.md §6 (the pane of glass) and MILESTONES.md Phase 2 ("read-only glass")
+  get their first code; owner intent I96 (Sortyard ships its dashboard).
+- **Choice:** Views are A2UI (a2ui-project/a2ui, formerly google/A2UI, Apache-2.0) protocol
+  v1.0, "current" in `specification/versions.json` since 2026-11-06 (v0.9.1 previous, v0.8
+  deprecated), rendered by `@a2ui/react` 0.16.1 with `@a2ui/web_core` 0.16.1 (npm 2026-11-23;
+  they render v0.9, v0.9.1 and v1.0); versions are pinned exactly. json-render
+  (`@json-render/*` 0.23.2, 2026-11-19) is not chosen: its catalog is a Zod (TypeScript) schema,
+  and the Sortyard API, which is Python, must validate a saved view before storing it, whereas
+  A2UI's catalog and messages are JSON Schema, which the API already validates with
+  jsonschema. assistant-ui (`@assistant-ui/react` 0.15.38, 2026-11-22) is a chat runtime, not a
+  view format; MCP Apps (`@modelcontextprotocol/ext-apps` 2.0.4, 2026-10-27) ships HTML into an
+  iframe, which is code, not data. Components are shadcn/ui (CLI shadcn 4.23.1, 2026-11-25)
+  copied into `console/src/components/ui`, styled with Tailwind to the legacy console's Card
+  look (k3s-harness control-plane/console: components/ui/card.tsx, badge.tsx, app-shell.tsx);
+  shadcn's Trace and Code Block (changelog 2026-10-14) and the AI Elements Confirmation pattern
+  are copied in where later entries use them: AI Elements is copy-in patterns with no package,
+  and replaces AI SDK Elements (npm `ai-elements` 1.9.1, 2026-10-14), which shadcn will
+  deprecate. The A2UI basic catalog is never registered (its Text renders markdown).
+- **Toolchain:** `console/` holds the source (Vite, React 19, TypeScript, Tailwind 4, Vitest,
+  `package-lock.json`, exact versions). `npm run build` writes `src/sortyard/console/static/`
+  (index.html and hashed assets, each with a `.gz` sibling) and `MANIFEST.json`: the sha256 of
+  every built file and `source_digest`, the sha256 over the console/ sources and
+  package-lock.json. pyproject package-data ships `static/`.
+- **Checks (no workflow change):** `tests/test_console_bundle.py` (every run, seconds) holds the
+  committed files to MANIFEST.json, `source_digest` to the current console/ tree, and the
+  gzipped initial load to 400 KiB. `tests/test_console_build.py` runs `scripts/console-ci.sh`,
+  which, only when console/ or static/ differ from the base (merge-base with origin/main, HEAD^
+  on main; no base, as in a shallow clone, counts as changed), runs `npm ci`, `npm run build`,
+  `npx vitest run` and `git diff --exit-code src/sortyard/console/static`. With npm missing the
+  test skips with the reason; with `CI=true` it fails. Node and npm come from the machine.
+- **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
+  placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
+  limit that keeps `test` near its ~10 minute budget. The gzipped initial load is about 80 KiB.
+- **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
+  pinned but not yet imported.
+- **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
