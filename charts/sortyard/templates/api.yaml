@@ -3,6 +3,9 @@
 {{- $clusterSecret := "" }}
 {{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) }}
 {{- $clusterSecret = required "kernel.workers.apiClusterSecret is required when kernel.workers.sameCluster=false: the name of a Secret with the keys server, token and ca.crt for the credential store's access to the worker cluster (not the kernel's)" .Values.kernel.workers.apiClusterSecret }}
+{{- if eq $clusterSecret .Values.kernel.workers.clusterSecret }}
+{{- fail "kernel.workers.apiClusterSecret must differ from kernel.workers.clusterSecret: the API must not mount the kernel's worker-cluster token" }}
+{{- end }}
 {{- end }}
 apiVersion: v1
 kind: Service

@@ -1079,6 +1079,9 @@ def test_rendering_fails_when_a_required_secret_reference_is_missing(
         *kernel_values(tmp_path, workers=remote)
     )
     render(*kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "api"}))
+    assert "must differ from kernel.workers.clusterSecret" in render_fails(
+        *kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "lanes"})
+    )
 
     # No credential is optional, and none is a value: in every render above that succeeds, each
     # Secret the kernel pod uses is named, and nothing marks one optional.
