@@ -195,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         self._operation("PATCH")
 
+    def do_PUT(self) -> None:
+        self._operation("PUT")
+
     def do_DELETE(self) -> None:
         self._operation("DELETE")
 

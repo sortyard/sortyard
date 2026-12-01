@@ -1294,6 +1294,116 @@ def get_session(req: Request) -> Reply:
     )
 
 
+# --- the provider configuration (owner intent I96) ------------------------------------------
+#
+# Which provider, model and effort each kind of work runs on. Stored and served here only:
+# worker Jobs start using it in sy-kernel-provider-argv, so until then every entry is reported
+# `applied: false`.
+
+PROVIDER_STAGES = ("build", "fix", "review", "view")
+PROVIDERS = ("claude", "codex")
+EFFORTS = ("low", "medium", "high")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
+#: What a stage runs on when nothing is stored: (provider, model, effort).
+PROVIDER_DEFAULTS: dict[str, tuple[str, str, str | None]] = {
+    "build": ("claude", "opus", None),
+    "fix": ("claude", "opus", None),
+    "review": ("codex", "gpt-6.2-sol", "high"),
+    "view": ("claude", "opus", None),
+}
+_PROVIDER_ROW = (
+    "SELECT stage, provider, model, effort, updated_by, updated_at"
+    " FROM sortyard.provider_config WHERE workspace_id = %s"
+)
+
+
+def _provider_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:
+    if row is None:
+        provider, model, effort = PROVIDER_DEFAULTS[stage]
+        return {
+            "stage": stage,
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "source": "default",
+            "applied": False,
+            "updated_by": None,
+            "updated_at": None,
+        }
+    return {
+        "stage": stage,
+        "provider": row["provider"],
+        "model": row["model"],
+        "effort": row["effort"],
+        "source": "stored",
+        "applied": False,
+        "updated_by": row["updated_by"],
+        "updated_at": row["updated_at"].astimezone(UTC).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _provider_value(entry: Doc) -> Doc:
+    return {k: entry[k] for k in ("provider", "model", "effort")}
+
+
+@handles("getProviderConfig")
+def get_provider_config(req: Request) -> Reply:
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = {r["stage"]: r for r in cursor.execute(_PROVIDER_ROW, (req.workspace_id,))}
+    return Reply(200, {"items": [_provider_entry(s, rows.get(s)) for s in PROVIDER_STAGES]})
+
+
+@handles("updateProviderConfig")
+def update_provider_config(req: Request) -> Reply:
+    workspace_wide(req.principal, "the provider configuration")
+    stage = req.params["stage"]
+    if stage not in PROVIDER_STAGES:
+        raise unprocessable(f"stage must be one of {list(PROVIDER_STAGES)}")
+    body = object_body(req)
+    closed(body, {"provider", "model", "effort"}, ("provider", "model"))
+    provider, model, effort = body["provider"], body["model"], body.get("effort")
+    if provider not in PROVIDERS:
+        raise unprocessable(f"provider must be one of {list(PROVIDERS)}")
+    if effort is not None and effort not in EFFORTS:
+        raise unprocessable(f"effort must be one of {list(EFFORTS)} or null")
+    if not isinstance(model, str) or _MODEL.fullmatch(model) is None:
+        raise unprocessable("model must be a non-empty token (letters, digits and . _ : / -)")
+    # The previous value is read under the lock the upsert is made under, so concurrent writes
+    # (a first write too, when there is no row to lock) audit what they actually replaced.
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"provider_config:{req.workspace_id}:{stage}",),
+    )
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        before = _provider_entry(
+            stage,
+            cursor.execute(_PROVIDER_ROW + " AND stage = %s", (req.workspace_id, stage)).fetchone(),
+        )
+        row = cursor.execute(
+            "INSERT INTO sortyard.provider_config"
+            " (workspace_id, stage, provider, model, effort, updated_by)"
+            " VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (workspace_id, stage) DO UPDATE SET provider = excluded.provider,"
+            "  model = excluded.model, effort = excluded.effort,"
+            "  updated_by = excluded.updated_by, updated_at = now()"
+            " RETURNING stage, provider, model, effort, updated_by, updated_at",
+            (req.workspace_id, stage, provider, model, effort, Jsonb(req.actor)),
+        ).fetchone()
+    after = _provider_entry(stage, row)
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "provider_config",
+        stage,
+        action="update",
+        transition="update",
+        before=_provider_value(before),
+        after=_provider_value(after),
+    )
+    return Reply(200, after)
+
+
 @handles("getItem")
 def get_item(req: Request) -> Reply:
     """One item as it was admitted (enough to file it again elsewhere) and where it is now."""

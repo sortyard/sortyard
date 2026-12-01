@@ -104,6 +104,11 @@ _OPERATIONS = [
     _op("rankBacklogEntry", "POST", "/backlog/{backlog_entry_id}/rank", "admin operator"),
     _op("dropBacklogEntry", "POST", "/backlog/{backlog_entry_id}/drop", "admin operator"),
     _op("admitBacklogEntry", "POST", "/backlog/{backlog_entry_id}/admit", "admin operator"),
+    # Which provider, model and effort each stage runs on. Stored and served only: worker Jobs
+    # do not read it yet, so every stage reads back applied: false. Writing it decides which
+    # credentials and spend every Job uses, so it is admin's alone, like createSecret.
+    _op("getProviderConfig", "GET", "/provider-config", "admin operator viewer conductor"),
+    _op("updateProviderConfig", "PUT", "/provider-config/{stage}", "admin"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

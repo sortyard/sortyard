@@ -17613,6 +17613,323 @@
           "operator"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/provider-config": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "getProviderConfig",
+        "summary": "The provider, model and effort of each stage",
+        "tags": [
+          "Admin"
+        ],
+        "description": "One entry per stage (build, fix, review, view). A stage with nothing stored reports its policy default (build and fix: claude, opus; review: codex, gpt-6.2-sol, effort high; view: claude, opus) with source `default`. Worker Jobs do not use this configuration yet, so every entry reports `applied: false`.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "stage",
+                          "provider",
+                          "model",
+                          "effort",
+                          "source",
+                          "applied",
+                          "updated_by",
+                          "updated_at"
+                        ],
+                        "properties": {
+                          "stage": {
+                            "type": "string",
+                            "enum": [
+                              "build",
+                              "fix",
+                              "review",
+                              "view"
+                            ]
+                          },
+                          "provider": {
+                            "type": "string",
+                            "enum": [
+                              "claude",
+                              "codex"
+                            ]
+                          },
+                          "model": {
+                            "type": "string"
+                          },
+                          "effort": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "low",
+                              "medium",
+                              "high",
+                              null
+                            ]
+                          },
+                          "source": {
+                            "type": "string",
+                            "enum": [
+                              "stored",
+                              "default"
+                            ]
+                          },
+                          "applied": {
+                            "type": "boolean",
+                            "description": "Whether worker Jobs run on this entry. False for every stage until sy-kernel-provider-argv: the configuration is stored and served, not yet in effect."
+                          },
+                          "updated_by": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "description": "The actor that stored it; null for a default."
+                          },
+                          "updated_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "conductor"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/provider-config/{stage}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "stage",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "build",
+              "fix",
+              "review",
+              "view"
+            ]
+          }
+        }
+      ],
+      "put": {
+        "operationId": "updateProviderConfig",
+        "summary": "Set the provider, model and effort of a stage",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only: it decides which credentials and spend every Job uses. A token confined to a project is refused (403): the configuration is workspace-wide. `provider` is `claude` or `codex`, `effort` is `low`, `medium`, `high` or null, `model` a non-empty token. Audited with the entry it replaced. Stored and served only: worker Jobs do not use it yet (`applied: false`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "model"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "enum": [
+                      "claude",
+                      "codex"
+                    ]
+                  },
+                  "model": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"
+                  },
+                  "effort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      null
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "stage",
+                    "provider",
+                    "model",
+                    "effort",
+                    "source",
+                    "applied",
+                    "updated_by",
+                    "updated_at"
+                  ],
+                  "properties": {
+                    "stage": {
+                      "type": "string",
+                      "enum": [
+                        "build",
+                        "fix",
+                        "review",
+                        "view"
+                      ]
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "claude",
+                        "codex"
+                      ]
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "effort": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        null
+                      ]
+                    },
+                    "source": {
+                      "type": "string",
+                      "enum": [
+                        "stored",
+                        "default"
+                      ]
+                    },
+                    "applied": {
+                      "type": "boolean",
+                      "description": "Whether worker Jobs run on this entry. False for every stage until sy-kernel-provider-argv: the configuration is stored and served, not yet in effect."
+                    },
+                    "updated_by": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "description": "The actor that stored it; null for a default."
+                    },
+                    "updated_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
     }
   },
   "components": {
