@@ -1462,7 +1462,10 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
             {"kind": "ServiceAccount", "name": "sy-sortyard-kernel", "namespace": NAMESPACE}
         ]
         kinds = [d["kind"] for d in docs]
-        assert kinds.count("Role") == 1 and kinds.count("RoleBinding") == 1
+        # The kernel's own Role, plus the API's credential-store Role (tested separately).
+        roles = sorted(d["metadata"]["name"] for d in docs if d["kind"] == "Role")
+        assert roles == ["sy-sortyard-api", "sy-sortyard-kernel"]
+        assert kinds.count("RoleBinding") == 2
         assert not {"ClusterRole", "ClusterRoleBinding"} & set(kinds)
         deploy = named(docs, "Deployment", "sy-sortyard-kernel")
         env = env_of(container_of(deploy, "kernel"))
