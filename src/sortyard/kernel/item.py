@@ -130,11 +130,14 @@ def register(
 def _is_answer(candidate: Any, state: State) -> bool:
     """A decision answer counts only if it names one of the state's answers and says how to
     reverse it."""
-    if not isinstance(candidate, Mapping):
-        return False
-    answer, reverse = candidate.get("answer"), candidate.get("reverse")
-    named = isinstance(answer, str) and answer in state.next
-    return named and isinstance(reverse, str) and bool(reverse.strip())
+    reverse = candidate.get("reverse") if isinstance(candidate, Mapping) else None
+    answer = candidate.get("answer") if isinstance(candidate, Mapping) else None
+    return (
+        isinstance(answer, str)
+        and answer in state.next
+        and isinstance(reverse, str)
+        and bool(reverse.strip())
+    )
 
 
 async def start_item(
@@ -157,10 +160,8 @@ async def start_item(
     for state in table.states.values():
         if state.limit and state.limit.by_tier and risk_tier not in state.limit.by_tier:
             raise ValueError(f"state {state.name!r} has no limit for risk tier {risk_tier!r}")
-    decisions = [state for state in table.states.values() if state.decision]
-    if decision_default is not None and not any(
-        _is_answer(decision_default, state) for state in decisions
-    ):
+    decisions = (state for state in table.states.values() if state.decision)
+    if decision_default is not None and not any(_is_answer(decision_default, s) for s in decisions):
         raise ValueError("decision_default must name an answer of the table and how to reverse it")
     identifier = workflow_id(tenant, item)
     await engine.start(
@@ -225,12 +226,13 @@ async def send_request(
 
 def _request(received: Any) -> dict[str, Any] | None:
     """The request an input carries, if it is one the workflow can read."""
-    if not isinstance(received, Mapping) or received.get("kind") != "request":
-        return None
-    request = received.get("request")
-    if not isinstance(request, Mapping) or not isinstance(request.get("answer"), str):
-        return None
-    return dict(request)
+    kind = received.get("kind") if isinstance(received, Mapping) else None
+    request = received.get("request") if kind == "request" else None
+    return (
+        dict(request)
+        if isinstance(request, Mapping) and isinstance(request.get("answer"), str)
+        else None
+    )
 
 
 def _apply_default(state: State, default: Default, retries_used: dict[str, int]) -> str:
@@ -351,6 +353,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     retries_used: dict[str, int] = {}
     findings: list[str] = []
     rounds = 0  # stays entered with a finding since a person last decided
+    quiet = 0  # version 4: the fix rounds in a row that ended no-change
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -435,8 +438,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]
             source, chosen = next(c for c in candidates if _is_answer(c[1], state))
-            answer: str = chosen["answer"]
-            reverse: str = chosen["reverse"]
+            answer, reverse = chosen["answer"], chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
@@ -460,7 +462,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # A decision starts progress over: the findings seen before it no longer count.
                 findings.clear()
             elif source == "policy":
-                rounds = 0  # a person's request was granted: the round budget starts again
+                rounds = quiet = 0  # a person's request was granted: the round budget starts again
             target = state.next[answer]
             move = {
                 **here,
@@ -505,15 +507,21 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         ):
             repeated = detail["finding"] in findings
             findings.append(detail["finding"])
-            rounds += 1
-            if 0 < declared_limit.rounds < rounds:
-                repeated, cause = True, "rounds"
+            if table.version > 3:  # progress is a round that fixed, not a finding that differs
+                spent = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
+                repeated = any(0 < cap <= used for cap, used in spent)
+                cause = "rounds" if repeated else cause
+            else:
+                rounds += 1
+                if 0 < declared_limit.rounds < rounds:
+                    repeated, cause = True, "rounds"
 
         outcome: tuple[str, dict[str, Any]] | None = None
         if resumed:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif not repeated:
+            left = None if deadline is None else deadline - ctx.now()
             call = {
                 **who,
                 "state": state.name,
@@ -524,16 +532,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "action": move.get("action"),
                 "detail": detail,
                 # What is left of the stay's limit: work the owner starts need not outlive it.
-                "limit_seconds": None
-                if deadline is None
-                else (deadline - ctx.now()).total_seconds(),
+                "limit_seconds": None if left is None else left.total_seconds(),
             }
             answered = True
             reply = None
             try:
-                reply = await ctx.step(
-                    OWNER_STEP, call, limit=None if deadline is None else deadline - ctx.now()
-                )
+                reply = await ctx.step(OWNER_STEP, call, limit=left)
             except LimitPassed:
                 answered = False
             except StepFailed:
@@ -568,6 +572,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             retries_used.pop(state.name, None)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            ended = outcome[0] in ("fixed", "no-change")  # a fix round that ended
+            if table.version > 3 and declared_limit.kind == "repeat-finding" and ended:
+                rounds, quiet = rounds + 1, (quiet + 1) * (outcome[0] == "no-change")
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:

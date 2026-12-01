@@ -228,7 +228,8 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     building, fixing, waiting = (table.state(n).limit for n in ("building", "fixing", "waiting"))
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
     assert fixing is not None and fixing.kind == "repeat-finding"
-    assert fixing.rounds == 6 and "more than 6 findings" in fixing.text  # the round budget
+    assert (fixing.rounds, fixing.stalled) == (12, 2)  # the round limits, from the table
+    assert "2 rounds of no change in a row, 12 in all" in fixing.text
     assert set(fixing.by_tier) == {"low", "medium", "high"}  # bounded by time as well
     assert waiting is not None and waiting.kind == "by-need"
 
@@ -255,7 +256,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 3
+    assert table.version == 4
     assert [state.kind for state in table.states.values()] == [
         *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
@@ -269,7 +270,6 @@ def test_a_round_budget_is_a_whole_number_on_a_repeat_finding_limit_only() -> No
             load(replaced(shipped_text(), "fixing", "limit", fixing % bad))
     unbudgeted = load(replaced(shipped_text(), "fixing", "limit", fixing % 0)).state("fixing")
     assert unbudgeted.limit is not None and unbudgeted.limit.rounds == 0
-    assert "findings" not in unbudgeted.limit.text
     risk = '{ by = "risk-tier", rounds = 6, low = "30m" }'
     with pytest.raises(StateTableError, match="not a duration"):
         load(replaced(shipped_text(), "building", "limit", risk))

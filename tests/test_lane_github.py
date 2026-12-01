@@ -822,7 +822,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
             w.fake.check(w.repo, head, "test", "failure")
-            return {"outcome": "fixed"}
+            return {"outcome": "no-change"}
 
         def reviewer(asked: Mapping[str, Any]) -> Mapping[str, Any]:
             head = w.repo.pull_of(branch_of(asked["item"])).head
@@ -944,18 +944,15 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert states("ITEM-1")[-4:] == ["checking", "reviewing", "merging", "merged"]
         assert one.merged and one.merges == 1 and again is not None and again["outcome"] == "merged"
         assert one.merge_sha in w.repo.commits
-        # ITEM-2: red, a fix, the same red: the second stay in fixing dispatched no one and
-        # went to the decision, on the finding the adapter gave.
+        # ITEM-2: red, a fix that changes nothing, the same red, twice: the third stay in fixing
+        # dispatched no one and went to the decision, on the finding the adapter gave.
         assert states("ITEM-2")[3:] == [
-            "checking",
-            "fixing",
-            "checking",
-            "fixing",
+            *["checking", "fixing", "checking", "fixing", "checking", "fixing"],
             "decision",
             "waiting",
         ]
         fixes = [c for c in calls if c["item"] == "ITEM-2" and c["state"] == "fixing"]
-        assert len(fixes) == 1 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert len(fixes) == 2 and fixes[0]["detail"]["finding"] == "checks failed: test"
         assert not w.repo.pull_of("sortyard/ITEM-2").merged
         # ITEM-3: `moved` took it from merging back to checking, as the state table says.
         assert states("ITEM-3")[3:] == [

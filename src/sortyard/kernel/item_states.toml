@@ -21,12 +21,14 @@
 #                                also names the outcome the passing of its limit stands for
 #                                (`at_limit` in its detail): that outcome is taken, not the
 #                                default
-#   { by = "repeat-finding", rounds = N, low = "..", medium = "..", high = ".." }
-#                                by progress: the limit passes when the item enters the state
-#                                with a finding it has entered it with since its last decision;
-#                                by a round budget: when it enters the state with a finding for
-#                                the (N+1)th time since a person last decided (rounds is
-#                                optional; the limit then passes with the cause "rounds");
+#   { by = "repeat-finding", rounds = N, stalled = M, low = "..", medium = "..", high = ".." }
+#                                by progress: from version 4 a round that ends fixed (it
+#                                committed) is progress, and the limit passes, with the cause
+#                                "rounds", when the item enters the state after M rounds in a
+#                                row that ended no-change, or after N rounds in all since a
+#                                person last decided (both optional). Before version 4: when it
+#                                entered with a finding it had entered with since its last
+#                                decision, or for the (N+1)th time since a person last decided;
 #                                and by time, by the item's risk tier, so a fix that is never
 #                                reported is bounded too
 #   "same-pass"                  decision only: the answer is given in the pass that asks
@@ -76,7 +78,7 @@
 # instead: escalate. That puts the item in escalated, owned by a person: an escalation Event is
 # written and the tracker shows the state; nothing is dispatched and no model is called. A
 # person answers with a decision request (send_request), as for any other change; an operator's
-# withdraw or recheck is honoured by the shipped policy. The round budget of fixing (6) and
+# withdraw or recheck is honoured by the shipped policy. The round limits of fixing (2 no-change in a row, 12 in all) and
 # escalated's 24h are the build team's and provisional.
 #
 # escalated gives the item's lane slot back as it enters (SY-V3-ESCALATION-FREES-SLOT, DECISIONS.md
@@ -109,8 +111,10 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+# back and ends at its limit; version 4 the first whose fix rounds that fixed count as progress
+# (fixing's limit: 2 rounds in a row of no-change, or 12 in all). An item keeps the rules of the
+# version it started on.
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -165,7 +169,7 @@ next = { approved = "merging", findings = "fixing", capacity = "waiting" }
 
 [states.fixing]
 owner = "executor"
-limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
+limit = { by = "repeat-finding", rounds = 12, stalled = 2, low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
 next = { fixed = "checking", no-change = "checking", capacity = "waiting" }

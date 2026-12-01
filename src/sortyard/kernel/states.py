@@ -55,7 +55,8 @@ class Limit:
 
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
     `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
-    budget in `rounds`, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
+    budget in `rounds`, 0 for none, and from version 4 `stalled`, the consecutive no-change
+    rounds that reach it, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
     records and the tracker view.
     """
 
@@ -64,6 +65,7 @@ class Limit:
     duration: timedelta | None = None
     by_tier: Mapping[str, timedelta] = field(default_factory=dict)
     rounds: int = 0
+    stalled: int = 0
 
 
 @dataclass(frozen=True)
@@ -136,8 +138,10 @@ def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
-        rounds = rest.pop("rounds", 0) if by == "repeat-finding" else 0
-        if type(rounds) is not int or rounds < 0:
+        rounds, stalled = (
+            rest.pop(k, 0) if by == "repeat-finding" else 0 for k in ("rounds", "stalled")
+        )
+        if any(type(n) is not int or n < 0 for n in (rounds, stalled)):
             raise _fail(name, "limit rounds must be a whole number (0: no round budget)")
         try:
             durations = {key: parse_duration(str(value)) for key, value in rest.items()}
@@ -147,9 +151,9 @@ def _limit(name: str, raw: Any) -> Limit:
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
         if by == "repeat-finding" and durations:
-            budget = f", more than {rounds} findings" if rounds else ""
-            words = f"the same finding twice{budget}, or by risk tier: {text}"
-            return Limit("repeat-finding", words, by_tier=durations, rounds=rounds)
+            budget = f"{stalled} rounds of no change in a row, {rounds} in all, "
+            words = f"{budget}or by risk tier: {text}"
+            return Limit("repeat-finding", words, by_tier=durations, rounds=rounds, stalled=stalled)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
         raise _fail(
@@ -287,10 +291,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
 
 
 def _targets(state: State) -> set[str]:
-    targets = set(state.next.values())
-    if state.default is not None and state.default.to is not None:
-        targets.add(state.default.to)
-    return targets
+    to = state.default.to if state.default else None
+    return {*state.next.values(), *([to] if to else [])}
 
 
 def load(text: str) -> StateTable:
@@ -335,23 +337,15 @@ def load(text: str) -> StateTable:
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
     reaches_end = {state.name for state in states.values() if state.terminal}
-    grew = True
-    while grew:
-        grew = False
-        for state in states.values():
-            if state.name not in reaches_end and _targets(state) & reaches_end:
-                reaches_end.add(state.name)
-                grew = True
+    while grown := {st.name for st in states.values() if _targets(st) & reaches_end} - reaches_end:
+        reaches_end |= grown
     for state in states.values():
         if state.name not in reaches_end:
             raise _fail(state.name, "has no exit: no path from it reaches a terminal state")
 
-    reachable, frontier = {initial[0]}, [initial[0]]
-    while frontier:
-        for target in _targets(states[frontier.pop()]):
-            if target != ORIGIN and target not in reachable:
-                reachable.add(target)
-                frontier.append(target)
+    reachable = {initial[0]}
+    while grown := {t for n in reachable for t in _targets(states[n])} - reachable - {ORIGIN}:
+        reachable |= grown
     for state in states.values():
         if state.name not in reachable:
             raise _fail(state.name, "cannot be reached from the initial state")
@@ -396,9 +390,7 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
     states: dict[str, State] = {}
     for name, raw in record["states"].items():
         limit, default = raw["limit"], raw["default"]
-        by_tier = {
-            tier: timedelta(seconds=v) for tier, v in (limit or {}).get("by_tier", {}).items()
-        }
+        by_tier = {t: duration(v) for t, v in (limit or {}).get("by_tier", {}).items()}
         states[name] = State(
             name,
             **{key: raw[key] for key in _PLAIN},
