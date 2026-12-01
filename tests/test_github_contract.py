@@ -61,7 +61,14 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
-    fake.check(repo, head, "test", "failure", steps=(("pytest", "failure"),), notes=(("t", "m"),))
+    fake.check(
+        repo,
+        head,
+        "test",
+        "failure",
+        steps=(("pytest", "failure"),),
+        notes=(("t", "m", "failure"),),
+    )
     (run,) = port.checks(token, REPO, head)
     assert port.failure(token, REPO, run.id) == ("pytest", "t m")
     fake.check(repo, head, "test")

@@ -370,17 +370,19 @@ class HttpGitHub:
             return [str(s["name"]) for s in steps if s.get("conclusion") not in PASSED | {None}]
 
         def notes(reply: Any) -> list[str]:
-            return [f"{e.get('title') or ''} {e.get('message') or ''}".strip() for e in reply]
+            keep = [e for e in reply if e.get("annotation_level") != "notice"]  # not a run id
+            return [f"{e.get('title') or ''} {e.get('message') or ''}".strip() for e in keep]
 
-        found: set[str] = set()
+        found: list[str] = []  # each source bounded on its own: notes never push out steps
         for shape, path, more in (
             (steps, f"{base}/actions/jobs/{check_id}", {}),  # a job, when it is one
             (notes, f"{base}/check-runs/{check_id}/annotations", {"query": {"per_page": 10}}),
         ):
             with contextlib.suppress(GitHubError):  # the key is then the check names alone
                 got = self._read(shape, "GET", path, token, **more)
-                found |= {t.splitlines()[0][:FAILURE_CHARS] for t in got if t.strip()}
-        return tuple(sorted(found)[:FAILURE_LINES])
+                lines = sorted({t.splitlines()[0][:FAILURE_CHARS] for t in got if t.strip()})
+                found += lines[:FAILURE_LINES]
+        return tuple(found)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"

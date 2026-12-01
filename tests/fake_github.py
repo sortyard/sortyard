@@ -417,7 +417,7 @@ class FakeGitHub:
         again: bool = False,
         listed_first: bool = False,
         steps: tuple[tuple[str, str], ...] = (),
-        notes: tuple[tuple[str, str], ...] = (),
+        notes: tuple[tuple[str, ...], ...] = (),
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress.
         As a CI job it has `steps`, (name, conclusion) pairs, and it wrote `notes`, (title,
@@ -1132,12 +1132,13 @@ class FakeGitHub:
                 "end_line": 1,
                 "start_column": None,
                 "end_column": None,
-                "annotation_level": "notice",
+                "annotation_level": level,
                 "title": title,
                 "message": message,
                 "raw_details": None,
             }
-            for title, message in found[0]["notes"]
+            for title, message, *rest in found[0]["notes"]
+            for level in (rest[0] if rest else "notice",)
         ]
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, notes[(page - 1) * size : page * size]

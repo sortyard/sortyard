@@ -29,8 +29,7 @@ These rules keep an item from spinning or churning between rounds for ever:
 - On a table of version 3 a person's stay gives the item's lane slot back (the record step
   does), so an answer that sends it back to work goes to the queue first
   (SY-V3-ESCALATION-FREES-SLOT).
-- A round with a moved head (`detail["head"]`) and another finding than the round before is
-  progress: a new count of the round budget (table version 4; older items keep theirs).
+- A moved head (`detail["head"]`) with a new finding starts a new round count (table version 4).
 
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
@@ -348,7 +347,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds, head = 0, None  # entries with a finding since a person last decided or progress
+    rounds, head, last = 0, None, None  # entries with a finding since a decision or progress
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -503,16 +502,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         ):
             if (
                 table.version > 3
-                and findings
-                and findings[-1] != detail["finding"]
+                and last not in (None, detail["finding"])
                 and isinstance(head, str)
                 and isinstance(detail.get("head"), str)
                 and detail["head"] != head
             ):
-                rounds = 0  # a moved head with another failure is progress: a new count
-                findings.clear()  # and the findings before it no longer count
+                rounds, findings = 0, []  # progress: a new count; earlier findings no longer count
             repeated = detail["finding"] in findings
-            head = detail.get("head")
+            head, last = detail.get("head"), detail["finding"]
             findings.append(detail["finding"])
             rounds += 1
             if 0 < declared_limit.rounds < rounds:

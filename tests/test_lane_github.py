@@ -172,13 +172,27 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
         # through the port: other steps failing is another finding on the same check names.
         w.fake.check(w.repo, head, "test", "skipped")
         steps = (("setup", "success"), ("ruff", "failure"), ("pytest", "skipped"))
-        w.fake.check(w.repo, head, "lint", "failure", steps=steps, notes=(("E501", "too long"),))
+        w.fake.check(
+            w.repo, head, "lint", "failure", steps=steps, notes=(("E501", "too long", "failure"),)
+        )
         keyed = (ci(checking) or {})["detail"]
         assert "ruff" in keyed["finding"] and "E501" in keyed["finding"]
         assert "setup" not in keyed["finding"] and keyed["failed"] == ["lint"]
         w.fake.check(w.repo, head, "lint", "failure", steps=(("mypy", "failure"),))
         other = (ci(checking) or {})["detail"]
         assert "mypy" in other["finding"] and other["finding"] != keyed["finding"]
+        # Annotations that are notices (a run id) do not change the key; and ten annotations
+        # cannot push the failed step names out of it.
+        many = tuple((f"A{n}", "m", "failure") for n in range(12))
+        w.fake.check(w.repo, head, "lint", "failure", steps=(("ruff", "failure"),), notes=many)
+        ruff = (ci(checking) or {})["detail"]["finding"]
+        w.fake.check(w.repo, head, "lint", "failure", steps=(("pytest", "failure"),), notes=many)
+        assert (ci(checking) or {})["detail"]["finding"] != ruff
+        quiet = (("E501", "too long", "failure"),)
+        w.fake.check(w.repo, head, "lint", "failure", steps=steps, notes=(*quiet, ("run", "1")))
+        one = (ci(checking) or {})["detail"]["finding"]
+        w.fake.check(w.repo, head, "lint", "failure", steps=steps, notes=(*quiet, ("run", "2")))
+        assert (ci(checking) or {})["detail"]["finding"] == one
         # Skipped and neutral count as passed.
         w.fake.check(w.repo, head, "test", "skipped")
         w.fake.check(w.repo, head, "lint", "neutral")
