@@ -42,7 +42,7 @@ class Kernel:
     the item's workflow was started before."""
 
     lanes: Mapping[str, Lane]
-    start_item: Callable[[str, str, str], None]
+    start_item: Callable[..., None]
 
 
 @dataclass
@@ -1410,7 +1410,10 @@ def admit(
         ) from None
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier)
+        lane = req.kernel.lanes.get(asked.lane)
+        check_limit = lane.check_limit if lane else None
+        extra = () if check_limit is None else (check_limit,)
+        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, *extra)
     except ValueError:
         pass  # started by an earlier admission of the same item
     except (EngineUnavailable, TimeoutError):

@@ -37,6 +37,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -50,6 +51,7 @@ from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
+from sortyard.kernel.states import shipped, with_duration_limit
 from sortyard.services import SERVICES
 from sortyard.services.conductor import provisional_installation
 
@@ -152,8 +154,17 @@ class Server(ThreadingHTTPServer):
             self.signal_item = engine.signal
             if kernel is None and config.lanes_dir:
 
-                def start(tenant: str, item: str, risk_tier: str) -> None:
-                    engine.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+                def start(
+                    tenant: str, item: str, risk_tier: str, check_limit: timedelta | None = None
+                ) -> None:
+                    table = shipped()
+                    if check_limit is not None:
+                        table = with_duration_limit(table, "checking", check_limit)
+                    engine.call(
+                        lambda e: start_item(
+                            e, item, tenant=tenant, risk_tier=risk_tier, table=table
+                        )
+                    )
 
                 self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start)
         super().__init__((config.host, config.port), Handler)

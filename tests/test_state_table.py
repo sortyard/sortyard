@@ -353,3 +353,22 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
         assert dispatched_without_bound(looping) == ["reviewing"], default
     loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
     assert header_rule(loose) != header_rule(shipped_text())
+
+
+def test_a_lane_may_set_the_checking_limit_and_a_malformed_one_is_refused() -> None:
+    """A lane declaring check-limit 30m has a 30m checking limit; one declaring none keeps 10m."""
+    from sortyard.kernel import capabilities
+    from sortyard.kernel.states import with_duration_limit
+
+    base = capabilities.example_text()
+    assert capabilities.load(base).check_limit is None
+    lane = capabilities.load(base.replace('lane = "example"', 'lane = "example"\ncheck-limit = "30m"'))
+    assert lane.check_limit == timedelta(minutes=30)
+    assert lane.check_limit is not None
+    table = with_duration_limit(shipped(), "checking", lane.check_limit)
+    assert table.state("checking").limit.duration == timedelta(minutes=30)  # type: ignore[union-attr]
+    assert shipped().state("checking").limit.duration == timedelta(minutes=10)  # type: ignore[union-attr]
+    assert from_record(to_record(table)).state("checking").limit.duration == timedelta(minutes=30)  # type: ignore[union-attr]
+    for bad in ('"soon"', '"0m"', "30"):
+        with pytest.raises(capabilities.CapabilityError, match="check-limit"):
+            capabilities.load(base.replace('lane = "example"', f'lane = "example"\ncheck-limit = {bad}'))

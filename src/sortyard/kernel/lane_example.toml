@@ -26,6 +26,10 @@ resolver = "platform"
 # applies. Left out, the state table's own limit for a wait applies.
 gap-limit = "2h"
 
+# Optional: how long an item of this lane may stay in checking (a duration). Left out, the
+# state table's 10m applies. A malformed value is refused when the file loads.
+check-limit = "30m"
+
 runner-pool = "example-runners"
 
 # Optional: the only projects whose items the lane takes, by project id. Admission refuses an

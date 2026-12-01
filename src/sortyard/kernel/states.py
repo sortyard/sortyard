@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from importlib import resources
 from typing import Any
@@ -409,6 +409,16 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             lifecycle=raw.get("lifecycle"),
         )
     return StateTable(record["version"], record["reasons"], states, record["initial"], "")
+
+
+def with_duration_limit(table: StateTable, state: str, duration: timedelta) -> StateTable:
+    """The table with the plain duration limit of one state replaced (a lane's own limit)."""
+    current = table.state(state)
+    if current.limit is None or current.limit.kind != "duration":
+        raise StateTableError(f"state {state!r} has no plain duration limit to replace")
+    text = f"{int(duration.total_seconds())}s"
+    limit = replace(current.limit, text=text, duration=duration)
+    return replace(table, states={**table.states, state: replace(current, limit=limit)})
 
 
 def shipped_text() -> str:
