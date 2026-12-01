@@ -73,8 +73,8 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
-# The bounds of a failed check's output in a finding: summary, log characters and log lines.
-SUMMARY, LOG, LOG_LINES = 4000, 20000, 200
+# A finding's bounds (the brief is one 1 MiB ConfigMap): summary, log chars, log lines, checks.
+SUMMARY, LOG, LOG_LINES, OUTPUTS = 4000, 20000, 200, 8
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
 LOGS = {**WRITES, "actions": "read"}  # the job logs need `actions`: asked for only when red
@@ -282,7 +282,7 @@ class HttpGitHub:
                 return error.headers["Location"]
             try:
                 said = json.loads(error.read())["message"]
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, OSError, http.client.HTTPException):
                 said = error.reason
             said = str(said).replace(bearer, "[credential]")[:300]
             raise GitHubError(error.code, method, path, said) from None
@@ -480,7 +480,8 @@ class _Adapter:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
-        token, branch = self._port.token(target.repository, permissions), branch_of(call["item"])
+        token = self._port.token(target.repository, permissions)
+        branch = branch_of(call["item"])
         if (pull := self._port.find_pull(token, target.repository, branch)) is None:
             return self._stuck(f"no pull request for branch {branch}")
         seen = {"pull": pull.number, "head": pull.head}
@@ -524,11 +525,10 @@ class CiAdapter(_Adapter):
 
     def _output(self, target: Target, run: Check) -> dict[str, Any]:
         """What a failed check says, bounded: its conclusion, title and summary and the tail of
-        its job's log (`log` is none when it cannot be read: the installation may lack
+        its job's log (`log` says it is unreadable when it cannot be: the installation may lack
         `actions`)."""
-        title, summary = (each[:SUMMARY] for each in run.output)
-        made = {"name": run.name, "conclusion": run.conclusion, "title": title, "summary": summary}
-        made["log"] = None
+        made = {"name": run.name, "conclusion": run.conclusion, "log": "log unreadable"}
+        made["title"], made["summary"] = (each[:SUMMARY] for each in run.output)
         repo = target.repository
         with suppress(GitHubError):
             token = self._port.token(repo, permissions_for(LOGS, target.workflow_files))
@@ -545,9 +545,8 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            out = [self._output(target, latest[name]) for name in names]
-            note = "".join(f" ({o['name']}: log unreadable)" for o in out if o["log"] is None)
-            finding = CHECKS_FAILED + ", ".join(names) + note
+            out = [self._output(target, latest[name]) for name in names[:OUTPUTS]]
+            finding = CHECKS_FAILED + ", ".join(names)  # the same on every look: it is a key
             return Observation("red", {**seen, "finding": finding, "failed": names, "outputs": out})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
@@ -582,7 +581,8 @@ class MergeAdapter(_Adapter):
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
-        repository, reviewed = target.repository, (call.get("detail") or {}).get("head")
+        repository = target.repository
+        reviewed = (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})

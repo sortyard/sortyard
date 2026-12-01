@@ -159,7 +159,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "repository": work.repository,
         "clone_url": config.git_url.format(repository=work.repository),
         "base": work.base,
-        "branch": branch_of(item),
+        "branch": branch_of(item),  # the one the adapters find the pull request by
         "spec": dict(work.spec),
         "agent": list(config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included

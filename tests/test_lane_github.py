@@ -188,8 +188,8 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         w.fake.check(w.repo, red_head, "pr-tests", "failure", output=("T", "S" * 5000))
         # Its log cannot be read: the finding says so, and the fix goes on with the names.
         unread = ci(checking)
-        assert unread is not None and "log unreadable" in unread["detail"]["finding"]
-        assert unread["detail"]["outputs"][0]["log"] is None
+        assert unread is not None and unread["detail"]["outputs"][0]["log"] == "log unreadable"
+        assert unread["detail"]["finding"] == "checks failed: pr-tests"  # the key does not change
         lines = [f"line {n}" for n in range(300)]
         w.fake.check(
             w.repo, red_head, "pr-tests", "failure", output=("T", "S" * 5000), log="\n".join(lines)
@@ -735,8 +735,7 @@ def test_without_actions_checks_still_read_and_red_says_its_log_is_unreadable() 
         w.fake.check(w.repo, head, "pr-tests", "failure", output=("T", "S"), log="boom")
         red = ci(call("checking"))
         assert red is not None and red["outcome"] == "red"
-        assert "log unreadable" in red["detail"]["finding"]
-        assert red["detail"]["outputs"][0]["log"] is None
+        assert red["detail"]["outputs"][0]["log"] == "log unreadable"
         w.fake.check(w.repo, head, "pr-tests", "success")
         assert (ci(call("checking")) or {})["outcome"] == "green"
 
