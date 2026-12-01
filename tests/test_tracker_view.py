@@ -138,7 +138,8 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
     counts = {row["project_id"]: row["counts"] for row in projects.body["items"]}
     assert [row["project_id"] for row in projects.body["items"]] == sorted(counts)
     assert counts["proj-a"]["work"] == 1 and counts["proj-a"]["terminal"] == 1
-    assert sum(counts["proj-a"].values()) == 6  # item-1, A, B, C, D, DONE; not proj-b or the other tenant's
+    # item-1, A, B, C, D, DONE; not proj-b or the other tenant's
+    assert sum(counts["proj-a"].values()) == 6
     assert counts["proj-b"]["queue"] == 1
     confined = api.ws("GET", "/item-projects", "grooming-agent")
     assert [row["project_id"] for row in confined.body["items"]] == ["proj-a"]
