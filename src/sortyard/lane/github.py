@@ -608,6 +608,10 @@ class MergeAdapter(_Adapter):
                 # Another pull request merged into a strict base after this one was found
                 # mergeable: the next observation updates the branch.
                 return _waiting("base moved; the branch is updated next", **seen)
+            if now.mergeable is None or now.mergeable_state == "unknown":
+                # GitHub is recomputing (another pull request merged into the base): it has
+                # not answered yet, so say nothing; the next observation reads it again.
+                return _waiting("GitHub is recomputing after the refusal", **seen)
             return self._stuck(f"merge refused: {error.said}", **seen)
         return Observation("merged", {**seen, "sha": merged})
 
