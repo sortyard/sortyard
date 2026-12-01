@@ -43,13 +43,22 @@ def books(api: Api) -> Ledger:
     return Ledger(functools.partial(psycopg.connect, api.conninfo))
 
 
-def enter(ledger: Ledger, item: str, sequence: int, state: str, entered: datetime) -> None:
+def enter(
+    ledger: Ledger,
+    item: str,
+    sequence: int,
+    state: str,
+    entered: datetime,
+    detail: dict[str, Any] | None = None,
+    tenant: str = WS,
+) -> None:
     """Record that `item` entered `state` at `entered`, as its workflow would."""
     declared = shipped().state(state)
     ledger.record(
         {
             "item": item,
-            "tenant": WS,
+            "tenant": tenant,
+            **({"detail": detail} if detail is not None else {}),
             "sequence": sequence,
             "state": state,
             "state_kind": declared.kind,
@@ -72,7 +81,13 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
     ledger.create_item(tenant=WS, item="RB", project="proj-b", title="Elsewhere")
     now = datetime.now(UTC)
     enter(ledger, "RB", 1, "admitted", now)
-    enter(ledger, "R", 1, "admitted", now - timedelta(hours=2))
+    ledger.create_item(tenant=OTHER_WS, item="THEIRS", project="proj-a", title="Theirs")
+    enter(ledger, "THEIRS", 1, "admitted", now, {"branch": "theirs"}, OTHER_WS)
+    closed = {
+        "branch": "sortyard/r",
+        "probes": [{"output": "GET https://u:pw@svc.example/h?api_key=SECRET answered 200"}],
+    }
+    enter(ledger, "R", 1, "admitted", now - timedelta(hours=2), closed)
     declared = shipped().state("building")
     detail = {"pull_request": 7, "branch": "sortyard/r", "checks": "green", "findings": []}
     ledger.record(
@@ -105,7 +120,10 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
         "admitted",
         "scheduler",
         "start",
-        {},
+        {
+            "branch": "sortyard/r",
+            "probes": [{"output": "GET https://svc.example/h answered 200"}],
+        },
     )
     assert runs[0]["left_at"] is not None and runs[1]["left_at"] is None
     second = runs[1]
@@ -118,6 +136,7 @@ def test_an_items_runs_list_every_stay_with_its_detail(api: Api) -> None:
     for run in runs:
         assert not any("token" in key.lower() for key in run["detail"])
     assert api.ws("GET", "/items/RB/runs", "grooming-agent").status == 403
+    assert "SECRET" not in str(reply.body) and "pw" not in str(runs[0]["detail"])
     assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
     assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
 

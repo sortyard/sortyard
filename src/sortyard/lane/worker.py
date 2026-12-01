@@ -407,11 +407,14 @@ def probes(
         url = config.services.get(need.name)
         if not url:
             return ProbeResult(False, f"no URL is configured for service {need.name!r}")
+        # The URL may carry a credential in its userinfo or query; the output keeps neither.
+        pattern = r"^([a-z][a-z0-9+.-]*://)(?:[^/?#@]*@)?([^?#]*).*$"
+        shown = re.sub(pattern, r"\1\2", url, flags=re.I)
         try:
             status = get(url, timeout)
         except Exception as error:
-            return ProbeResult(False, f"GET {url} failed: {type(error).__name__}")
-        return ProbeResult(status < 500, f"GET {url} answered {status}")
+            return ProbeResult(False, f"GET {shown} failed: {type(error).__name__}")
+        return ProbeResult(status < 500, f"GET {shown} answered {status}")
 
     def worker_image(need: Need, lane: Lane) -> ProbeResult:
         pod = manifest("probe", lane, config, config.deadline)["spec"]["template"]["spec"]
