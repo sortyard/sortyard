@@ -71,7 +71,6 @@ CHECKS_FAILED = "checks failed: "
 FAILURE_LINES = 10  # the most step names and annotation lines read of one failed check run
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {
-    "actions": "read",  # the failed steps of a check run (the repeat-finding key)
     "contents": "write",
     "pull_requests": "write",
     "checks": "read",
@@ -560,11 +559,11 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            more = [
-                f"{name}: {line}"
-                for name in names
-                for line in self._port.failure(token, target.repository, latest[name].id)
-            ]
+            with contextlib.suppress(GitHubError):  # without Actions read, the key is names-only
+                wide = permissions_for({**WRITES, "actions": "read"}, target.workflow_files)
+                token = self._port.token(target.repository, wide)
+            lines = (self._port.failure(token, target.repository, latest[n].id) for n in names)
+            more = [f"{n}: {line}" for n, found in zip(names, lines, strict=True) for line in found]
             finding = CHECKS_FAILED + ", ".join(names) + (f" [{'; '.join(more)}]" if more else "")
             return Observation("red", {**seen, "finding": finding, "failed": names})
         if state == "pending":
