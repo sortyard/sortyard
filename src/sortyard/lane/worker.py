@@ -130,10 +130,8 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        missing = sorted(
-            {BUILD, FIX, REVIEW} - {mode for mode, argv in self.agents.items() if argv}
-        )
-        if missing:
+        have = {mode for mode, argv in self.agents.items() if argv}
+        if missing := sorted({BUILD, FIX, REVIEW} - have):
             raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:

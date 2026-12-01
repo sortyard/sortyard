@@ -467,6 +467,9 @@ def _waiting(why: str, **more: Any) -> Observation:
     return Observation(None, {"waiting": why, **more})
 
 
+_Checked = tuple[str, list[str], dict[str, Check]]
+
+
 class _Adapter:
     PERMISSIONS: ClassVar[Mapping[str, str]] = {}
 
@@ -511,26 +514,20 @@ class _Adapter:
     ) -> Observation:
         raise NotImplementedError
 
-    def _checks(
-        self, token: Token, target: Target, pull: Pull
-    ) -> tuple[str, list[str], dict[str, Check]]:
+    def _checks(self, token: Token, target: Target, pull: Pull) -> _Checked:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`) and the latest run of each name, the one that counts."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
-        latest: dict[str, Check] = {}
         runs = self._port.checks(token, target.repository, pull.head)
-        for run in sorted(runs, key=lambda run: run.at):
-            latest[run.name] = run
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
-        if failed:
-            return "red", failed, latest
         # A wanted check with no run has not reported: it is pending, not passed.
-        if any(name not in latest or not latest[name].done for name in wanted):
-            return "pending", wanted, latest
-        return ("pending" if names is None and not wanted else "green"), wanted, latest
+        pending = any(name not in latest or not latest[name].done for name in wanted)
+        state = "pending" if pending or (names is None and not wanted) else "green"
+        return ("red" if failed else state), (failed or wanted), latest
 
 
 class CiAdapter(_Adapter):
@@ -558,11 +555,11 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            outputs = [self._output(token, target.repository, latest[name]) for name in names]
-            note = "".join(f" ({o['name']}: log unreadable)" for o in outputs if o["log"] is None)
+            outs = [self._output(token, target.repository, latest[name]) for name in names]
+            note = "".join(f" ({o['name']}: log unreadable)" for o in outs if o["log"] is None)
             finding = CHECKS_FAILED + ", ".join(names) + note
             return Observation(
-                "red", {**seen, "finding": finding, "failed": names, "outputs": outputs}
+                "red", {**seen, "finding": finding, "failed": names, "outputs": outs}
             )
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
