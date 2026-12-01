@@ -201,6 +201,7 @@ BODIES: dict[str, Any] = {
         },
     },
     "requestItemChange": {"answer": "resume", "reason": "the contract test asks"},
+    "rankItem": {"top": True, "reason": "the contract test ranks"},
     "createBacklogEntry": {
         "id": "bl-contract",
         "project_id": "proj-a",
@@ -324,6 +325,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("getItemTimeline", "viewer", 200),
     ("requestItemChange", "operator", 202),
     ("admitItem", "grooming-agent", 201),
+    ("rankItem", "operator", 200),  # the item admitted just above, which has not started
     ("createBacklogEntry", "grooming-agent", 201),
     ("listBacklog", "viewer", 200),
     ("getBacklogEntry", "conductor", 200),
@@ -381,6 +383,7 @@ SCENARIO: list[tuple[str, str, int]] = [
 RETARGET = {
     "markTaskReady": ("/tasks/task-1/", "/tasks/task-backlog/"),
     "deleteLane": ("/lanes/lane-a", "/lanes/lane-new"),
+    "rankItem": ("/items/item-1/", "/items/item-admitted/"),
 }
 
 
