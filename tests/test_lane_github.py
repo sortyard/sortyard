@@ -174,6 +174,38 @@ def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
         assert (ci(checking) or {})["outcome"] == "green"
 
 
+def test_a_red_answer_carries_each_failed_checks_output_bounded_and_says_when_a_log_is_unreadable() -> (  # noqa: E501
+    None
+):
+    """A failed check's conclusion, output title and summary and the last lines of its job's log
+    are read from GitHub; a log that cannot be read is said so, and the answer still names it."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        pull = w.open()
+        lines = "\n".join(f"line {n}" for n in range(1, 501))
+        w.fake.check(
+            w.repo, pull.head, "lint", "failure", output=("Lint", "x" * 5000), log=lines + "\n"
+        )
+        w.fake.check(w.repo, pull.head, "test", "timed_out")  # no log GitHub can give
+        w.fake.check(w.repo, pull.head, "docs")
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"] == "checks failed: lint, test"
+        lint, test = red["detail"]["output"]
+        assert (lint["check"], lint["conclusion"], lint["title"]) == ("lint", "failure", "Lint")
+        assert lint["summary"] == "x" * 4000
+        assert lint["log"].splitlines() == [f"line {n}" for n in range(301, 501)]
+        assert "unreadable" not in lint
+        assert (test["conclusion"], test["title"], test.get("log")) == ("timed_out", None, None)
+        assert "could not be read" in test["unreadable"]
+        # A log longer than the bound is cut to its end.
+        w.fake.check(w.repo, pull.head, "lint", "failure", log="y" * 30_000 + "\nend\n")
+        again = ci(call("checking"))
+        assert again is not None and len(again["detail"]["output"][0]["log"]) == 20_000
+        assert again["detail"]["output"][0]["log"].endswith("\nend")
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 4
+
+
 def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_answered() -> None:
     """SY-V3-RED-FIXED-ON-BASE: a red head whose branch is behind its base is brought up to date
     from the base, and the stay waits for the checks of the new head, so a check whose cause is

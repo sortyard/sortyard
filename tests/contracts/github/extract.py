@@ -43,6 +43,7 @@ OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}"),
     ("get", "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"),
     ("get", "/repos/{owner}/{repo}/check-runs/{check_run_id}/annotations"),
+    ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"),
 )
 PROSE = ("description", "example", "examples", "summary", "externalDocs")
 SCHEMAS = "#/components/schemas/"
