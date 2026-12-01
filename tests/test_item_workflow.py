@@ -1831,7 +1831,7 @@ def run_to_the_end(fakes: Fakes, *, wait_for: str | None = None) -> list[str]:
 
 def test_fix_rounds_that_fixed_do_not_count_and_two_no_change_rounds_in_a_row_do() -> None:
     """Fixed, no-change, fixed, no-change: never two in a row, so no decision, and the item
-    merges on the same finding. Two no-change rounds in a row go to a decision (cause rounds)
+    merges on the same finding. Two no-change rounds in a row go to a decision (cause limit)
     on entering fixing after them."""
     fakes = no_change_rounds("fixed", "no-change", "fixed", "no-change")
     assert run_to_the_end(fakes)[-1] == "merged" and fakes.questions == []
@@ -1839,7 +1839,7 @@ def test_fix_rounds_that_fixed_do_not_count_and_two_no_change_rounds_in_a_row_do
 
     fakes = no_change_rounds("fixed", "no-change", "no-change", "fixed")
     states = run_to_the_end(fakes, wait_for="escalated")
-    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "rounds")]
+    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "limit")]
     assert len(fakes.calls_for("fixing")) == 3 and "escalated" in states
 
 
@@ -1847,7 +1847,7 @@ def test_twelve_fix_rounds_that_all_fixed_reach_the_limit() -> None:
     fakes = no_change_rounds(*["fixed"] * 13)
     run_to_the_end(fakes, wait_for="escalated")
     assert len(fakes.calls_for("fixing")) == 12
-    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "rounds")]
+    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "limit")]
     limit = shipped().state("fixing").limit
     assert limit is not None and (limit.rounds, limit.stalled) == (12, 2)  # from the table
 

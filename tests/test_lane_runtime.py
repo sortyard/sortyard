@@ -734,7 +734,8 @@ def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_
 def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches_no_more_jobs(
     tmp_path: pathlib.Path,
 ) -> None:
-    """SY-V3-CHURN-BOUNDED, end to end: an item whose check is red on every head is fixed, hits
+    """SY-V3-CHURN-BOUNDED, end to end: an item whose check is red on every head is fixed up to
+    the round cap (each round commits), hits
     the repeat-finding limit, is resumed once by the table, and hits it again. The second time
     the decision goes to a person: the item is escalated in the tracker, one escalation Event
     says what a person must answer, and no further Job is launched however long it waits. An
@@ -791,7 +792,7 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
                 ("resume", "table"),
                 ("withdraw", "policy"),
             ]
-            assert [b["mode"] for b in w.ran] == ["build", "fix", "fix"]
+            assert [b["mode"] for b in w.ran] == ["build", *["fix"] * 12]  # the table's cap
             w.verify()
 
     asyncio.run(scenario())

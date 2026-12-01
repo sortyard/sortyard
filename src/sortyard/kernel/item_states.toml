@@ -23,8 +23,8 @@
 #                                default
 #   { by = "repeat-finding", rounds = N, stalled = M, low = "..", medium = "..", high = ".." }
 #                                by progress: from version 4 a round that ends fixed (it
-#                                committed) is progress, and the limit passes, with the cause
-#                                "rounds", when the item enters the state after M rounds in a
+#                                committed) is progress, and the limit passes
+#                                when the item enters the state after M rounds in a
 #                                row that ended no-change, or after N rounds in all since a
 #                                person last decided (both optional). Before version 4: when it
 #                                entered with a finding it had entered with since its last

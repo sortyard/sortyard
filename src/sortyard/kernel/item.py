@@ -510,7 +510,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if table.version > 3:  # progress is a round that fixed, not a finding that differs
                 spent = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
                 repeated = any(0 < cap <= used for cap, used in spent)
-                cause = "rounds" if repeated else cause
             else:
                 rounds += 1
                 if 0 < declared_limit.rounds < rounds:
