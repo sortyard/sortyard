@@ -108,7 +108,8 @@ def _initial_files(static: Path) -> set[str]:
                 continue
             if ref.startswith("/console/"):
                 pending.append(ref[len("/console/") :])
-            elif ref.startswith("."):
+            elif ref.startswith(".") or path.suffix == ".css":
+                # CSS url(bg.png) is relative to the stylesheet; JS bare specifiers are packages
                 target = posixpath.normpath(posixpath.join(posixpath.dirname(name), ref))
                 pending.append(target)
     return seen
@@ -125,3 +126,20 @@ def test_initial_load_counts_assets_the_stylesheet_loads(tmp_path: Path) -> None
     (tmp_path / "assets" / "a.css").write_text("body{background:url(./bg.png)}")
     (tmp_path / "assets" / "bg.png").write_bytes(b"x")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/bg.png"}
+
+
+def test_initial_load_counts_bare_relative_stylesheet_urls(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<link rel="stylesheet" href="/console/assets/a.css">')
+    (tmp_path / "assets" / "a.css").write_text(
+        "body{background:url(bg.png)} i{background:url('img/i.png')}"
+    )
+    for n in ("bg.png", "img/i.png"):
+        (tmp_path / "assets" / n).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "assets" / n).write_bytes(b"x")
+    assert _initial_files(tmp_path) == {
+        "index.html",
+        "assets/a.css",
+        "assets/bg.png",
+        "assets/img/i.png",
+    }
