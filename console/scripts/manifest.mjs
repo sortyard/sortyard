@@ -36,7 +36,7 @@ function sourceDigest() {
   return h.digest("hex");
 }
 
-// Third-party notices: the license text of every runtime dependency the bundle ships (MIT and
+// Third-party notices: the license text of every runtime dependency the bundle ships, plus tailwindcss (MIT and
 // Apache-2.0 require it to travel with copies). Each package's own LICENSE file, as installed.
 function thirdPartyNotices() {
   const seen = new Map();
@@ -52,7 +52,8 @@ function thirdPartyNotices() {
     for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
   };
   const root = JSON.parse(readFileSync(join(consoleDir, "package.json"), "utf8"));
-  for (const name of Object.keys(root.dependencies)) visit(name);
+  // tailwindcss is a dev dependency, but its generated stylesheet ships in the bundle (MIT).
+  for (const name of [...Object.keys(root.dependencies), "tailwindcss"]) visit(name);
   return [...seen.entries()]
     .sort(([a], [b]) => (a < b ? -1 : 1))
     .map(([n, d]) => `${n} ${d.version} (${d.license})\n${"-".repeat(40)}\n${d.text}\n`)
