@@ -551,18 +551,15 @@ class MergeAdapter(_Adapter):
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
         super().__init__(port, target_of)
         self._method = method
-        # Refusals of one head in a row, per stay: the observer keeps nothing of a waiting
-        # observation's detail, so the count lives here (and is shown in the detail). An accepted
-        # branch update resets it; a stay that ends without an observation (a timeout) leaves its
-        # entry, so the oldest are dropped.
-        self._refused: dict[Stay, tuple[str, int]] = {}
+        # Refusals of one head in a row, per stay, kept here (the observer keeps nothing of a
+        # waiting detail) and shown in it. A branch update resets it; a moved head ends the row;
+        # entries of stays that end silently are dropped oldest first.
+        self._refused: dict[Stay, tuple[str, int, int]] = {}  # head, count, branch updates
         self._lock = threading.Lock()
 
-    def _streak(self, key: Stay, head: str, said: Any) -> int:
-        """Refusals of this head in a row: the larger of what is kept and what the detail says."""
-        held = self._refused.get(key)
-        given = said.get("count") if isinstance(said, dict) and said.get("head") == head else 0
-        return max(held[1] if held and held[0] == head else 0, given or 0)
+    def _streak(self, key: Stay, head: str) -> tuple[int, int]:
+        held = self._refused.get(key, ("", 0, 0))
+        return (held[1] if held[0] == head else 0), held[2]
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
@@ -597,10 +594,9 @@ class MergeAdapter(_Adapter):
         repository = target.repository
         reviewed = (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
-        said = (call.get("detail") or {}).get("refusals")
-        fresh = seen
-        if refusals := self._streak(key, pull.head, said):
-            seen = {**seen, "refusals": {"head": pull.head, "count": refusals}}
+        fresh, began = seen, self._streak(key, pull.head)
+        if began[0]:
+            seen = {**seen, "refusals": {"head": pull.head, "count": began[0]}}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
         if not self._reviewed(token, repository, pull, reviewed):
@@ -612,7 +608,8 @@ class MergeAdapter(_Adapter):
         behind = pull.mergeable_state == "behind"
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
             if self._updated(token, repository, pull):
-                self._refused[key] = (pull.head, 0)
+                with self._lock:
+                    self._refused[key] = (pull.head, 0, self._streak(key, pull.head)[1] + 1)
                 return _waiting("branch updated from its base", **fresh)
             if behind:
                 return _waiting("branch update under way", **seen)
@@ -634,12 +631,15 @@ class MergeAdapter(_Adapter):
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if now is None or now.head != pull.head:
+                with self._lock:
+                    self._refused[key] = ("", 0, self._streak(key, pull.head)[1])
                 return _waiting("the head moved under the merge", **seen)
-            # The head is the same: the next observation evaluates the pull request from the
-            # start. Only the same head refused REFUSALS times in a row is reported.
             with self._lock:
-                self._refused[key] = (pull.head, count := self._streak(key, pull.head, said) + 1)
-                while len(self._refused) > 1024:  # refusal counts kept at once
+                held, updates = self._streak(key, pull.head)
+                if updates != began[1]:  # refused before a branch update: not counted
+                    return _waiting("the merge was refused before a branch update", **seen)
+                self._refused[key] = (pull.head, count := held + 1, updates)
+                while len(self._refused) > 1024:
                     del self._refused[next(iter(self._refused))]
             seen["refusals"] = {"head": pull.head, "count": count}
             if count >= REFUSALS:
