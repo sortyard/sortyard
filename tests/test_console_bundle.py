@@ -85,10 +85,16 @@ def _initial_files(static: Path) -> set[str]:
     """index.html plus everything it loads, transitively: stylesheet url()/@import and static JS
     imports, resolved against the referencing file. Dynamic import() is not initial load."""
     html = (static / "index.html").read_text()
-    pending = re.findall(r'(?:src|href)="/console/([^"]+)"', html)
-    for srcset in re.findall(r"""\b(?:image)?srcset\s*=\s*["']([^"']*)["']""", html, re.I):
-        for candidate in srcset.split(","):
-            url = candidate.split()[0] if candidate.split() else ""
+    pending = []
+    attr = re.compile(
+        r"""\b(src|href|srcset|imagesrcset|poster|data|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""",
+        re.I,
+    )
+    for m in attr.finditer(html):
+        value = m.group(2) or m.group(3) or m.group(4) or ""
+        parts = value.split(",") if m.group(1).lower().endswith("srcset") else [value]
+        for part in parts:
+            url = part.split()[0] if part.split() else ""
             if url.startswith("/console/"):
                 pending.append(url[len("/console/") :])
     assert pending, "index.html references no assets"
@@ -108,6 +114,16 @@ def _initial_files(static: Path) -> set[str]:
             found += re.findall(r"@import\s*['\"]([^'\"]+)", text)
         else:
             found = re.findall(r"""(?:\bfrom|\bimport)\s*['"]([^'"]+)['"]""", text)
+            # assets the entry script renders: string literals naming a file in the bundle
+            for lit in re.findall(r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5})["'`]""", text):
+                lit = lit.split("#")[0].split("?")[0]
+                cand = (
+                    lit[len("/console/") :]
+                    if lit.startswith("/console/")
+                    else posixpath.normpath(posixpath.join(posixpath.dirname(name), lit))
+                )
+                if (static / cand).is_file() and cand not in seen:
+                    pending.append(cand)
         for ref in found:
             if re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|#)", ref, re.I):
                 continue
@@ -163,4 +179,21 @@ def test_initial_load_counts_bare_relative_stylesheet_urls(tmp_path: Path) -> No
         "assets/a.css",
         "assets/bg.png",
         "assets/img/i.png",
+    }
+
+
+def test_initial_load_counts_single_quoted_html_and_script_rendered_images(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(
+        "<script type=module src='/console/assets/a.js'></script><img src='/console/assets/h.webp'>"
+    )
+    (tmp_path / "assets" / "a.js").write_text('const u="/console/assets/i.webp",v="./j.webp";')
+    for n in ("h.webp", "i.webp", "j.webp"):
+        (tmp_path / "assets" / n).write_bytes(b"x")
+    assert _initial_files(tmp_path) == {
+        "index.html",
+        "assets/a.js",
+        "assets/h.webp",
+        "assets/i.webp",
+        "assets/j.webp",
     }
