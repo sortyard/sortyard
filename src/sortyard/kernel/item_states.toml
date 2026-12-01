@@ -175,7 +175,7 @@ owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking" }
+next = { merged = "merged", conflict = "fixing", moved = "checking", waiting = "merging" }
 
 [states.waiting]
 owner = "need"

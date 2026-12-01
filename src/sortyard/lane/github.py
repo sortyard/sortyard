@@ -63,6 +63,9 @@ API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
+REFUSALS = "merge_refusals"  # in the merging stay's detail: {"head": sha, "count": n}
+REFUSAL_LIMIT = 3  # refusals of one head in a row, with no branch update between
+STAY = "waiting"  # the outcome of a merging stay that goes on, carrying its detail
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -438,8 +441,15 @@ class Observation:
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
         if self.outcome is None:
+            if REFUSALS in self.detail:  # the count must reach the saved stay detail
+                return {"outcome": STAY, "detail": dict(self.detail)}
             return None
         return {"outcome": self.outcome, "detail": dict(self.detail)}
+
+
+def _stays(call: Payload, **more: Any) -> dict[str, Any]:
+    """The stay's own detail (the reviewed head among it) with the refusal record changed."""
+    return {**(call.get("detail") or {}), **more}
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -581,10 +591,14 @@ class MergeAdapter(_Adapter):
             return _waiting("GitHub has not said yet whether it merges", **seen)
         behind = pull.mergeable_state == "behind"
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
+            # The update is requested now, so the refusal streak ends now, not when it answers.
+            # Nothing to record when no refusal was counted.
+            counted = REFUSALS in (call.get("detail") or {})
+            reset = {REFUSALS: {"head": pull.head, "count": 0}} if counted else {}
             if self._updated(token, repository, pull):
-                return _waiting("branch updated from its base", **seen)
+                return _waiting("branch updated from its base", **_stays(call, **seen, **reset))
             if behind:
-                return _waiting("branch update under way", **seen)
+                return _waiting("branch update under way", **_stays(call, **seen, **reset))
         state, names = self._checks(token, target, pull)
         if state == "red":
             return self._stuck(CHECKS_FAILED + ", ".join(names), **seen)
@@ -604,15 +618,19 @@ class MergeAdapter(_Adapter):
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if error.status == 409 or now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
-            if now.mergeable_state == "behind":
-                # Another pull request merged into a strict base after this one was found
-                # mergeable: the next observation updates the branch.
-                return _waiting("base moved; the branch is updated next", **seen)
-            if now.mergeable is None or now.mergeable_state == "unknown":
-                # GitHub is recomputing (another pull request merged into the base): it has
-                # not answered yet, so say nothing; the next observation reads it again.
-                return _waiting("GitHub is recomputing after the refusal", **seen)
-            return self._stuck(f"merge refused: {error.said}", **seen)
+            # Same head, refused: the next observation judges the pull request from the start.
+            # Only the same head refused three times in a row is GitHub's own answer.
+            last = (call.get("detail") or {}).get(REFUSALS)
+            count = 0
+            if isinstance(last, Mapping) and last.get("head") == pull.head:
+                count = int(last.get("count") or 0)
+            count += 1
+            if count >= REFUSAL_LIMIT:
+                return self._stuck(f"merge refused: {error.said}", **seen)
+            return _waiting(
+                "the merge was refused; looking again",
+                **_stays(call, **seen, **{REFUSALS: {"head": pull.head, "count": count}}),
+            )
         return Observation("merged", {**seen, "sha": merged})
 
 

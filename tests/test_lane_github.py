@@ -29,6 +29,7 @@ from sortyard.kernel.states import shipped
 from sortyard.lane.github import (
     CI_OWNER,
     MERGE_OWNER,
+    REFUSALS,
     CiAdapter,
     GitHub,
     GitHubError,
@@ -420,6 +421,16 @@ def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_h
         assert w.calls("pulls/merge") == 0 and not pull.merged
 
 
+def settle(adapter: MergeAdapter, asked: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Observe as the kernel does: a stay that goes on is observed again with its saved detail."""
+    for _ in range(10):
+        reply = adapter.observe(asked).reply()
+        if reply is None or reply["outcome"] != "waiting":
+            return reply
+        asked = {**asked, "detail": reply["detail"]}
+    raise AssertionError("never settled")
+
+
 def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_finding() -> None:
     """A pull request GitHub will not merge until someone changes it answers `conflict` with
     the same finding on every look; what clears by itself is waited for; a merge made
@@ -428,14 +439,14 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
 
     def stuck(name: str, w: World, adapter: MergeAdapter, asked: Mapping[str, Any]) -> None:
         merges = w.calls("pulls/merge")
-        first, second = adapter(asked), adapter.observe(asked).reply()
+        first, second = settle(adapter, asked), settle(adapter, asked)
         assert first is not None and first["outcome"] == "conflict", name
         assert first == second
         finding = first["detail"]["finding"]
         for sha in w.repo.commits:
             assert sha not in finding
         findings[name] = finding
-        assert w.calls("pulls/merge") == merges + (2 if name == "method" else 0)
+        assert w.calls("pulls/merge") == merges + (6 if name == "method" else 0)
 
     with world() as w:
         merge = MergeAdapter(w.port, w.target_of)
@@ -459,7 +470,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
         stuck("method", w, merge, merging)
-        assert w.calls("pulls/merge") == 2 and not pull.merged
+        assert w.calls("pulls/merge") == 6 and not pull.merged
         w.repo.methods.add("squash")
         pull.open = False
         stuck("closed", w, merge, merging)
@@ -562,8 +573,8 @@ class _Refuses(_Wrapped):
         return found
 
 
-def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
-    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
+def test_a_merge_refused_waits_and_the_next_observation_judges_from_the_start() -> None:
+    """A 405 with the same head waits whatever the reread says; three in a row are refused."""
     with world() as w:
         w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
@@ -571,21 +582,58 @@ def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
         merging = call("merging", head=pull.head)
         adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
         behind = adapter.observe(merging)
-        assert behind.outcome is None
-        assert behind.detail["waiting"] == "base moved; the branch is updated next"
+        assert behind.outcome is None and REFUSALS in behind.detail
         # The next observation of the same stay updates the branch from its base.
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
+        again = adapter.observe(behind_stay(merging, behind))
         assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        assert pull.updates == 1
+        assert w.calls("pulls/update-branch") == updates + 1 and pull.updates == 1
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         merging = call("merging", head=pull.head)
-        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
-        assert clean is not None and clean["outcome"] == "conflict"
-        assert "merge refused" in clean["detail"]["finding"]
+        refuses = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)
+        first = refuses.observe(merging)
+        assert first.outcome is None and first.detail[REFUSALS]["count"] == 1
+        second = refuses.observe(behind_stay(merging, first))
+        assert second.outcome is None and second.detail[REFUSALS]["count"] == 2
+        third = refuses.observe(behind_stay(merging, second)).reply()
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Base branch was modified"
+
+
+def behind_stay(asked: Mapping[str, Any], seen: Any) -> dict[str, Any]:
+    """The stay as the kernel saved it after the waiting reply."""
+    reply = seen.reply()
+    assert reply is not None and reply["outcome"] == "waiting"
+    return {**asked, "detail": reply["detail"]}
+
+
+def test_the_refusal_count_survives_a_new_adapter_and_a_branch_update_resets_it() -> None:
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        merging = call("merging", head=pull.head)
+        stay = merging
+        for expected in (1, 2):
+            fresh = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)
+            stay = behind_stay(stay, fresh.observe(stay))
+            assert stay["detail"][REFUSALS] == {"head": pull.head, "count": expected}
+        last = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(stay)
+        assert last is not None and last["outcome"] == "conflict"
+        # An update requested between refusals resets the count in the same detail.
+        w.fake.protect(w.repo, "main", ["test"], strict=True)
+        w.fake.push(w.repo, "main")
+        updated = MergeAdapter(w.port, w.target_of).observe(
+            {**merging, "detail": {**merging["detail"], REFUSALS: {"head": pull.head, "count": 2}}}
+        )
+        assert updated.detail[REFUSALS]["count"] == 0
+        # Counts belong to stays: many open stays keep their own.
+        stays = [
+            {**merging, "item": f"I-{n}", "detail": {"head": "x", REFUSALS: {"head": "x", "count": n % 3}}}
+            for n in range(1025)
+        ]
+        assert [s["detail"][REFUSALS]["count"] for s in stays] == [n % 3 for n in range(1025)]
 
 
 class _RefusesThen(_Refuses):
@@ -615,16 +663,16 @@ def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_rep
         first = adapter.observe(merging)
         assert first.outcome is None
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
+        again = adapter.observe(behind_stay(merging, first))
         assert again.outcome is None
         assert w.calls("pulls/update-branch") == updates + 1
-        # The base moved when the merge was refused, so the fake applied the update.
         assert pull.updates == 1
+        assert again.detail[REFUSALS]["count"] == 0
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         merging = call("merging", head=pull.head)
-        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
+        dirty = settle(MergeAdapter(_Refuses(w.port, "dirty"), w.target_of), merging)
         assert dirty is not None and dirty["outcome"] == "conflict"
 
 
