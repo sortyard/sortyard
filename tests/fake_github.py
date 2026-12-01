@@ -102,6 +102,7 @@ NEEDS = {
     "actions/get-workflow-run": ("actions", "read"),
     "actions/list-jobs-for-workflow-run": ("actions", "read"),
     "checks/list-annotations": ("checks", "read"),
+    "actions/download-job-logs-for-workflow-run": ("actions", "read"),
     "repos/list-pull-requests-associated-with-commit": ("pull_requests", "read"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
@@ -242,7 +243,7 @@ class Contract:
         else:
             schema = operation.responses[str(status)]
         if schema is None:
-            if status < 300:
+            if status < 400:
                 return [] if payload is None else ["a body where none is documented"]
             schema = {"$ref": "#/components/schemas/basic-error"}
         return self.errors(schema, payload)
@@ -288,6 +289,7 @@ class FakeRepo:
     workflows: list[dict[str, Any]] = field(default_factory=list)
     files: set[str] = field(default_factory=set)
     actions: list[dict[str, Any]] = field(default_factory=list)
+    logs: dict[int, str | None] = field(default_factory=dict)  # job logs by check run id
     # The workflow_dispatch events GitHub accepted: (workflow file, ref, inputs).
     dispatched: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
 
@@ -332,6 +334,8 @@ class FakeGitHub:
         self.slow_updates = False
         # The next reply says it is longer than it is, and the connection closes.
         self.truncate = False
+        self.redirect = ""  # where the 302 being sent points
+        self.log_requests: list[dict[str, str]] = []  # the headers of each read of a log URL
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
         self._lock = threading.Lock()
@@ -415,19 +419,25 @@ class FakeGitHub:
         *,
         again: bool = False,
         listed_first: bool = False,
+        output: tuple[str, str] | None = None,
+        log: str | None = None,
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress.
+        `output` is its (title, summary); `log` the log of its job, none when GitHub has none.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
         """
         self._count += 1
-        run = {
+        run: dict[str, Any] = {
             "name": name,
             "status": "in_progress" if conclusion is None else "completed",
             "conclusion": conclusion,
+            "id": 5000 + self._count,
+            "output": output or (None, None),
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
         }
+        repo.logs[run["id"]] = log
         runs = [each for each in repo.runs.get(sha, []) if again or each["name"] != name]
         repo.runs[sha] = [run, *runs] if listed_first else [*runs, run]
 
@@ -777,7 +787,7 @@ class FakeGitHub:
         sha, url = params["ref"], f"{self.url}/repos/{repo.full_name}"
         runs = [
             {
-                "id": index,
+                "id": run["id"],
                 "node_id": f"CR_{index}",
                 "head_sha": sha,
                 "name": run["name"],
@@ -791,8 +801,8 @@ class FakeGitHub:
                 "external_id": None,
                 "check_suite": {"id": 1},
                 "output": {
-                    "title": None,
-                    "summary": None,
+                    "title": run["output"][0],
+                    "summary": run["output"][1],
                     "text": None,
                     "annotations_count": 0,
                     "annotations_url": f"{url}/check-runs/{index}/annotations",
@@ -1065,6 +1075,16 @@ class FakeGitHub:
         ]
         size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
         return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
+
+    def _actions_download_job_logs_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """GitHub answers 302 to a short-lived URL that takes no credential."""
+        job = int(params["job_id"])
+        if repo.logs.get(job) is None:
+            raise Refused(404, "Not Found")
+        self.redirect = f"{self.url}/_logs/{repo.full_name}/{job}"
+        return 302, None
 
     def _checks_list_annotations(
         self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
@@ -1404,10 +1424,21 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.startswith("/_logs/"):  # the URL a log redirect names: no credential
+            self.fake.log_requests.append(dict(self.headers))
+            _, _, name = self.path[len("/_logs/") :].rpartition("/")
+            body = next(r.logs[int(name)] for r in self.fake.repos.values() if int(name) in r.logs)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len((body or "").encode())))
+            self.end_headers()
+            self.wfile.write((body or "").encode())
+            return
         status, payload = self.fake.handle(self.command, self.path, dict(self.headers), raw)
         data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if status == 302:
+            self.send_header("Location", self.fake.redirect)
         cut, self.fake.truncate = self.fake.truncate, False
         self.send_header("Content-Length", str(len(data) + (64 if cut else 0)))
         self.end_headers()

@@ -71,6 +71,10 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
+# What the adapter that updates or reads checks asks for: the job logs need `actions`.
+LOGS: Mapping[str, str] = {**WRITES, "actions": "read"}
+# The bounds of a failed check's output in a finding: summary, log characters and log lines.
+SUMMARY, LOG, LOG_LINES = 4000, 20000, 200
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
@@ -127,6 +131,8 @@ class Check:
     status: str
     conclusion: str | None
     at: str = ""  # when it completed, else when it started: the latest run of a name counts
+    id: int = 0  # of a GitHub Actions check, the id of its job
+    output: tuple[str, str] = ("", "")  # its title and summary
 
     @property
     def done(self) -> bool:
@@ -160,6 +166,8 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
+
+    def job_log(self, token: Token, repository: str, job_id: int) -> str: ...
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -269,6 +277,8 @@ class HttpGitHub:
             with self._opener.open(request, timeout=self._timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
+            if error.code == 302 and error.headers.get("Location"):  # a job log's address
+                return error.headers["Location"]
             try:
                 said = json.loads(error.read())["message"]
             except (ValueError, KeyError, TypeError):
@@ -350,6 +360,8 @@ class HttpGitHub:
                     str(run["status"]),
                     run["conclusion"],
                     str(run.get("completed_at") or run.get("started_at") or ""),
+                    int(run["id"]),
+                    (run["output"]["title"] or "", run["output"]["summary"] or ""),
                 )
                 for run in reply["check_runs"]
             ]
@@ -365,6 +377,15 @@ class HttpGitHub:
             if not runs or len(found) >= total:
                 return tuple(found)
             page += 1
+
+    def job_log(self, token: Token, repository: str, job_id: int) -> str:
+        path = f"/repos/{repository}/actions/jobs/{job_id}/logs"
+        where = self._call("GET", path, token.value)  # 302 to an address that takes no credential
+        try:
+            with self._opener.open(urllib.request.Request(where), timeout=self._timeout) as log:
+                return str(log.read().decode(errors="replace"))
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            raise GitHubError(0, "GET", path, f"no log ({type(error).__name__})") from None
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
@@ -490,9 +511,11 @@ class _Adapter:
     ) -> Observation:
         raise NotImplementedError
 
-    def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
+    def _checks(
+        self, token: Token, target: Target, pull: Pull
+    ) -> tuple[str, list[str], dict[str, Check]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
-        (the failed ones for `red`). The latest run of each name is the one that counts."""
+        (the failed ones for `red`) and the latest run of each name, the one that counts."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
@@ -503,29 +526,43 @@ class _Adapter:
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
-            return "red", failed
+            return "red", failed, latest
         # A wanted check with no run has not reported: it is pending, not passed.
         if any(name not in latest or not latest[name].done for name in wanted):
-            return "pending", wanted
-        return ("pending" if names is None and not wanted else "green"), wanted
+            return "pending", wanted, latest
+        return ("pending" if names is None and not wanted else "green"), wanted, latest
 
 
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS = WRITES
+    PERMISSIONS = LOGS
+
+    def _output(self, token: Token, repository: str, run: Check) -> dict[str, Any]:
+        """What a failed check says, bounded: its conclusion, title and summary and the tail of
+        its job's log (`log` is none when it cannot be read)."""
+        title, summary = (each[:SUMMARY] for each in run.output)
+        made = {"name": run.name, "conclusion": run.conclusion, "title": title, "summary": summary}
+        try:
+            log = self._port.job_log(token, repository, run.id)
+        except GitHubError:
+            return made | {"log": None}
+        return made | {"log": "\n".join(log.splitlines()[-LOG_LINES:])[-LOG:]}
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        state, names = self._checks(token, target, pull)
+        state, names, latest = self._checks(token, target, pull)
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
+            outputs = [self._output(token, target.repository, latest[name]) for name in names]
+            note = "".join(f" ({o['name']}: log unreadable)" for o in outputs if o["log"] is None)
+            finding = CHECKS_FAILED + ", ".join(names) + note
             return Observation(
-                "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
+                "red", {**seen, "finding": finding, "failed": names, "outputs": outputs}
             )
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
@@ -585,7 +622,7 @@ class MergeAdapter(_Adapter):
                 return _waiting("branch updated from its base", **seen)
             if behind:
                 return _waiting("branch update under way", **seen)
-        state, names = self._checks(token, target, pull)
+        state, names, _ = self._checks(token, target, pull)
         if state == "red":
             return self._stuck(CHECKS_FAILED + ", ".join(names), **seen)
         if state == "pending":

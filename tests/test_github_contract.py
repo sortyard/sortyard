@@ -32,7 +32,7 @@ from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 
 REPO = "walwarden/app"
-ALL = {"contents": "write", "pull_requests": "write", "checks": "read"}
+ALL = {"contents": "write", "pull_requests": "write", "checks": "read", "actions": "read"}
 
 
 @contextmanager
@@ -65,6 +65,10 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
         ("test", "completed", "success")
     ]
+    broken = fake.push(repo, "broken")
+    fake.check(repo, broken, "test", "failure", output=("T", "S"), log="boom\n")
+    (run,) = port.checks(token, REPO, broken)
+    assert (*run.output, port.job_log(token, REPO, run.id)) == ("T", "S", "boom\n")
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (

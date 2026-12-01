@@ -185,11 +185,26 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         checking = call("checking")
         pull = w.open()
         red_head = pull.head
-        w.fake.check(w.repo, red_head, "pr-tests", "failure")
+        w.fake.check(w.repo, red_head, "pr-tests", "failure", output=("T", "S" * 5000))
+        # Its log cannot be read: the finding says so, and the fix goes on with the names.
+        unread = ci(checking)
+        assert unread is not None and "log unreadable" in unread["detail"]["finding"]
+        assert unread["detail"]["outputs"][0]["log"] is None
+        lines = [f"line {n}" for n in range(300)]
+        w.fake.check(
+            w.repo, red_head, "pr-tests", "failure", output=("T", "S" * 5000), log="\n".join(lines)
+        )
         # Up to date with its base: GitHub has nothing to update (422), so red at once.
         red = ci(checking)
         assert red is not None and red["outcome"] == "red" and red["detail"]["head"] == red_head
+        assert red["detail"]["finding"] == "checks failed: pr-tests"
         assert red["detail"]["failed"] == ["pr-tests"] and pull.updates == 0
+        (out,) = red["detail"]["outputs"]
+        assert (out["conclusion"], out["title"], len(out["summary"])) == ("failure", "T", 4000)
+        assert out["log"] == "\n".join(lines[-200:]) and len(out["log"]) <= 20000
+        assert w.fake.log_requests and "authorization" not in {
+            k.lower() for k in w.fake.log_requests[0]
+        }
 
         # The cause is fixed on the base: the base moves on. The branch is updated and the
         # stay waits; GitHub takes the update and the head moves only later.
@@ -215,10 +230,10 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
         # changed nothing is told apart by the repeat-finding limit of fixing.
-        w.fake.check(w.repo, landed, "pr-tests", "failure")
+        w.fake.check(w.repo, landed, "pr-tests", "failure", output=("T", "S"), log="x")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
-        assert still["detail"]["finding"] == red["detail"]["finding"]
+        assert still["detail"]["finding"] == "checks failed: pr-tests"
 
         # Behind and in conflict with its base: GitHub cannot update it, so red at once.
         w.fake.push(w.repo, "main")
@@ -450,7 +465,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         pull.draft, pull.blocked = False, True
         stuck("blocked", w, merge, merging)
         pull.blocked = False
-        w.fake.check(w.repo, pull.head, "test", "failure")
+        w.fake.check(w.repo, pull.head, "test", "failure", log="boom")
         stuck("checks", w, merge, merging)
         assert (
             findings["checks"]
@@ -821,7 +836,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                 return {"outcome": "built"}
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
-            w.fake.check(w.repo, head, "test", "failure")
+            w.fake.check(w.repo, head, "test", "failure", log="boom")
             return {"outcome": "fixed"}
 
         def reviewer(asked: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -893,7 +908,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                         "ITEM-2 waiting in checking",
                     )
                     two = w.repo.pull_of("sortyard/ITEM-2")
-                    w.fake.check(w.repo, two.head, "test", "failure")
+                    w.fake.check(w.repo, two.head, "test", "failure", log="boom")
                     asked = next(
                         c for c in calls if c["item"] == "ITEM-2" and c["state"] == "checking"
                     )
