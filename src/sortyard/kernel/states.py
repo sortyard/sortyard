@@ -329,15 +329,14 @@ def load(text: str) -> StateTable:
     for name, targets in edges.items():
         for target in targets:
             leads_from.setdefault(target, set()).add(name)
-    forward = {name: targets - {ORIGIN} for name, targets in edges.items()}
     ends = {state.name for state in states.values() if state.terminal}
-    for start, graph, why in (
-        (ends, leads_from, "has no exit: no path from it reaches a terminal state"),
-        ({initial[0]}, forward, "cannot be reached from the initial state"),
+    for start, graph, why, skip in (
+        (ends, leads_from, "has no exit: no path from it reaches a terminal state", set()),
+        ({initial[0]}, edges, "cannot be reached from the initial state", {ORIGIN}),
     ):
         seen, todo = set(start), list(start)
         while todo:
-            more = graph.get(todo.pop(), set()) - seen
+            more = graph.get(todo.pop(), set()) - seen - skip
             seen |= more
             todo += more
         for name in states:
