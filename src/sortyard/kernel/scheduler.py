@@ -83,13 +83,16 @@ class Scheduler:
                 return None  # not admitted with a spec, or on a lane this service does not run
             lane = self._lanes[row[0]]
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane.name}",))
-            if conn.execute(
+            granted = conn.execute(
                 "SELECT 1 FROM sortyard.item_slot WHERE workspace_id = %s AND item_id = %s",
                 (tenant, item),
-            ).fetchone():
+            ).fetchone()
+            if granted is not None:
                 return DISPATCHED
             values = {"lane": lane.name, "merged": self._merged, "window": FIRST_RECORD_WINDOW}
-            free = max(0, lane.slots - int(conn.execute(_HELD, values).fetchall()[0][0]))
+            held = conn.execute(_HELD, values).fetchone()
+            assert held is not None
+            free = max(0, lane.slots - int(held[0]))
             if (tenant, item) not in conn.execute(_READY, {**values, "free": free}).fetchall():
                 return None
             conn.execute(
