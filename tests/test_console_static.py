@@ -126,3 +126,10 @@ def test_a_deeply_percent_encoded_client_route_is_index(port: int) -> None:
     assert status == 200 and body == index
     status, _, _ = get(port, "/console/%" + "25" * 30 + "2e%" + "25" * 30 + "2e/x")
     assert status == 404
+
+
+def test_a_client_route_nested_one_level_per_escape_is_index(port: int) -> None:
+    status, _, _ = get(port, "/console/search/" + "%253" * 7 + "%2534")
+    assert status == 200
+    status, _, _ = get(port, "/console/" + 2 * ("%" + "25" * 5000 + "2e") + "/x")
+    assert status == 404

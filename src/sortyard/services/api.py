@@ -125,8 +125,6 @@ CONSOLE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "console" / "sta
 #: by console/vite.config.ts): safe to cache for good. The name is never guessed from the hash's
 #: letters, so a plain file such as `logo-FreeDark.svg` stays no-cache.
 HASHED_ASSET = re.compile(r"^assets/[^/]+\.hash-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
-MAX_DECODE_PASSES = 8
-PERCENT_RUN = re.compile(r"%(?:25)+")
 CONSOLE_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -145,25 +143,32 @@ CONTENT_TYPES = {
 }
 
 
+def decode_fully(text: str) -> str:
+    """`text` with percent-escapes decoded until none is left, in one linear pass: every decoded
+    character goes back onto the input to be rescanned, and each decoding shortens the input."""
+    pending = list(reversed(text))
+    out: list[str] = []
+    hexdigits = "0123456789abcdefABCDEF"
+    while pending:
+        char = pending.pop()
+        escape = char == "%" and len(pending) >= 2
+        if escape and pending[-1] in hexdigits and pending[-2] in hexdigits:
+            high = pending.pop()
+            low = pending.pop()
+            pending.append(chr(int(high + low, 16)))
+        else:
+            out.append(char)
+    return "".join(out)
+
+
 def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
     """The file under the console's static directory that `sub` (the path after /console/, still
     percent-encoded) names, and its relative name; index.html for any path that names no file.
     None when the path tries to leave the directory."""
     decoded = urllib.parse.unquote(sub)
     # Further decodings are only checked, to refuse encoded traversal however deeply nested.
-    # The passes are capped so the work stays linear in the path; a path still decoding after
-    # that many is no real file name and is refused.
-    # A run of `%25` only ever decodes to one `%`, however deep: collapse it in one linear pass so
-    # a valid route with deeply nested `%25` is not mistaken for an endless decoding.
-    text = PERCENT_RUN.sub("%", decoded)
-    for _ in range(MAX_DECODE_PASSES):
-        if "\x00" in text or "\\" in text or ".." in text.split("/"):
-            return None
-        again = urllib.parse.unquote(text)
-        if again == text:
-            break
-        text = again
-    else:
+    text = decode_fully(decoded)
+    if "\x00" in text or "\\" in text or ".." in text.split("/"):
         return None
     root = CONSOLE_ROOT.resolve()
     if any(segment in ("", ".") for segment in decoded.split("/")):
