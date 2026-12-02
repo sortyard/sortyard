@@ -30,7 +30,9 @@ export async function apiGet<T>(path: string, token: string | null = getToken())
     headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
   });
   if (res.status === 401) {
-    clearSession();
+    // Only clear if the rejected token is still the current one: a late 401 from a
+    // previous sign-in must not erase a newer session.
+    if (getToken() === token) clearSession();
     throw new Unauthorized("401");
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);

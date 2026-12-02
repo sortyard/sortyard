@@ -86,7 +86,7 @@ export function Shell({
             id="project-picker"
             value={project}
             onChange={(e) => pick(e.target.value)}
-            className="rounded border border-slate-300 px-2 py-1 text-slate-900"
+            className="rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           >
             <option value="">All projects</option>
             {projects.map((p) => (

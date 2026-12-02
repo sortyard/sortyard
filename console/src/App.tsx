@@ -29,8 +29,13 @@ export function App() {
   useEffect(() => {
     const token = getToken();
     if (!token) return;
-    fetchSession(token).then(setSession, () => {
-      clearSession();
+    fetchSession(token).then(setSession, (e) => {
+      // A 401 already cleared the session; a 503 or network failure keeps the token.
+      setError(
+        e instanceof Unauthorized
+          ? "Your session is no longer valid. Sign in again."
+          : "Could not reach the API. Reload to try again.",
+      );
     }).finally(() => setChecking(false));
   }, []);
 
