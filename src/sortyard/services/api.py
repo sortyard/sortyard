@@ -151,12 +151,33 @@ def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
         if "\x00" in text or "\\" in text or ".." in text.split("/"):
             return None
     root = CONSOLE_ROOT.resolve()
-    candidate = (root / decoded).resolve()
-    if candidate != root and not candidate.is_relative_to(root):
-        return None
-    if decoded and candidate.is_file():
-        return candidate, candidate.relative_to(root).as_posix()
+    try:
+        candidate = (root / decoded).resolve()
+        if candidate != root and not candidate.is_relative_to(root):
+            return None
+        if decoded and candidate.is_file():
+            return candidate, candidate.relative_to(root).as_posix()
+    except OSError:
+        pass  # a name too long for the filesystem names no file: a client route
     return root / "index.html", "index.html"
+
+
+def accepts_gzip(fields: list[str]) -> bool:
+    """Whether the Accept-Encoding fields allow gzip: its own q-value, else the `*` one."""
+    quality: dict[str, float] = {}
+    for part in ",".join(fields).split(","):
+        coding, *params = (piece.strip() for piece in part.split(";"))
+        value = 1.0
+        for param in params:
+            name, _, number = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    value = float(number.strip())
+                except ValueError:
+                    value = 0.0
+        if coding:
+            quality.setdefault(coding.lower(), value)
+    return quality.get("gzip", quality.get("*", 0.0)) > 0
 
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
@@ -244,33 +265,37 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {"name": "sortyard", "version": __version__, "services": sorted(SERVICES)},
             )
-        elif path == "/console":
-            self.send_response(HTTPStatus.PERMANENT_REDIRECT)
-            self.send_header("Location", "/console/")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
         elif path.startswith("/console/"):
             self._console(path[len("/console/") :])
         else:
             self._operation("GET")
 
+    def _console_missing(self) -> None:
+        payload = json.dumps({"error": "not_found"}).encode()
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.send_header("Content-Type", "application/json")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _console(self, sub: str) -> None:
         found = console_file(sub)
         if found is None:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            self._console_missing()
             return
         file, name = found
         gz = file.with_name(file.name + ".gz")
-        gzip_ok = any(
-            part.split(";")[0].strip().lower() == "gzip"
-            and not re.search(r";\s*q=0(\.0*)?\s*$", part)
-            for part in self.headers.get("Accept-Encoding", "").split(",")
-        )
-        use_gz = gzip_ok and gz.is_file()
+        use_gz = accepts_gzip(self.headers.get_all("Accept-Encoding", []))
         try:
+            root = CONSOLE_ROOT.resolve()
+            use_gz = use_gz and gz.is_file() and gz.resolve().is_relative_to(root)
+            if not file.resolve().is_relative_to(root):
+                raise OSError("outside static")
             payload = (gz if use_gz else file).read_bytes()
         except OSError:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            self._console_missing()
             return
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", CONTENT_TYPES.get(file.suffix, "application/octet-stream"))
