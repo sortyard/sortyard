@@ -79,9 +79,8 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
-CLONE, AGENT = "clone", "agent"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
-TERMINATION_LOG, RESULT_LIMIT = "/dev/termination-log", 4096
+CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 
 # The branch a worker pushes is the one the adapters find the pull request by.
 branch = branch_of
@@ -130,10 +129,7 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        missing = sorted(
-            {BUILD, FIX, REVIEW} - {mode for mode, argv in self.agents.items() if argv}
-        )
-        if missing:
+        if missing := sorted({BUILD, FIX, REVIEW} - {m for m, a in self.agents.items() if a}):
             raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:
@@ -179,7 +175,11 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
     if mode == FIX:
         made["finding"] = detail
         lines += [
-            "Fix this finding and nothing else; if the change does not cause it, commit nothing:",
+            "Fix each finding listed in findings, and nothing else; if one is not caused by this "
+            "change, say so for that finding and fix the others:"
+            if detail.get("findings")
+            else "Fix this finding and nothing else; if the change does not cause it, commit "
+            "nothing:",
             json.dumps(detail, indent=2, sort_keys=True),
         ]
         # Failed checks reach the brief by name only (from checking, or as merging's finding).
@@ -204,7 +204,12 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "lists is not an approval."
         ]
     else:
-        lines += ["Commit your work on the checked-out branch. Do not push; the worker pushes."]
+        lines += [
+            "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
+            "that your work can affect, starting with its install step; commit only when they "
+            "pass, or when the finding explains why one cannot. Commit your work on the "
+            "checked-out branch. Do not push; the worker pushes."
+        ]
     made["text"] = "\n".join(lines) + "\n"
     return made
 
@@ -229,14 +234,12 @@ def manifest(
         {"name": "github", "mountPath": TOKEN_DIR, "readOnly": True},
         {"name": "state", "mountPath": STATE_DIR},
     ]
-    shared = [
-        {"name": BRIEF_ENV, "value": f"{BRIEF_DIR}/{BRIEF_KEY}"},
-        {"name": WORK_ENV, "value": WORK_DIR},
-    ]
-    holds_token = [
-        {"name": TOKEN_FILE_ENV, "value": f"{TOKEN_DIR}/{TOKEN_KEY}"},
-        {"name": STATE_ENV, "value": STATE_DIR},
-    ]
+
+    def envs(values: dict[str, str]) -> list[dict[str, str]]:
+        return [{"name": name, "value": value} for name, value in values.items()]
+
+    shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
+    holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in lane.secrets
@@ -265,8 +268,7 @@ def manifest(
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
-            {"name": "work", "emptyDir": {}},
-            {"name": "state", "emptyDir": {}},
+            *({"name": n, "emptyDir": {}} for n in ("work", "state")),
         ],
     }
     return {
@@ -368,8 +370,7 @@ class Launcher:
         state's limit and default apply.
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
-        name = job_name(tenant, item, int(stay["dispatch"]))
-        status = self._jobs.status(name)
+        status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
         if status is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if minted is not None and not (
@@ -411,8 +412,7 @@ def probes(
         return ProbeResult(found, f"Secret {name!r} {'exists' if found else 'does not exist'}")
 
     def service(need: Need, lane: Lane) -> ProbeResult:
-        url = config.services.get(need.name)
-        if not url:
+        if not (url := config.services.get(need.name)):
             return ProbeResult(False, f"no URL is configured for service {need.name!r}")
         try:
             status = get(url, timeout)

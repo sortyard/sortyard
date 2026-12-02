@@ -50,6 +50,7 @@ from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
+from sortyard.kernel.states import StateTable, shipped, with_checking_limit
 from sortyard.services import SERVICES
 from sortyard.services.conductor import provisional_installation
 
@@ -152,10 +153,26 @@ class Server(ThreadingHTTPServer):
             self.signal_item = engine.signal
             if kernel is None and config.lanes_dir:
 
-                def start(tenant: str, item: str, risk_tier: str) -> None:
-                    engine.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+                def starter(table: StateTable | None) -> Callable[[str, str, str], None]:
+                    def start(tenant: str, item: str, risk_tier: str) -> None:
+                        engine.call(
+                            lambda e: start_item(
+                                e, item, tenant=tenant, risk_tier=risk_tier, table=table
+                            )
+                        )
 
-                self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start)
+                    return start
+
+                lanes = load_lanes(config.lanes_dir)
+                self.kernel = handlers.Kernel(
+                    lanes,
+                    starter(None),
+                    {
+                        name: starter(with_checking_limit(shipped(), lane.check_limit))
+                        for name, lane in lanes.items()
+                        if lane.check_limit is not None
+                    },
+                )
         super().__init__((config.host, config.port), Handler)
 
     def server_close(self) -> None:
@@ -194,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         self._operation("PATCH")
+
+    def do_PUT(self) -> None:
+        self._operation("PUT")
 
     def do_DELETE(self) -> None:
         self._operation("DELETE")

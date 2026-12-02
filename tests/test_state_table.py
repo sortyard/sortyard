@@ -11,6 +11,8 @@ from datetime import timedelta
 
 import pytest
 
+from sortyard.kernel.capabilities import CapabilityError, Lane
+from sortyard.kernel.capabilities import load as load_lane
 from sortyard.kernel.states import (
     StateTable,
     StateTableError,
@@ -20,6 +22,7 @@ from sortyard.kernel.states import (
     shipped,
     shipped_text,
     to_record,
+    with_checking_limit,
 )
 
 # The item states of HARNESS-V3 section 3.1 and the owner the design gives each.
@@ -353,3 +356,45 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
         assert dispatched_without_bound(looping) == ["reviewing"], default
     loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
     assert header_rule(loose) != header_rule(shipped_text())
+
+
+# A lane's checking limit (sy-lane-check-limit): `check-limit` in its capability file.
+def _lane(check_limit: str | int | None) -> Lane:
+    from tests.test_capabilities import VALID
+
+    extra = "" if check_limit is None else f"check-limit = {check_limit!r}\n".replace("'", '"')
+    return load_lane(VALID.replace('gap-limit = "2h"\n', 'gap-limit = "2h"\n' + extra))
+
+
+def test_a_lane_check_limit_keeps_its_items_in_checking_and_none_keeps_ten_minutes() -> None:
+    import asyncio
+
+    from tests.test_item_workflow import SILENT, Fakes, kernel, one_timer
+
+    async def scenario(limit: str | None, expected: timedelta) -> None:
+        fakes = Fakes(script={"checking": [SILENT, SILENT]})
+        table = with_checking_limit(shipped(), _lane(limit).check_limit)
+        async with kernel(fakes, table) as k:
+            identifier = await k.start(table=table)
+            one_timer(await k.idle_in(identifier, "checking"), expected)
+            assert len(fakes.calls_for("checking")) == 1
+
+    # The checking timer is the lane's limit, so nothing retries before it (30m: past 10m).
+    asyncio.run(scenario("30m", timedelta(minutes=30)))
+    asyncio.run(scenario(None, timedelta(minutes=10)))  # no declaration: the 10m limit
+
+
+def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refused() -> None:
+    lane = _lane("150m")
+    assert lane.check_limit == timedelta(minutes=150)
+    table = with_checking_limit(shipped(), lane.check_limit)
+    assert table.states["checking"].limit.duration == timedelta(minutes=150)  # type: ignore[union-attr]
+    assert from_record(to_record(table)).states["checking"].limit == table.states["checking"].limit
+    assert shipped().states["checking"].limit.duration == timedelta(minutes=10)  # type: ignore[union-attr]
+    assert _lane(None).check_limit is None
+    assert with_checking_limit(shipped(), None).states["checking"].limit.duration == timedelta(  # type: ignore[union-attr]
+        minutes=10
+    )
+    for bad in ("soon", "0m", "10", "-5m", 30, "30m\n"):
+        with pytest.raises(CapabilityError, match="check-limit"):
+            _lane(bad)
