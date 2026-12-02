@@ -32,13 +32,13 @@ from sortyard.lane.github import (
     CiAdapter,
     GitHub,
     GitHubError,
-    HttpGitHub,
     MergeAdapter,
     RepositoryProbe,
     Target,
     Token,
     branch_of,
 )
+from sortyard.services.check_output import CHECKS, ROOM, CheckOutput
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
 
@@ -71,7 +71,7 @@ workflow-files = true
 @dataclass
 class World:
     fake: FakeGitHub
-    port: HttpGitHub
+    port: CheckOutput
     repo: FakeRepo
     checks: tuple[str, ...] | None = None  # the checks the lane names for the repository
 
@@ -94,7 +94,7 @@ class World:
 def world() -> Iterator[World]:
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        yield World(fake, HttpGitHub(APP_ID, PEM, base_url=url), fake.repo(REPO))
+        yield World(fake, CheckOutput(APP_ID, PEM, base_url=url), fake.repo(REPO))
     fake.verify()
 
 
@@ -113,6 +113,59 @@ def call(
         "action": action,
         "detail": detail,
     }
+
+
+def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> None:
+    """Each failed check's conclusion, title, summary and the tail of its job's log are read
+    through the port; an unreadable log, a missing run and too many checks each say so, and the
+    finding string stays the same however the reading went."""
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        lines = b"".join(b"line %d\0\n" % n for n in range(1000))
+        output = {"title": "Lint", "summary": "S" * 5000}
+        w.fake.check(w.repo, pull.head, "lint", "failure", output=output, log=lines)
+        w.fake.check(w.repo, pull.head, "test", "failure", output={"title": "T"}, log=None)
+        w.fake.check(w.repo, pull.head, "docs", "failure")
+        ci = CiAdapter(w.port, w.target_of)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        docs, lint, test = red["detail"]["output"]
+        assert (lint["check"], lint["conclusion"], lint["title"]) == ("lint", "failure", "Lint")
+        assert lint["summary"] == "S" * 4000 + " [cut]"
+        tail = lint["log"].split("): ", 1)[1].split("\n")
+        assert tail[-1] == "line 999" and len(tail) == 200 and "\0" not in lint["log"]
+        assert len(lint["log"]) < 20_100
+        assert docs["summary"] == "(none given)" and docs["log"].startswith("unavailable")
+        assert test["summary"] == "(none given)" and test["log"].startswith("unavailable")
+        # The finding names the checks and nothing of what was read.
+        assert red["detail"]["finding"] == "checks failed: docs, lint, test"
+        # A run that is not listed says so; and any number of failed checks stay bounded.
+        token = w.port.token(REPO, {"checks": "read"})
+        names = [f"c{n}" for n in range(CHECKS + 5)]
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
+        many = w.port.failed_output(token, REPO, pull.head, [*names, "ghost"])
+        assert len(many) == CHECKS + 1 and many[-1]["check"] == f"{len(names) + 1 - CHECKS} more"
+        assert (
+            sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many)
+            < ROOM + CHECKS * 150
+        )
+        assert any(e["log"].startswith("unavailable: not read") for e in many[:-1])
+        ghost = w.port.failed_output(token, REPO, pull.head, ["ghost"])
+        assert ghost == [{"check": "ghost", "output": ghost[0]["output"]}]
+        assert "no run" in ghost[0]["output"]
+
+
+def test_a_log_that_ends_early_is_unavailable_not_read() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test", "failure", log=b"x" * 100)
+        w.fake.short_logs = True
+        token = w.port.token(REPO, {"checks": "read"})
+        (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"])
+        assert entry["log"].startswith("unavailable: log not read")
 
 
 def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
@@ -733,7 +786,7 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        port = HttpGitHub(APP_ID, PEM, base_url=url)
+        port = CheckOutput(APP_ID, PEM, base_url=url)
         repo = fake.repo(REPO)
         fake.repo("walwarden/deploy")
         token = port.token(REPO, {"contents": "read", "pull_requests": "read"})

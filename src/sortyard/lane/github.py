@@ -161,6 +161,8 @@ class GitHub(Protocol):
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
+    def failed_output(self, token: Token, repository: str, sha: str, names: list[str]) -> Any: ...
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
@@ -496,10 +498,8 @@ class _Adapter:
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
-        latest: dict[str, Check] = {}
         runs = self._port.checks(token, target.repository, pull.head)
-        for run in sorted(runs, key=lambda run: run.at):
-            latest[run.name] = run
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
@@ -524,9 +524,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            return Observation(
-                "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            )
+            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
+            output = self._port.failed_output(token, target.repository, pull.head, names)
+            return Observation("red", {**seen, **found, "output": output})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})

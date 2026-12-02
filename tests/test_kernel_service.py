@@ -32,9 +32,10 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Observer
 from sortyard.kernel.states import shipped
 from sortyard.kernel.store import Items
-from sortyard.lane.github import HttpGitHub, RepositoryProbe
+from sortyard.lane.github import RepositoryProbe
 from sortyard.lane.runtime import build as runtime_build
 from sortyard.services import kernel
+from sortyard.services.check_output import CheckOutput
 from sortyard.services.github_apps import Apps
 from tests.api_harness import WS
 from tests.fake_github import (
@@ -235,7 +236,7 @@ def test_each_repository_is_served_by_the_app_that_names_it_and_the_rest_by_the_
             assert github.refs(token, repository, "heads/main")[0].name == "refs/heads/main"
     fake.verify()
     # An exact name beats owner/*; names compare without case; anything else is the default's.
-    first, second, default = (HttpGitHub(APP_ID, PEM) for _ in range(3))
+    first, second, default = (CheckOutput(APP_ID, PEM) for _ in range(3))
     apps = Apps(default, {"one": (["sortyard/*"], first), "two": (["Sortyard/Sortyard"], second)})
     assert apps.of("sortyard/sortyard") is second and apps.of("SORTYARD/kernel") is first
     assert apps.of("noncelogic/sortyard") is default and Apps(default).of("a/b") is default

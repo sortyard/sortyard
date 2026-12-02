@@ -25,12 +25,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
-from sortyard.lane.github import Check, HttpGitHub, Pull, Ref, Token
+from sortyard.lane.github import Check, Pull, Ref, Token
+from sortyard.services.check_output import CheckOutput
 
 ENV = "SORTYARD_GITHUB_APPS"
 NAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$")
 PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/([A-Za-z0-9_.-]+|\*)$")
-C = TypeVar("C", bound=HttpGitHub)
+C = TypeVar("C", bound=CheckOutput)
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,11 @@ class Apps(Generic[C]):
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         return self.of(repository).checks(token, repository, sha)
+
+    def failed_output(
+        self, token: Token, repository: str, sha: str, names: Sequence[str]
+    ) -> list[dict[str, str]]:
+        return self.of(repository).failed_output(token, repository, sha, names)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
