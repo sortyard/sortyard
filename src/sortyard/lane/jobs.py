@@ -34,7 +34,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
-from urllib.request import HTTPSHandler, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener, getproxies
 
 from sortyard.lane.github import _NoRedirect
 
@@ -121,8 +121,8 @@ class KubeJobs:
     ) -> None:
         self.base_url, self.namespace = base_url.rstrip("/"), namespace
         self.token, self.context, self._timeout = token, context, timeout
-        # No redirects: a 3xx is an error, never a place to send the bearer token.
-        self._opener = build_opener(_NoRedirect, HTTPSHandler(context=context))
+        proxy = ProxyHandler({k: v for k, v in getproxies().items() if k == "https"})  # https only
+        self._opener = build_opener(_NoRedirect, proxy, HTTPSHandler(context=context))
         self._core = f"/api/v1/namespaces/{namespace}"
         self._batch = f"/apis/batch/v1/namespaces/{namespace}"
 

@@ -1624,6 +1624,9 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
             "kubernetes.io/metadata.name": namespace or NAMESPACE
         }
         assert sorted(named_rule["resourceNames"]) == sorted(secret_names())
+        # The grant is a post hook: it never exists before the policy confining it.
+        grant = on[("RoleBinding", "sy-sortyard-api")]["metadata"]["annotations"]
+        assert set(grant["helm.sh/hook"].split(",")) == {"post-install", "post-upgrade"}
         subject = on[("RoleBinding", "sy-sortyard-api")]["subjects"][0]
         assert subject["name"] == "sy-sortyard-api"
         api = on[("Deployment", "sy-sortyard-api")]

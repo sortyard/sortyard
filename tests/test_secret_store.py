@@ -241,3 +241,18 @@ def test_a_redirect_from_the_cluster_is_an_error_and_the_token_is_not_forwarded(
         for server in (target, front):
             server.shutdown()
             server.server_close()
+
+
+def test_kube_client_never_sends_through_a_plain_http_proxy(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from urllib.request import ProxyHandler
+
+    from sortyard.lane.jobs import KubeJobs
+
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:3128")
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:3128")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    client = KubeJobs("http://127.0.0.1:1", "ns", token=lambda: "t")
+    handlers = client._opener.handlers  # type: ignore[attr-defined]
+    handler = next(h for h in handlers if isinstance(h, ProxyHandler))
+    assert "http" not in handler.proxies  # type: ignore[attr-defined]
