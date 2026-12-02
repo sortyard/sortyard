@@ -129,8 +129,7 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        missing = sorted({BUILD, FIX, REVIEW} - {m for m, argv in self.agents.items() if argv})
-        if missing:
+        if missing := sorted({BUILD, FIX, REVIEW} - {m for m, a in self.agents.items() if a}):
             raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:
@@ -371,8 +370,7 @@ class Launcher:
         state's limit and default apply.
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
-        name = job_name(tenant, item, int(stay["dispatch"]))
-        status = self._jobs.status(name)
+        status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
         if status is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if minted is not None and not (
@@ -414,8 +412,7 @@ def probes(
         return ProbeResult(found, f"Secret {name!r} {'exists' if found else 'does not exist'}")
 
     def service(need: Need, lane: Lane) -> ProbeResult:
-        url = config.services.get(need.name)
-        if not url:
+        if not (url := config.services.get(need.name)):
             return ProbeResult(False, f"no URL is configured for service {need.name!r}")
         try:
             status = get(url, timeout)
