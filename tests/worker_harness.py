@@ -52,6 +52,7 @@ AGENT = r"""
 import json, os, pathlib, subprocess, sys
 
 seen, action = pathlib.Path(sys.argv[1]), sys.argv[2]
+brief = sys.stdin.read()
 
 
 def git(*args):
@@ -60,7 +61,7 @@ def git(*args):
 
 seen.write_text(json.dumps({
     "env": dict(os.environ),
-    "stdin": sys.stdin.read(),
+    "stdin": brief,
     "cwd": os.getcwd(),
     "config": pathlib.Path(".git/config").read_text(),
     "remotes": git("remote", "-v"),
@@ -83,6 +84,12 @@ def commit(name):
 
 if action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+elif action.startswith("fix-then-stuck:"):
+    # A fixer that has seen one fix round of its own in the brief's history says it is stuck.
+    if '"round": "fixing"' in brief:
+        print(json.dumps({"outcome": "stuck", "reason": "the same check fails after my fix"}))
+    else:
+        commit(action.split(":", 1)[1])
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")

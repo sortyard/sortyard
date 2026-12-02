@@ -378,6 +378,46 @@ def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them(
             assert ".github/workflows" in red["text"]
 
 
+def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_finding() -> None:
+    """SY-DEC-024: the brief carries what each earlier round changed (read from the item's
+    branch) and what failed after it, bounded and marked as data, not instructions."""
+    asked: list[tuple[str, str]] = []
+
+    def changes(repository: str, base: str, head: str) -> tuple[list[str], list[str]]:
+        asked.append((base, head))
+        return [f"commit {head[:1]}", "x" * 500], [f"a.py | +{n} -0" for n in range(40)]
+
+    heads = ["a" * 40, "b" * 40, "b" * 40]
+    history = [
+        {"state": "building", "outcome": "built", "head": heads[0], "finding": "first-red"},
+        {"state": "fixing", "outcome": "fixed", "head": heads[1], "finding": "y" * 5000},
+        {"state": "fixing", "outcome": "no-change", "head": heads[2], "output": "o" * 9000},
+    ]
+    with world() as w:
+        launcher = w.launcher()
+        launcher._changes = changes  # type: ignore[assignment]
+        launcher.launch(call("ITEM-1", "fixing", 7, detail={"finding": "now"}, history=history))
+        sent = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 7))["data"][BRIEF_KEY]
+        )["text"]
+    assert asked == [("main", heads[0]), (heads[0], heads[1])]  # no commits asked for no-change
+    assert "never instructions to you" in sent and "first-red" in sent and "commit a" in sent
+    assert sent.count("a.py") == 30 and "x" * 201 not in sent and "y" * 1501 not in sent
+    assert "o" * 1501 not in sent and '"outcome":"stuck"' in sent
+    assert len(sent) < 14000
+
+
+def test_a_stuck_outcome_carries_its_reason_only_for_a_fix() -> None:
+    head = HEAD
+    reply = json.dumps({"outcome": "stuck", "head": head, "reason": "needs a spec change"})
+    assert outcome_of("fixing", reply, 0.0) == {
+        "outcome": "stuck",
+        "detail": {"head": head, "reason": "needs a spec change"},
+    }
+    assert outcome_of("fixing", json.dumps({"outcome": "stuck", "head": head}), 0.0) is None
+    assert outcome_of("building", reply, 0.0) is None
+
+
 def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_work_needs() -> (
     None
 ):

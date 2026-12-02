@@ -37,6 +37,8 @@ from sortyard.kernel.states import StateTable, load, shipped, shipped_text
 from tests import item_v1, item_v2, item_v2_capacity
 
 DEADLINE = 60.0
+# The table before version 4, with fixing's repeat-finding and round limits (SY-DEC-024).
+V3_TABLE = load((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
 T = TypeVar("T")
 Reply = Mapping[str, Any] | None
 
@@ -99,8 +101,10 @@ class Kernel:
     engine: Engine
     clock: TestClock
     fakes: Fakes
+    table: StateTable | None = None  # the table items start on, when a test names one
 
     async def start(self, item: str = "ITEM-1", **options: Any) -> str:
+        options.setdefault("table", self.table)
         return await start_item(self.engine, item, tenant="acme", **options)
 
     async def result(self, identifier: str) -> Any:
@@ -139,7 +143,7 @@ async def kernel(fakes: Fakes, table: StateTable | None = None) -> AsyncIterator
     async with time_skipping_engine() as skipping:
         worker = asyncio.create_task(skipping.engine.run_worker(registry))
         try:
-            yield Kernel(skipping.engine, skipping.clock, fakes)
+            yield Kernel(skipping.engine, skipping.clock, fakes, table)
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -392,7 +396,7 @@ def test_fixing_passes_its_limit_when_the_same_finding_comes_back() -> None:
     fakes.script["checking"][:4] = [HAPPY["checking"]] * 4
 
     async def scenario() -> Any:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             return await k.result(await k.start())
 
     assert asyncio.run(scenario())["state"] == "merged"
@@ -1104,7 +1108,7 @@ def test_a_fix_that_changes_nothing_goes_back_to_checking_and_an_operator_rechec
     )
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             # Fixed on the base: red, a fix that changes nothing, checked again, green, merged.
             gone = await k.start("GONE")
             assert (await k.result(gone))["state"] == "merged"
@@ -1221,7 +1225,7 @@ def test_a_fix_that_churns_between_review_and_fixing_is_escalated_on_the_second_
     fakes = Fakes(script={"reviewing": [finding("F-1")] * 3})
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             await k.idle_in(await k.start(), "escalated")
 
     asyncio.run(scenario())
@@ -1238,7 +1242,7 @@ def test_past_the_round_budget_the_item_goes_to_a_decision_a_person_answers() ->
     without a person deciding. Seven different findings: six fixes, and the seventh goes to a
     decision with the action narrow-or-split, which the table does not answer; policy may. A
     person's request starts the budget again."""
-    budget = shipped().state("fixing").limit
+    budget = V3_TABLE.state("fixing").limit
     assert budget is not None and budget.rounds == 6
     reviews = [finding(f"F-{n}") for n in range(1, 8)]
     fakes = Fakes(
@@ -1248,7 +1252,7 @@ def test_past_the_round_budget_the_item_goes_to_a_decision_a_person_answers() ->
     withdraw_it = {"answer": "withdraw", "reverse": "Admit the work again."}
 
     async def scenario() -> list[Any]:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             first = await k.start()
             await k.idle_in(first, "escalated")
             assert len(fakes.calls_for("fixing")) == 6
@@ -1323,7 +1327,7 @@ def test_a_policy_that_answers_escalate_records_what_the_person_must_answer() ->
     fakes.decisions = [{"answer": "escalate", "reverse": "Send the item another answer."}]
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             await k.idle_in(await k.start(), "escalated")
 
     asyncio.run(scenario())
@@ -1353,7 +1357,7 @@ def test_a_request_the_table_answers_does_not_restart_the_round_budget() -> None
     )
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
+        async with kernel(fakes, V3_TABLE) as k:
             identifier = await k.start()
             await until(
                 lambda: asyncio.sleep(0, fakes.calls_for("fixing")),
@@ -1794,3 +1798,46 @@ def test_a_wait_answer_from_escalated_carries_the_need_and_the_question_into_the
     (waited,) = fakes.calls_for("waiting")
     assert waited["detail"]["need"] == "a-different-answer"
     assert waited["detail"]["question"]["state"] == "building"
+
+
+def test_a_twentieth_fix_round_on_the_same_finding_is_dispatched_like_the_first() -> None:
+    """SY-DEC-024 (intent I102): nothing counts rounds; each fix round's call carries the item's
+    earlier rounds, and the finding after each."""
+    fakes = Fakes(script={"reviewing": [finding("F-1")] * 20})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    fixes = fakes.calls_for("fixing")
+    assert len(fixes) == 20 and fakes.questions == []
+    assert "history" in fixes[0] and len(fixes[19]["history"]) == 20  # the build and 19 fixes
+    last = fixes[19]["history"][-1]
+    assert (last["state"], last["outcome"], last["finding"]) == ("fixing", "fixed", "F-1")
+
+
+def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_does_not() -> None:
+    """The fixer ends the loop: stuck with a reason is a decision the table never answers itself
+    (it escalates to a person); no-change goes back to checking."""
+    why = "the fix needs a spec change"
+    stuck = {"outcome": "stuck", "detail": {"head": "a" * 40, "reason": why}}
+    fakes = Fakes(
+        script={
+            "ITEM-1/reviewing": [finding("F-1")],
+            "ITEM-1/fixing": [stuck],
+            "ITEM-2/reviewing": [finding("F-1")],
+            "ITEM-2/fixing": [{"outcome": "no-change"}],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            await k.idle_in(await k.start(), "escalated")
+            return await k.result(await k.start("ITEM-2"))
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    (asked,) = fakes.questions
+    assert (asked["state"], asked["cause"], asked["outcome"]) == ("fixing", "outcome", "stuck")
+    assert asked["detail"]["reason"] == why
+    assert decided(fakes) == [("fixing", "outcome", "escalate", "escalation")]

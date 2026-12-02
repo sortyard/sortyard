@@ -164,6 +164,7 @@ def build(
         tokens=lambda repository, permissions: github.token(repository, permissions).value,
         config=config,
         clock=clock,
+        changes=lambda r, b, h: github.compare(github.token(r, {"contents": "read"}), r, b, h),
     )
     scheduler = Scheduler(connect, lanes, table)
     ci, merge = CiAdapter(github, target), MergeAdapter(github, target)

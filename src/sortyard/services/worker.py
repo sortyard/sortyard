@@ -57,6 +57,9 @@ nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset
 UTC in one short form (so the result always fits the termination message), or null when the
 time given cannot be read. Any other answer with that status is a failed result, as before.
 
+A fix whose answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and
+reports `stuck` with that reason (DECISIONS.md SY-DEC-024).
+
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
 
@@ -555,6 +558,16 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
     return status, answer
 
 
+def _stuck(answer: str) -> str:
+    """The reason of a fix whose answer ends with `{"outcome":"stuck","reason":"..."}`, else ""."""
+    try:
+        said = json.loads(answer.strip().rsplit("\n", 1)[-1])
+    except ValueError:
+        return ""
+    reason = said.get("reason") if isinstance(said, dict) and said.get("outcome") == "stuck" else ""
+    return reason.strip()[:500] if isinstance(reason, str) else ""
+
+
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the agent to end, then report: push its commits, or read its review."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
@@ -567,6 +580,8 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         raise WorkerError(f"the agent command exited {status[:40]}")
     if mode == "review":
         return _verdict(answer, before)
+    if mode == "fix" and (reason := _stuck(answer)):
+        return {"outcome": "stuck", "head": before, "reason": reason}
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)

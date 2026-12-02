@@ -143,6 +143,10 @@ class Ref:
     sha: str
 
 
+# The commit subjects of `head` beyond `base`, and a diffstat line for each file it changes.
+Compared = tuple[tuple[str, ...], tuple[str, ...]]
+
+
 class GitHub(Protocol):
     """What a lane asks of GitHub. `repository` is always `owner/name`."""
 
@@ -172,6 +176,8 @@ class GitHub(Protocol):
 
     def on_branch(self, token: Token, repository: str, branch: str, sha: str) -> bool:
         """Whether the commit is the branch's head or an ancestor of it."""
+
+    def compare(self, token: Token, repository: str, base: str, head: str) -> Compared: ...
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         """The refs whose name starts with `refs/<prefix>`."""
@@ -387,6 +393,14 @@ class HttpGitHub:
         path = f"/repos/{repository}/compare/{branch}...{sha}"
         status = self._read(lambda r: r["status"], "GET", path, token, query={"per_page": 1})
         return status in ("identical", "behind")
+
+    def compare(self, token: Token, repository: str, base: str, head: str) -> Compared:
+        path = f"/repos/{repository}/compare/{base}...{head}"
+        r = self._read(dict, "GET", path, token, query={"per_page": 100})
+        return (
+            tuple(str(c["commit"]["message"]).split("\n", 1)[0] for c in r["commits"]),
+            tuple(f"{f['filename']} | +{f['additions']} -{f['deletions']}" for f in r["files"]),
+        )
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
         def shape(reply: Any) -> tuple[Ref, ...]:

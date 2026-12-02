@@ -130,9 +130,8 @@ def register(
 def _is_answer(candidate: Any, state: State) -> bool:
     """A decision answer counts only if it names one of the state's answers and says how to
     reverse it."""
-    if not isinstance(candidate, Mapping):
-        return False
-    answer, reverse = candidate.get("answer"), candidate.get("reverse")
+    answer = candidate.get("answer") if isinstance(candidate, Mapping) else None
+    reverse = candidate.get("reverse") if isinstance(candidate, Mapping) else None
     named = isinstance(answer, str) and answer in state.next
     return named and isinstance(reverse, str) and bool(reverse.strip())
 
@@ -157,9 +156,8 @@ async def start_item(
     for state in table.states.values():
         if state.limit and state.limit.by_tier and risk_tier not in state.limit.by_tier:
             raise ValueError(f"state {state.name!r} has no limit for risk tier {risk_tier!r}")
-    if decision_default is not None and not any(
-        _is_answer(decision_default, state) for state in table.states.values() if state.decision
-    ):
+    decisions = (state for state in table.states.values() if state.decision)
+    if decision_default is not None and not any(_is_answer(decision_default, s) for s in decisions):
         raise ValueError("decision_default must name an answer of the table and how to reverse it")
     identifier = workflow_id(tenant, item)
     await engine.start(
@@ -224,12 +222,10 @@ async def send_request(
 
 def _request(received: Any) -> dict[str, Any] | None:
     """The request an input carries, if it is one the workflow can read."""
-    if not isinstance(received, Mapping) or received.get("kind") != "request":
-        return None
-    request = received.get("request")
-    if not isinstance(request, Mapping) or not isinstance(request.get("answer"), str):
-        return None
-    return dict(request)
+    kind = received.get("kind") if isinstance(received, Mapping) else None
+    request = received.get("request") if kind == "request" else None
+    ok = isinstance(request, Mapping) and isinstance(request.get("answer"), str)
+    return dict(request) if ok else None  # type: ignore[arg-type]
 
 
 def _apply_default(state: State, default: Default, retries_used: dict[str, int]) -> str:
@@ -268,6 +264,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+ROUNDS = ("building", "fixing")  # the states whose rounds the fixer's brief remembers
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
@@ -349,7 +346,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds = 0  # stays entered with a finding since a person last decided
+    rounds = 0  # stays entered with a finding since a person last decided (versions 1 to 3)
+    history: list[dict[str, Any]] = []  # each build and fix round: outcome, head, finding after
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -431,13 +429,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]
             source, chosen = next(c for c in candidates if _is_answer(c[1], state))
-            answer: str = chosen["answer"]
-            reverse: str = chosen["reverse"]
+            answer, reverse = chosen["answer"], chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
-            again = again or question["cause"] == "rounds"
+            again = again or question["cause"] == "rounds" or question["outcome"] == "stuck"
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
@@ -520,6 +517,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "cause": move["cause"],
                 "action": move.get("action"),
                 "detail": detail,
+                **({"history": history} if table.version > 3 and state.name == "fixing" else {}),
                 # What is left of the stay's limit: work the owner starts need not outlive it.
                 "limit_seconds": None if left is None else left.total_seconds(),
             }
@@ -561,6 +559,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+                if state.name in ROUNDS and outcome[0] != "capacity":
+                    kept = {k: v for k, v in outcome[1].items() if k in ("head", "reason")}
+                    history = [*history, {"state": state.name, "outcome": outcome[0], **kept}][-50:]
+                elif history and not history[-1].get("finding") and "finding" in detail:
+                    history[-1] |= {k: v for k, v in detail.items() if k in ("finding", "output")}
             state = table.state(after)
             if not state.decision:
                 last_decision = None

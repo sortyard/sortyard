@@ -22,6 +22,8 @@
 #                                (`at_limit` in its detail): that outcome is taken, not the
 #                                default
 #   { by = "repeat-finding", rounds = N, low = "..", medium = "..", high = ".." }
+#                                versions 1 to 3 only (the loader refuses it from version 4,
+#                                which counts no rounds: SY-DEC-024);
 #                                by progress: the limit passes when the item enters the state
 #                                with a finding it has entered it with since its last decision;
 #                                by a round budget: when it enters the state with a finding for
@@ -66,7 +68,10 @@
 # checking, where a red head behind its base is first brought up to date from the base; the
 # decision answer recheck goes there too (SY-V3-RED-FIXED-ON-BASE). A check whose cause is
 # already fixed on the base so merges with no hand step; one that is still red comes back to
-# fixing with the same finding, which the repeat-finding limit takes to a decision.
+# fixing. From version 4 nothing counts rounds (SY-DEC-024, owner intent I102): each fix round's
+# brief carries the item's earlier rounds, and the fixer ends the loop by answering stuck with
+# a reason, which goes to a decision (and, the table answering it never, to a person). What
+# bounds fixing is time: the limit below, and escalated's.
 #
 # The table answers a decision by itself only so far (SY-V3-CHURN-BOUNDED, DECISIONS.md
 # SY-DEC-015). It answers a question (the state the item came from, the cause, the outcome and
@@ -76,7 +81,7 @@
 # instead: escalate. That puts the item in escalated, owned by a person: an escalation Event is
 # written and the tracker shows the state; nothing is dispatched and no model is called. A
 # person answers with a decision request (send_request), as for any other change; an operator's
-# withdraw or recheck is honoured by the shipped policy. The round budget of fixing (6) and
+# withdraw or recheck is honoured by the shipped policy. Version 3's round budget of fixing (6) and
 # escalated's 24h are the build team's and provisional.
 #
 # escalated gives the item's lane slot back as it enters (SY-V3-ESCALATION-FREES-SLOT, DECISIONS.md
@@ -109,8 +114,9 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+# back and ends at its limit; version 4 (SY-DEC-024) the first whose fixing counts no rounds and
+# may end in stuck. An item keeps the rules of the version it started on.
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -165,10 +171,10 @@ next = { approved = "merging", findings = "fixing", capacity = "waiting" }
 
 [states.fixing]
 owner = "executor"
-limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
+limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "checking", capacity = "waiting" }
+next = { fixed = "checking", no-change = "checking", stuck = "decision", capacity = "waiting" }
 
 [states.merging]
 owner = "merge-adapter"

@@ -6,6 +6,7 @@ it to refuse, naming the state. The shipped table itself is held to HARNESS-V3 s
 
 from __future__ import annotations
 
+import pathlib
 import re
 from datetime import timedelta
 
@@ -230,9 +231,15 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert default("waiting") == ("to", "decision", 0)
     building, fixing, waiting = (table.state(n).limit for n in ("building", "fixing", "waiting"))
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
-    assert fixing is not None and fixing.kind == "repeat-finding"
-    assert fixing.rounds == 6 and "more than 6 findings" in fixing.text  # the round budget
-    assert set(fixing.by_tier) == {"low", "medium", "high"}  # bounded by time as well
+    # No round, repeat or no-change count: only time, by risk tier (SY-DEC-024, intent I102).
+    assert fixing is not None and fixing.kind == "by-risk-tier" and fixing.rounds == 0
+    assert set(fixing.by_tier) == {"low", "medium", "high"}
+    assert table.state("fixing").next["stuck"] == "decision"
+    # Limits on hung work stay: checking's 10 minutes, an unanswered escalation's 24 hours.
+    assert table.state("checking").limit.duration == timedelta(minutes=10)  # type: ignore[union-attr]
+    escalated = table.state("escalated")
+    assert escalated.limit.duration == timedelta(hours=24)  # type: ignore[union-attr]
+    assert escalated.default.action == "unanswered"  # type: ignore[union-attr]
     assert waiting is not None and waiting.kind == "by-need"
 
     # The decision state answers in the same pass, and its own default says how to reverse it.
@@ -265,22 +272,21 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     ]
 
 
-def test_a_round_budget_is_a_whole_number_on_a_repeat_finding_limit_only() -> None:
-    fixing = '{ by = "repeat-finding", rounds = %s, low = "30m", medium = "1h", high = "2h" }'
+def test_only_tables_before_version_4_may_count_rounds() -> None:
+    """The twentieth fix round of one finding is dispatched like the first: the shipped table has
+    no repeat-finding limit and the loader refuses one from version 4. Version 3 still loads, with
+    its round budget, so an item in flight on it replays on the rules it started with."""
+    fixing = '{ by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }'
+    with pytest.raises(StateTableError, match="no repeat-finding limit"):
+        load(replaced(shipped_text(), "fixing", "limit", fixing))
+    old = load((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
+    budget = old.state("fixing").limit
+    assert old.version == 3 and budget is not None and budget.rounds == 6
     for bad in ('"6"', "-1", "true", "2.5"):
+        text = (pathlib.Path(__file__).parent / "item_states_v3.toml").read_text()
+        broken = text.replace("rounds = 6", f"rounds = {bad}")
         with pytest.raises(StateTableError, match="state 'fixing': limit rounds must be"):
-            load(replaced(shipped_text(), "fixing", "limit", fixing % bad))
-    unbudgeted = load(replaced(shipped_text(), "fixing", "limit", fixing % 0)).state("fixing")
-    assert unbudgeted.limit is not None and unbudgeted.limit.rounds == 0
-    assert "findings" not in unbudgeted.limit.text
-    risk = '{ by = "risk-tier", rounds = 6, low = "30m" }'
-    with pytest.raises(StateTableError, match="not a duration"):
-        load(replaced(shipped_text(), "building", "limit", risk))
-    # A record made before the budget existed (an item in flight) reads back with none.
-    record = to_record(shipped())
-    del record["states"]["fixing"]["limit"]["rounds"]
-    limit = from_record(record).state("fixing").limit
-    assert limit is not None and limit.rounds == 0
+            load(broken)
 
 
 def test_a_table_survives_the_trip_into_a_workflow_and_back() -> None:

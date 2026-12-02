@@ -301,6 +301,9 @@ def load(text: str) -> StateTable:
         raise StateTableError("the table declares no states")
     states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
 
+    if version > 3 and any(s.limit and s.limit.kind == "repeat-finding" for s in states.values()):
+        raise StateTableError("a table of version 4 or later has no repeat-finding limit")
+
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:
         raise StateTableError(f"exactly one state must be initial; found {initial}")

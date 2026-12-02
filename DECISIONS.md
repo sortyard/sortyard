@@ -1010,3 +1010,35 @@ provenance; where they conflict, the amendment wins.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
+
+## SY-DEC-024 — Fixing counts no rounds; history, the fixer's stuck outcome and time limits bound it (2026-12-02)
+
+- **Context:** owner intent I102 (company/INTENTS.md, 2026-12-02): no arbitrary round, turn or
+  attempt counts as stop conditions; the problem is blind fixers, not long loops. Until table
+  version 3 the fixing state's limit sent an item to a decision when a finding came back, and
+  after 6 rounds, by counting (`repeat-finding`, `rounds = 6`); an earlier proposal added a 12-round
+  cap and "2 consecutive no-change".
+- **Choice:** state table version 4 has no round, repeat or no-change count: fixing's limit is
+  by risk tier alone. (1) Each fix round's brief carries the item's earlier build and fix rounds:
+  the commit subjects and a diffstat of what each changed (read from the item's branch through
+  GitHub's compare, from the head the round before left), the finding after it and, when checking
+  records one, the failing check's output; bounded (20 rounds, 10 commits, 15 diffstat lines, 600
+  and 1500 characters, 12,000 in all, oldest dropped first) and marked as data from the
+  repository, never instructions. (2) The fixer ends the loop: besides `fixed` and `no-change`
+  it answers `stuck` with a reason (it cannot make progress, or the fix needs a spec change, a
+  person, line budget). `stuck` goes to the decision with that reason in the question's detail,
+  which the table never answers itself, so a person is asked. A `no-change` round is not a stop:
+  the next round sees it in the history. (3) Limits on hung work stay as time limits: checking's
+  10 minutes, fixing's time by risk tier, a Job that never returns, an escalation nobody answers
+  (24 hours).
+- **Rollout:** version 4. An item keeps the table it started on, so an item on version 3 replays
+  under its repeat-finding limit and round budget: that code stays in the workflow and the loader
+  for versions 1 to 3 only, and the loader refuses `repeat-finding` from version 4. The
+  version 4 owner call for fixing carries `history`; version 3's does not (the replay hazard of
+  sortyard/sortyard#96: an activity sequence changed under one version). `tests/item_states_v3.toml`
+  is version 3 as shipped.
+- **Line budget (SY-DEC-010):** the old rules cannot be deleted while items run on them, so the
+  counted packages grow by the brief's history; the commit message states raw lines before and
+  after.
+- **Replaces:** the round caps, by history in the brief, the fixer's stuck outcome and time
+  limits on hung work. **To reverse:** table version 5 with a round limit again.
