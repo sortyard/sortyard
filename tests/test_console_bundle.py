@@ -1,0 +1,163 @@
+"""The committed console bundle is the one MANIFEST.json names, built from the console/ tree
+as it is (SY-DEC-023). No node needed: this runs on every pytest run."""
+
+import gzip
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONSOLE = ROOT / "console"
+STATIC = ROOT / "src" / "sortyard" / "console" / "static"
+BUDGET = 400 * 1024
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _source_files(console: Path) -> list[str]:
+    """Files git tracks or would add under console/: ignored files (.DS_Store, node_modules)
+    are not sources."""
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=console,
+        capture_output=True,
+        check=True,
+    ).stdout.decode()
+    return sorted({f for f in out.split("\0") if f and (console / f).is_file()})
+
+
+def source_digest(console: Path = CONSOLE, files: list[str] | None = None) -> str:
+    """The twin of sourceDigest() in console/scripts/manifest.mjs."""
+    h = hashlib.sha256()
+    for f in _source_files(console) if files is None else sorted(files):
+        h.update(f"{f}\0{_sha((console / f).read_bytes())}\n".encode())
+    return h.hexdigest()
+
+
+def _manifest() -> dict[str, object]:
+    manifest: dict[str, object] = json.loads((STATIC / "MANIFEST.json").read_text())
+    return manifest
+
+
+def _files_under(root: Path) -> set[str]:
+    """Every file under root, following directory symlinks as setuptools' graft does
+    (Path.rglob does not). A directory reached twice (a symlink cycle or alias) is an error:
+    following it would enumerate paths without bound."""
+    found: set[str] = set()
+    seen: set[str] = set()
+    for dirpath, dirs, filenames in os.walk(root, followlinks=True):
+        real = os.path.realpath(dirpath)
+        assert real not in seen, f"{dirpath} is reached twice (symlink cycle or alias)"
+        seen.add(real)
+        # Check children before os.walk descends into them, so a cycle is cut at once.
+        for d in dirs:
+            child = os.path.realpath(os.path.join(dirpath, d))
+            assert child not in seen and child != real, f"{dirpath}/{d}: symlink cycle or alias"
+        for f in filenames:
+            found.add((Path(dirpath) / f).relative_to(root).as_posix())
+    return found
+
+
+def _built() -> set[str]:
+    return _files_under(STATIC) - {"MANIFEST.json"}
+
+
+def test_committed_files_match_the_manifest() -> None:
+    files = _manifest()["files"]
+    assert isinstance(files, dict)
+    assert set(files) == _built()
+    for name, digest in files.items():
+        assert _sha((STATIC / name).read_bytes()) == digest, name
+
+
+def test_every_built_file_has_a_gz_sibling() -> None:
+    built = _built()
+    for name in built:
+        # A .gz file is itself a built file: with a .gz.gz sibling it is that sibling's
+        # payload and is charged at the sibling, so the sibling must be a real gzip of it.
+        if not name.endswith(".gz") or f"{name}.gz" in built:
+            assert f"{name}.gz" in built, name
+            assert (
+                gzip.decompress((STATIC / f"{name}.gz").read_bytes())
+                == (STATIC / name).read_bytes()
+            ), name
+
+
+def test_source_digest_matches_console_tree() -> None:
+    assert _manifest()["source_digest"] == source_digest(), (
+        "console/ changed without a rebuild: run `npm run build` in console/ and commit static/"
+    )
+
+
+def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
+    copy = tmp_path / "console"
+    names = _source_files(CONSOLE)
+    for name in names:
+        (copy / name).parent.mkdir(parents=True, exist_ok=True)
+        (copy / name).write_bytes((CONSOLE / name).read_bytes())
+    assert source_digest(copy, names) == _manifest()["source_digest"]
+    (copy / "src" / "App.tsx").write_text("// changed\n", encoding="utf-8")
+    assert source_digest(copy, names) != _manifest()["source_digest"]
+
+
+def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text(".DS_Store\n", encoding="utf-8")
+    (tmp_path / "console").mkdir()
+    (tmp_path / "console" / "a.ts").write_text("a\n", encoding="utf-8")
+    git("add", ".")
+    tree = tmp_path / "console"
+    before = source_digest(tree)
+    (tree / ".DS_Store").write_bytes(b"x")
+    assert source_digest(tree) == before
+
+
+def shipped_gzip_total(static: Path = STATIC) -> int:
+    """Everything under static/ except MANIFEST.json: its .gz sibling's size, or its own size
+    where it has none. A .gz file follows the same rule: it counts at its own
+    size unless a .gz.gz sibling exists. This bounds any initial load from above, so
+    nothing is parsed for what loads at startup."""
+    names = _files_under(static) - {"MANIFEST.json"}
+    total = 0
+    for name in names:
+        gz = f"{name}.gz"
+        total += (static / (gz if gz in names else name)).stat().st_size
+    return total
+
+
+def test_shipped_total_is_within_the_gzip_budget() -> None:
+    total = shipped_gzip_total()
+    assert total <= BUDGET, f"static/ ships {total} bytes gzipped; budget {BUDGET}"
+
+
+def test_adding_any_file_counts_toward_the_budget(tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    (static / "MANIFEST.json").write_text("{}" * 10000)
+    (static / "index.html").write_bytes(b"x" * 5000)
+    (static / "index.html.gz").write_bytes(b"x" * 100)
+    assert shipped_gzip_total(static) == 200
+    (static / "assets" / "a.png").write_bytes(b"y" * 7000)  # no sibling: its own size
+    assert shipped_gzip_total(static) == 7200
+    (static / "assets" / "b.js").write_bytes(b"z" * 900)
+    (static / "assets" / "b.js.gz").write_bytes(b"z" * 50)
+    assert shipped_gzip_total(static) == 7300
+    (static / "sub").mkdir()
+    (static / "sub" / "big.bin").write_bytes(b"q" * (BUDGET + 1))
+    assert shipped_gzip_total(static) > BUDGET
+
+
+def test_a_gz_file_with_its_own_gz_sibling_counts_at_the_sibling(tmp_path: Path) -> None:
+    (tmp_path / "sample").write_bytes(b"a" * 1000)
+    (tmp_path / "sample.gz").write_bytes(b"b" * 500)
+    (tmp_path / "sample.gz.gz").write_bytes(b"c" * 100)
+    assert shipped_gzip_total(tmp_path) == 500 + 100 + 100

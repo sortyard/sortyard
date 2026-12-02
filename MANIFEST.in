@@ -1,0 +1,2 @@
+# Ship every file under static/, dotted paths (.well-known/) included: package-data globs skip them.
+graft src/sortyard/console/static

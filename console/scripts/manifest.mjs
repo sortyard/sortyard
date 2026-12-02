@@ -1,0 +1,113 @@
+// After `vite build`: write a .gz sibling (fflate, pure JS and pinned, so the bytes do not depend
+// on the host Node's zlib or OS header byte) for every built file, then MANIFEST.json with the
+// sha256 of every built file and source_digest (SY-DEC-023). tests/test_console_bundle.py
+// recomputes both; keep sourceDigest() and its Python twin identical.
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "fflate";
+
+const consoleDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+// SORTYARD_CONSOLE_OUT: build somewhere else (scripts/console-ci.sh rebuilds outside the checkout).
+const staticDir =
+  process.env.SORTYARD_CONSOLE_OUT ?? join(consoleDir, "..", "src", "sortyard", "console", "static");
+
+const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+function walk(dir, skip = () => false) {
+  const out = [];
+  for (const name of readdirSync(dir).sort()) {
+    const path = join(dir, name);
+    if (skip(path)) continue;
+    if (statSync(path).isDirectory()) out.push(...walk(path, skip));
+    else out.push(path);
+  }
+  return out;
+}
+
+const rel = (base, path) => relative(base, path).split(sep).join("/");
+
+// Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
+// node_modules are not sources), package-lock.json included.
+function sourceDigest() {
+  const h = createHash("sha256");
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: consoleDir,
+    maxBuffer: 1 << 28,
+  })
+    .toString("utf8")
+    .split("\0")
+    .filter((f) => f && existsSync(join(consoleDir, f)));
+  const files = [...new Set(listed)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
+  for (const f of files) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
+  return h.digest("hex");
+}
+
+// Third-party notices: the license text of every runtime dependency the bundle ships, plus tailwindcss (MIT and
+// Apache-2.0 require it to travel with copies). Each package's own LICENSE file, as installed.
+function thirdPartyNotices() {
+  const seen = new Map();
+  const visit = (name) => {
+    if (seen.has(name)) return;
+    const dir = join(consoleDir, "node_modules", name);
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const file = readdirSync(dir).find((f) => /^licen[sc]e(\.md|\.txt)?$/i.test(f));
+    const text = file
+      ? readFileSync(join(dir, file), "utf8").trim()
+      : `No license file ships with the package; declared license: ${pkg.license}.`;
+    seen.set(name, { version: pkg.version, license: pkg.license, text });
+    for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
+  };
+  const root = JSON.parse(readFileSync(join(consoleDir, "package.json"), "utf8"));
+  // tailwindcss is a dev dependency, but its generated stylesheet ships in the bundle (MIT).
+  for (const name of [...Object.keys(root.dependencies), "tailwindcss"]) visit(name);
+  return [...seen.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([n, d]) => `${n} ${d.version} (${d.license})\n${"-".repeat(40)}\n${d.text}\n`)
+    .join("\n\n");
+}
+// Source copied into console/src (not installed from npm), so thirdPartyNotices() cannot see it.
+const SHADCN_NOTICE = `shadcn/ui (components copied into console/src/components/ui: Badge, Card) (MIT)
+${"-".repeat(40)}
+MIT License
+
+Copyright (c) 2023 shadcn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+`;
+writeFileSync(
+  join(staticDir, "THIRD-PARTY-NOTICES.txt"),
+  `Third-party software in the Sortyard console bundle\n\n${thirdPartyNotices()}\n\n${SHADCN_NOTICE}`,
+);
+
+for (const path of walk(staticDir)) {
+  if (path.endsWith(".gz") || rel(staticDir, path) === "MANIFEST.json") continue;
+  writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9, mtime: 0 }));
+}
+
+const files = new Map();
+for (const path of walk(staticDir)) {
+  const name = rel(staticDir, path);
+  if (name === "MANIFEST.json") continue;
+  files.set(name, sha256(readFileSync(path)));
+}
+const manifest = { source_digest: sourceDigest(), files: Object.fromEntries(files) };
+writeFileSync(join(staticDir, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`);
