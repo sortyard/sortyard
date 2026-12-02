@@ -81,3 +81,10 @@ def test_v1_still_needs_token(port: int) -> None:
     status, _, _ = get(port, "/v1/workspaces/ws/tasks")
     assert status in (401, 403)
     assert get(port, "/healthz")[0] == 200
+
+
+def test_an_asset_name_with_a_trailing_slash_is_a_client_route(port: int) -> None:
+    index = (api.CONSOLE_ROOT / "index.html").read_bytes()
+    status, h, body = get(port, f"/console/assets/{asset()}/")
+    assert status == 200 and body == index
+    assert "immutable" not in h["Cache-Control"]

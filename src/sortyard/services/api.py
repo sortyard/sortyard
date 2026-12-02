@@ -155,7 +155,7 @@ def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
         candidate = (root / decoded).resolve()
         if candidate != root and not candidate.is_relative_to(root):
             return None
-        if decoded and candidate.is_file():
+        if decoded and not decoded.endswith("/") and candidate.is_file():
             return candidate, candidate.relative_to(root).as_posix()
     except OSError:
         pass  # a name too long for the filesystem names no file: a client route
