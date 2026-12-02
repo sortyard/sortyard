@@ -169,30 +169,9 @@ metadata:
     app.kubernetes.io/component: api
 {{- if and .Values.kernel.workers.sameCluster $kubeStore }}
 ---
-# The four credential Secrets, empty, created once by a pre-install hook: the API replaces
-# them (a put replaces the metadata, so a written Secret carries no annotation, and helm.sh/
-# resource-policy would not survive it). A hook resource is not part of the release's
-# manifest, so an upgrade, selecting another store or disabling the kernel never prunes the
-# credentials in them; an uninstall leaves them too.
-{{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
----
-apiVersion: v1
-kind: Secret
-type: Opaque
-metadata:
-  name: sortyard-credential-{{ $slot }}
-  namespace: {{ include "sortyard.kernel.workers.namespace" $ }}
-  annotations:
-    helm.sh/hook: pre-install
-  labels:
-    {{- include "sortyard.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: api
-    sortyard.io/credential: "true"
-{{- end }}
----
 # The credential store (src/sortyard/secrets) in the worker namespace: get, update and delete on exactly
 # the four credential Secrets, and create on Secrets (a create cannot be limited by name; it
-# is the fallback when a slot's Secret is missing). The API never reads a value back: describe
+# is how a slot's Secret first comes to exist; the policy below confines it). The API never reads a value back: describe
 # asks for metadata only. Nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -213,6 +192,49 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
+---
+# A create cannot be limited by name in RBAC, so admission does it: the API's identity may only
+# create or update the four credential Secrets, and only as Opaque. Without this it could create a
+# kubernetes.io/service-account-token Secret naming another ServiceAccount and read that account's
+# token (the kernel's, with broader rights). Needs ValidatingAdmissionPolicy (Kubernetes 1.30+).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-credential-secrets
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: api-identity
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $name | quote }}
+  validations:
+    - expression: {{ printf "object.metadata.name in [%s]" (include "sortyard.credential.celnames" .) | quote }}
+      message: "the API may only write the credential Secrets"
+    - expression: "!has(object.type) || object.type == 'Opaque'"
+      message: "the API may only write Opaque Secrets"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-credential-secrets
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  policyName: {{ $name }}-credential-secrets
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ include "sortyard.kernel.workers.namespace" . | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

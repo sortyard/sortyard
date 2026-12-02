@@ -262,3 +262,12 @@ so only the same entry twice overlaps).
         path: {{ $key | toString | quote }}
 {{- end }}
 {{- end -}}
+
+{{/* The four credential Secret names as CEL string literals. */}}
+{{- define "sortyard.credential.celnames" -}}
+{{- $n := list -}}
+{{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" -}}
+{{- $n = append $n (printf "'sortyard-credential-%s'" $slot) -}}
+{{- end -}}
+{{- join ", " $n -}}
+{{- end -}}

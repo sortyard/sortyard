@@ -2,11 +2,10 @@
 
 Secret `sortyard-credential-<slot with / as ->`, labelled `sortyard.io/credential`, with its
 last write as the label `sortyard.io/updated-at` (epoch seconds: a label can be read as
-metadata without the data). The chart pre-creates the four Secrets empty so the API's Role
-needs no create on Secrets (a create cannot be limited by name, and a Secret of any type could
-mint a ServiceAccount token); `remove` therefore blanks a Secret instead of deleting it, and
-a Secret with no data is "not set". Writes are a replace, or a create when the Secret is
-absent: never an
+metadata without the data). A Secret is created on the first put; the chart's admission
+policy confines the API's writes to the four names as Opaque (a Secret of any type could mint
+a ServiceAccount token). `remove` blanks a Secret instead of deleting it, and a Secret with
+no data is "not set". Writes are a replace, or a create when the Secret is absent: never an
 apply or a patch, and no annotation, so no `last-applied-configuration` copy of a value is
 ever made. `describe` reads metadata only and never receives the data.
 """

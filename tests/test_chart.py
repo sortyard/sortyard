@@ -919,7 +919,8 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("RoleBinding", "sy-sortyard-api"),
         ("ConfigMap", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-lanes"),
-        *(("Secret", n) for n in secret_names()),
+        ("ValidatingAdmissionPolicy", "sy-sortyard-api-credential-secrets"),
+        ("ValidatingAdmissionPolicyBinding", "sy-sortyard-api-credential-secrets"),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -1583,7 +1584,6 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
     tmp_path: pathlib.Path,
 ) -> None:
     """The API's Role: get/update/delete on the four credential Secrets, and create."""
-    from sortyard.secrets.slots import secret_names
 
     for namespace in ("", "lanes"):
         over = {"workers": {"namespace": namespace}} if namespace else {}
@@ -1599,18 +1599,23 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
             assert rule["apiGroups"] == [""] and rule["resources"] == ["secrets"]
         named_rule = by_verbs[("get", "update", "delete")]
         assert "resourceNames" not in by_verbs[("create",)]
-        pre = sorted(
-            d["metadata"]["name"]
+        # No pre-install hook Secrets: helm would delete and recreate them on a reinstall.
+        assert not [
+            d
             for d in on.values()
-            if d["kind"] == "Secret"
-            and d["metadata"].get("labels", {}).get("sortyard.io/credential")
-        )
-        assert pre == sorted(secret_names())
-        assert {
-            d["metadata"]["namespace"]
-            for d in on.values()
-            if d["kind"] == "Secret" and d["metadata"]["name"] in pre
-        } == {namespace or NAMESPACE}
+            if d["kind"] == "Secret" and d["metadata"]["name"].startswith("sortyard-credential-")
+        ]
+        policy = on[("ValidatingAdmissionPolicy", "sy-sortyard-api-credential-secrets")]
+        exprs = " ".join(v["expression"] for v in policy["spec"]["validations"])
+        assert "Opaque" in exprs
+        for name in secret_names():
+            assert f"'{name}'" in exprs
+        assert "sy-sortyard-api" in policy["spec"]["matchConditions"][0]["expression"]
+        binding = on[("ValidatingAdmissionPolicyBinding", "sy-sortyard-api-credential-secrets")]
+        assert binding["spec"]["validationActions"] == ["Deny"]
+        assert binding["spec"]["matchResources"]["namespaceSelector"]["matchLabels"] == {
+            "kubernetes.io/metadata.name": namespace or NAMESPACE
+        }
         assert sorted(named_rule["resourceNames"]) == sorted(secret_names())
         subject = on[("RoleBinding", "sy-sortyard-api")]["subjects"][0]
         assert subject["name"] == "sy-sortyard-api"
