@@ -1325,7 +1325,10 @@ def _applied(entry: Doc) -> Doc:
     if entry["provider"] in os.environ.get("SORTYARD_WORKER_PROVIDERS", "").split(","):
         return {**entry, "applied": True, "reason": None}
     why = f"the chart has no kernel.worker.providers.{entry['provider']} template"
-    return {**entry, "reason": f"{why}: Jobs run kernel.worker.agents.{entry['stage']}"}
+    stage, listed = entry["stage"], "SORTYARD_WORKER_PROVIDERS" in os.environ
+    if listed and stage not in os.environ.get("SORTYARD_WORKER_AGENTS", "").split(","):
+        return {**entry, "reason": f"{why} and no kernel.worker.agents.{stage}: its Jobs fail"}
+    return {**entry, "reason": f"{why}: Jobs run kernel.worker.agents.{stage}"}
 
 
 def _provider_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:

@@ -68,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import json
 import logging
 import os
 import pathlib
@@ -91,7 +92,7 @@ from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API, HttpGitHub
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import MODES, NO_STAGE, Stage, WorkerConfig
+from sortyard.lane.worker import MODES, NO_STAGE, NOTE, Stage, WorkerConfig, job_name
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
 
@@ -151,10 +152,12 @@ class Provider:
         return out
 
 
-def stage_of(conninfo: str) -> Callable[[str, str], Stage]:
-    """What each kind of work runs on: its stored provider configuration, else its default."""
+def stage_of(conninfo: str, jobs: Jobs) -> Callable[[str, str, str, int], Stage]:
+    """What a dispatch runs on: the stage its Job was created with, else its kind's stored
+    provider configuration or default, read once (the stay's record and its launch agree)."""
 
-    def stage(tenant: str, mode: str) -> Stage:
+    @functools.cache
+    def stored(tenant: str, mode: str, item: str, dispatch: int) -> Stage:
         with psycopg.connect(conninfo) as conn:
             row = conn.execute(
                 "SELECT provider, model, effort FROM sortyard.provider_config"
@@ -162,6 +165,12 @@ def stage_of(conninfo: str) -> Callable[[str, str], Stage]:
                 (tenant, mode),
             ).fetchone()
         return (row[0], row[1], row[2]) if row else PROVIDER_DEFAULTS[mode]
+
+    def stage(tenant: str, mode: str, item: str, dispatch: int) -> Stage:
+        found = jobs.status(job_name(tenant, item, dispatch))
+        if found is not None and NOTE in found.annotations:
+            return tuple(json.loads(found.annotations[NOTE]))
+        return stored(tenant, mode, item, dispatch)
 
     return stage
 
@@ -330,7 +339,7 @@ def assemble(settings: Settings) -> Runtime:
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
-    config = dataclasses.replace(settings.worker, stages=stage_of(settings.conninfo))
+    config = dataclasses.replace(settings.worker, stages=stage_of(settings.conninfo, jobs))
     runtime = build(
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
@@ -344,7 +353,8 @@ def assemble(settings: Settings) -> Runtime:
     def record(transition: Payload) -> None:
         """The record of a stay of worker work names the provider and model it runs on."""
         mode = MODES.get(str(transition["state"]))
-        provider, model, _ = config.stages(str(transition["tenant"]), mode) if mode else NO_STAGE
+        who = str(transition["tenant"]), str(transition["item"]), int(transition["dispatch"])
+        provider, model, _ = config.stages(who[0], mode, *who[1:]) if mode else NO_STAGE
         named = {"provider": provider, "model": model} if provider in config.providers else {}
         runtime.record({**transition, "detail": {**transition["detail"], **named}})
 

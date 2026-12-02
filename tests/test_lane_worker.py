@@ -18,7 +18,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -106,7 +106,7 @@ class World:
             jobs=jobs,
             lookup=self.lookup,
             tokens=self.tokens,
-            config=replace(self.config, stages=lambda tenant, mode: self.stored[-1]),
+            config=replace(self.config, stages=lambda *_: self.stored[-1]),
             clock=lambda: self.now,
         )
 
@@ -1015,14 +1015,11 @@ def _brief_of(w: World, item: str, dispatch: int) -> dict[str, Any]:
     return brief
 
 
-def test_the_launcher_reads_the_stored_settings_and_pins_them_on_the_job_through_a_retry() -> None:
-    """The launcher reads the stage's stored settings; a retried launch keeps the Job's own."""
+def test_the_launcher_reads_the_stage_of_its_dispatch_and_pins_it_on_the_job() -> None:
+    """The Job carries its stage; a stage with no template and no agents command fails."""
     from sortyard.services.kernel import Provider
 
-    templates = {
-        "codex": Provider(["codex", "-m", "{model}"], ["CODEX_KEY"]),
-        "claude": Provider(["claude", "-m", "{model}"], ["CLAUDE_KEY"]),
-    }
+    templates = {"codex": Provider(["codex", "-m", "{model}"], ["CODEX_KEY"])}
     with world(WorkerConfig(agents={}, providers=templates)) as w:
         w.stored.append(("codex", "gpt-x", None))
         launcher = w.launcher()
@@ -1030,14 +1027,62 @@ def test_the_launcher_reads_the_stored_settings_and_pins_them_on_the_job_through
         assert _brief_of(w, "ITEM-1", 1)["agent"] == ["codex", "-m", "gpt-x"]
         job = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))
         assert json.loads(job["metadata"]["annotations"]["sortyard.io/stage"])[0] == "codex"
-        # The settings change; a launch again of the same dispatch does not re-resolve them.
-        w.stored.append(("claude", "opus", None))
-        launcher.launch(call("ITEM-1", "reviewing", 1))
-        assert _brief_of(w, "ITEM-1", 1)["agent"] == ["codex", "-m", "gpt-x"]
-        # No template and no agents command for the stage: the dispatch fails, saying so.
         w.stored.append(("other", "m", None))
         with pytest.raises(ValueError, match=r"providers\.other template or agents\.build"):
             launcher.launch(call("ITEM-2", "building", 1))
+
+
+def test_an_attempt_that_lost_the_create_to_another_stage_posts_no_brief() -> None:
+    """Overlapping attempts that chose different stages: the Job's brief is its creator's."""
+    with world() as w:
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        name = job_name(TENANT, "ITEM-1", 1)
+        codex, claude = (
+            manifest(name, LANE, w.config, 100, {}, (p, "m", None)) for p in ("a", "b")
+        )
+        assert jobs.launch(codex, brief='{"a":"codex"}', token=lambda: "t", stamp="1")
+        assert not jobs.launch(claude, brief='{"a":"claude"}', token=lambda: "t", stamp="1")
+        assert w.cluster.get("configmap", name)["data"][BRIEF_KEY] == '{"a":"codex"}'
+
+
+def test_a_dispatch_has_one_stage_for_its_record_and_its_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stay's record and the launch agree, though the settings change between them, and a
+    Job that exists gives its own stage."""
+    from sortyard.lane.jobs import JobStatus
+    from sortyard.services import kernel
+
+    rows = [("codex", "gpt-x", None)]
+
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def execute(self, *_: object) -> Conn:
+            return self
+
+        def fetchone(self) -> Any:
+            return rows[-1]
+
+    class Fake:
+        notes: ClassVar[dict[str, str]] = {}
+
+        def status(self, name: str) -> JobStatus:
+            return JobStatus("running", annotations=self.notes)
+
+    fake = Fake()
+    monkeypatch.setattr("psycopg.connect", lambda *_: Conn())
+    stage = kernel.stage_of("x", fake)  # type: ignore[arg-type]
+    assert stage(TENANT, "review", "ITEM-1", 1) == ("codex", "gpt-x", None)
+    rows.append(("claude", "opus", None))
+    assert stage(TENANT, "review", "ITEM-1", 1) == ("codex", "gpt-x", None)
+    assert stage(TENANT, "review", "ITEM-1", 2) == ("claude", "opus", None)
+    Fake.notes = {"sortyard.io/stage": json.dumps(["other", "m", "low"])}
+    assert stage(TENANT, "review", "ITEM-1", 1) == ("other", "m", "low")
 
 
 def test_a_provider_template_renders_an_unset_effort_only_beside_its_flag() -> None:

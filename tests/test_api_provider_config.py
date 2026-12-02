@@ -170,6 +170,20 @@ def test_a_stage_with_a_chart_template_is_applied_and_a_fallback_says_why(
 
 
 @requires_postgres
+def test_a_fallback_with_no_agents_command_says_the_jobs_fail(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude")
+    monkeypatch.setenv("SORTYARD_WORKER_AGENTS", "build")
+    got = read(api)
+    stage = next(s for s, e in got.items() if e["provider"] == "codex")
+    assert "no kernel.worker.agents." + stage in got[stage]["reason"]
+    assert "Jobs fail" in got[stage]["reason"]
+    monkeypatch.setenv("SORTYARD_WORKER_AGENTS", stage)
+    assert "Jobs run kernel.worker.agents." + stage in read(api)[stage]["reason"]
+
+
+@requires_postgres
 def test_view_is_never_applied_because_no_job_runs_it(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:

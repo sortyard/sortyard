@@ -82,6 +82,12 @@ spec:
             # The providers with a worker template: getProviderConfig reports them applied.
             - name: SORTYARD_WORKER_PROVIDERS
               value: {{ keys . | sortAlpha | join "," | quote }}
+            {{- $have := list }}
+            {{- range $mode, $argv := $.Values.kernel.worker.agents }}
+            {{- if $argv }}{{ $have = append $have $mode }}{{- end }}
+            {{- end }}
+            - name: SORTYARD_WORKER_AGENTS
+              value: {{ $have | sortAlpha | join "," | quote }}
             {{- end }}
             {{- end }}
           readinessProbe:

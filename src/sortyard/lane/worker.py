@@ -62,7 +62,6 @@ from sortyard.lane.jobs import (
     SUCCEEDED,
     TOKEN_KEY,
     Jobs,
-    JobStatus,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -107,10 +106,9 @@ class Work:
 WorkLookup = Callable[[str, str], Work]
 
 
-# A stage's (provider, model, effort); "no provider" runs the `agents` commands.
-Stage = tuple[str, str, str | None]
+Stage = tuple[str, str, str | None]  # (provider, model, effort); no provider runs `agents`
 NO_STAGE: Stage = ("", "", None)
-NOTE = "sortyard.io/stage"  # on the Job: the stage it launched on, read back by a retry
+NOTE = "sortyard.io/stage"  # on the Job: the stage it launched on
 
 
 @dataclass(frozen=True)
@@ -118,20 +116,20 @@ class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
     `agents` gives the agent command (an argv; the brief text is its standard input) for each
-    of `BUILD`, `FIX` and `REVIEW`; with `providers` it may be partial, and a stage on a
-    provider with no template and no `agents` command fails its dispatch. `secrets` maps a
+    of `BUILD`, `FIX` and `REVIEW`; with `providers` it may be partial (a stage with neither
+    fails its dispatch). `secrets` maps a
     secret name the lane declares to the Kubernetes Secret and key holding it; a name not
     listed is read from the Secret named after it in lower case with dashes, under the key of
     the same name. `services` maps a declared service name to the URL its probe calls. In
     seconds: `deadline` bounds a Job whose call names no limit, `ttl` is how long a finished Job
     is kept, and `token_age` is how old a running Job's token may get before `observe` replaces
-    it. `providers` gives each provider's command template (`secrets`, `render(model, effort)`:
-    an argv); `stages(tenant, kind)` gives the kind's stage.
+    it. `providers`: each provider's command template (`secrets`, `render(model, effort)`);
+    `stages(tenant, kind, item, dispatch)`: the dispatch's stage, the same every time.
     """
 
     agents: Mapping[str, Sequence[str]]
     providers: Mapping[str, Any] = field(default_factory=dict)
-    stages: Callable[[str, str], Stage] = lambda *_: NO_STAGE
+    stages: Callable[[str, str, str, int], Stage] = lambda *_: NO_STAGE
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -255,7 +253,7 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
-    extra = config.providers[stage[0]].secrets if stage[0] in config.providers else ()
+    extra = getattr(config.providers.get(stage[0]), "secrets", ())
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in dict.fromkeys([*lane.secrets, *extra])
@@ -349,11 +347,8 @@ class Launcher:
         """The item's work, and how to mint the token a Job of `state` needs."""
         work, mode = self._lookup(tenant, item), MODES[state]
         repository = work.lane.repositories[work.lane.check(Need(REPOSITORY, work.repository)).name]
-        wanted = (
-            {"contents": "read", "pull_requests": "read"}
-            if mode == REVIEW
-            else {"contents": "write"}
-        )
+        review = {"contents": "read", "pull_requests": "read"}
+        wanted = review if mode == REVIEW else {"contents": "write"}
         permissions = permissions_for(wanted, repository.workflow_files)
         return work, lambda: self._tokens(work.repository, permissions)
 
@@ -365,9 +360,9 @@ class Launcher:
         dispatch = int(call["dispatch"])
         work, mint = self._mint(tenant, item, state)
         name = job_name(tenant, item, dispatch)
-        there = (self._jobs.status(name) or JobStatus("")).annotations.get(NOTE)
-        stage = tuple(json.loads(there)) if there else self._config.stages(tenant, MODES[state])
+        stage = self._config.stages(tenant, MODES[state], item, dispatch)
         made, label = brief(MODES[state], work, call, self._config, stage), item_label(tenant, item)
+
         self._jobs.delete_earlier(label, dispatch)
         self._jobs.launch(
             manifest(
