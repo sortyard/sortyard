@@ -125,6 +125,7 @@ CONSOLE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "console" / "sta
 #: by console/vite.config.ts): safe to cache for good. The name is never guessed from the hash's
 #: letters, so a plain file such as `logo-FreeDark.svg` stays no-cache.
 HASHED_ASSET = re.compile(r"^assets/[^/]+\.hash-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+MAX_DECODE_PASSES = 8
 CONSOLE_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -149,14 +150,18 @@ def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
     None when the path tries to leave the directory."""
     decoded = urllib.parse.unquote(sub)
     # Further decodings are only checked, to refuse encoded traversal however deeply nested.
+    # The passes are capped so the work stays linear in the path; a path still decoding after
+    # that many is no real file name and is refused.
     text = decoded
-    while True:
+    for _ in range(MAX_DECODE_PASSES):
         if "\x00" in text or "\\" in text or ".." in text.split("/"):
             return None
         again = urllib.parse.unquote(text)
         if again == text:
             break
         text = again
+    else:
+        return None
     root = CONSOLE_ROOT.resolve()
     if any(segment in ("", ".") for segment in decoded.split("/")):
         # An empty or dot segment is no file name (pathlib would drop it): a client route.
