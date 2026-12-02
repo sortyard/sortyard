@@ -155,7 +155,13 @@ def decode_fully(text: str) -> str:
         if escape and pending[-1] in hexdigits and pending[-2] in hexdigits:
             high = pending.pop()
             low = pending.pop()
-            pending.append(chr(int(high + low, 16)))
+            decoded = chr(int(high + low, 16))
+            # The new character may complete an escape begun by the two characters before it
+            # (`%%32e`): put them back to be rescanned. Each decoding shortens the text by two,
+            # so the rescans stay linear.
+            back = [out.pop() for _ in range(min(2, len(out)))]
+            pending.append(decoded)
+            pending.extend(back)
         else:
             out.append(char)
     return "".join(out)
