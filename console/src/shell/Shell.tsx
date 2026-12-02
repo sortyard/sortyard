@@ -27,6 +27,7 @@ export function Shell({
 }) {
   const [theme, setTheme] = useState(initialTheme);
   const [projects, setProjects] = useState<ItemProject[]>([]);
+  const [projectsFailed, setProjectsFailed] = useState(false);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
 
   useEffect(() => {
@@ -36,10 +37,13 @@ export function Shell({
 
   useEffect(() => {
     let live = true;
+    setProjectsFailed(false);
     fetchProjects(session.workspace_id).then(
       (p) => live && setProjects(p),
       (e) => {
-        if (live && e instanceof Unauthorized) onUnauthorized();
+        if (!live) return;
+        if (e instanceof Unauthorized) onUnauthorized();
+        else setProjectsFailed(true);
       },
     );
     return () => {
@@ -95,6 +99,11 @@ export function Shell({
               </option>
             ))}
           </select>
+          {projectsFailed && (
+            <span role="alert" className="text-sm text-red-600 dark:text-red-400">
+              Could not load the project list.
+            </span>
+          )}
         </header>
         <main className="flex-1 p-6">{children}</main>
       </div>

@@ -6,6 +6,7 @@ import {
   clearSession,
   fetchSession,
   getToken,
+  onSessionRejected,
   setToken,
   type Session,
 } from "./shell/session";
@@ -26,17 +27,38 @@ export function App() {
     setError("Your session is no longer valid. Sign in again.");
   }, []);
 
+  // A 401 on any call (any screen) returns to sign-in.
+  useEffect(() => onSessionRejected(unauthorized), [unauthorized]);
+
   useEffect(() => {
     const token = getToken();
     if (!token) return;
-    fetchSession(token).then(setSession, (e) => {
-      // A 401 already cleared the session; a 503 or network failure keeps the token.
-      setError(
-        e instanceof Unauthorized
-          ? "Your session is no longer valid. Sign in again."
-          : "Could not reach the API. Reload to try again.",
-      );
-    }).finally(() => setChecking(false));
+    let live = true;
+    // Ignore a response once this effect is replaced or the token is no longer current.
+    const current = () => live && getToken() === token;
+    fetchSession(token)
+      .then(
+        (s) => {
+          if (current()) setSession(s);
+        },
+        (e) => {
+          if (!current() && !(e instanceof Unauthorized)) return;
+          // A 401 already cleared the session; a 503 or network failure keeps the token.
+          if (live) {
+            setError(
+              e instanceof Unauthorized
+                ? "Your session is no longer valid. Sign in again."
+                : "Could not reach the API. Reload to try again.",
+            );
+          }
+        },
+      )
+      .finally(() => {
+        if (live) setChecking(false);
+      });
+    return () => {
+      live = false;
+    };
   }, []);
 
   async function signIn(token: string) {

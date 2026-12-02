@@ -17,6 +17,15 @@ export interface ItemProject {
 
 export class Unauthorized extends Error {}
 
+// Screens share apiGet; a 401 on any call reaches the app through these listeners.
+const unauthorizedListeners = new Set<() => void>();
+export function onSessionRejected(fn: () => void): () => void {
+  unauthorizedListeners.add(fn);
+  return () => {
+    unauthorizedListeners.delete(fn);
+  };
+}
+
 export const getToken = (): string | null => sessionStorage.getItem(TOKEN_KEY);
 export const setToken = (token: string): void => sessionStorage.setItem(TOKEN_KEY, token);
 export function clearSession(): void {
@@ -32,7 +41,10 @@ export async function apiGet<T>(path: string, token: string | null = getToken())
   if (res.status === 401) {
     // Only clear if the rejected token is still the current one: a late 401 from a
     // previous sign-in must not erase a newer session.
-    if (getToken() === token) clearSession();
+    if (getToken() === token) {
+      clearSession();
+      unauthorizedListeners.forEach((fn) => fn());
+    }
     throw new Unauthorized("401");
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
