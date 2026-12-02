@@ -97,6 +97,13 @@ def _initial_files(static: Path) -> set[str]:
             url = part.split()[0] if part.split() else ""
             if url.startswith("/console/"):
                 pending.append(url[len("/console/") :])
+            elif (
+                url
+                and m.group(1).lower() != "content"
+                and not re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|/|#)", url, re.I)
+            ):
+                # document-relative: index.html is served at /console/
+                pending.append(posixpath.normpath(url))
     assert pending, "index.html references no assets"
     seen = {"index.html"}
     while pending:
@@ -119,13 +126,18 @@ def _initial_files(static: Path) -> set[str]:
                 r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", text
             ):
                 lit = lit.split("#")[0].split("?")[0]
-                cand = (
-                    lit[len("/console/") :]
+                # Vite resolves preload paths (assets/x.css) against /console/, not the chunk
+                cands = (
+                    [lit[len("/console/") :]]
                     if lit.startswith("/console/")
-                    else posixpath.normpath(posixpath.join(posixpath.dirname(name), lit))
+                    else [
+                        posixpath.normpath(posixpath.join(posixpath.dirname(name), lit)),
+                        posixpath.normpath(lit),
+                    ]
                 )
-                if (static / cand).is_file() and cand not in seen:
-                    pending.append(cand)
+                for cand in cands:
+                    if (static / cand).is_file() and cand not in seen:
+                        pending.append(cand)
         for ref in found:
             if re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|#)", ref, re.I):
                 continue
@@ -207,3 +219,19 @@ def test_initial_load_counts_script_images_with_a_query_string(tmp_path: Path) -
     (tmp_path / "assets" / "a.js").write_text('const u="/console/assets/k.webp?v=2";')
     (tmp_path / "assets" / "k.webp").write_bytes(b"x")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.js", "assets/k.webp"}
+
+
+def test_initial_load_counts_vite_preload_paths_and_document_relative_urls(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(
+        '<script type=module src="/console/assets/a.js"></script><img src="./assets/banner.webp">'
+    )
+    (tmp_path / "assets" / "a.js").write_text('m.f=["assets/s.css"];')
+    (tmp_path / "assets" / "s.css").write_text("x{}")
+    (tmp_path / "assets" / "banner.webp").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {
+        "index.html",
+        "assets/a.js",
+        "assets/s.css",
+        "assets/banner.webp",
+    }
