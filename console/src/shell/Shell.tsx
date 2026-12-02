@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -28,6 +28,7 @@ export function Shell({
   const [theme, setTheme] = useState(initialTheme);
   const [projects, setProjects] = useState<ItemProject[]>([]);
   const [projectsFailed, setProjectsFailed] = useState(false);
+  const contentRef = useRef<HTMLElement>(null);
   const [active, setActive] = useState(NAV_ITEMS[0].id);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
 
@@ -65,13 +66,16 @@ export function Shell({
 
   return (
     <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
-      <aside className="flex w-56 flex-col gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
+      <aside className="flex w-56 shrink-0 flex-col gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
         <div className="text-lg font-semibold">Sortyard</div>
         <nav aria-label="Main" className="flex flex-col gap-1">
           {NAV_ITEMS.map((n) => (
             <button
               key={n.id}
-              onClick={() => setActive(n.id)}
+              onClick={() => {
+                setActive(n.id);
+                contentRef.current?.focus();
+              }}
               aria-current={active === n.id ? "page" : undefined}
               className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
@@ -84,7 +88,7 @@ export function Shell({
             Role: <Badge>{session.role}</Badge>
           </div>
           <div>
-            Workspace: <span data-testid="workspace">{session.workspace_id}</span>
+            Workspace: <span data-testid="workspace" className="break-all">{session.workspace_id}</span>
           </div>
           <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")} className="rounded border px-2 py-1">
             {theme === "dark" ? "Light theme" : "Dark theme"}
@@ -94,14 +98,14 @@ export function Shell({
           </button>
         </div>
       </aside>
-      <div className="flex flex-1 flex-col">
-        <header className="flex items-center gap-2 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-700 dark:bg-slate-800">
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-700 dark:bg-slate-800">
           <label htmlFor="project-picker">Project</label>
           <select
             id="project-picker"
             value={project}
             onChange={(e) => pick(e.target.value)}
-            className="rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
+            className="min-w-0 max-w-full rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           >
             <option value="">All projects</option>
             {projects.map((p) => (
@@ -117,7 +121,12 @@ export function Shell({
           )}
         </header>
         <main className="flex-1 p-6">
-          <section id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}>
+          <section
+            ref={contentRef}
+            tabIndex={-1}
+            id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
+            className="outline-none"
+          >
             {children}
           </section>
         </main>

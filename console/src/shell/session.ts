@@ -38,7 +38,6 @@ export function setToken(token: string): void {
 export function clearSession(): void {
   sessionEpoch++;
   sessionStorage.removeItem(TOKEN_KEY);
-  sessionStorage.removeItem(PROJECT_KEY);
 }
 
 /** GET an API path with the bearer token; a 401 clears the session and throws Unauthorized. */
