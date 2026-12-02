@@ -1014,7 +1014,10 @@ provenance; where they conflict, the amendment wins.
      sign-in*; (b) `amr` lists at least two distinct methods from different factor kinds
      (`pwd` plus one of `otp`, `hwk`, `swk`, `sms`, `fpt`, ...), never one method alone;
      (c) `acr` **exactly equal** to a value in a configured allow-list (OIDC defines no
-     ordering of `acr` values, so there is no "at or above"); (d) a named issuer-specific
+     ordering of `acr` values, so there is no "at or above"), accepted only when the rule
+     records the issuer documentation showing that value is emitted solely after a
+     multi-factor sign-in for *this* request; a value an application can merely request, or
+     that can appear when no policy applied, is never evidence on its own; (d) a named issuer-specific
      claim or API result with its accepted values listed (as in the table below). A lone
      `otp`, `hwk` or `swk` in `amr`, any `acr` not in the allow-list, and any claim the rule
      does not name are not evidence: refused with the reason naming what was seen.
@@ -1023,8 +1026,8 @@ provenance; where they conflict, the amendment wins.
      | Provider | Adapter | Second factor reported by | When it cannot be reported |
      |---|---|---|---|
      | Firebase Auth | token-verifying (JWKS of `securetoken`/session cookies; issuer `https://securetoken.google.com/<project>`) | `firebase.sign_in_second_factor` (e.g. `phone`, `totp`) present in the ID token; it exists only with Identity Platform multi-factor enabled | Plain Firebase Auth (no Identity Platform MFA) puts no such claim in the token: refused. The deployer must enable Identity Platform MFA, or pick another provider |
-     | WorkOS | generic OIDC for the sign-in, plus a session-bound check through the WorkOS User Management API | WorkOS documents no MFA claim in AuthKit access tokens and no `amr`/`acr` in Connect ID tokens, so no claim is trusted. Evidence is the authentication record the API returns for **this session** (the session's authentication method and, for AuthKit, the factor the authentication response reports), fetched with the session id from the verified token and bound to the same user and session; the adapter accepts only a value the deployer's rule names. MFA enforcement in AuthKit is a precondition, but it is not itself evidence, and it does not apply to SSO sign-ins | If the API does not report the factor for this session, or the session is an SSO connection whose upstream IdP does not send evidence the rule names: refused. Fix: broker the upstream IdP (Entra, Okta) directly as its own issuer |
-     | Microsoft Entra | generic OIDC (v2.0 endpoint) | The optional `amr` claim must be added to the app registration's ID-token configuration (optional claims; otherwise v2.0 ID tokens may omit it). Accepted value: `amr` contains `mfa` (Entra emits it when MFA was satisfied for this sign-in). `ngcmfa`, `fido`, `otp` or `pwd` alone are not accepted. Optionally, a Conditional Access *authentication context* requiring MFA or an authentication strength is reported in the `acrs` claim (not `acr`, which carries only `0` or `1` here); if the deployer uses it, the rule names the exact context id (`c1`...`c99`) required in `acrs` | A tenant with no policy requiring MFA, an app registration without the `amr` optional claim, or a token whose `amr` lacks `mfa` (and no required `acrs` id): refused. Requiring MFA in the tenant alone is not enough; the claim must reach the ID token Sortyard verifies |
+     | WorkOS | none built in: WorkOS documents no MFA claim in AuthKit access tokens and no `amr`/`acr` in Connect ID tokens, and its session API exposes no MFA-completion field (the session's `authMethod` says only how the session began) | Not reportable through the built-in adapters; no claim or session lookup is trusted, and MFA enforcement in AuthKit is not evidence | **Refused** on the built-in generic OIDC path. Fix: broker the upstream IdP (Entra, Okta) directly as its own issuer, or a deployer-supplied adapter (entry point) that performs WorkOS's documented backend MFA verification (challenge and verify of an auth factor bound to this session) and returns the assertion only after a successful verify; Sortyard builds no such adapter now |
+     | Microsoft Entra | generic OIDC (v2.0 endpoint) | The optional `amr` claim must be added to the app registration's ID-token configuration (optional claims; otherwise v2.0 ID tokens may omit it). Accepted value: `amr` contains `mfa` (Entra emits it when MFA was satisfied for this sign-in). `ngcmfa`, `fido`, `otp` or `pwd` alone are not accepted. The `acrs` claim (Conditional Access authentication context; `acr` carries only `0` or `1` here) is **never evidence by itself**: Microsoft documents that an explicitly requested context id can appear in `acrs` even when no policy applied. It may only be required *in addition to* `amr` containing `mfa`, never in place of it | A tenant with no policy requiring MFA, an app registration without the `amr` optional claim, or or a token whose `amr` lacks `mfa` (including one whose `acrs` matches the configured context id): refused. Requiring MFA in the tenant alone is not enough; the claim must reach the ID token Sortyard verifies |
      | Google (Workspace / accounts) | generic OIDC | Google's ID token carries no `amr`; second factor is not asserted | Refused. Google as the *identity* can be used only behind a broker that does assert it (Keycloak, Okta, WorkOS, Entra) with Google as an upstream; Google alone is not usable |
      | GitHub | none by default: GitHub's OAuth is not OIDC for users (the OIDC token GitHub issues is for Actions workloads only), and it reports no per-sign-in second-factor fact | Not reportable | Refused. The same broker route applies (a brokering IdP that federates GitHub and enforces MFA itself). A GitHub-specific adapter is not planned |
 
@@ -1082,8 +1085,13 @@ provenance; where they conflict, the amendment wins.
   2. **Settings.** Provider configuration per stage (`d272f7b`) stores only provider, model
      and effort. This record adds two optional settings, stored beside it per stage and per
      item: `credential_pin` (a credential id, by name in the UI) and `credential_kind`
-     (`subscription` | `key` | `prefer_subscription`, default `prefer_subscription`). A pin
-     names a credential and thereby also its provider and scope.
+     (`subscription` | `key` | `prefer_subscription`). Both are nullable: *unset* is
+     distinct from an explicit `prefer_subscription`. **`credential_kind` resolves by the
+     same specificity as pins:** the stage value if set; else the item value if set; else
+     `prefer_subscription`. The values are never merged (item `key` with stage unset gives
+     `key`; item `key` with stage `subscription` gives `subscription`; both unset gives
+     `prefer_subscription`). A pin names a credential and thereby its provider, scope and
+     kind, and then overrides `credential_kind` entirely.
   3. **Precedence, for one provider and one stage** (the first step that yields a usable
      credential decides): (a) the **stage** pin; else (b) the **item** pin (the more specific
      setting wins; the two are never merged); else (c) the bound principal's personal credential
@@ -1100,10 +1108,11 @@ provenance; where they conflict, the amendment wins.
   4. **Binding a run to an actor and principal.** Each stage run is bound once, when the run
      is created, by the first event that applies: *build*: the authorized **start** action
      (a person or acting identity with the start right; the item's admission when admitted
-     to start unattended); *review*: the authorized **review start** action, or, when review
-     starts automatically after build, the principal the build was bound to; *fix*: the
+     to start unattended: the binding comes from the standing start authorization in 4.2 of
+     (4), never from the system principal); *review*: the authorized **review start** action, or, when review
+     starts automatically after build, the actor and principal the build was bound to (4a below); *fix*: the
      authorized fix or retry action, or, when started automatically from a failed check or
-     review, the principal the failed run was bound to. The binding (actor, principal) is
+     review, the actor and principal the failed run was bound to (4a). The binding (actor, principal) is
      stored on the run and never recomputed. Unrelated item actions (comments, edits to
      other fields, a view, a pin change on another run, a move) never rebind a run or change
      the principal of the next run. Only a start, fix or retry action by an authorized
@@ -1112,6 +1121,16 @@ provenance; where they conflict, the amendment wins.
      (scheduled, resumed after a restart, automatic retry) reuse the stored binding; if that
      principal has since been removed, lost the start right, or the credential is gone, the
      run is held for an authorized principal to restart, not rebound by the system.
+     **4a. What carries forward.** An automatic transition (review after build, fix after a
+     failed check or review, retry, resume) inherits the *whole* binding: the same acting
+     identity and the same principal, never the principal alone. Before each such transition
+     and each retry, the effective rights are recomputed now as `principal_rights ∩
+     identity_rights` (never as of the original start): if the acting identity is revoked, or
+     its narrowed rights no longer include the start right or access to the credential the
+     resolver would choose (including a pin), or the principal is gone or lost the right, the
+     transition does not run; the run is held for an authorized restart, and the hold is
+     audited with the reason. A transition can therefore never use broader rights than the
+     initiating identity holds at that moment.
   5. **Per stage:** *build*, *fix* and *review* resolve by the rule above using their own
      binding and the stage's provider configuration; a review stage resolves independently of
      the build stage, so a reviewer need not share the builder's credential. *View* (reading,
@@ -1133,19 +1152,37 @@ provenance; where they conflict, the amendment wins.
      service account and `on_behalf_of` = the principal the run is bound to, and the
      credential use records the same pair. The worker receives the binding in the run it is
      given, not from the item's latest activity. A machine action with no run binding that
-     is not on the bootstrap list below is refused, not recorded with an empty party.
-  2. **System actions with no human** (sensors, grooming, housekeeping) record
-     `on_behalf_of` = the workspace's system principal, a reserved non-human record that
-     cannot hold credentials, start stages or have roles; it makes the absence of a human
-     explicit and queryable. They never use a personal credential.
-  3. **Bootstrap and break-glass.** First-admin creation and break-glass use an operator
-     token, which is not a session. Each such action must be started with a named human:
-     the issuing command takes `--on-behalf-of <principal>` (a principal id, or for the very
-     first admin the identity string the operator declares, stored as an unverified
+     is not a pre-run action (2) or on the bootstrap list (3) is refused, not recorded with an
+     empty party.
+  2. **Pre-run machine actions** (sensors such as the red-main observer, grooming,
+     admission of items, housekeeping) happen before any run exists, so they have no run
+     binding; they record `on_behalf_of` = the workspace's system principal, a reserved
+     non-human record that cannot hold credentials, start stages or have roles; it makes the
+     absence of a human explicit and queryable. They never use a personal credential, and
+     they may create or admit an item but never start a stage. An item so admitted records
+     `admitted_by` = system principal and carries no run binding. To be dispatched it
+     acquires attribution in one of two ways: (a) a **standing start authorization**, set
+     by an owner or admin, naming a principal (and optionally one of that principal's acting
+     identities, whose narrowed rights then apply) and the workspace's rule for which
+     admitted items it covers; at run creation the run is bound to that (actor, principal),
+     the use is audited as such, and it is revoked or held under 4a like any binding; or (b)
+     with no such authorization, the item waits and an authorized person's start action binds
+     the run. Without either, dispatch is refused. The system principal never becomes a run's
+     principal.
+  3. **Bootstrap and break-glass.** First-owner creation and break-glass use an operator
+     token, which is not a session. Every such token is issued with a named human, with no
+     exception: the issuing command requires `--on-behalf-of <principal>` (a principal id, or
+     for the very first owner the identity the operator declares, stored as an unverified
      `declared` principal and flagged as such in the entry); the token records it and every
-     action it takes copies it. An operator token issued without it can do only the bootstrap
-     call that creates the first owner. Operator-token actions are flagged `break_glass` in
-     the entry and are the only entries a human can later reconcile.
+     action it takes copies it. A token issued without it is refused at issue. **First
+     owner:** the bootstrap call creates the owner membership for the `declared` principal
+     and a single-use, expiring claim code, and records `on_behalf_of` = that declared
+     principal. The membership has no rights and no session until the declared human signs in
+     through the configured adapter with an asserted second factor and presents the code; the
+     verified (issuer, subject) is then bound to the principal, the `declared` flag is
+     cleared, and the binding is audited. An unclaimed or expired code leaves no usable
+     owner. Operator-token actions are flagged `break_glass` in the entry and are the only
+     entries a human can later reconcile.
   4. The ledger Event copies both fields.
 
 - **Rejected options:**
@@ -1198,8 +1235,10 @@ agent products.
    (fake adapter accepted with a factor, refused without; OIDC adapter against a local test
    issuer; refused: a lone `otp`, `hwk` or `swk` in `amr`, an `acr` not in the allow-list or
    merely "higher", an unnamed claim, and no configured rule; accepted: `mfa`, or two distinct
-   factor kinds, or an allow-listed `acr`; Entra `amr` without `mfa` and WorkOS with no
-   session evidence refused) and an architecture-boundary test `tests/test_auth_boundary.py` that fails if any
+   factor kinds, or an allow-listed `acr`; Entra `amr` without `mfa` refused, **including an Entra token whose `acrs`
+   carries the configured context id but whose `amr` lacks `mfa` (a requested context with no
+   applicable MFA policy)**; WorkOS refused on the built-in OIDC path: an AuthKit token with
+   an `authMethod`-style session and no `amr` is refused with the missing-evidence reason) and an architecture-boundary test `tests/test_auth_boundary.py` that fails if any
    core module imports a provider SDK.
 2. **`sy-auth-token-adapter`**: *Token-verifying adapter.* Outcome: the built-in adapter that
    verifies bearer JWTs against an issuer's JWKS (issuer, audience, algorithm allow-list,
@@ -1225,13 +1264,23 @@ agent products.
    and never falls through; no fall through to another principal's credential; review
    resolves independently of build; unrelated item actions never change the binding; a retry
    by another principal rebinds and is audited; an unattended run reuses the binding and is
-   held when the principal was removed).
+   held when the principal was removed; `credential_kind` cases: item `key` with stage
+   unset resolves `key`; item `key` with stage `subscription` resolves `subscription`; both
+   unset resolves `prefer_subscription`; a pin overrides kind; automatic review, fix, retry
+   and resume inherit the actor and principal, and are held when the acting identity is
+   revoked, or narrowed below the start right or the credential's access, even while the
+   principal still holds it).
 5. **`sy-two-party-audit`**: *Two-party audit.* Outcome: every AuditLog entry and credential
    use carries `actor` and `on_behalf_of`, neither empty, per (4): service accounts carry the
    run's bound principal, the system principal for human-free work, a named human on operator
    tokens (`--on-behalf-of`, `break_glass` flag), copied to the ledger Event. Acceptance test:
    `tests/test_two_party_audit.py` (direct action, action through an acting identity, and
    credential use each record both parties; a worker action and credential use record the
-   run's principal; a sensor or grooming action records the system principal; bootstrap and
-   break-glass record the named human and the flag; a machine action with no binding and an
+   run's principal; a sensor, grooming or admission action (red-main observer admitting an item before any
+   run) records the system principal and the item carries `admitted_by`, and dispatch binds
+   to the standing start authorization's (actor, principal) or is refused; first-owner
+   creation records the declared human, and the owner has no session until a signed-in,
+   second-factor-asserted claim binds the verified principal; an operator token issued
+   without `--on-behalf-of` is refused; bootstrap and break-glass record the named human
+   and the flag; a machine action with no binding and an
    entry with an empty party are refused).
