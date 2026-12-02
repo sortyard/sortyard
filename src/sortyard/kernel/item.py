@@ -133,7 +133,8 @@ def _is_answer(candidate: Any, state: State) -> bool:
     if not isinstance(candidate, Mapping):
         return False
     answer, reverse = candidate.get("answer"), candidate.get("reverse")
-    return answer in state.next and isinstance(reverse, str) and bool(reverse.strip())
+    named = isinstance(answer, str) and answer in state.next
+    return named and isinstance(reverse, str) and bool(reverse.strip())
 
 
 async def start_item(
