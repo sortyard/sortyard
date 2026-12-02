@@ -105,9 +105,9 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 The API can create Secrets (a create cannot be limited by name in RBAC), so admission confines it
 to the four Opaque `sortyard-credential-*` Secrets; without that it could create a
 `kubernetes.io/service-account-token` Secret for another service account and read the token.
-A same-cluster install renders the policy and binding itself, as pre-install/pre-upgrade hooks
-(named `<release>-api-<namespace>-credential-secrets`, applied before the API is granted anything;
-helm leaves them after an uninstall, so delete them then). When worker Jobs run in another cluster
+A same-cluster install renders the policy and binding itself, as ordinary release objects
+(named `<namespace>.<release>-api-credential-secrets`; an upgrade patches them in place, so the API is
+never unprotected, and an uninstall removes them). When worker Jobs run in another cluster
 you must create the same policy there **before** giving the API token create permission: a
 ValidatingAdmissionPolicy (`failurePolicy: Fail`, CREATE and UPDATE on `secrets`, `matchCondition`
 that `request.userInfo.username` is the API identity of the apiClusterSecret token), validations

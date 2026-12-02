@@ -919,8 +919,8 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("RoleBinding", "sy-sortyard-api"),
         ("ConfigMap", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-lanes"),
-        ("ValidatingAdmissionPolicy", "sy-sortyard-api-release-ns-credential-secrets"),
-        ("ValidatingAdmissionPolicyBinding", "sy-sortyard-api-release-ns-credential-secrets"),
+        ("ValidatingAdmissionPolicy", "release-ns.sy-sortyard-api-credential-secrets"),
+        ("ValidatingAdmissionPolicyBinding", "release-ns.sy-sortyard-api-credential-secrets"),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -1605,19 +1605,20 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
             for d in on.values()
             if d["kind"] == "Secret" and d["metadata"]["name"].startswith("sortyard-credential-")
         ]
-        policy = on[("ValidatingAdmissionPolicy", "sy-sortyard-api-release-ns-credential-secrets")]
+        policy = on[("ValidatingAdmissionPolicy", "release-ns.sy-sortyard-api-credential-secrets")]
         exprs = " ".join(v["expression"] for v in policy["spec"]["validations"])
         assert "Opaque" in exprs
         for name in secret_names():
             assert f"'{name}'" in exprs
         assert "sy-sortyard-api" in policy["spec"]["matchConditions"][0]["expression"]
         binding = on[
-            ("ValidatingAdmissionPolicyBinding", "sy-sortyard-api-release-ns-credential-secrets")
+            ("ValidatingAdmissionPolicyBinding", "release-ns.sy-sortyard-api-credential-secrets")
         ]
         assert binding["spec"]["validationActions"] == ["Deny"]
-        # Applied before the Role and binding that grant create, and named by release namespace.
-        for hooked in (policy, binding):
-            assert hooked["metadata"]["annotations"]["helm.sh/hook"] == "pre-install,pre-upgrade"
+        # Ordinary release objects (patched in place on upgrade, removed on uninstall), named
+        # <release namespace>.<api name>.
+        for obj in (policy, binding):
+            assert "helm.sh/hook" not in obj["metadata"].get("annotations", {})
         assert binding["spec"]["policyName"] == policy["metadata"]["name"]
         assert binding["spec"]["matchResources"]["namespaceSelector"]["matchLabels"] == {
             "kubernetes.io/metadata.name": namespace or NAMESPACE

@@ -432,8 +432,8 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
         ("Role", "sortyard-api"),
         ("RoleBinding", "sortyard-api"),
         # ... and the admission policy that confines its Secret writes to the Opaque slots.
-        ("ValidatingAdmissionPolicy", "sortyard-api-sortyard-credential-secrets"),
-        ("ValidatingAdmissionPolicyBinding", "sortyard-api-sortyard-credential-secrets"),
+        ("ValidatingAdmissionPolicy", "sortyard.sortyard-api-credential-secrets"),
+        ("ValidatingAdmissionPolicyBinding", "sortyard.sortyard-api-credential-secrets"),
     }
     # The API Deployment is the deployment's own, image tag aside.
     api_default = default[("Deployment", "sortyard-api")]
