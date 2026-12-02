@@ -43,12 +43,14 @@ export function App() {
         },
         (e) => {
           if (!current() && !(e instanceof Unauthorized)) return;
-          // A 401 already cleared the session; a 503 or network failure keeps the token.
+          // A 401 already cleared the session. Any other failure also drops the token, so the
+          // sign-in screen never leaves a credential the user cannot sign out of.
           if (live) {
+            clearSession();
             setError(
               e instanceof Unauthorized
                 ? "Your session is no longer valid. Sign in again."
-                : "Could not reach the API. Reload to try again.",
+                : "Could not reach the API. Sign in again.",
             );
           }
         },

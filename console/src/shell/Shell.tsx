@@ -65,8 +65,8 @@ export function Shell({
   }
 
   return (
-    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
-      <aside className="flex w-56 shrink-0 flex-col gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
+    <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+      <aside className="flex w-full shrink-0 flex-col md:w-56 gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
         <div className="text-lg font-semibold">Sortyard</div>
         <nav aria-label="Main" className="flex flex-col gap-1">
           {NAV_ITEMS.map((n) => (
@@ -99,7 +99,7 @@ export function Shell({
         </div>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-700 dark:bg-slate-800">
+        <header className="flex min-w-0 flex-wrap items-center gap-2 border-b border-slate-200 bg-white px-3 py-3 md:px-6 dark:border-slate-700 dark:bg-slate-800">
           <label htmlFor="project-picker">Project</label>
           <select
             id="project-picker"
@@ -120,7 +120,7 @@ export function Shell({
             </span>
           )}
         </header>
-        <main className="flex-1 p-6">
+        <main className="flex-1 p-3 md:p-6">
           <section
             ref={contentRef}
             tabIndex={-1}
