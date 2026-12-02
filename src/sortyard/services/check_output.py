@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import http.client
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +32,7 @@ from typing import Any
 from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, Token
 
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
-ROOM, CHECKS, SECONDS = 24_000, 50, 15  # all summaries and logs; entries; one deadline for logs
+ROOM, CHECKS, SECONDS = 24_000, 200, 15  # all summaries and logs; entries; one deadline for logs
 READ = {"actions": "read", "checks": "read"}
 FAILED = (
     OSError,
@@ -91,6 +92,19 @@ class CheckOutput(HttpGitHub):
         """One entry per failed check (the first `CHECKS`, then one entry that counts the rest):
         its conclusion, title and summary, and `log`, its job's last lines or why not."""
         stop = time.monotonic() + SECONDS
+        box: list[list[dict[str, str]]] = []
+        # A thread, so that the deadline holds however slowly GitHub answers: the caller waits no
+        # longer than `SECONDS`, then gets every check marked not read (a spent clock reads none).
+        args = (token, repository, sha, names)
+        threading.Thread(target=lambda: box.append(self._gather(*args, stop)), daemon=True).start()
+        deadline = time.monotonic() + SECONDS
+        while not box and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return box[0] if box else self._gather(*args, 0.0)
+
+    def _gather(
+        self, token: Token, repository: str, sha: str, names: Sequence[str], stop: float
+    ) -> list[dict[str, str]]:
         try:
             runs = self._within(stop)._runs(token, repository, sha, stop)
         except FAILED as error:
@@ -115,7 +129,7 @@ class CheckOutput(HttpGitHub):
                 "conclusion": _clean(run.get("conclusion"), TITLE),
             }
             entry["title"] = (
-                _clean(out.get("title"), TITLE)
+                _clean(out.get("title"), TITLE) or "(none given)"
                 if out is not None
                 else "not read: no readable output"
             )
@@ -207,6 +221,6 @@ class CheckOutput(HttpGitHub):
                     raise http.client.IncompleteRead(b"")
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise GitHubError(0, "GET", path, f"log not read ({type(error).__name__})") from None
-        lines = tail.decode(errors="replace").replace("\0", "").rstrip("\n").split("\n")
+        lines = tail.decode(errors="replace").replace("\0", "").removesuffix("\n").split("\n")
         text = "\n".join(lines[-LINES:])  # a cut tail starts inside a line: marked below
         return "[cut] " + text[-limit:] if cut or len(text) > limit else text

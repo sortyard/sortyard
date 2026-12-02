@@ -524,7 +524,6 @@ class CiAdapter(_Adapter):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
             output = self._port.failed_output(token, target.repository, pull.head, names)
-            names = [entry["check"] for entry in output]  # bounded: at most 50, and a count
             found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **found, "output": output})
         if state == "pending":

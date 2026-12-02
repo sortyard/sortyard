@@ -183,7 +183,8 @@ def test_a_red_answer_with_many_long_failed_names_stays_under_the_configmap_limi
         red = CiAdapter(w.port, w.target_of)(call("checking"))
         assert red is not None and red["outcome"] == "red"
         sent = json.dumps(red["detail"], ensure_ascii=False).encode()
-        assert len(sent) < 100_000 and " more [" in red["detail"]["finding"]
+        assert len(sent) < 400_000 and " more [" in red["detail"]["output"][-1]["check"]
+        assert len(red["detail"]["failed"]) == 256  # every name stays whole, for the repeat key
 
 
 def test_a_log_that_ends_early_is_unavailable_not_read() -> None:
@@ -1070,3 +1071,47 @@ def test_fitting_output_is_not_cut_and_a_cut_log_is_marked() -> None:
     co._share(big)
     assert all(e["log"].startswith("[cut] ") for e in big)
     assert sum(len(e["summary"]) + len(e["log"]) for e in big) <= ROOM + 30
+
+
+def test_a_log_tail_keeps_blank_lines_a_null_title_is_marked_and_names_stay_whole() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        log = b"old\n" + b"\n" * 200
+        w.fake.check(w.repo, pull.head, "a", "failure", output={"title": None}, log=log)
+        for n in range(51):
+            w.fake.check(w.repo, pull.head, f"c{n}", "failure", output={"summary": "x"})
+        token = w.port.token(REPO, {"checks": "read"})
+        (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert a["title"] == "(none given)" and "old" not in a["log"]
+        assert a["log"].split("): ")[1] == "\n" * 199
+        names = [f"c{n}" for n in range(51)]
+        entries = w.port.failed_output(token, REPO, pull.head, names)
+        assert [e["check"] for e in entries] == names  # the last one's output is read too
+        assert entries[-1]["summary"] == "x"
+
+
+def test_the_deadline_holds_when_a_read_never_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        release = threading.Event()
+        monkeypatch.setattr(check_output, "SECONDS", 0.3)
+        real = check_output.CheckOutput._gather
+
+        def stuck(self: Any, *args: Any) -> Any:
+            if args[-1] > 0:
+                release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_gather", stuck)
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test", "failure")
+        token = w.port.token(REPO, {"checks": "read"})
+        began = time.monotonic()
+        (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"])
+        release.set()
+        assert time.monotonic() - began < 2 and "unavailable" in entry["output"]
