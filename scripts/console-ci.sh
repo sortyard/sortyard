@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Console build check (SY-DEC-023), run from tests/test_console_build.py.
 # Only when console/ or src/sortyard/console/static differ from the base (the merge-base with
-# origin/main, or HEAD^ on main) does it run: npm ci, npm run build, vitest, and a check that
+# origin/main, or HEAD^ when HEAD is the merge-base, i.e. on main) does it run: npm ci, npm run build, vitest, and a check that
 # the rebuilt bundle is the committed one. Otherwise it returns at once. With no base to compare
 # against (a shallow clone), it assumes a change and runs.
 set -euo pipefail
@@ -11,10 +11,13 @@ cd "$root"
 paths=(console src/sortyard/console/static)
 
 find_base() {
-  if [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ]; then
+  local mb
+  mb="$(git merge-base origin/main HEAD 2>/dev/null || true)"
+  # On main (or a detached checkout of it) the merge-base is HEAD itself: compare to its parent.
+  if [ -z "$mb" ] || [ "$mb" = "$(git rev-parse HEAD)" ]; then
     git rev-parse --verify -q 'HEAD^' 2>/dev/null || true
   else
-    git merge-base origin/main HEAD 2>/dev/null || true
+    echo "$mb"
   fi
 }
 
