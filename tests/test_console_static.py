@@ -103,3 +103,14 @@ def test_an_empty_path_segment_is_a_client_route(port: int) -> None:
     for path in ("/console//workspaces/ws/tasks", "/console//", "/console///etc/passwd"):
         status, _, body = get(port, path)
         assert status == 200 and body == index
+
+
+def test_only_content_hashed_names_are_immutable() -> None:
+    assert api.HASHED_ASSET.match("assets/index-DOiHJBWJ.js")
+    assert api.HASHED_ASSET.match("assets/index-DOdSeK7n.css")
+    for plain in (
+        "assets/logo-monochrome.svg",
+        "assets/logo-original.svg",
+        "assets/app-large-v2.js",
+    ):
+        assert not api.HASHED_ASSET.match(plain)
