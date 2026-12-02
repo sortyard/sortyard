@@ -196,11 +196,19 @@ rules:
 # A create cannot be limited by name in RBAC, so admission does it: the API's identity may only
 # create or update the four credential Secrets, and only as Opaque. Without this it could create a
 # kubernetes.io/service-account-token Secret naming another ServiceAccount and read that account's
-# token (the kernel's, with broader rights). Needs ValidatingAdmissionPolicy (Kubernetes 1.30+).
+# token (the kernel's, with broader rights). Needs ValidatingAdmissionPolicy (Kubernetes 1.30+) and a cluster-scoped install right; the name carries
+# the release namespace, as the object is cluster-wide.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
-  name: {{ $name }}-credential-secrets
+  name: {{ $name }}-{{ .Release.Namespace }}-credential-secrets
+  annotations:
+    # A pre-install/pre-upgrade hook: helm applies it before the Role and binding that grant create
+    # (the policy is not a kind helm orders), so a failed policy fails the install before the API
+    # holds the right. Not removed with the release: delete it by hand after an uninstall.
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
   labels:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
@@ -224,12 +232,19 @@ spec:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
-  name: {{ $name }}-credential-secrets
+  name: {{ $name }}-{{ .Release.Namespace }}-credential-secrets
+  annotations:
+    # A pre-install/pre-upgrade hook: helm applies it before the Role and binding that grant create
+    # (the policy is not a kind helm orders), so a failed policy fails the install before the API
+    # holds the right. Not removed with the release: delete it by hand after an uninstall.
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
   labels:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
 spec:
-  policyName: {{ $name }}-credential-secrets
+  policyName: {{ $name }}-{{ .Release.Namespace }}-credential-secrets
   validationActions: ["Deny"]
   matchResources:
     namespaceSelector:

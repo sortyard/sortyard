@@ -22,12 +22,16 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
 
-Every object is namespaced; nothing is cluster-wide. The shadow conductor (`shadow.*`) is a
+Every object is namespaced, except that the kubernetes credential store (the default,
+`kernel.credentialStore`) adds a cluster-scoped ValidatingAdmissionPolicy and its binding (see
+"Credential-store admission" below). The shadow conductor (`shadow.*`) is a
 migration tool for the legacy driver and stays off.
 
 ## Prerequisites
 
-- **A conformant Kubernetes cluster**, 1.27 or newer: k3s, kind, kubeadm or a managed one.
+- **A conformant Kubernetes cluster**, 1.30 or newer with the kubernetes credential store (it needs
+  ValidatingAdmissionPolicy, and an installer allowed to create cluster-scoped
+  `admissionregistration.k8s.io` objects), 1.27 or newer with another `kernel.credentialStore`: k3s, kind, kubeadm or a managed one.
   About 2 CPU and 4 GiB of memory free for Sortyard itself, plus what the worker Jobs of your
   lanes need while they run.
 - **A default StorageClass** (k3s ships `local-path`), or set `postgres.persistence.storageClass`.
@@ -82,7 +86,7 @@ reads a credential from values.
 | Postgres password (optional) | `password` | Only for `postgres.auth.existingSecret`; otherwise the chart generates one and keeps it across upgrades | `postgres.auth.existingSecret` |
 | Engine database password (optional) | `password` | Only for an engine on its own external server | `engine.database.existingSecret` |
 | Worker cluster access (optional) | `server`, `token`, `ca.crt` | Only when worker Jobs run in another cluster | `kernel.workers.clusterSecret` |
-| API credential-store access | `server`, `token`, `ca.crt` | Required when worker Jobs run in another cluster and the credential store is kubernetes (`kernel.credentialStore`); its token may only get, update and delete the four `sortyard-credential-*` Secrets and create Secrets (a create cannot be limited by name), in the worker namespace | `kernel.workers.apiClusterSecret` |
+| API credential-store access | `server`, `token`, `ca.crt` | Required when worker Jobs run in another cluster and the credential store is kubernetes (`kernel.credentialStore`); its token may only get, update and delete the four `sortyard-credential-*` Secrets and create Secrets (a create cannot be limited by name), in the worker namespace; the worker cluster must enforce the admission policy below | `kernel.workers.apiClusterSecret` |
 | Image pull secret (optional) | `.dockerconfigjson` | Only for a private mirror or a private worker image | `imagePullSecrets` (Sortyard pods); the worker Jobs' service account |
 
 ```sh
@@ -95,6 +99,22 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 ```
 
 `--from-file` keeps the value off the command line and out of your shell history.
+
+### Credential-store admission
+
+The API can create Secrets (a create cannot be limited by name in RBAC), so admission confines it
+to the four Opaque `sortyard-credential-*` Secrets; without that it could create a
+`kubernetes.io/service-account-token` Secret for another service account and read the token.
+A same-cluster install renders the policy and binding itself, as pre-install/pre-upgrade hooks
+(named `<release>-api-<namespace>-credential-secrets`, applied before the API is granted anything;
+helm leaves them after an uninstall, so delete them then). When worker Jobs run in another cluster
+you must create the same policy there **before** giving the API token create permission: a
+ValidatingAdmissionPolicy (`failurePolicy: Fail`, CREATE and UPDATE on `secrets`, `matchCondition`
+that `request.userInfo.username` is the API identity of the apiClusterSecret token), validations
+that `object.metadata.name` is one of `sortyard-credential-byos-claude`, `-byos-codex`,
+`-byok-anthropic`, `-byok-openai` and that `object.type` is absent or `Opaque`, and a binding with
+`validationActions: ["Deny"]` for the worker namespace. `helm template` of a same-cluster release
+shows the exact objects. Without it, do not grant create.
 
 ## Lanes and their checks
 
