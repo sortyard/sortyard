@@ -172,6 +172,12 @@ kernel:
       build: []
       fix: []
       review: []
+    # Agent command templates by provider (claude, codex), each {argv: [...], secrets: [...],
+    # effortFlag: "..."}. In argv `{model}` and `{effort}` are replaced by the dashboard's choice
+    # for the stage; an element that is exactly `{effort}` with no effort set is dropped, with
+    # the flag before it when that flag is effortFlag. `secrets` are more names read as in
+    # `secrets` below, given to the agent. A stage whose provider has no template runs `agents`.
+    providers: {}
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git
     # No credential belongs in this URL (or in any URL below): it is rendered into a ConfigMap

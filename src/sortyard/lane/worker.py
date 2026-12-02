@@ -106,6 +106,11 @@ class Work:
 WorkLookup = Callable[[str, str], Work]
 
 
+# A stage's (provider, model, effort); "no provider" runs the `agents` commands.
+Stage = tuple[str, str, str | None]
+NO_STAGE: Stage = ("", "", None)
+
+
 @dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
@@ -116,10 +121,12 @@ class WorkerConfig:
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
     call names no limit, `ttl` is how long a finished Job is kept, and `token_age` is how old
-    a running Job's token may get before `observe` replaces it.
+    a running Job's token may get before `observe` replaces it. `providers` gives each provider's
+    agent command template, an object with `secrets` and `render(model, effort)`: an argv.
     """
 
     agents: Mapping[str, Sequence[str]]
+    providers: Mapping[str, Any] = field(default_factory=dict)
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -146,9 +153,13 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
-def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[str, Any]:
+def brief(
+    mode: str, work: Work, call: Payload, config: WorkerConfig, stage: Stage = NO_STAGE
+) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
+    provider, model, effort = stage
+    template = config.providers.get(provider)
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
     made: dict[str, Any] = {
@@ -162,7 +173,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "base": work.base,
         "branch": branch(item),
         "spec": dict(work.spec),
-        "agent": list(config.agents[mode]),
+        "agent": template.render(model, effort) if template else list(config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -220,6 +231,7 @@ def manifest(
     config: WorkerConfig,
     deadline: int,
     labels: Mapping[str, str] | None = None,
+    provider: str = "",
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -240,9 +252,10 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
+    extra = config.providers[provider].secrets if provider in config.providers else ()
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in lane.secrets
+        for declared in dict.fromkeys([*lane.secrets, *extra])
         for secret, key in [config.secret_ref(declared)]
     ]
 
@@ -321,9 +334,10 @@ class Launcher:
         tokens: TokenSource,
         config: WorkerConfig,
         clock: Callable[[], float] = time.time,
+        stages: Callable[[str, str], Stage] = lambda *_: NO_STAGE,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        self._config, self._clock = config, clock
+        self._config, self._clock, self._stages = config, clock, stages
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -345,7 +359,8 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch = int(call["dispatch"])
         work, mint = self._mint(tenant, item, state)
-        made, label = brief(MODES[state], work, call, self._config), item_label(tenant, item)
+        stage = self._stages(tenant, MODES[state])
+        made, label = brief(MODES[state], work, call, self._config, stage), item_label(tenant, item)
         self._jobs.delete_earlier(label, dispatch)
         self._jobs.launch(
             manifest(
@@ -354,6 +369,7 @@ class Launcher:
                 self._config,
                 made["limit_seconds"],
                 {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
+                stage[0],
             ),
             brief=json.dumps(made),
             token=mint,
@@ -381,7 +397,11 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        return outcome_of(state, status.message, self._clock())
+        found = outcome_of(state, status.message, self._clock())
+        provider, model, _ = self._stages(tenant, MODES[state])
+        if found and provider in self._config.providers:  # for the chain view
+            found = {**found, "detail": {**found["detail"], "provider": provider, "model": model}}
+        return found
 
 
 def _http_status(url: str, timeout: float) -> int:

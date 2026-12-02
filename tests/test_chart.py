@@ -1557,3 +1557,20 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
     nothing = run("127.0.0.1:9")  # the discard port: nothing answers there
     assert nothing.returncode != 0 and "127.0.0.1:9" in nothing.stderr
     assert time.monotonic() - began < 60
+
+
+def test_worker_providers_render_and_an_install_without_them_renders_the_same_manifests(
+    tmp_path: pathlib.Path,
+) -> None:
+    """kernel.worker.providers renders and an install without it renders the same manifests."""
+    base = render(*kernel_values(tmp_path))
+    assert "[providers" not in json.dumps(base)
+    assert "SORTYARD_WORKER_PROVIDERS" not in json.dumps(base)
+    providers = {
+        "claude": {"argv": ["claude", "--model", "{model}"], "secrets": ["CLAUDE_KEY"]},
+        "codex": {"argv": ["codex", "-m", "{model}"], "effortFlag": "-e"},
+    }
+    docs = render(*kernel_values(tmp_path, worker={"agents": AGENTS, "providers": providers}))
+    text = json.dumps(docs)
+    assert "[providers.codex]" in text and 'effort-flag = \\"-e\\"' in text
+    assert '"value": "claude,codex"' in text

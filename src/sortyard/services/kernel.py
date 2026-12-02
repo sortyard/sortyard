@@ -50,6 +50,10 @@ The worker configuration file says how workers run in this deployment
   build = ["agent", "--build"]
   fix = ["agent", "--fix"]
   review = ["agent", "--review"]
+  [providers.codex]                                  # optional: a template per provider; its
+  argv = ["codex", "-m", "{model}", "-c", "{effort}"]  # argv replaces [agents] for a stage on it
+  secrets = ["CODEX_API_KEY"]                        # more secrets for that agent; effort-flag
+  effort-flag = "-c"                                 # goes with an unset "{effort}" element
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -77,6 +81,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
@@ -84,7 +89,7 @@ from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API, HttpGitHub
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import WorkerConfig
+from sortyard.lane.worker import Stage, WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
 
@@ -102,13 +107,56 @@ REQUIRED = (
     "SORTYARD_GITHUB_APP_KEY_FILE",
     "SORTYARD_JOBS_NAMESPACE",
 )
-_WORKER_KEYS = {"git-url", "command", "deadline", "ttl", "token-age", "agents", "secrets"}
+_WORKER_KEYS = {
+    "git-url",
+    "command",
+    "deadline",
+    "ttl",
+    "token-age",
+    "agents",
+    "secrets",
+    "providers",
+}
 _WORKER_KEYS |= {"services"}
 
 
 class SettingsError(Exception):
     """The service cannot start on its configuration. The message names what is wrong and
     never a value that could be a credential."""
+
+
+@dataclass(frozen=True)
+class Provider:
+    """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced;
+    an element that is exactly `{effort}` with none set goes, with `effort_flag` before it."""
+
+    argv: Sequence[str]
+    secrets: Sequence[str] = ()
+    effort_flag: str = ""
+
+    def render(self, model: str, effort: str | None) -> list[str]:
+        out: list[str] = []
+        for part in self.argv:
+            if part == "{effort}" and not effort:
+                out = out[:-1] if out and out[-1] == self.effort_flag else out
+            else:
+                out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
+        return out
+
+
+def stage_of(conninfo: str) -> Callable[[str, str], Stage]:
+    """What each kind of work runs on: its stored provider configuration, else its default."""
+
+    def stage(tenant: str, mode: str) -> Stage:
+        with psycopg.connect(conninfo) as conn:
+            row = conn.execute(
+                "SELECT provider, model, effort FROM sortyard.provider_config"
+                " WHERE workspace_id = %s AND stage = %s",
+                (tenant, mode),
+            ).fetchone()
+        return (row[0], row[1], row[2]) if row else PROVIDER_DEFAULTS[mode]
+
+    return stage
 
 
 def worker_config(text: str) -> WorkerConfig:
@@ -128,6 +176,14 @@ def worker_config(text: str) -> WorkerConfig:
         }
         return WorkerConfig(
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
+            providers={
+                name: Provider(
+                    [str(a) for a in p["argv"]],
+                    [str(x) for x in p.get("secrets", [])],
+                    str(p.get("effort-flag", "")),
+                )
+                for name, p in dict(raw.get("providers", {})).items()
+            },
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
             **options,
@@ -270,6 +326,7 @@ def assemble(settings: Settings) -> Runtime:
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
+        stages=stage_of(settings.conninfo),
     )
 
 

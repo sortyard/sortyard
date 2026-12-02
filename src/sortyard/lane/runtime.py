@@ -134,9 +134,11 @@ def build(
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
+    stages: Callable[[str, str], worker.Stage] = lambda *_: worker.NO_STAGE,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports."""
+    replaces the repository, secret, service or worker-image probe of the two ports; `stages`
+    gives a kind of work its (provider, model, effort), none by default."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -158,12 +160,14 @@ def build(
         gaps=gaps,
         sink=items.record_probe,
     )
+
     launcher = Launcher(
         jobs=jobs,
         lookup=work,
         tokens=lambda repository, permissions: github.token(repository, permissions).value,
         config=config,
         clock=clock,
+        stages=stages,
     )
     scheduler = Scheduler(connect, lanes, table)
     ci, merge = CiAdapter(github, target), MergeAdapter(github, target)

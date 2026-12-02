@@ -48,8 +48,10 @@ from sortyard.lane.worker import (
     Launcher,
     Work,
     WorkerConfig,
+    brief,
     item_label,
     job_name,
+    manifest,
     outcome_of,
     probes,
 )
@@ -968,3 +970,39 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
             w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
         )["text"]
         assert "CI workflow" not in text
+
+
+def test_a_review_jobs_argv_comes_from_the_codex_template_and_without_one_the_agents_argv() -> None:
+    """A review Job's argv comes from the codex template with the stored model and effort; with
+    no template the agents argv is used."""
+    from sortyard.services.kernel import Provider
+
+    template = Provider(
+        ["codex", "-m", "{model}", "--effort", "{effort}"], ["CODEX_KEY"], "--effort"
+    )
+    config = WorkerConfig(agents=AGENTS, providers={"codex": template})
+    work, review = Work(LANE, "walwarden/app", SPEC), call("w-1", "reviewing", 1)
+    stage = ("codex", "gpt-6.2-sol", "high")
+    made = brief("review", work, review, config, stage)
+    assert made["agent"] == ["codex", "-m", "gpt-6.2-sol", "--effort", "high"]
+    assert brief("review", work, review, config, ("codex", "m", None))["agent"] == [
+        "codex",
+        "-m",
+        "m",
+    ]
+    assert (
+        brief("review", work, review, config, ("claude", "opus", None))["agent"]
+        == (AGENTS["review"])
+    )
+    assert (
+        brief("review", work, review, WorkerConfig(agents=AGENTS), stage)["agent"]
+        == (AGENTS["review"])
+    )
+    names = [
+        e["name"]
+        for e in manifest("n", LANE, config, 60, None, "codex")["spec"]["template"]["spec"][
+            "containers"
+        ][0]["env"]
+    ]
+    assert "CODEX_KEY" in names
+    assert "CODEX_KEY" not in str(manifest("n", LANE, config, 60))

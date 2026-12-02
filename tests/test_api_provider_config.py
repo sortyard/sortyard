@@ -154,3 +154,16 @@ def test_concurrent_updates_audit_their_real_previous_values(api: Api) -> None:
         afters[:0] + [a for a in afters if a != read(api)["review"]["model"]]
     )
     assert read(api)["review"]["model"] in afters
+
+
+@requires_postgres
+def test_a_stage_with_a_chart_template_is_applied_and_a_fallback_says_why(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude")
+    got = read(api)
+    assert got["build"]["applied"] is True and got["build"]["reason"] is None
+    stage = next(s for s, e in got.items() if e["provider"] == "codex")
+    assert got[stage]["applied"] is False
+    assert "kernel.worker.providers.codex" in got[stage]["reason"]
+    assert f"kernel.worker.agents.{stage}" in got[stage]["reason"]

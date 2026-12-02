@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -1297,8 +1298,9 @@ def get_session(req: Request) -> Reply:
 # --- the provider configuration (owner intent I96) ------------------------------------------
 #
 # Which provider, model and effort each kind of work runs on. Stored and served here only:
-# worker Jobs start using it in sy-kernel-provider-argv, so until then every entry is reported
-# `applied: false`.
+# worker Jobs use it where the chart has a template for the provider (the kernel.worker.providers
+# the chart lists in SORTYARD_WORKER_PROVIDERS): `applied: true`. Otherwise the Job runs
+# kernel.worker.agents.<stage> and the entry says why not.
 
 PROVIDER_STAGES = ("build", "fix", "review", "view")
 PROVIDERS = ("claude", "codex")
@@ -1317,7 +1319,18 @@ _PROVIDER_ROW = (
 )
 
 
+def _applied(entry: Doc) -> Doc:
+    if entry["provider"] in os.environ.get("SORTYARD_WORKER_PROVIDERS", "").split(","):
+        return {**entry, "applied": True, "reason": None}
+    why = f"the chart has no kernel.worker.providers.{entry['provider']} template"
+    return {**entry, "reason": f"{why}: Jobs run kernel.worker.agents.{entry['stage']}"}
+
+
 def _provider_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:
+    return _applied(_stored_entry(stage, row))
+
+
+def _stored_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:
     if row is None:
         provider, model, effort = PROVIDER_DEFAULTS[stage]
         return {

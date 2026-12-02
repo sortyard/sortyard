@@ -175,6 +175,16 @@ token-age = {{ int . }}
 {{ $mode }} = {{ toJson $argv }}
 {{- end }}
 
+{{- range $name, $p := $w.providers }}
+
+[providers.{{ $name }}]
+argv = {{ toJson (required (printf "kernel.worker.providers.%s.argv is required" $name) $p.argv) }}
+secrets = {{ toJson (default (list) $p.secrets) }}
+{{- with $p.effortFlag }}
+effort-flag = {{ toJson . }}
+{{- end }}
+{{- end }}
+
 [secrets]
 {{- range $name, $ref := $w.secrets }}
 {{ toJson $name }} = { secret = {{ toJson (required (printf "kernel.worker.secrets.%s.secret is required" $name) $ref.secret) }}, key = {{ toJson (required (printf "kernel.worker.secrets.%s.key is required" $name) $ref.key) }} }
