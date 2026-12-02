@@ -238,18 +238,13 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: {{ include "sortyard.kernel.workers.namespace" . | quote }}
 ---
+# An ordinary release object: an uninstall removes it, so no grant outlives the release (a hook
+# binding would be left behind and could grant creation before a reinstall's policy exists).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}
   namespace: {{ include "sortyard.kernel.workers.namespace" . }}
-  annotations:
-    # Helm applies plain objects in its kind order, and admission objects come last: as an ordinary
-    # object the grant would exist before the policy confining it. A post hook runs only after every
-    # release object (the policy and its binding) is installed, so a failed install never leaves the
-    # grant. An orphan after uninstall names a deleted Role and grants nothing.
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
   labels:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
