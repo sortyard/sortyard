@@ -62,9 +62,11 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
-    fake.check(repo, head, "test", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n")
+    fake.check(
+        repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n"
+    )
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
-        ("test", "completed", "success")
+        ("test", "completed", "failure")
     ]
     fake.granted["walwarden"]["actions"] = "read"
     (said,) = port.failed_output(token, REPO, head, ["test"])

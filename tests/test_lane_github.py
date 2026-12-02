@@ -146,15 +146,44 @@ def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> N
         for name in names:
             w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
         many = w.port.failed_output(token, REPO, pull.head, [*names, "ghost"])
-        assert len(many) == CHECKS + 1 and many[-1]["check"] == f"{len(names) + 1 - CHECKS} more"
+        assert (
+            len(many) == CHECKS + 1 and many[-1]["check"] == f"(and {len(names) + 1 - CHECKS} more)"
+        )
         assert (
             sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many)
             < ROOM + CHECKS * 150
         )
-        assert any(e["log"].startswith("unavailable: not read") for e in many[:-1])
+        assert all(e["summary"].endswith("[cut]") for e in many[:-1])  # each had its share
         ghost = w.port.failed_output(token, REPO, pull.head, ["ghost"])
         assert ghost == [{"check": "ghost", "output": ghost[0]["output"]}]
         assert "no run" in ghost[0]["output"]
+
+
+def test_checks_share_the_output_budget_and_a_cut_line_says_so() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "a", "failure", output={"summary": "A"}, log=b"x" * 25_000)
+        w.fake.check(w.repo, pull.head, "b", "failure", output={"summary": "B"}, log=b"short\n")
+        token = w.port.token(REPO, {"checks": "read"})
+        a, b = w.port.failed_output(token, REPO, pull.head, ["a", "b"])
+        assert a["log"].split("): ")[1].startswith("[cut] x") and a["summary"] == "A"
+        assert b["summary"] == "B" and b["log"].endswith("): short")
+        # A run that passed on a later look is not reported as the failure.
+        w.fake.check(w.repo, pull.head, "a", "success")
+        (again,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert "passed" in again["output"]
+
+
+def test_a_red_answer_with_many_long_failed_names_stays_under_the_configmap_limit() -> None:
+    with world() as w:
+        pull = w.open()
+        for n in range(256):
+            w.fake.check(w.repo, pull.head, f"{n:03}" + "\U0001f600" * 61, "failure")
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        sent = json.dumps(red["detail"], ensure_ascii=False).encode()
+        assert len(sent) < 100_000 and "more)" in red["detail"]["finding"]
 
 
 def test_a_log_that_ends_early_is_unavailable_not_read() -> None:

@@ -524,8 +524,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             output = self._port.failed_output(token, target.repository, pull.head, names)
+            names = [entry["check"] for entry in output]  # bounded: at most 50, and a count
+            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **found, "output": output})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
@@ -557,12 +558,10 @@ class MergeAdapter(_Adapter):
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
+            pair = self._port.parents(token, repository, sha)
+            if len(pair) != 2 or not self._port.on_branch(token, repository, pull.base, pair[1]):
                 return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            sha = parents[0]
+            sha = pair[0]
         return bool(sha == reviewed)
 
     def _look(

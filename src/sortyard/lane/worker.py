@@ -180,7 +180,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             if detail.get("findings")
             else "Fix this finding and nothing else; if the change does not cause it, commit "
             "nothing:",
-            json.dumps(detail, indent=2, sort_keys=True),
+            json.dumps(detail, indent=2, sort_keys=True, ensure_ascii=False),
         ]
         # Failed checks reach the brief by name, from checking with their output as well.
         if detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED):
@@ -355,7 +355,7 @@ class Launcher:
                 made["limit_seconds"],
                 {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
             ),
-            brief=json.dumps(made),
+            brief=json.dumps(made, ensure_ascii=False),
             token=mint,
             stamp=str(int(self._clock())),
         )
