@@ -147,13 +147,8 @@ class Lane:
     projects: tuple[str, ...] = ()  # the only projects whose items it takes; none named, any
 
     def declares(self, need: Need) -> bool:
-        if need.kind in _UNNAMED:
-            return not need.name
-        if need.kind == REPOSITORY:
-            return need.name in self.repositories
-        if need.kind == SECRET:
-            return need.name in self.secrets
-        return need.kind == SERVICE and need.name in self.services
+        named = {REPOSITORY: self.repositories, SECRET: self.secrets, SERVICE: self.services}
+        return not need.name if need.kind in _UNNAMED else need.name in named.get(need.kind, ())
 
     def check(self, need: Need | str) -> Need:
         """The need, if this lane declares it; `CapabilityError` (`undeclared-need`) if not."""
@@ -196,6 +191,19 @@ def _image(raw: Mapping[str, Any], key: str, lane: str) -> Image:
             f"images.{key} is {reference!r}; an image is pinned as name@sha256:<64 hex digits>",
         )
     return Image(reference, match.group(1))
+
+
+def _limit(raw: Mapping[str, Any], key: str, lane: str, strict: bool) -> timedelta | None:
+    """A duration the file may give under `key`; `strict` takes only a string such as 30m."""
+    text = raw.get(key)
+    if text is None:
+        return None
+    try:
+        if strict and (not isinstance(text, str) or not re.fullmatch(r"[0-9]+[smhd]", text)):
+            raise ValueError(f"not a duration: {text!r} (use a string such as 30m)")
+        return parse_duration(str(text))
+    except ValueError as error:
+        raise _fail("malformed-file", lane, f"{key}: {error}") from error
 
 
 def _entries(raw: Mapping[str, Any], section: str, lane: str) -> list[Mapping[str, Any]]:
@@ -250,7 +258,8 @@ def load(text: str) -> Lane:
         digests = f"worker {worker.digest}, ci {ci.digest}"
         raise _fail("worker-image-is-ci-image", lane, f"the image digests differ: {digests}")
 
-    for secret in _entries(raw, "secrets", lane):
+    secrets = _entries(raw, "secrets", lane)
+    for secret in secrets:
         optional = secret.get("optional", False)
         if not isinstance(optional, bool):
             raise _fail("malformed-file", lane, f"secret {secret['name']!r}: optional is a boolean")
@@ -279,23 +288,8 @@ def load(text: str) -> Lane:
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
     gap_limit_text = raw.get("gap-limit")
-    gap_limit: timedelta | None = None
-    if gap_limit_text is not None:
-        try:
-            gap_limit = parse_duration(str(gap_limit_text))
-        except ValueError as error:
-            raise _fail("malformed-file", lane, f"gap-limit: {error}") from error
-
-    check_limit_text = raw.get("check-limit")
-    check_limit: timedelta | None = None
-    if check_limit_text is not None:
-        try:
-            text = check_limit_text
-            if not isinstance(text, str) or not re.fullmatch(r"[0-9]+[smhd]", text):
-                raise ValueError(f"not a duration: {text!r} (use a string such as 30m)")
-            check_limit = parse_duration(check_limit_text)
-        except ValueError as error:
-            raise _fail("malformed-file", lane, f"check-limit: {error}") from error
+    gap_limit = _limit(raw, "gap-limit", lane, strict=False)
+    check_limit = _limit(raw, "check-limit", lane, strict=True)
 
     declared = Lane(
         name=lane,
@@ -304,7 +298,7 @@ def load(text: str) -> Lane:
         ci_image=ci,
         runner_pool=_text(raw, "runner-pool", lane),
         repositories=repositories,
-        secrets=tuple(entry["name"] for entry in _entries(raw, "secrets", lane)),
+        secrets=tuple(entry["name"] for entry in secrets),
         services=tuple(entry["name"] for entry in _entries(raw, "services", lane)),
         defaults=(),
         gap_limit=gap_limit,
