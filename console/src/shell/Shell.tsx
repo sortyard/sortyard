@@ -1,0 +1,103 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { Badge } from "../components/ui/badge";
+import { NAV_ITEMS } from "./nav-items";
+import {
+  PROJECT_KEY,
+  THEME_KEY,
+  Unauthorized,
+  fetchProjects,
+  type ItemProject,
+  type Session,
+} from "./session";
+
+function initialTheme(): "light" | "dark" {
+  return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+}
+
+export function Shell({
+  session,
+  onSignOut,
+  onUnauthorized,
+  children,
+}: {
+  session: Session;
+  onSignOut: () => void;
+  onUnauthorized: () => void;
+  children?: ReactNode;
+}) {
+  const [theme, setTheme] = useState(initialTheme);
+  const [projects, setProjects] = useState<ItemProject[]>([]);
+  const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    let live = true;
+    fetchProjects(session.workspace_id).then(
+      (p) => live && setProjects(p),
+      (e) => {
+        if (live && e instanceof Unauthorized) onUnauthorized();
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [session.workspace_id, onUnauthorized]);
+
+  function pick(id: string) {
+    setProject(id);
+    if (id) sessionStorage.setItem(PROJECT_KEY, id);
+    else sessionStorage.removeItem(PROJECT_KEY);
+  }
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+      <aside className="flex w-56 flex-col gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
+        <div className="text-lg font-semibold">Sortyard</div>
+        <nav aria-label="Main" className="flex flex-col gap-1">
+          {NAV_ITEMS.map((n) => (
+            <a key={n.id} href={`#${n.id}`} className="rounded px-2 py-1 hover:bg-slate-100 dark:hover:bg-slate-700">
+              {n.label}
+            </a>
+          ))}
+        </nav>
+        <div className="mt-auto flex flex-col gap-2 text-sm">
+          <div>
+            Role: <Badge>{session.role}</Badge>
+          </div>
+          <div>
+            Workspace: <span data-testid="workspace">{session.workspace_id}</span>
+          </div>
+          <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")} className="rounded border px-2 py-1">
+            {theme === "dark" ? "Light theme" : "Dark theme"}
+          </button>
+          <button onClick={onSignOut} className="rounded border px-2 py-1">
+            Sign out
+          </button>
+        </div>
+      </aside>
+      <div className="flex flex-1 flex-col">
+        <header className="flex items-center gap-2 border-b border-slate-200 bg-white px-6 py-3 dark:border-slate-700 dark:bg-slate-800">
+          <label htmlFor="project-picker">Project</label>
+          <select
+            id="project-picker"
+            value={project}
+            onChange={(e) => pick(e.target.value)}
+            className="rounded border border-slate-300 px-2 py-1 text-slate-900"
+          >
+            <option value="">All projects</option>
+            {projects.map((p) => (
+              <option key={p.project_id} value={p.project_id}>
+                {p.project_id}
+              </option>
+            ))}
+          </select>
+        </header>
+        <main className="flex-1 p-6">{children}</main>
+      </div>
+    </div>
+  );
+}
