@@ -317,8 +317,7 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        owner = repository.split("/", 1)[0]
-        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
+        query = {"head": f"{repository.split('/', 1)[0]}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -359,9 +358,10 @@ class HttpGitHub:
         found: list[Check] = []
         page = 1
         while True:
-            query = {"per_page": 100, "page": page}
             path = f"/repos/{repository}/commits/{sha}/check-runs"
-            total, runs = self._read(shape, "GET", path, token, query=query)
+            total, runs = self._read(
+                shape, "GET", path, token, query={"per_page": 100, "page": page}
+            )
             found += runs
             if not runs or len(found) >= total:
                 return tuple(found)
@@ -486,10 +486,7 @@ class _Adapter:
             return False
         return True
 
-    def _look(
-        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
-    ) -> Observation:
-        raise NotImplementedError
+    _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so

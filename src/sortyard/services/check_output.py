@@ -33,6 +33,7 @@ from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, T
 
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
 ROOM, SECONDS = 24_000, 15  # all summaries and logs together; one deadline for the reads
+CAP = 16_000_000  # bytes of any one reply
 UNREAD = "unavailable: "
 READ = {"actions": "read", "checks": "read"}
 FAILED = (
@@ -63,24 +64,20 @@ def _done(run: dict[str, Any]) -> bool:
 
 
 def _share(entries: list[dict[str, str]]) -> None:
-    """Cut summaries and logs to `ROOM` together: those that fit keep all they have, and the
-    rest share what is left equally (the smallest first, so nothing that fits is cut). A log
-    that could not be read is a few words about why, not text to cut."""
-
-    def read(entry: dict[str, str]) -> str:
-        return "" if entry["log"].startswith(UNREAD) else entry["log"]
-
-    kept = sorted(entries, key=lambda e: len(e["summary"]) + len(read(e)))
+    """Cut summaries and logs (`tail`, when read) to `ROOM` together: those that fit keep all
+    they have, and the rest share what is left equally (the smallest first, so nothing that
+    fits is cut)."""
+    kept = sorted(entries, key=lambda e: len(e["summary"]) + len(e.get("tail", "")))
     room = ROOM
     for left, entry in zip(range(len(kept), 0, -1), kept, strict=True):
-        share, log = room // left, read(entry)
+        share, log = max(room, 0) // left, entry.get("tail", "")
         if len(entry["summary"]) + len(log) > share:
             # the summary keeps half the share, or more when the log leaves the rest unused
             keep = min(len(entry["summary"]), max(share // 2, share - len(log) - 6))
             entry["summary"] = _clean(entry["summary"], keep)
             if log:
-                entry["log"] = _tail(log, share - len(entry["summary"]))
-        room -= len(entry["summary"]) + len(read(entry))
+                entry["tail"] = _tail(log, share - len(entry["summary"]))
+        room -= len(entry["summary"]) + len(entry.get("tail", ""))
 
 
 def _tail(log: str, limit: int) -> str:
@@ -92,6 +89,45 @@ def _tail(log: str, limit: int) -> str:
         if limit > 0
         else "not read: the output budget is spent"
     )
+
+
+class _Bounded:
+    """A reply read no later than `stop` and to at most `CAP` bytes: `read` is a loop of single
+    receives with the deadline checked after each, so a slow trickle ends with the deadline."""
+
+    def __init__(self, reply: Any, stop: float) -> None:
+        self._reply, self._stop = reply, stop
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reply, name)
+
+    def __enter__(self) -> _Bounded:
+        return self
+
+    def __exit__(self, *error: Any) -> None:
+        self._reply.close()
+
+    def read(self, size: int = -1) -> bytes:
+        got = b""
+        while chunk := self._reply.read1(65_536):
+            got += chunk
+            if time.monotonic() > self._stop or len(got) > CAP:
+                raise TimeoutError
+        return got
+
+
+class _Opener:
+    """The client's opener, whose replies (and error replies) are `_Bounded`."""
+
+    def __init__(self, opener: Any, stop: float) -> None:
+        self._opener, self._stop = opener, stop
+
+    def open(self, request: Any, timeout: float) -> Any:
+        try:
+            return _Bounded(self._opener.open(request, timeout=timeout), self._stop)
+        except urllib.error.HTTPError as error:
+            error.read = _Bounded(error, self._stop).read  # type: ignore[method-assign, assignment]
+            raise
 
 
 class CheckOutput(HttpGitHub):
@@ -116,11 +152,11 @@ class CheckOutput(HttpGitHub):
         got = [dict(entry) for entry in entries]  # the thread may still be working: a copy
         for name in names[len(got) :]:
             got.append({"check": _clean(name, TITLE), "output": "not read: time is spent"})
-        texts = [e for e in got if "log" in e]
+        texts = [e for e in got if "summary" in e]
         _share(texts)
         for entry in texts:
-            if not entry["log"].startswith(UNREAD):
-                entry["log"] = f"the last lines of its job's log (data): {entry['log']}"
+            if "tail" in entry:  # read: its text, whatever it says, is data
+                entry["log"] = f"the last lines of its job's log (data): {entry.pop('tail')}"
         return got
 
     def _gather(
@@ -140,8 +176,8 @@ class CheckOutput(HttpGitHub):
             runs, said = {}, f"unavailable: {_why(error)}"
         else:
             said = "unavailable: GitHub lists no run of that name for the commit"
-        logs: Token | Exception | None = None
-        for name in names:
+        reads: list[tuple[dict[str, str], dict[str, Any]]] = []
+        for name in names:  # every entry first, so a slow log costs no other check its output
             run = runs.get(name)
             if run is None or str(run.get("conclusion")) in PASSED or not _done(run):
                 now = (
@@ -165,23 +201,29 @@ class CheckOutput(HttpGitHub):
                 "log": f"{UNREAD}not read: time is spent",
             }
             entries.append(entry)
+            reads.append((entry, run))
+        logs: Token | Exception | None = None
+        client = self._within(stop)
+        for entry, run in reads:
             try:
                 if time.monotonic() >= stop:
                     raise GitHubError(0, "GET", "", "not read: time is spent")
                 if logs is None:  # one token for every log; a refusal is the same for each
                     try:
-                        logs = self._within(stop).token(repository, READ)
+                        logs = client.token(repository, READ)
                     except FAILED as error:
                         logs = error
                 if isinstance(logs, Exception):
                     raise logs
-                entry["log"] = self._within(stop)._log(logs, repository, int(run["id"]), LOG, stop)
+                entry["tail"] = client._log(logs, repository, int(run["id"]), LOG, stop)
+                entry.pop("log")
             except FAILED as error:
                 entry["log"] = f"{UNREAD}{_why(error)}"
 
     def _within(self, stop: float) -> CheckOutput:
         """This client with a request timeout the deadline leaves room for (at most 5 s)."""
         client = copy.copy(self)
+        client._opener = _Opener(self._opener, stop)  # type: ignore[assignment]
         client._timeout = min(self._timeout, 5, max(stop - time.monotonic(), 0.5))
         return client
 

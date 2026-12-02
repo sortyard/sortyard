@@ -1060,15 +1060,15 @@ def test_fitting_output_is_not_cut_and_a_cut_log_is_marked() -> None:
     from sortyard.services import check_output as co
 
     mine = [
-        {"summary": "s" * 4000, "log": "l" * 15_000},
-        {"summary": "s" * 4000, "log": "l" * 5},
+        {"summary": "s" * 4000, "tail": "l" * 15_000},
+        {"summary": "s" * 4000, "tail": "l" * 5},
     ]
     co._share(mine)
-    assert len(mine[0]["log"]) == 15_000 and len(mine[0]["summary"]) == 4000
-    big = [{"summary": "s", "log": "l" * 20_000} for _ in range(5)]
+    assert len(mine[0]["tail"]) == 15_000 and len(mine[0]["summary"]) == 4000
+    big = [{"summary": "s", "tail": "l" * 20_000} for _ in range(5)]
     co._share(big)
-    assert all(e["log"].startswith("[cut] ") for e in big)
-    assert sum(len(e["summary"]) + len(e["log"]) for e in big) <= ROOM + 30
+    assert all(e["tail"].startswith("[cut] ") for e in big)
+    assert sum(len(e["summary"]) + len(e["tail"]) for e in big) <= ROOM + 30
 
 
 def test_a_log_tail_keeps_blank_lines_a_null_title_is_marked_and_names_stay_whole() -> None:
@@ -1141,7 +1141,7 @@ def test_a_deadline_keeps_what_was_read_and_marks_the_rest(monkeypatch: pytest.M
         release.set()
         assert a["log"].endswith("): seen") and a["title"] == "a"
         assert b["title"] == "b" and b["log"].startswith("unavailable: not read")
-        assert c["output"].startswith("not read")
+        assert c["title"] == "c" and c["log"].startswith("unavailable: not read")
 
 
 def test_a_refused_log_token_is_asked_for_once_and_not_cut_as_log_text() -> None:
@@ -1161,7 +1161,50 @@ def test_a_refused_log_token_is_asked_for_once_and_not_cut_as_log_text() -> None
 def test_a_log_that_needs_little_leaves_the_summary_its_room() -> None:
     from sortyard.services import check_output as co
 
-    mine = [{"summary": "s" * 4000, "log": "l"} for _ in range(6)]
+    mine = [{"summary": "s" * 4000, "tail": "l"} for _ in range(6)]
     co._share(mine)
-    assert all(len(e["summary"]) >= 3990 and e["log"] == "l" for e in mine)
-    assert sum(len(e["summary"]) + len(e["log"]) for e in mine) <= ROOM
+    assert all(len(e["summary"]) >= 3990 and e["tail"] == "l" for e in mine)
+    assert sum(len(e["summary"]) + len(e["tail"]) for e in mine) <= ROOM
+
+
+def test_the_budget_never_underflows_and_a_log_that_says_unavailable_is_still_log_text() -> None:
+    from sortyard.services import check_output as co
+
+    many = [{"summary": "s" * 4000} for _ in range(5000)]
+    co._share(many)
+    assert sum(len(e["summary"]) for e in many) < 5000 * 20
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "a", "failure", log=b"unavailable: " + b"x" * 30_000)
+        token = w.port.token(REPO, {"checks": "read"})
+        (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert "(data): " in a["log"] and len(a["log"]) < ROOM + 200
+
+
+def test_a_stalled_log_costs_no_check_its_conclusion_or_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        release = threading.Event()
+        monkeypatch.setattr(check_output, "SECONDS", 0.5)
+        real = check_output.CheckOutput._log
+
+        def stalls(self: Any, *args: Any) -> Any:
+            release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_log", stalls)
+        pull = w.open()
+        for name in ("a", "b", "c"):
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": name + "!"})
+        token = w.port.token(REPO, {"checks": "read"})
+        entries = w.port.failed_output(token, REPO, pull.head, ["a", "b", "c"])
+        release.set()
+        assert [e["summary"] for e in entries] == ["a!", "b!", "c!"]
+        assert all(e["conclusion"] == "failure" for e in entries)
