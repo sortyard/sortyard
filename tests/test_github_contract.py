@@ -61,10 +61,16 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
-    fake.check(repo, head, "test")
+    fake.check(repo, head, "test", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n")
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
         ("test", "completed", "success")
     ]
+    (run,) = port.checks(token, REPO, head)
+    fake.granted["walwarden"]["actions"] = "read"
+    logs = port.token(REPO, {"actions": "read"})
+    assert run.output == ("T", "S") and port.job_log(logs, REPO, run.id, 100) == "one\ntwo\n"
+    assert refused(lambda: port.job_log(logs, REPO, 1, 100)) == 404
+    assert refused(lambda: port.job_log(token, REPO, run.id, 100)) == 403
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (
@@ -258,8 +264,19 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
             f"/app/installations/{installation}/access_tokens",
             None,
             {"repositories": ["app"], "permissions": ALL},
-        )
+        ),
+        (
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            None,
+            {"repositories": ["app"], "permissions": {"actions": "read"}},
+        ),
     ]
+    job = sent("actions/download-job-logs-for-workflow-run")[0][1].split("/")[-2]
+    assert sent("actions/download-job-logs-for-workflow-run")[0][:2] == (
+        "GET",
+        f"/repos/{REPO}/actions/jobs/{job}/logs",
+    )
     listing = {"head": "walwarden:sortyard/ITEM-1", "state": "all", "per_page": "100"}
     assert sent("pulls/list")[0] == ("GET", f"/repos/{REPO}/pulls", listing, None)
     assert sent("pulls/get")[0] == ("GET", f"/repos/{REPO}/pulls/{pull.number}", None, None)
@@ -298,7 +315,7 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
         assert scheme == "Bearer"
         if seen.operation.startswith("apps/"):
             assert credential.count(".") == 2 and credential != token.value
-        else:
+        elif "logs" not in seen.operation:  # (read with the Actions token minted for it)
             assert credential == token.value
 
 

@@ -973,3 +973,67 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_a_failed_checks_output_and_log_tail_reach_red_and_an_unreadable_log_says_so() -> None:
+    """Red carries each failed check's conclusion, title, summary and the bounded tail of its
+    job log (read with its own Actions token); a log that cannot be read says so, and the
+    finding stays the names alone."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        head = w.open().head
+        lines = "".join(f"line {n}\0\n" for n in range(500))
+        w.fake.check(
+            w.repo,
+            head,
+            "test",
+            "failure",
+            output={"title": "T", "summary": "x" * 5000},
+            log=lines.encode(),
+        )
+        w.fake.check(w.repo, head, "lint", "timed_out")
+        # The installation grants no Actions read yet: the logs are unreadable, the names stay.
+        w.fake.granted["walwarden"].pop("actions", None)
+        red = ci(call("checking"))
+        assert red is not None and red["detail"]["finding"] == "checks failed: lint, test"
+        lint, test = red["detail"]["output"]
+        assert lint["conclusion"] == "timed_out" and lint["summary"] == "(none given)"
+        assert test["summary"] == "x" * 4000 + " [cut]" and test["title"] == "T"
+        assert "unavailable" in test["log"] and "unavailable" in lint["log"]
+        w.fake.granted["walwarden"]["actions"] = "read"
+        same = ci(call("checking"))
+        assert same is not None and same["detail"]["finding"] == red["detail"]["finding"]
+        lint, test = same["detail"]["output"]
+        assert "unavailable" in lint["log"]  # a check run with no log of its own (404)
+        rows = test["log"].split("\n")
+        assert test["log"].startswith("the last lines: ") and "\0" not in test["log"]
+        assert rows[-2] == "line 499" and len(rows) <= 201 and len(test["log"]) <= 20_100
+        # A reply that ends before it says it would is not a log.
+        w.fake.short_logs = True
+        assert "unavailable" in ci(call("checking"))["detail"]["output"][1]["log"]  # type: ignore[index]
+
+
+def test_many_failed_checks_all_get_an_entry_and_the_output_fits_one_config_map() -> None:
+    """Each of many failed checks is in the output, the ones past the room marked as not read,
+    and the whole stays far below the 1 MiB of a ConfigMap, even doubled and escaped."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of)
+        head = w.open().head
+        w.fake.granted["walwarden"]["actions"] = "read"
+        big = {"title": "\U0001d538" * 500, "summary": "\U0001d538" * 4000}
+        for n in range(25):
+            w.fake.check(
+                w.repo,
+                head,
+                f"c{n:02}",
+                "failure",
+                output=big,
+                log=("\U0001d538" * 30_000).encode(),
+            )
+        red = ci(call("checking"))
+        assert red is not None
+        output = red["detail"]["output"]
+        assert [each["check"] for each in output] == [f"c{n:02}" for n in range(25)]
+        assert all(each["log"].startswith(("the last", "unavailable: not read")) for each in output)
+        assert "unavailable: not read" in output[-1]["log"]
+        assert 2 * len(json.dumps(red["detail"])) < 1_000_000
