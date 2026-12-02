@@ -27,21 +27,30 @@ export function onSessionRejected(fn: () => void): () => void {
 }
 
 export const getToken = (): string | null => sessionStorage.getItem(TOKEN_KEY);
-export const setToken = (token: string): void => sessionStorage.setItem(TOKEN_KEY, token);
+// Bumped on every sign-in and sign-out, so a response can tell whether it belongs to
+// the session it was issued under even when the new session reuses the same token.
+let sessionEpoch = 0;
+export const getEpoch = (): number => sessionEpoch;
+export function setToken(token: string): void {
+  sessionEpoch++;
+  sessionStorage.setItem(TOKEN_KEY, token);
+}
 export function clearSession(): void {
+  sessionEpoch++;
   sessionStorage.removeItem(TOKEN_KEY);
   sessionStorage.removeItem(PROJECT_KEY);
 }
 
 /** GET an API path with the bearer token; a 401 clears the session and throws Unauthorized. */
 export async function apiGet<T>(path: string, token: string | null = getToken()): Promise<T> {
+  const epoch = sessionEpoch;
   const res = await fetch(path, {
     headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
   });
   if (res.status === 401) {
-    // Only clear if the rejected token is still the current one: a late 401 from a
-    // previous sign-in must not erase a newer session.
-    if (getToken() === token) {
+    // Only clear if no sign-in or sign-out happened since the request was issued: a late
+    // 401 from a previous session must not erase a newer one, even with the same token.
+    if (sessionEpoch === epoch && getToken() === token) {
       clearSession();
       unauthorizedListeners.forEach((fn) => fn());
     }

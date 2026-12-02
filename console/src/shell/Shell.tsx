@@ -28,6 +28,7 @@ export function Shell({
   const [theme, setTheme] = useState(initialTheme);
   const [projects, setProjects] = useState<ItemProject[]>([]);
   const [projectsFailed, setProjectsFailed] = useState(false);
+  const [active, setActive] = useState(NAV_ITEMS[0].id);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
 
   useEffect(() => {
@@ -39,7 +40,12 @@ export function Shell({
     let live = true;
     setProjectsFailed(false);
     fetchProjects(session.workspace_id).then(
-      (p) => live && setProjects(p),
+      (p) => {
+        if (!live) return;
+        setProjects(p);
+        // A remembered project that is no longer listed (no items, or out of scope) is dropped.
+        if (project && !p.some((x) => x.project_id === project)) pick("");
+      },
       (e) => {
         if (!live) return;
         if (e instanceof Unauthorized) onUnauthorized();
@@ -63,9 +69,14 @@ export function Shell({
         <div className="text-lg font-semibold">Sortyard</div>
         <nav aria-label="Main" className="flex flex-col gap-1">
           {NAV_ITEMS.map((n) => (
-            <a key={n.id} href={`#${n.id}`} className="rounded px-2 py-1 hover:bg-slate-100 dark:hover:bg-slate-700">
+            <button
+              key={n.id}
+              onClick={() => setActive(n.id)}
+              aria-current={active === n.id ? "page" : undefined}
+              className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
               {n.label}
-            </a>
+            </button>
           ))}
         </nav>
         <div className="mt-auto flex flex-col gap-2 text-sm">
@@ -105,7 +116,11 @@ export function Shell({
             </span>
           )}
         </header>
-        <main className="flex-1 p-6">{children}</main>
+        <main className="flex-1 p-6">
+          <section id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}>
+            {children}
+          </section>
+        </main>
       </div>
     </div>
   );
