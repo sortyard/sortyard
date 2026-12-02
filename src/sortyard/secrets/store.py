@@ -11,6 +11,7 @@ estate that keeps credentials elsewhere registers its own store under that group
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Callable, Mapping
 from importlib import metadata
@@ -39,7 +40,7 @@ class CredentialStore(Protocol):
         """The slot's files. Kernel-side code only; the API never calls this."""
 
 
-def resolve(environ: Mapping[str, str] = os.environ) -> Callable[[], CredentialStore]:
+def resolve(environ: Mapping[str, str] = os.environ) -> Callable[..., CredentialStore]:
     """The factory of the store SORTYARD_CREDENTIAL_STORE names; an unknown name raises.
 
     The service calls this at start, so a misspelt store stops it there instead of failing
@@ -59,9 +60,16 @@ def resolve(environ: Mapping[str, str] = os.environ) -> Callable[[], CredentialS
         )
     if not callable(loaded):
         raise CredentialStoreError(f"credential store {name!r} is not callable")
-    return loaded  # type: ignore[no-any-return]  # called with environ= by open_store
+    return loaded  # type: ignore[no-any-return]  # open_store passes environ= when it takes one
 
 
 def open_store(environ: Mapping[str, str] = os.environ) -> CredentialStore:
-    """Open the named store; its factory is called with `environ=` (the same mapping)."""
-    return resolve(environ)(environ=environ)  # type: ignore[call-arg]
+    """Open the named store; its factory gets `environ=` when it accepts one, else no argument."""
+    factory = resolve(environ)
+    try:
+        params = inspect.signature(factory).parameters.values()
+    except (TypeError, ValueError):
+        params = {}.values()
+    if any(p.name == "environ" or p.kind is p.VAR_KEYWORD for p in params):
+        return factory(environ=environ)
+    return factory()

@@ -102,6 +102,10 @@ def test_the_store_is_selected_by_entry_point_and_an_unknown_one_fails(
         metadata, "entry_points", lambda **kw: [point, *real(**kw)] if kw.get("group") else real()
     )
     assert resolve({"SORTYARD_CREDENTIAL_STORE": "mine"}) == Mine  # type: ignore[comparison-overlap]
+    from sortyard.secrets import open_store
+
+    # a zero-argument factory opens too
+    assert isinstance(open_store({"SORTYARD_CREDENTIAL_STORE": "mine"}), Mine)
     with pytest.raises(CredentialStoreError, match="nope"):
         resolve({"SORTYARD_CREDENTIAL_STORE": "nope"})
 

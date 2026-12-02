@@ -4,6 +4,9 @@
 {{- $kubeStore := eq (.Values.kernel.credentialStore | default "kubernetes") "kubernetes" }}
 {{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) $kubeStore }}
 {{- $clusterSecret = .Values.kernel.workers.apiClusterSecret | default "" }}
+{{- if not $clusterSecret }}
+{{- fail "kernel.workers.apiClusterSecret is required when the workers run in another cluster and the credential store is kubernetes: without it the API would use its own cluster for the worker namespace's Secrets (set kernel.credentialStore to another store to go without)" }}
+{{- end }}
 {{- if and $clusterSecret (eq $clusterSecret .Values.kernel.workers.clusterSecret) }}
 {{- fail "kernel.workers.apiClusterSecret must differ from kernel.workers.clusterSecret: the API must not mount the kernel's worker-cluster token" }}
 {{- end }}
@@ -166,10 +169,10 @@ metadata:
     app.kubernetes.io/component: api
 {{- if and .Values.kernel.workers.sameCluster $kubeStore }}
 ---
-# The four credential Secrets, empty: the API only replaces them. It has no create on Secrets
-# (a create cannot be limited by name, and with it a compromised API could create a
-# service-account-token Secret and read another account's token). A helm upgrade leaves the
-# data a put wrote: the chart declares none.
+# The four credential Secrets, empty: the API replaces them. A helm upgrade leaves the data a
+# put wrote: the chart declares none. helm.sh/resource-policy keep: selecting another store
+# later drops them from the release without deleting the credentials in them (a put replaces
+# the metadata, so a written Secret carries no annotation).
 {{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
 ---
 apiVersion: v1
@@ -178,15 +181,18 @@ type: Opaque
 metadata:
   name: sortyard-credential-{{ $slot }}
   namespace: {{ include "sortyard.kernel.workers.namespace" $ }}
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     {{- include "sortyard.labels" $ | nindent 4 }}
     app.kubernetes.io/component: api
     sortyard.io/credential: "true"
 {{- end }}
 ---
-# The credential store (src/sortyard/secrets) in the worker namespace: get and update on exactly
-# the four credential Secrets. No create, no delete (a remove blanks the Secret). The API never
-# reads a value back: describe asks for metadata only. Nothing else.
+# The credential store (src/sortyard/secrets) in the worker namespace: get, update and delete on exactly
+# the four credential Secrets, and create on Secrets (a create cannot be limited by name; it
+# is the fallback when a slot's Secret is missing). The API never reads a value back: describe
+# asks for metadata only. Nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -202,7 +208,10 @@ rules:
       {{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
       - sortyard-credential-{{ $slot }}
       {{- end }}
-    verbs: ["get", "update"]
+    verbs: ["get", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

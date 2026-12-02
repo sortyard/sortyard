@@ -1077,7 +1077,8 @@ def test_rendering_fails_when_a_required_secret_reference_is_missing(
     ]
     assert password["valueFrom"]["secretKeyRef"] == {"name": "pg", "key": "password"}
     remote = {"sameCluster": False, "clusterSecret": "lanes"}
-    render(*kernel_values(tmp_path, workers=remote))  # apiClusterSecret is optional
+    assert "apiClusterSecret is required" in render_fails(*kernel_values(tmp_path, workers=remote))
+    render(*kernel_values(tmp_path, credentialStore="vault", workers=remote))
     render(*kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "api"}))
     assert "must differ from kernel.workers.clusterSecret" in render_fails(
         *kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "lanes"})
@@ -1581,7 +1582,7 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
 def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_namespace(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The API's Role: get/update on the four credential Secrets, no create, no delete."""
+    """The API's Role: get/update/delete on the four credential Secrets, and create."""
     from sortyard.secrets.slots import secret_names
 
     for namespace in ("", "lanes"):
@@ -1593,10 +1594,11 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
             namespace or NAMESPACE
         )
         by_verbs = {tuple(rule["verbs"]): rule for rule in role["rules"]}
-        assert len(role["rules"]) == 1
+        assert len(role["rules"]) == 2
         for rule in role["rules"]:
             assert rule["apiGroups"] == [""] and rule["resources"] == ["secrets"]
-        named_rule = by_verbs[("get", "update")]
+        named_rule = by_verbs[("get", "update", "delete")]
+        assert "resourceNames" not in by_verbs[("create",)]
         pre = sorted(
             d["metadata"]["name"]
             for d in on.values()
