@@ -1,3 +1,6 @@
+# Shell scripts must stay LF: a CRLF checkout (core.autocrlf) is a Bash syntax error.
+*.sh text eol=lf
+
 # The console bundle is hashed byte for byte (SY-DEC-023): check out sources and built text as LF
 # whatever core.autocrlf says. Only known text types go through the text filter; anything else
 # (a PNG in public/ or static/) and every .gz is binary and must never be normalized.

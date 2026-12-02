@@ -72,13 +72,29 @@ if [ -n "$untracked" ]; then
   exit 1
 fi
 # diff -r follows symlinks and ignores the executable bit: compare file types and that bit too.
-kinds() { (cd "$1" && find . -printf '%y %m %P\n' | awk '{ t = $1; x = (substr($2, length($2)-2, 1) % 2) ? "x" : "-"; $1 = ""; $2 = ""; print t, x, $0 }' | LC_ALL=C sort); }
-if ! diff -r "$index" "$work/built" || ! diff <(kinds "$index") <(kinds "$work/built"); then
+# Portable (no GNU find -printf) and fail closed: a failing inventory fails the comparison.
+kinds() {
+  local d="$1" f t x
+  cd "$d" || return 1
+  while IFS= read -r -d '' f; do
+    if [ -L "$f" ]; then t=l; elif [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi
+    if [ -x "$f" ] && [ ! -d "$f" ]; then x=x; else x=-; fi
+    printf '%s %s %s\n' "$t" "$x" "${f#./}"
+  done < <(find . -mindepth 1 -print0) | LC_ALL=C sort
+  [ "${PIPESTATUS[0]}" -eq 0 ]
+}
+same_kinds() {
+  local a b
+  a="$(kinds "$1")" || { echo "console-ci: cannot inventory $1" >&2; return 1; }
+  b="$(kinds "$2")" || { echo "console-ci: cannot inventory $2" >&2; return 1; }
+  [ "$a" = "$b" ] || { diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") || true; return 1; }
+}
+if ! diff -r "$index" "$work/built" || ! same_kinds "$index" "$work/built"; then
   echo "console-ci: the rebuilt bundle differs from the committed one" >&2
   exit 1
 fi
 # The checkout itself (unstaged edits and deletions included) must be the rebuild too.
-if ! diff -r "$root/$static" "$work/built" || ! diff <(kinds "$root/$static") <(kinds "$work/built"); then
+if ! diff -r "$root/$static" "$work/built" || ! same_kinds "$root/$static" "$work/built"; then
   echo "console-ci: the checkout's $static differs from the rebuilt bundle" >&2
   exit 1
 fi
