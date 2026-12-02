@@ -45,9 +45,18 @@ def _manifest() -> dict[str, object]:
 
 def _files_under(root: Path) -> set[str]:
     """Every file under root, following directory symlinks as setuptools' graft does
-    (Path.rglob does not)."""
+    (Path.rglob does not). A directory reached twice (a symlink cycle or alias) is an error:
+    following it would enumerate paths without bound."""
     found: set[str] = set()
-    for dirpath, _dirs, filenames in os.walk(root, followlinks=True):
+    seen: set[str] = set()
+    for dirpath, dirs, filenames in os.walk(root, followlinks=True):
+        real = os.path.realpath(dirpath)
+        assert real not in seen, f"{dirpath} is reached twice (symlink cycle or alias)"
+        seen.add(real)
+        # Check children before os.walk descends into them, so a cycle is cut at once.
+        for d in dirs:
+            child = os.path.realpath(os.path.join(dirpath, d))
+            assert child not in seen and child != real, f"{dirpath}/{d}: symlink cycle or alias"
         for f in filenames:
             found.add((Path(dirpath) / f).relative_to(root).as_posix())
     return found

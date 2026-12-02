@@ -73,21 +73,26 @@ if [ -n "$untracked" ]; then
 fi
 # diff -r follows symlinks and ignores the executable bit: compare file types and that bit too.
 # Portable (no GNU find -printf) and fail closed: a failing inventory fails the comparison.
+# Records are NUL-terminated (a name may hold a newline) and every stage's status is checked.
 kinds() {
-  local d="$1" f t x
-  cd "$d" || return 1
-  while IFS= read -r -d '' f; do
-    if [ -L "$f" ]; then t=l; elif [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi
-    if [ -x "$f" ] && [ ! -d "$f" ]; then x=x; else x=-; fi
-    printf '%s %s %s\n' "$t" "$x" "${f#./}"
-  done < <(find . -mindepth 1 -print0) | LC_ALL=C sort
-  [ "${PIPESTATUS[0]}" -eq 0 ]
+  local d="$1" out="$2" f t x
+  local list="$out.list" recs="$out.recs"
+  (cd "$d" && find . -mindepth 1 -print0) >"$list" || return 1
+  (
+    cd "$d" || exit 1
+    while IFS= read -r -d '' f; do
+      if [ -L "$f" ]; then t=l; elif [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; else t=o; fi
+      if [ -x "$f" ] && [ ! -d "$f" ]; then x=x; else x=-; fi
+      printf '%s %s %s\0' "$t" "$x" "${f#./}"
+    done <"$list"
+  ) >"$recs" || return 1
+  LC_ALL=C sort -z "$recs" >"$out" || return 1
 }
 same_kinds() {
-  local a b
-  a="$(kinds "$1")" || { echo "console-ci: cannot inventory $1" >&2; return 1; }
-  b="$(kinds "$2")" || { echo "console-ci: cannot inventory $2" >&2; return 1; }
-  [ "$a" = "$b" ] || { diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") || true; return 1; }
+  local n="$work/kinds.$RANDOM"
+  kinds "$1" "$n.a" || { echo "console-ci: cannot inventory $1" >&2; return 1; }
+  kinds "$2" "$n.b" || { echo "console-ci: cannot inventory $2" >&2; return 1; }
+  cmp -s "$n.a" "$n.b" || { diff <(tr '\0' '\n' <"$n.a") <(tr '\0' '\n' <"$n.b") || true; return 1; }
 }
 if ! diff -r "$index" "$work/built" || ! same_kinds "$index" "$work/built"; then
   echo "console-ci: the rebuilt bundle differs from the committed one" >&2
