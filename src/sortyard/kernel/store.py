@@ -157,14 +157,17 @@ class PgGapRegistry:
             )
         return self.get(gap_id)
 
-    def for_item(self, tenant: str, item: str) -> tuple[GapItem, ...]:
+    def _many(self, sql: str, params: tuple[Any, ...] = ()) -> tuple[GapItem, ...]:
         with self._connect() as conn:
-            rows = conn.execute(
-                _GAP + " JOIN sortyard.capability_gap_item AS l ON l.gap_id = g.id"
-                " WHERE l.workspace_id = %s AND l.item_id = %s AND l.waiting ORDER BY l.position",
-                (tenant, item),
-            ).fetchall()
+            rows = conn.execute(_GAP + sql, params).fetchall()
             return tuple(self._gap(conn, row) for row in rows)
+
+    def for_item(self, tenant: str, item: str) -> tuple[GapItem, ...]:
+        return self._many(
+            " JOIN sortyard.capability_gap_item AS l ON l.gap_id = g.id"
+            " WHERE l.workspace_id = %s AND l.item_id = %s AND l.waiting ORDER BY l.position",
+            (tenant, item),
+        )
 
     def settle(self, tenant: str, item: str, keep: Collection[str] = ()) -> None:
         mine = "workspace_id = %s AND item_id = %s AND NOT gap_id = ANY(%s)"
@@ -183,6 +186,4 @@ class PgGapRegistry:
 
     def all(self) -> tuple[GapItem, ...]:
         """Every gap item, open and closed, in the order they were opened."""
-        with self._connect() as conn:
-            rows = conn.execute(_GAP + " ORDER BY g.opened_at, length(g.id), g.id").fetchall()
-            return tuple(self._gap(conn, row) for row in rows)
+        return self._many(" ORDER BY g.opened_at, length(g.id), g.id")
