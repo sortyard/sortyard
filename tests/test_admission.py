@@ -549,6 +549,27 @@ def test_an_engine_that_does_not_take_the_start_leaves_no_item_behind() -> None:
         assert rows(api) == before
 
 
+@requires_postgres
+def test_an_item_is_started_by_its_lanes_own_start_when_it_has_one() -> None:
+    """Admission starts an item of a lane with a check-limit through that lane's start, and an
+    item of a lane declaring none through the default start."""
+    from datetime import timedelta
+
+    from tests.api_harness import FakeStarts
+
+    long_lane = replace(LANE, name="slowlane", check_limit=timedelta(minutes=150))
+    default, special = FakeStarts(), FakeStarts()
+    kernel = handlers.Kernel(
+        {LANE.name: LANE, long_lane.name: long_lane}, default, {long_lane.name: special}
+    )
+    for api in running_api(kernel=kernel):
+        assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
+        slow = api.ws("POST", "/items", "operator", body("ITEM-2", lane="slowlane"))
+        assert slow.status == 201, slow.body
+    assert [started[1] for started in default.started] == ["ITEM-1"]
+    assert [started[1] for started in special.started] == ["ITEM-2"]
+
+
 def test_an_item_id_must_be_usable_in_a_branch_name() -> None:
     """`sortyard/<id>` must be a ref name git accepts (git-check-ref-format) and not look like
     an option: admission refuses an id that is not, before a worker finds out at push."""

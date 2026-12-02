@@ -403,6 +403,6 @@ def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refuse
     assert with_checking_limit(shipped(), None).states["checking"].limit.duration == timedelta(  # type: ignore[union-attr]
         minutes=10
     )
-    for bad in ("soon", "0m", "10", "-5m", 30):
+    for bad in ("soon", "0m", "10", "-5m", 30, "30m\n"):
         with pytest.raises(CapabilityError, match="check-limit"):
             _lane(bad)

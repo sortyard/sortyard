@@ -23,7 +23,7 @@ from typing import Any
 
 ORIGIN = "@origin"
 FORBIDDEN_NAMES = frozenset({"blocked"})
-_DURATION = re.compile(r"^(\d{1,9})([smhd])$")
+_DURATION = re.compile(r"(\d{1,9})([smhd])")
 LONGEST = timedelta(days=3650)
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 # The fields of a `State` that a record carries as they are.
@@ -40,7 +40,7 @@ class StateTableError(ValueError):
 
 def parse_duration(text: str) -> timedelta:
     """`"90s"`, `"10m"`, `"2h"`, `"7d"`: a positive whole number and one unit."""
-    match = _DURATION.match(text)
+    match = _DURATION.fullmatch(text)
     if not match or int(match.group(1)) == 0:
         raise ValueError(f"not a duration: {text!r} (use a positive number and s, m, h or d)")
     duration = timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})
