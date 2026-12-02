@@ -57,12 +57,15 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
 from sortyard.kernel.item import Payload
 from sortyard.kernel.preflight import ProbeResult
+from sortyard.lane.retry import Unavailable
 
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
+RERUN_ACTION = "rerun-checks"  # what checking's limit hands its owner (item_states.toml)
+CI_DEPENDENCY = "github-actions"
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -160,6 +163,13 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
+
+    def check_suites(self, token: Token, repository: str, sha: str) -> tuple[int, ...]:
+        """The ids of the check suites of a commit: none when no workflow run was started."""
+
+    def rerun_checks(self, token: Token, repository: str, sha: str) -> None:
+        """Run the commit's checks again: each suite is re-requested, and a commit with none
+        gets one created (GitHub's documented way to start them)."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -366,6 +376,19 @@ class HttpGitHub:
                 return tuple(found)
             page += 1
 
+    def check_suites(self, token: Token, repository: str, sha: str) -> tuple[int, ...]:
+        path = f"/repos/{repository}/commits/{sha}/check-suites"
+        return self._read(
+            lambda r: tuple(int(c["id"]) for c in r["check_suites"]), "GET", path, token
+        )
+
+    def rerun_checks(self, token: Token, repository: str, sha: str) -> None:
+        base = f"/repos/{repository}/check-suites"
+        for suite in self.check_suites(token, repository, sha):
+            self._call("POST", f"{base}/{suite}/rerequest", token.value)
+        if not self.check_suites(token, repository, sha):
+            self._call("POST", base, token.value, {"head_sha": sha})
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
@@ -511,9 +534,26 @@ class _Adapter:
 
 
 class CiAdapter(_Adapter):
-    """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
+    """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch.
+
+    Checking that reached its limit (the retry, `rerun-checks`) with its head still pending
+    and no check suite on it, or with the CI provider reporting an outage (`ci_up`), is not a
+    stalled check: it raises `Unavailable("github-actions")` (SY-DEC-017). `rerun` starts the
+    head's checks again when the provider answers."""
 
     PERMISSIONS = WRITES
+
+    def __init__(
+        self, port: GitHub, target_of: TargetLookup, ci_up: Callable[[], bool] = lambda: True
+    ) -> None:
+        super().__init__(port, target_of)
+        self._ci_up = ci_up
+
+    def rerun(self, call: Payload) -> None:
+        target = self._target_of(call["tenant"], call["item"])
+        token = self._port.token(target.repository, permissions_for(WRITES, target.workflow_files))
+        if pull := self._port.find_pull(token, target.repository, branch_of(call["item"])):
+            self._port.rerun_checks(token, target.repository, pull.head)
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -527,6 +567,11 @@ class CiAdapter(_Adapter):
             return Observation(
                 "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             )
+        stalled = state == "pending" and call.get("action") == RERUN_ACTION  # at its limit
+        if stalled and not (
+            self._ci_up() and self._port.check_suites(token, target.repository, pull.head)
+        ):
+            raise Unavailable(CI_DEPENDENCY)
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})

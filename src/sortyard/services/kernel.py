@@ -86,6 +86,7 @@ from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.api import load_lanes
+from sortyard.services.dependencies import Outside
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -262,14 +263,17 @@ def assemble(settings: Settings) -> Runtime:
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    urls = {"github": settings.github_api_url, "kubernetes": settings.kube_url or ""}
     return build(
-        connect=functools.partial(psycopg.connect, settings.conninfo),
+        connect=connect,
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
+        dependencies=Outside(urls, connect=connect),
     )
 
 

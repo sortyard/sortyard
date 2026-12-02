@@ -258,7 +258,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 3
+    assert table.version == 4
     assert [state.kind for state in table.states.values()] == [
         *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
@@ -398,3 +398,57 @@ def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refuse
     for bad in ("soon", "0m", "10", "-5m", 30, "30m\n"):
         with pytest.raises(CapabilityError, match="check-limit"):
             _lane(bad)
+
+
+DEPENDENCY_DETAIL = {"need": "dependency:github", "dependency": "github", "since": "t"}
+DEPENDENCY_DETAIL |= {"limit": "7d", "at_limit": "resumed"}
+
+
+def test_the_shipped_table_routes_a_dependency_outcome_to_waiting_and_resumed_back() -> None:
+    """SY-DEC-017: every state that reaches a network dependency sends `dependency` to waiting,
+    and a wait on a need may send `resumed` back to where the item was (@origin)."""
+    table = shipped()
+    for name in ("building", "checking", "reviewing", "fixing", "merging"):
+        assert table.states[name].next["dependency"] == "waiting", name
+    assert table.states["waiting"].next["resumed"] == "@origin"
+    broken = shipped_text().replace('resumed = "@origin"', 'resumed = "@origin", also = "@origin"')
+    assert load(broken)  # a wait on a need may name @origin ...
+    start, end = section(shipped_text(), "building")
+    text = (
+        shipped_text()[:start]
+        + shipped_text()[start:end].replace('"waiting" }', '"@origin" }')
+        + shipped_text()[end:]
+    )
+    with pytest.raises(StateTableError, match="building"):  # ... a work state may not
+        load(text)
+
+
+@pytest.mark.parametrize("state", ["building", "checking", "reviewing", "fixing", "merging"])
+def test_an_item_whose_dependency_is_unavailable_waits_and_goes_back_to_the_state_it_left(
+    state: str,
+) -> None:
+    import asyncio
+
+    from tests.test_item_workflow import Fakes, kernel
+
+    unavailable = {"outcome": "dependency", "detail": DEPENDENCY_DETAIL}
+    script: dict[str, list] = {state: [unavailable]}  # type: ignore[type-arg]
+    if state == "fixing":
+        script["reviewing"] = [{"outcome": "findings", "detail": {"finding": "f"}}]
+    if state == "merging":
+        script["merging"] = [unavailable]
+    script["waiting"] = [{"outcome": "resumed", "detail": {}}]
+    fakes = Fakes(script=script)
+
+    async def scenario() -> object:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    assert asyncio.run(scenario())["state"] == "merged"  # type: ignore[index]
+    states = fakes.states()
+    at = states.index("waiting")
+    assert states[at - 1] == state and states[at + 1] == state  # back where it left
+    assert fakes.questions == []  # no decision, no escalation
+    parked = fakes.events[at]
+    assert (parked["outcome"], parked["state_kind"]) == ("dependency", "need")
+    assert parked["detail"]["need"] == "dependency:github"

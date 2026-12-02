@@ -42,13 +42,13 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
-from sortyard.kernel.item import PERSON_OWNER, Decide, Owner, Payload, Record, register
+from sortyard.kernel.item import DEPENDENCY, PERSON_OWNER, Decide, Owner, Payload, Record, register
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
@@ -57,6 +57,7 @@ from sortyard.kernel.states import StateTable
 from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
+    CI_DEPENDENCY,
     CI_OWNER,
     MERGE_OWNER,
     CiAdapter,
@@ -69,6 +70,7 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.jobs import Jobs, JobsError
+from sortyard.lane.retry import NEED_PREFIX, Dependencies, Nothing, Retrying, Unavailable
 from sortyard.lane.worker import EXECUTOR_OWNER, REVIEWER_OWNER, Launcher, Work, WorkerConfig
 from sortyard.lane.worker import probes as worker_probes
 
@@ -134,10 +136,23 @@ def build(
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
+    dependencies: Dependencies | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports."""
+    replaces the repository, secret, service or worker-image probe of the two ports.
+
+    `dependencies` answers whether a network dependency is back (SY-DEC-017). The adapters,
+    the launcher and the pull request step reach GitHub and the cluster through `Retrying`:
+    one that does not answer within its budget makes the owner's outcome `dependency`, and
+    the item waits on `dependency:<name>` until the probe answers, then goes back where it was."""
     items, gaps = Items(connect), PgGapRegistry(connect)
+    probe_github, probe_jobs = github, jobs
+    github, jobs = (
+        Retrying(github, "github", sleep=sleep),
+        Retrying(jobs, "kubernetes", sleep=sleep),
+    )
+    up = dependencies or Nothing()
 
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
@@ -154,7 +169,11 @@ def build(
 
     preflight = Preflight(
         lookup=needs,
-        probes={REPOSITORY: RepositoryProbe(github), **worker_probes(jobs, config), **probes},
+        probes={
+            REPOSITORY: RepositoryProbe(probe_github),
+            **worker_probes(probe_jobs, config),
+            **probes,
+        },
         gaps=gaps,
         sink=items.record_probe,
     )
@@ -166,7 +185,20 @@ def build(
         clock=clock,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
+    ci = CiAdapter(github, target, lambda: up.answers(CI_DEPENDENCY))
+    merge = MergeAdapter(github, target)
+
+    def waiting(stay: Payload) -> Payload | None:
+        """The need's look: a wait on a dependency ends when it answers; any other is the
+        preflight's."""
+        detail = stay.get("detail") or {}
+        if not isinstance(name := detail.get("dependency"), str):
+            return preflight.wait({**stay, "action": None})
+        if not up.watch(str(stay["tenant"]), name, str(detail["since"])):
+            return None
+        if name == CI_DEPENDENCY:
+            ci.rerun(stay)  # checks that never started run again for the head
+        return {"outcome": "resumed", "detail": {}}
 
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
@@ -190,7 +222,7 @@ def build(
 
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
-        NEED_OWNER: lambda stay: preflight.wait({**stay, "action": None}),
+        NEED_OWNER: waiting,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
         CI_OWNER: lambda stay: reopened(ci, stay),
@@ -252,6 +284,18 @@ def build(
         if not done:  # last when GitHub was not read, so that a retried step stores its read
             ledger.record({**transition, "left_open": left, "detail": detail})
 
+    def unavailable(owner: Owner) -> Owner:
+        def observed(stay: Payload) -> Payload | None:
+            try:
+                return owner(stay)
+            except Unavailable as error:
+                name, since = error.name, datetime.fromtimestamp(clock(), UTC).isoformat()
+                detail = {"need": NEED_PREFIX + name, "dependency": name, "since": since}
+                detail |= {"observation": str(error), "limit": "7d", "at_limit": "resumed"}
+                return {"outcome": DEPENDENCY, "detail": detail}
+
+        return observed
+
     def current(look: Look) -> Look:
         def guarded(stay: Payload) -> Payload | None:
             with connect() as conn:
@@ -261,5 +305,7 @@ def build(
         return guarded
 
     decide: Any = (policy or policies.shipped()).decide
+    for owner in (EXECUTOR_OWNER, REVIEWER_OWNER, CI_OWNER, MERGE_OWNER):
+        looks[owner], owners[owner] = unavailable(looks[owner]), unavailable(owners[owner])
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

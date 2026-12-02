@@ -260,8 +260,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         # The limit passes at once when a finding repeats, so a default that stays in the
         # state would spin.
         raise _fail(name, "a repeat-finding limit needs a default that moves the item on (to)")
-    if not flags["decision"] and ORIGIN in transitions.values():
-        raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
+    if not (flags["decision"] or limit.kind == "by-need") and ORIGIN in transitions.values():
+        raise _fail(name, f"only a decision state or a wait on a need may send an item to {ORIGIN}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
     return State(

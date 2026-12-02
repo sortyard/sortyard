@@ -25,16 +25,19 @@ import pathlib
 import signal
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
 from sortyard.engine import Engine
 from sortyard.kernel import preflight
-from sortyard.kernel.item import workflow_id
+from sortyard.kernel.item import start_item, workflow_id
 from sortyard.kernel.preflight import close_gap
+from sortyard.kernel.states import shipped, with_checking_limit
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
 from sortyard.lane.github import GitHubError, HttpGitHub, branch_of
@@ -42,6 +45,7 @@ from sortyard.lane.jobs import ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
+from tests import runtime_harness
 from tests.api_harness import ITEM, WS
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
@@ -1277,5 +1281,184 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
             assert w.path("K") == HAPPY
             assert [brief["mode"] for brief in w.ran] == ["build", "review"]
             assert len(job_creates(w)) == 2 and w.repo.pull_of(branch_of("K")).merges == 1
+
+    asyncio.run(scenario())
+
+
+class Outage:
+    """GitHub, strict fake behind it, refusing every read of a pull request for as long as the
+    virtual clock says; the clock moves only when a retry sleeps or the test moves it."""
+
+    def __init__(self, port: Any) -> None:
+        self.port, self.offset, self.until = port, 0.0, 0.0
+        self.suites, self.reran, self.actions = True, 0, True  # CI: a suite on the head; reruns
+
+    def check_suites(self, *_: Any) -> tuple[int, ...]:
+        return (1,) if self.suites else ()
+
+    def rerun_checks(self, *_: Any) -> None:
+        self.reran, self.suites = self.reran + 1, True
+
+    def now(self) -> float:
+        return time.time() + self.offset
+
+    def down(self) -> bool:
+        return self.offset < self.until
+
+    def sleep(self, seconds: float) -> None:
+        self.offset += seconds
+
+    def __getattr__(self, name: str) -> Any:
+        found = getattr(self.port, name)
+        if name not in ("find_pull", "open_pull"):
+            return found
+
+        def call(*a: Any, **k: Any) -> Any:
+            if self.down():
+                raise GitHubError(0, "GET", "/pulls", "no answer (ConnectionRefusedError)")
+            return found(*a, **k)
+
+        return call
+
+
+def outage_world(monkeypatch: pytest.MonkeyPatch, w: World) -> dict[str, Outage]:
+    """The kernel service built over a GitHub that refuses connections, and a dependency port
+    whose `github` answers when the outage is over."""
+    from sortyard.services.dependencies import Outside
+
+    seen: dict[str, Outage] = {}
+    real = kernel.github_apps
+
+    def apps(settings: Any) -> Outage:
+        seen["o"] = Outage(real(settings))
+        return seen["o"]
+
+    class Probe(Outside):
+        def answers(self, name: str) -> bool:
+            o = seen["o"]
+            return o.actions if name == "github-actions" else not o.down()
+
+    def build(**more: Any) -> Any:
+        o = seen["o"]
+        more["dependencies"] = Probe({}, connect=more["connect"], clock=o.now)
+        return runtime.build(**more, sleep=o.sleep, clock=o.now)
+
+    monkeypatch.setattr(kernel, "github_apps", apps)
+    monkeypatch.setattr(kernel, "build", build)
+    return seen
+
+
+def alerts(w: World) -> list[tuple[str, str]]:
+    with w.connect() as conn:
+        rows = conn.execute("SELECT doc ->> 'summary', state FROM sortyard.alert ORDER BY id")
+        return list(rows.fetchall())
+
+
+@requires_postgres
+def test_an_item_waits_out_a_three_minute_outage_and_resumes_with_no_escalation_and_no_alert(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SY-DEC-017: GitHub refuses connections for 3 minutes, then answers. The item's build is
+    done but its pull request cannot be read: after the retry budget it waits on
+    dependency:github (no decision, no escalation), and when GitHub answers it goes back to
+    building and merges. An outage shorter than the alert threshold raises no alert."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            seen = outage_world(monkeypatch, w)
+            assert w.admit("A").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: bool(seen), "the service built")
+                o = seen["o"]
+                o.until = 180.0  # refuses connections for 3 minutes of the virtual clock
+                await drive(w, service, lambda: "waiting" in w.path("A"), "A waiting on github")
+                assert o.offset >= 120.0  # the retry budget was spent in backoff
+                o.offset = 181.0  # three minutes later it answers
+                await drive(w, service, lambda: all_merged(w, 1), "A merged")
+            finally:
+                await service.kill()
+            path = w.path("A")
+            at = path.index("waiting")
+            assert path[at - 1] == "building" and path[at + 1] == "building"
+            assert "decision" not in path and "escalated" not in path
+            assert escalations(w, "A") == [] and alerts(w) == []
+            waits = [e for e in w.timeline("A") if e["transition"]["to"] == "waiting"]
+            assert waits[0]["facts"]["outcome"] == "dependency"
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_an_outage_longer_than_the_threshold_raises_one_alert_for_all_items_and_closes_it(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two items wait on the same outage past the 30 minute threshold: exactly one alert is
+    raised (not one per item), and it is closed when the dependency answers."""
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            seen = outage_world(monkeypatch, w)
+            for item in ("A", "B"):
+                assert w.admit(item).status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: bool(seen), "the service built")
+                o = seen["o"]
+                o.until = 10.0**9
+                await drive(w, service, lambda: all("waiting" in w.path(i) for i in "AB"), "wait")
+                assert alerts(w) == []  # not yet 30 minutes
+                o.offset += 31 * 60
+                for _ in range(3):
+                    await service.run_pass()
+                assert alerts(w) == [("dependency-unavailable: github", "open")]
+                o.until = 0.0
+                await drive(w, service, lambda: all_merged(w, 2), "A and B merged")
+            finally:
+                await service.kill()
+            assert alerts(w) == [("dependency-unavailable: github", "resolved")]
+            for item in "AB":
+                assert "decision" not in w.path(item) and escalations(w, item) == []
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_a_checking_head_with_no_check_suite_waits_on_github_actions_then_reruns_and_resumes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SY-DEC-017: GitHub never starts a workflow run for the head (no check suite) and its
+    Actions component is not operational. Checking reaches its limit: the item waits on
+    dependency:github-actions, not in a decision. When Actions is operational again its checks
+    are re-triggered for the head, and checking resumes and merges. No escalation."""
+    short = with_checking_limit(shipped(), timedelta(seconds=2))  # a lane's check-limit
+    real = start_item
+    monkeypatch.setattr(runtime_harness, "start_item", lambda *a, **k: real(*a, **k, table=short))
+
+    async def scenario() -> None:
+        async with world(tmp_path) as w:
+            seen = outage_world(monkeypatch, w)
+            w.ci_held = True  # CI never reports for the head
+            assert w.admit("A").status == 201
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: bool(seen), "the service built", 40)
+                o = seen["o"]
+                o.suites = o.actions = False
+                await drive(w, service, lambda: "waiting" in w.path("A"), "A waiting on CI", 40)
+                waits = [e for e in w.timeline("A") if e["transition"]["to"] == "waiting"]
+                assert waits[0]["facts"]["outcome"] == "dependency"
+                assert o.reran == 0  # nothing is re-triggered while Actions is down
+                o.actions = True  # operational again
+                await drive(w, service, lambda: o.reran > 0, "its checks re-triggered", 40)
+                w.ci_held = False  # GitHub starts the checks it was asked for
+                await drive(w, service, lambda: all_merged(w, 1), "A merged", 40)
+            finally:
+                await service.kill()
+            path = w.path("A")
+            at = path.index("waiting")
+            assert path[at - 1] == "checking" and path[at + 1] == "checking"
+            assert "decision" not in path and "escalated" not in path
+            assert escalations(w, "A") == []
 
     asyncio.run(scenario())

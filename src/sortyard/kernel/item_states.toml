@@ -101,6 +101,11 @@
 # dispatched again with no decision and no retry spent (sortyard.kernel.preflight
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
+# dependency (building, checking, reviewing, fixing, merging): a network dependency the owner
+# reaches did not answer within its retry budget (sortyard.lane.retry). The item waits on the need
+# `dependency:<name>`, not in a decision, and `resumed` takes it back to the state it left when the
+# dependency's probe answers (`@origin`: a wait on a need may name it). Version 4 (SY-DEC-017).
+#
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -110,7 +115,7 @@
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
 # back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -147,42 +152,42 @@ owner = "executor"
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
-next = { built = "checking", no-change = "decision", capacity = "waiting" }
+next = { built = "checking", no-change = "decision", capacity = "waiting", dependency = "waiting" }
 
 [states.checking]
 owner = "ci-adapter"
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing" }
+next = { green = "reviewing", red = "fixing", dependency = "waiting" }
 
 [states.reviewing]
 owner = "reviewer"
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", dependency = "waiting" }
 
 [states.fixing]
 owner = "executor"
 limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "checking", capacity = "waiting" }
+next = { fixed = "checking", no-change = "checking", capacity = "waiting", dependency = "waiting" }
 
 [states.merging]
 owner = "merge-adapter"
 limit = "30m"
 default = { retry = 3, then = "decision", action = "update-branch" }
 reason = "merge-in-progress"
-next = { merged = "merged", conflict = "fixing", moved = "checking" }
+next = { merged = "merged", conflict = "fixing", moved = "checking", dependency = "waiting" }
 
 [states.waiting]
 owner = "need"
 limit = { by = "need", otherwise = "24h" }
 default = { to = "decision" }
 reason = "waiting-on-need"
-next = { closed = "preflight" }
+next = { closed = "preflight", resumed = "@origin" }
 
 [states.decision]
 decision = true

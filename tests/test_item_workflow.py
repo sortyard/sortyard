@@ -546,8 +546,10 @@ def test_a_request_that_asks_for_a_move_is_granted_by_the_decision_not_by_the_se
 
 def test_a_new_state_is_added_by_editing_only_the_data_file() -> None:
     text = shipped_text().replace(
-        'next = { built = "checking", no-change = "decision", capacity = "waiting" }',
-        'next = { built = "linting", no-change = "decision", capacity = "waiting" }',
+        'next = { built = "checking", no-change = "decision", capacity = "waiting",'
+        ' dependency = "waiting" }',
+        'next = { built = "linting", no-change = "decision", capacity = "waiting",'
+        ' dependency = "waiting" }',
     )
     assert "linting" in text
     text += """

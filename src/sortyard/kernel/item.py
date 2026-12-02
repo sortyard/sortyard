@@ -267,6 +267,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 
 REQUESTED = "@request"
+DEPENDENCY = "dependency"  # the outcome of a work state whose dependency did not answer
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
@@ -365,6 +366,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     resume: tuple[str, int, datetime | None] | None = None
     # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
     then: tuple[str, dict[str, Any]] | None = None
+    departed: State | None = None  # the state a dependency's outage took the item out of
 
     while True:
         entered = ctx.now()
@@ -561,6 +563,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+                departed = state if outcome[0] == DEPENDENCY else departed
+                if after == ORIGIN:  # a wait on a dependency ends where the item left
+                    after = (departed or table.state(table.initial)).name
             state = table.state(after)
             if not state.decision:
                 last_decision = None
