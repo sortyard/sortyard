@@ -40,7 +40,8 @@ Three things happen here that no single adapter owns:
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -131,12 +132,14 @@ def build(
     jobs: Jobs,
     config: WorkerConfig,
     probes: Mapping[str, Probe],
+    choose: Callable[[str, str], Sequence[Any]],
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports."""
+    replaces the repository, secret, service or worker-image probe of the two ports. `choose`
+    gives the (provider, model, effort) a tenant's stage runs on."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -158,7 +161,9 @@ def build(
         gaps=gaps,
         sink=items.record_probe,
     )
+
     launcher = Launcher(
+        choose=choose,
         jobs=jobs,
         lookup=work,
         tokens=lambda repository, permissions: github.token(repository, permissions).value,
@@ -208,6 +213,11 @@ def build(
 
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
+        if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
+            with suppress(LookupError):
+                got = launcher.chosen(tenant, str(transition["state"])) or {}
+                named = {k: got[k] for k in ("provider", "model") if k in got}
+                transition = {**transition, "detail": {**transition["detail"], **named}}
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
             if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay

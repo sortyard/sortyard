@@ -50,6 +50,10 @@ The worker configuration file says how workers run in this deployment
   build = ["agent", "--build"]
   fix = ["agent", "--fix"]
   review = ["agent", "--review"]
+  [providers.codex]                                  # optional: a template per provider, run by
+  argv = ["codex", "-m", "{model}", "-c", "effort={effort}"]  # a stage configured on it; then
+  secrets = ["CODEX_API_KEY"]                        # [agents] may be empty. Secrets: more names
+  effort-flag = "-c"                                 # for the agent; the flag goes with {effort}
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -77,6 +81,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
@@ -102,7 +107,16 @@ REQUIRED = (
     "SORTYARD_GITHUB_APP_KEY_FILE",
     "SORTYARD_JOBS_NAMESPACE",
 )
-_WORKER_KEYS = {"git-url", "command", "deadline", "ttl", "token-age", "agents", "secrets"}
+_WORKER_KEYS = {
+    "git-url",
+    "command",
+    "deadline",
+    "ttl",
+    "token-age",
+    "agents",
+    "secrets",
+    "providers",
+}
 _WORKER_KEYS |= {"services"}
 
 
@@ -126,7 +140,16 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        providers = {
+            name: Provider(
+                [str(a) for a in p["argv"]],
+                [str(x) for x in p.get("secrets", [])],
+                str(p.get("effort-flag", "")),
+            )
+            for name, p in dict(raw.get("providers", {})).items()
+        }
         return WorkerConfig(
+            providers=providers,
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
@@ -134,6 +157,25 @@ def worker_config(text: str) -> WorkerConfig:
         )
     except (ValueError, KeyError, TypeError) as error:
         raise SettingsError(f"SORTYARD_WORKER_CONFIG: {type(error).__name__}: {error}") from None
+
+
+@dataclass(frozen=True)
+class Provider:
+    """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced. An
+    element that is exactly `{effort}` goes when no effort is set, and `effort_flag` before it."""
+
+    argv: Sequence[str]
+    secrets: Sequence[str] = ()
+    effort_flag: str = ""
+
+    def __call__(self, model: str, effort: str | None) -> tuple[list[str], Sequence[str]]:
+        out: list[str] = []
+        for part in self.argv:
+            if part != "{effort}" or effort:
+                out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
+            elif self.effort_flag and out[-1:] == [self.effort_flag]:
+                out.pop()
+        return out, self.secrets
 
 
 @dataclass(frozen=True)
@@ -257,6 +299,23 @@ def github_apps(settings: Settings) -> Apps[HttpGitHub]:
         raise SettingsError(str(error)) from None
 
 
+_STORED = (
+    "SELECT provider, model, effort FROM sortyard.provider_config"
+    " WHERE (workspace_id, stage) = (%s, %s)"
+)
+
+
+def chosen(conninfo: str) -> Callable[[str, str], Sequence[Any]]:
+    """The (provider, model, effort) a tenant's stage runs on: what the dashboard stored, else
+    the stage's default."""
+
+    def choose(tenant: str, mode: str) -> Sequence[Any]:
+        with psycopg.connect(conninfo) as conn:
+            return conn.execute(_STORED, [tenant, mode]).fetchone() or PROVIDER_DEFAULTS[mode]
+
+    return choose
+
+
 def assemble(settings: Settings) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
     cluster. Nothing is contacted here."""
@@ -269,6 +328,7 @@ def assemble(settings: Settings) -> Runtime:
         jobs=jobs,
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
+        choose=chosen(settings.conninfo),
         policy=settings.decisions,
     )
 

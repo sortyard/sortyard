@@ -76,6 +76,9 @@ class Jobs(Protocol):
         True when this call created the Job, false when it was already there.
         """
 
+    def get(self, name: str) -> Mapping[str, Any] | None:
+        """The Job's manifest as the cluster holds it, or nothing when no Job has the name."""
+
     def status(self, name: str) -> JobStatus | None:
         """The Job's status, or nothing when no Job has the name."""
 
@@ -188,7 +191,7 @@ class KubeJobs:
     ) -> bool:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
-        current = created or self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        current = created or self.get(name)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
@@ -206,8 +209,11 @@ class KubeJobs:
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         return created is not None
 
+    def get(self, name: str) -> Mapping[str, Any] | None:
+        return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+
     def status(self, name: str) -> JobStatus | None:
-        job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        job = self.get(name)
         if job is None:
             return None
         phase = _phase(job)

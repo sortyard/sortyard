@@ -28,6 +28,8 @@ Job whose stay closed before it ended (its limit passed) leaves nothing behind o
 is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call), and
 its brief and the agent's `SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
 
+A stage runs its provider's template (`providers`), else `agents`; with neither it ends at once.
+
 `push` reports the result as its termination message. `observe` trusts that message only as
 far as the state can use it: an outcome the state has, a head commit, and for findings one
 finding key. Anything else, a failed Job and a vanished Job are no reply, so the state's limit
@@ -82,6 +84,10 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 
+# A stage with no command ends its dispatch at once, with an outcome its state accepts.
+NO_COMMAND = {"building": "no-change", "fixing": "no-change", "reviewing": "findings"}
+CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
+
 # The branch a worker pushes is the one the adapters find the pull request by.
 branch = branch_of
 
@@ -102,6 +108,10 @@ class Work:
     base: str = "main"
 
 
+# A provider's agent command: its argv for a model and an effort, and the secrets it needs.
+Template = Callable[[str, str | None], tuple[list[str], Sequence[str]]]
+
+
 # From (tenant, item) to the item's work.
 WorkLookup = Callable[[str, str], Work]
 
@@ -111,7 +121,8 @@ class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
     `agents` gives the agent command (an argv; the brief text is its standard input) for each
-    of `BUILD`, `FIX` and `REVIEW`. `secrets` maps a secret name the lane declares to the
+    of `BUILD`, `FIX` and `REVIEW`; `providers` gives a template for each provider, which a
+    stage configured on it runs instead. `secrets` maps a secret name the lane declares to the
     Kubernetes Secret and key holding it; a name not listed is read from the Secret named
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
@@ -120,6 +131,7 @@ class WorkerConfig:
     """
 
     agents: Mapping[str, Sequence[str]]
+    providers: Mapping[str, Template] = field(default_factory=dict)
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -129,7 +141,8 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        if missing := sorted({BUILD, FIX, REVIEW} - {m for m, a in self.agents.items() if a}):
+        have = {m for m, a in self.agents.items() if a}
+        if not self.providers and (missing := sorted({BUILD, FIX, REVIEW} - have)):
             raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:
@@ -146,7 +159,9 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
-def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[str, Any]:
+def brief(
+    mode: str, work: Work, call: Payload, config: WorkerConfig, agent: Sequence[str] = ()
+) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
@@ -162,7 +177,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "base": work.base,
         "branch": branch(item),
         "spec": dict(work.spec),
-        "agent": list(config.agents[mode]),
+        "agent": list(agent or config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -220,6 +235,7 @@ def manifest(
     config: WorkerConfig,
     deadline: int,
     labels: Mapping[str, str] | None = None,
+    chosen: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -227,6 +243,7 @@ def manifest(
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
     holds neither, and alone gets the lane's declared secrets and the deadline (`LIMIT_ENV`).
     """
+    note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
     brief = {"name": "brief", "mountPath": BRIEF_DIR, "readOnly": True}
     work = {"name": "work", "mountPath": WORK_DIR}
@@ -242,7 +259,7 @@ def manifest(
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in lane.secrets
+        for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
         for secret, key in [config.secret_ref(declared)]
     ]
 
@@ -274,7 +291,7 @@ def manifest(
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "labels": labels},
+        "metadata": {"name": name, "labels": labels, **({"annotations": note} if chosen else {})},
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
@@ -295,8 +312,7 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
-    head = result.get("head")
-    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+    if not isinstance(head := result.get("head"), str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
@@ -320,10 +336,11 @@ class Launcher:
         lookup: WorkLookup,
         tokens: TokenSource,
         config: WorkerConfig,
+        choose: Callable[[str, str], Sequence[Any]],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        self._config, self._clock = config, clock
+        self._config, self._clock, self._choose = config, clock, choose
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -338,27 +355,42 @@ class Launcher:
         permissions = permissions_for(wanted, repository.workflow_files)
         return work, lambda: self._tokens(work.repository, permissions)
 
-    def launch(self, call: Payload) -> None:
+    def chosen(self, tenant: str, state: str) -> dict[str, Any] | None:
+        """What a Job of `state` runs on its provider's template, or nothing when it runs the
+        `agents` command; `LookupError` when it has neither."""
+        provider, model, effort = self._choose(tenant, mode := MODES[state])
+        if template := self._config.providers.get(provider):
+            argv, secrets = template(model, effort)
+            return dict(provider=provider, model=model, agent=argv, secrets=secrets)
+        if self._config.providers and not self._config.agents.get(mode):
+            raise LookupError(f"no kernel.worker.providers.{provider} template or agents.{mode}")
+        return None
+
+    def launch(self, call: Payload) -> Payload | None:
         """Launch the Job of this dispatch, unless it is there already, after deleting the
-        Jobs of the item's earlier dispatches. The outcome comes later, from `observe`. Safe
-        to call again for the same dispatch."""
+        Jobs of the item's earlier dispatches. The outcome comes later, from `observe`, except
+        for a stage with no command, which is answered at once. Safe to call again for the
+        same dispatch: a Job already made keeps its own argv and secrets."""
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
-        dispatch = int(call["dispatch"])
+        dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
-        made, label = brief(MODES[state], work, call, self._config), item_label(tenant, item)
+        try:
+            old = self._jobs.get(name)
+            kept = ((old or {}).get("metadata", {}).get("annotations") or {}).get(CHOSEN)
+            chosen = json.loads(kept) if kept else None if old else self.chosen(tenant, state)
+        except LookupError as error:
+            return {"outcome": NO_COMMAND[state], "detail": {"finding": str(error)}}
+        argv = chosen["agent"] if chosen else ()
+        made, label = brief(MODES[state], work, call, self._config, argv), item_label(tenant, item)
+        labels = {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)}
         self._jobs.delete_earlier(label, dispatch)
         self._jobs.launch(
-            manifest(
-                job_name(tenant, item, dispatch),
-                work.lane,
-                self._config,
-                made["limit_seconds"],
-                {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
-            ),
+            manifest(name, work.lane, self._config, made["limit_seconds"], labels, chosen),
             brief=json.dumps(made),
             token=mint,
             stamp=str(int(self._clock())),
         )
+        return None
 
     def observe(self, stay: Payload) -> Payload | None:
         """The outcome of the stay (tenant, item, state, dispatch), once its Job has finished.
@@ -379,9 +411,9 @@ class Launcher:
                 self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         self._jobs.delete_secret(name)
-        if status is None or status.phase != SUCCEEDED:
-            return None
-        return outcome_of(state, status.message, self._clock())
+        if status is not None and status.phase == SUCCEEDED:
+            return outcome_of(state, status.message, self._clock())
+        return None
 
 
 def _http_status(url: str, timeout: float) -> int:

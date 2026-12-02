@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
@@ -40,7 +41,9 @@ from sortyard.lane.jobs import (
 from sortyard.lane.worker import (
     BRIEF_DIR,
     BRIEF_ENV,
+    CHOSEN,
     LIMIT_ENV,
+    OUTCOMES,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -53,6 +56,7 @@ from sortyard.lane.worker import (
     outcome_of,
     probes,
 )
+from sortyard.services.kernel import Provider
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
@@ -91,6 +95,10 @@ class World:
     tokens: Tokens = field(default_factory=Tokens)
     repositories: dict[str, str] = field(default_factory=dict)
     now: float = 1_000_000.0
+    stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+
+    def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
+        return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
 
     def lookup(self, tenant: str, item: str) -> Work:
         assert tenant == TENANT, tenant
@@ -105,6 +113,7 @@ class World:
             tokens=self.tokens,
             config=self.config,
             clock=lambda: self.now,
+            choose=self.choose,
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -968,3 +977,87 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
             w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
         )["text"]
         assert "CI workflow" not in text
+
+
+TEMPLATES = {
+    "codex": Provider(["codex", "-m", "{model}", "-c", "effort={effort}"], ["CODEX_KEY"], "-c"),
+    "claude": Provider(["claude", "--model", "{model}", "--effort", "{effort}"], [], "--effort"),
+}
+
+
+def _agent(w: World, item: str, dispatch: int) -> list[str]:
+    name = job_name(TENANT, item, dispatch)
+    return list(json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])["agent"])
+
+
+def _env(w: World, item: str, dispatch: int) -> list[str]:
+    job = w.cluster.get("job", job_name(TENANT, item, dispatch))
+    return [e["name"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]]
+
+
+def test_a_review_jobs_argv_comes_from_the_codex_template_and_without_one_the_agents_argv() -> None:
+    """A review Job's argv comes from the codex template with the stored model and effort; with
+    no template the agents argv is used."""
+    config = WorkerConfig(agents=AGENTS, providers=TEMPLATES)
+    with world(config) as w:
+        w.stored["review"] = ("codex", "gpt-x", "low")
+        assert w.launcher().launch(call("ITEM-1", "reviewing", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "gpt-x", "-c", "effort=low"]
+        assert "CODEX_KEY" in _env(w, "ITEM-1", 1)
+        w.launcher().launch(call("ITEM-1", "building", 2))  # claude by default, no effort
+        assert _agent(w, "ITEM-1", 2) == ["claude", "--model", "opus"]
+        assert "CODEX_KEY" not in _env(w, "ITEM-1", 2)
+    with world(WorkerConfig(agents=AGENTS, providers={"claude": TEMPLATES["claude"]})) as w:
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))  # codex has no template
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+    with world() as w:  # no templates at all: nothing about the Job changes
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+        assert CHOSEN not in w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["metadata"].get(
+            "annotations", {}
+        )
+
+
+def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with_the_reason() -> (
+    None
+):
+    """It is answered with an outcome its state has, and the reason; no Job is made."""
+    config = WorkerConfig(agents={"fix": ["a"]}, providers={"claude": TEMPLATES["claude"]})
+    with world(config) as w:
+        w.stored["build"] = w.stored["fix"] = w.stored["review"] = ("codex", "m", None)
+        answers = {
+            state: w.launcher().launch(call("ITEM-1", state, n))
+            for n, state in enumerate(("building", "fixing", "reviewing"))
+        }
+        assert answers["fixing"] is None and w.cluster.names("job") == [
+            job_name(TENANT, "ITEM-1", 1)
+        ]
+        for state in ("building", "reviewing"):
+            reply = answers[state]
+            assert reply is not None
+            assert reply["outcome"] in OUTCOMES[state]
+            assert "providers.codex template" in reply["detail"]["finding"]
+
+
+def test_a_retried_dispatch_reuses_its_jobs_argv_and_secrets() -> None:
+    """A retry that finds its Job made never renders from the template again, even when the
+    configuration changed, and puts back a brief that was lost with the Job's own argv."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        w.stored["review"] = ("codex", "first", "high")
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        w.stored["review"] = ("claude", "second", None)
+        kube = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        kube._delete(f"{kube._core}/configmaps/{job_name(TENANT, 'ITEM-1', 1)}")
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "first", "-c", "effort=high"]
+        assert "CODEX_KEY" in _env(w, "ITEM-1", 1)
+        w.stored["review"] = ("other", "m", None)  # no template now: the Job is there all the same
+        assert w.launcher().launch(call("ITEM-1", "reviewing", 1)) is None
+
+
+def test_an_embedded_effort_is_substituted_and_only_an_exact_one_is_dropped() -> None:
+    flagged = Provider(["t", "-m", "{model}", "-e", "{effort}", "--x={effort}"], [], "-e")
+    assert flagged("m", "high")[0] == ["t", "-m", "m", "-e", "high", "--x=high"]
+    assert flagged("m", None)[0] == ["t", "-m", "m", "--x="]
+    other = Provider(["t", "-c", "{effort}", "{model}"], [], "-e")  # not its flag: kept
+    assert other("m", None)[0] == ["t", "-c", "m"]

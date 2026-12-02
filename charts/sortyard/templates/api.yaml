@@ -78,6 +78,11 @@ spec:
             # Admission checks an item against the lane capability files the kernel reads.
             - name: SORTYARD_LANES_DIR
               value: /etc/sortyard/lanes
+            {{- with .Values.kernel.worker.providers }}
+            # The providers with a worker template: getProviderConfig reports them applied.
+            - name: SORTYARD_WORKER_PROVIDERS
+              value: {{ keys . | sortAlpha | join "," | quote }}
+            {{- end }}
             {{- end }}
           readinessProbe:
             httpGet:
