@@ -82,15 +82,17 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
 def shipped_gzip_total(static: Path = STATIC) -> int:
     """Everything under static/ except MANIFEST.json: its .gz sibling's size, or its own size
     where it has none. A .gz file is itself a file with no sibling, so it counts at its own
-    size too. This bounds any initial load from above, so nothing is parsed for what loads at
-    startup."""
+    size too, whatever else sits beside it. This bounds any initial load from above, so
+    nothing is parsed for what loads at startup."""
     names = {p.relative_to(static).as_posix() for p in static.rglob("*") if p.is_file()} - {
         "MANIFEST.json"
     }
     total = 0
     for name in names:
         gz = f"{name}.gz"
-        total += (static / (gz if gz in names else name)).stat().st_size
+        # A .gz file is never itself given a sibling: a .gz.gz would be unverified data.
+        own = name.endswith(".gz") or gz not in names
+        total += (static / (name if own else gz)).stat().st_size
     return total
 
 

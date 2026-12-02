@@ -31,7 +31,7 @@ function sourceDigest() {
   const h = createHash("sha256");
   const files = walk(consoleDir, (p) => rel(consoleDir, p) === "node_modules")
     .map((p) => rel(consoleDir, p))
-    .sort();
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
   for (const f of files) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
   return h.digest("hex");
 }
@@ -94,11 +94,11 @@ for (const path of walk(staticDir)) {
   writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9, mtime: 0 }));
 }
 
-const files = {};
+const files = new Map();
 for (const path of walk(staticDir)) {
   const name = rel(staticDir, path);
   if (name === "MANIFEST.json") continue;
-  files[name] = sha256(readFileSync(path));
+  files.set(name, sha256(readFileSync(path)));
 }
-const manifest = { source_digest: sourceDigest(), files };
+const manifest = { source_digest: sourceDigest(), files: Object.fromEntries(files) };
 writeFileSync(join(staticDir, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`);

@@ -27,7 +27,7 @@ if [ -z "$base" ] && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; th
 fi
 
 if [ -n "$base" ]; then
-  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others -- "${paths[@]}")"
+  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others --exclude-standard -- "${paths[@]}")"
   if [ -z "$changed" ]; then
     echo "console-ci: console/ and static/ match the base; nothing to build"
     exit 0

@@ -1004,7 +1004,7 @@ provenance; where they conflict, the amendment wins.
   test skips with the reason; with `CI=true` it fails. Node and npm come from the machine.
 - **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
   placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
-  limit that keeps `test` near its ~10 minute budget. The shipped gzipped total is about 100 KiB.
+  limit that keeps `test` near its ~10 minute budget. The shipped gzipped total, counted as the test does (each file at its .gz sibling's size), is 199,524 bytes, about 195 KiB.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
