@@ -106,11 +106,14 @@ def test_an_empty_path_segment_is_a_client_route(port: int) -> None:
 
 
 def test_only_content_hashed_names_are_immutable() -> None:
-    assert api.HASHED_ASSET.match("assets/index-DOiHJBWJ.js")
-    assert api.HASHED_ASSET.match("assets/index-DOdSeK7n.css")
+    assert api.HASHED_ASSET.match("assets/index.hash-DOiHJBWJ.js")
+    assert api.HASHED_ASSET.match("assets/index.hash-DOdSeK7n.css")
     for plain in (
         "assets/logo-monochrome.svg",
         "assets/logo-original.svg",
         "assets/app-large-v2.js",
+        "assets/logo-FreeDark.svg",
+        "assets/logo-freedark.svg",
+        "assets/logo-FREEDARK.svg",
     ):
         assert not api.HASHED_ASSET.match(plain)

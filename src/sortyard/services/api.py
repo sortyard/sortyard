@@ -121,12 +121,10 @@ def postgres_answers(host: str, port: int, timeout: float) -> bool:
 
 
 CONSOLE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "console" / "static"
-#: A built asset carries its content hash in the name (`index-DOiHJBWJ.js`): safe to cache for good.
-#: The hash is exactly 8 characters mixing upper and lower case, so a plain word such as
-#: `logo-monochrome.svg` or `logo-original.svg` is never mistaken for one.
-HASHED_ASSET = re.compile(
-    r"^assets/.+-(?=[A-Za-z0-9_-]{8}\.)(?=[^A-Z.]*[A-Z])(?=[^a-z.]*[a-z])[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+$"
-)
+#: A built asset carries its content hash behind an explicit marker (`index.hash-DOiHJBWJ.js`, set
+#: by console/vite.config.ts): safe to cache for good. The name is never guessed from the hash's
+#: letters, so a plain file such as `logo-FreeDark.svg` stays no-cache.
+HASHED_ASSET = re.compile(r"^assets/[^/]+\.hash-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
 CONSOLE_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",

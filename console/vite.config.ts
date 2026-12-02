@@ -11,6 +11,15 @@ export default defineConfig({
     outDir: process.env.SORTYARD_CONSOLE_OUT ?? "../src/sortyard/console/static",
     emptyOutDir: true,
     sourcemap: false,
+    // Content-hashed outputs carry an explicit `.hash-` marker: the API gives only these an
+    // immutable cache policy, so a plain asset name can never be mistaken for one.
+    rollupOptions: {
+      output: {
+        entryFileNames: "assets/[name].hash-[hash].js",
+        chunkFileNames: "assets/[name].hash-[hash].js",
+        assetFileNames: "assets/[name].hash-[hash][extname]",
+      },
+    },
   },
   test: { environment: "jsdom", globals: false },
 });
