@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
@@ -64,7 +64,6 @@ class JobStatus:
 
     phase: str
     message: str = ""
-    annotations: Mapping[str, str] = field(default_factory=dict, compare=False)
 
 
 class Jobs(Protocol):
@@ -72,8 +71,7 @@ class Jobs(Protocol):
         self, job: Mapping[str, Any], *, brief: str, token: Callable[[], str], stamp: str
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
-        stamped with `stamp` as its token's mint time. A Job made with other annotations is not
-        filled.
+        stamped with `stamp` as its token's mint time.
 
         True when this call created the Job, false when it was already there.
         """
@@ -193,10 +191,6 @@ class KubeJobs:
         current = created or self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
-        if (job["metadata"].get("annotations") or {}).items() - current["metadata"].get(
-            "annotations", {}
-        ).items():
-            return False  # another stage won the create: its attempt fills the Job
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})
@@ -216,15 +210,15 @@ class KubeJobs:
         job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
         if job is None:
             return None
-        phase, notes = _phase(job), job["metadata"].get("annotations") or {}
+        phase = _phase(job)
         if phase == RUNNING:
-            return JobStatus(RUNNING, annotations=notes)
+            return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""), notes)
-        return JobStatus(phase, annotations=notes)
+                    return JobStatus(phase, str(terminated.get("message") or ""))
+        return JobStatus(phase)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

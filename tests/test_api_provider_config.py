@@ -184,10 +184,11 @@ def test_a_fallback_with_no_agents_command_says_the_jobs_fail(
 
 
 @requires_postgres
-def test_view_is_never_applied_because_no_job_runs_it(
+def test_view_is_applied_like_any_stage_whose_provider_has_a_template(
     api: Api, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude,codex")
     got = read(api)
-    assert got["view"]["applied"] is False and "view" in got["view"]["reason"]
-    assert all(got[s]["applied"] is True for s in ("build", "fix", "review"))
+    assert all(got[s]["applied"] is True for s in ("build", "fix", "review", "view"))
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "codex")
+    assert got["view"]["provider"] == "claude" and read(api)["view"]["applied"] is False

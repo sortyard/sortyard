@@ -65,9 +65,9 @@ from sortyard.lane.jobs import (
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
-BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
+BUILD, FIX, REVIEW, VIEW, CAPACITY = "build", "fix", "review", "view", "capacity"
 # What the worker does in each state, and the outcomes it may report there.
-MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIEW}
+MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIEW, "viewing": VIEW}
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "no-change", CAPACITY}),
     "fixing": frozenset({"fixed", "no-change", CAPACITY}),
@@ -104,32 +104,24 @@ class Work:
 
 # From (tenant, item) to the item's work.
 WorkLookup = Callable[[str, str], Work]
-
-
-Stage = tuple[str, str, str | None]  # (provider, model, effort); no provider runs `agents`
-NO_STAGE: Stage = ("", "", None)
-NOTE = "sortyard.io/stage"  # on the Job: the stage it launched on
+Stage = tuple[Sequence[str], Sequence[str]] | None  # argv and more secrets; None: `agents`
 
 
 @dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
-    `agents` gives the agent command (an argv; the brief text is its standard input) for each
-    of `BUILD`, `FIX` and `REVIEW`; with `providers` it may be partial (a stage with neither
-    fails its dispatch). `secrets` maps a
-    secret name the lane declares to the Kubernetes Secret and key holding it; a name not
-    listed is read from the Secret named after it in lower case with dashes, under the key of
-    the same name. `services` maps a declared service name to the URL its probe calls. In
-    seconds: `deadline` bounds a Job whose call names no limit, `ttl` is how long a finished Job
-    is kept, and `token_age` is how old a running Job's token may get before `observe` replaces
-    it. `providers`: each provider's command template (`secrets`, `render(model, effort)`);
-    `stages(tenant, kind, item, dispatch)`: the dispatch's stage, the same every time.
+    `agents` gives the agent command (an argv; the brief text is its standard input) for each of
+    `BUILD`, `FIX`, `REVIEW`, `VIEW`. `secrets` maps a secret name the lane declares to the
+    Kubernetes Secret and key holding it; a name not listed is read from the Secret named after it
+    in lower case with dashes, under the key of the same name. `services` maps a declared service
+    name to the URL its probe calls. In seconds: `deadline` bounds a Job whose call names no limit,
+    `ttl` is how long a finished Job is kept, and `token_age` is how old a running Job's token may
+    get before `observe` replaces it.
     """
 
     agents: Mapping[str, Sequence[str]]
-    providers: Mapping[str, Any] = field(default_factory=dict)
-    stages: Callable[[str, str, str, int], Stage] = lambda *_: NO_STAGE
+    stages: Callable[[str, str, str, int], Stage] = lambda *_: None  # (tenant, mode, item, n)
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -152,15 +144,10 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
-def brief(
-    mode: str, work: Work, call: Payload, config: WorkerConfig, stage: Stage = NO_STAGE
-) -> dict[str, Any]:
+def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
-    template = config.providers.get(stage[0])
-    agent = template.render(*stage[1:]) if template else list(config.agents.get(mode) or ())
-    if not agent:
-        raise ValueError(f"no kernel.worker.providers.{stage[0]} template or agents.{mode} command")
+    stage = config.stages(str(call["tenant"]), mode, item, int(call["dispatch"]))
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
     made: dict[str, Any] = {
@@ -174,7 +161,7 @@ def brief(
         "base": work.base,
         "branch": branch(item),
         "spec": dict(work.spec),
-        "agent": agent,
+        "agent": list(stage[0] if stage else config.agents[mode]),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -215,7 +202,7 @@ def brief(
             '"evidence":["<each command you ran and what it showed>"]}. An approve without both '
             "lists is not an approval."
         ]
-    else:
+    elif mode != VIEW:  # a view is told its spec and no more; its token cannot write
         lines += [
             "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
             "that your work can affect, starting with its install step; commit only when they "
@@ -232,7 +219,7 @@ def manifest(
     config: WorkerConfig,
     deadline: int,
     labels: Mapping[str, str] | None = None,
-    stage: Stage = NO_STAGE,
+    stage: Stage = None,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -253,10 +240,9 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
-    extra = getattr(config.providers.get(stage[0]), "secrets", ())
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in dict.fromkeys([*lane.secrets, *extra])
+        for declared in dict.fromkeys([*lane.secrets, *(stage[1] if stage else ())])
         for secret, key in [config.secret_ref(declared)]
     ]
 
@@ -288,7 +274,7 @@ def manifest(
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "labels": labels, "annotations": {NOTE: json.dumps(stage)}},
+        "metadata": {"name": name, "labels": labels},
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
@@ -309,8 +295,7 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
-    head = result.get("head")
-    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+    if not isinstance(head := result.get("head"), str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
@@ -348,7 +333,7 @@ class Launcher:
         work, mode = self._lookup(tenant, item), MODES[state]
         repository = work.lane.repositories[work.lane.check(Need(REPOSITORY, work.repository)).name]
         review = {"contents": "read", "pull_requests": "read"}
-        wanted = review if mode == REVIEW else {"contents": "write"}
+        wanted = review if mode in (REVIEW, VIEW) else {"contents": "write"}
         permissions = permissions_for(wanted, repository.workflow_files)
         return work, lambda: self._tokens(work.repository, permissions)
 
@@ -359,19 +344,16 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch = int(call["dispatch"])
         work, mint = self._mint(tenant, item, state)
-        name = job_name(tenant, item, dispatch)
-        stage = self._config.stages(tenant, MODES[state], item, dispatch)
-        made, label = brief(MODES[state], work, call, self._config, stage), item_label(tenant, item)
-
+        made, label = brief(MODES[state], work, call, self._config), item_label(tenant, item)
         self._jobs.delete_earlier(label, dispatch)
         self._jobs.launch(
             manifest(
-                name,
+                job_name(tenant, item, dispatch),
                 work.lane,
                 self._config,
                 made["limit_seconds"],
                 {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
-                stage,
+                self._config.stages(tenant, MODES[state], item, dispatch),
             ),
             brief=json.dumps(made),
             token=mint,

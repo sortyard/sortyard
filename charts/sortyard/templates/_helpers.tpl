@@ -167,9 +167,9 @@ token-age = {{ int . }}
 {{- end }}
 
 [agents]
-{{- range $mode := list "build" "fix" "review" }}
+{{- range $mode := list "build" "fix" "review" "view" }}
 {{- $argv := index $w.agents $mode }}
-{{- if and (not $argv) (not $w.providers) }}
+{{- if and (not $argv) (not $w.providers) (ne $mode "view") }}
 {{- fail (printf "kernel.worker.agents.%s is required when kernel.enabled=true and kernel.worker.providers is empty: the agent command (an argv) for %s work" $mode $mode) }}
 {{- end }}
 {{- if $argv }}

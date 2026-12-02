@@ -50,10 +50,11 @@ The worker configuration file says how workers run in this deployment
   build = ["agent", "--build"]
   fix = ["agent", "--fix"]
   review = ["agent", "--review"]
-  [providers.codex]                                  # optional: a template per provider; its
-  argv = ["codex", "-m", "{model}", "-c", "{effort}"]  # argv replaces [agents] for a stage on it
-  secrets = ["CODEX_API_KEY"]                        # more secrets for that agent; effort-flag
-  effort-flag = "-c"                                 # goes with an unset "{effort}" element
+  [providers.codex]                                  # optional: a template per provider; its argv
+  argv = ["codex", "-m", "{model}", "-c", "model_reasoning_effort={effort}"]  # replaces [agents]
+  secrets = ["CODEX_API_KEY"]                        # for a stage on it; more secrets for the
+  effort-flag = "-c"                                 # agent; an element with an unset {effort}
+                                                     # goes, and effort-flag before it
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -68,7 +69,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
-import json
 import logging
 import os
 import pathlib
@@ -87,12 +87,12 @@ from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
-from sortyard.kernel.item import Payload
+from sortyard.kernel.item import Owner, Payload
 from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API, HttpGitHub
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import MODES, NO_STAGE, NOTE, Stage, WorkerConfig, job_name
+from sortyard.lane.worker import EXECUTOR_OWNER, MODES, REVIEWER_OWNER, Stage, WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
 
@@ -131,7 +131,7 @@ class SettingsError(Exception):
 @dataclass(frozen=True)
 class Provider:
     """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced;
-    an element that is exactly `{effort}` with none set goes, with `effort_flag` before it."""
+    an element that holds `{effort}` with none set goes, with `effort_flag` before it."""
 
     argv: Sequence[str]
     secrets: Sequence[str] = ()
@@ -144,7 +144,7 @@ class Provider:
     def render(self, model: str, effort: str | None) -> list[str]:
         out: list[str] = []
         for part in self.argv:
-            if part == "{effort}" and not effort:
+            if "{effort}" in part and not effort:
                 if self.effort_flag and out and out[-1] == self.effort_flag:
                     out.pop()
             else:
@@ -152,27 +152,63 @@ class Provider:
         return out
 
 
-def stage_of(conninfo: str, jobs: Jobs) -> Callable[[str, str, str, int], Stage]:
-    """What a dispatch runs on: the stage its Job was created with, else its kind's stored
-    provider configuration or default, read once (the stay's record and its launch agree)."""
+class NoCommand(Exception):
+    """A stage has neither a provider template nor an `agents` command."""
 
-    @functools.cache
-    def stored(tenant: str, mode: str, item: str, dispatch: int) -> Stage:
+
+_RECORDED = (  # the selection a stay was recorded with
+    "SELECT detail #>> '{stage,0}', detail #>> '{stage,1}', detail #>> '{stage,2}'"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s AND dispatch = %s"
+    " AND detail ? 'stage' ORDER BY sequence DESC LIMIT 1"
+)
+_STORED = (
+    "SELECT provider, model, effort FROM sortyard.provider_config"
+    " WHERE workspace_id = %s AND stage = %s"
+)
+Chosen = Callable[[str, str, str, int], tuple[str, str, str | None]]
+
+
+def answering(owner: Owner) -> Owner:
+    """The owner, answering a dispatch with no command at once with the reason as the outcome:
+    a retry could not change it, and the stay records the reason rather than a timeout."""
+
+    def launch(call: Payload) -> Any:
+        try:
+            return owner(call)
+        except NoCommand as error:
+            return {"outcome": str(error)}
+
+    return launch
+
+
+def stages_of(
+    conninfo: str, config: WorkerConfig, providers: Mapping[str, Provider]
+) -> tuple[Chosen, Callable[..., Stage]]:
+    """What a dispatch runs on, for the record step (`chosen`: provider, model, effort) and
+    the launch (`stages`: its provider template, else the `agents` command; `NoCommand` when it
+    has neither)."""
+
+    def chosen(tenant: str, mode: str, item: str, dispatch: int) -> tuple[str, str, str | None]:
+        """The provider, model and effort of the dispatch: the stay's own record if it has one
+        (the record step and the launch are separate steps and agree whatever changed
+        between them), else the stored settings or the default."""
         with psycopg.connect(conninfo) as conn:
-            row = conn.execute(
-                "SELECT provider, model, effort FROM sortyard.provider_config"
-                " WHERE workspace_id = %s AND stage = %s",
-                (tenant, mode),
-            ).fetchone()
-        return (row[0], row[1], row[2]) if row else PROVIDER_DEFAULTS[mode]
+            for sql, args in (_RECORDED, (tenant, item, dispatch)), (_STORED, (tenant, mode)):
+                if row := conn.execute(sql, args).fetchone():
+                    return (row[0], row[1], row[2])
+        return PROVIDER_DEFAULTS[mode]
 
-    def stage(tenant: str, mode: str, item: str, dispatch: int) -> Stage:
-        found = jobs.status(job_name(tenant, item, dispatch))
-        if found is not None and NOTE in found.annotations:
-            return tuple(json.loads(found.annotations[NOTE]))
-        return stored(tenant, mode, item, dispatch)
+    def stages(tenant: str, mode: str, item: str, dispatch: int) -> Stage:
+        if not providers:
+            return None
+        provider, model, effort = chosen(tenant, mode, item, dispatch)
+        if template := providers.get(provider):
+            return template.render(model, effort), template.secrets
+        if config.agents.get(mode):
+            return None
+        raise NoCommand(f"no kernel.worker.providers.{provider} template or agents.{mode} command")
 
-    return stage
+    return chosen, stages
 
 
 def worker_config(text: str) -> WorkerConfig:
@@ -197,18 +233,25 @@ def worker_config(text: str) -> WorkerConfig:
             raise ValueError(f"no agent command for {sorted(missing)}")
         return WorkerConfig(
             agents=agents,
-            providers={
-                name: Provider(
-                    [str(a) for a in p["argv"]],
-                    [str(x) for x in p.get("secrets", [])],
-                    str(p.get("effort-flag", "")),
-                )
-                for name, p in dict(raw.get("providers", {})).items()
-            },
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
             **options,
         )
+    except (ValueError, KeyError, TypeError) as error:
+        raise SettingsError(f"SORTYARD_WORKER_CONFIG: {type(error).__name__}: {error}") from None
+
+
+def providers_of(text: str) -> dict[str, Provider]:
+    """The provider command templates of the worker configuration's TOML text."""
+    try:
+        return {
+            name: Provider(
+                [str(a) for a in p["argv"]],
+                [str(x) for x in p.get("secrets", [])],
+                str(p.get("effort-flag", "")),
+            )
+            for name, p in dict(tomllib.loads(text).get("providers", {})).items()
+        }
     except (ValueError, KeyError, TypeError) as error:
         raise SettingsError(f"SORTYARD_WORKER_CONFIG: {type(error).__name__}: {error}") from None
 
@@ -230,6 +273,7 @@ class Settings:
     kube_ca_file: str | None
     decisions: policy.Policy
     interval: float
+    providers: Mapping[str, Provider] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -248,6 +292,7 @@ class Settings:
             except OSError as error:
                 raise SettingsError(f"{name}: cannot read the file ({error.strerror})") from None
 
+        worker_text = read("SORTYARD_WORKER_CONFIG").decode()
         try:
             lanes = load_lanes(env["SORTYARD_LANES_DIR"])
             decisions = (
@@ -277,7 +322,8 @@ class Settings:
                 password=env["SORTYARD_DATABASE_PASSWORD"],
             ),
             lanes=lanes,
-            worker=worker_config(read("SORTYARD_WORKER_CONFIG").decode()),
+            worker=worker_config(worker_text),
+            providers=providers_of(worker_text),
             github_app_id=env["SORTYARD_GITHUB_APP_ID"],
             github_app_key=read("SORTYARD_GITHUB_APP_KEY_FILE"),
             github_apps=apps,
@@ -339,26 +385,31 @@ def assemble(settings: Settings) -> Runtime:
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
-    config = dataclasses.replace(settings.worker, stages=stage_of(settings.conninfo, jobs))
+    chosen, stages = stages_of(settings.conninfo, settings.worker, settings.providers)
     runtime = build(
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
-        config=config,
+        config=dataclasses.replace(settings.worker, stages=stages),
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
     )
 
     def record(transition: Payload) -> None:
-        """The record of a stay of worker work names the provider and model it runs on."""
-        mode = MODES.get(str(transition["state"]))
-        who = str(transition["tenant"]), str(transition["item"]), int(transition["dispatch"])
-        provider, model, _ = config.stages(who[0], mode, *who[1:]) if mode else NO_STAGE
-        named = {"provider": provider, "model": model} if provider in config.providers else {}
-        runtime.record({**transition, "detail": {**transition["detail"], **named}})
+        """The record of a stay of worker work holds its provider selection, and names the
+        provider and model when the Job runs on a template."""
+        detail, mode = dict(transition["detail"]), MODES.get(str(transition["state"]))
+        if mode and settings.providers:
+            who = str(transition["tenant"]), mode, str(transition["item"])
+            provider, model, effort = chosen(*who, int(transition["dispatch"]))
+            detail["stage"] = [provider, model, effort]
+            if provider in settings.providers:
+                detail |= {"provider": provider, "model": model}
+        runtime.record({**transition, "detail": detail})
 
-    return dataclasses.replace(runtime, record=record)
+    owners = {name: answering(runtime.owners[name]) for name in (EXECUTOR_OWNER, REVIEWER_OWNER)}
+    return dataclasses.replace(runtime, record=record, owners={**runtime.owners, **owners})
 
 
 async def serve(

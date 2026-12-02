@@ -17626,7 +17626,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "One entry per stage (build, fix, review, view). A stage with nothing stored reports its policy default (build and fix: claude, opus; review: codex, gpt-6.2-sol, effort high; view: claude, opus) with source `default`. Worker Jobs do not use this configuration yet, so every entry reports `applied: false`.",
+        "description": "One entry per stage (build, fix, review, view). A stage with nothing stored reports its policy default (build and fix: claude, opus; review: codex, gpt-6.2-sol, effort high; view: claude, opus) with source `default`. Worker Jobs run on an entry whose provider has a kernel.worker.providers template in the chart (`applied: true`); otherwise they run kernel.worker.agents and the entry reports `applied: false` with the `reason`.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17791,7 +17791,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only: it decides which credentials and spend every Job uses. A token confined to a project is refused (403): the configuration is workspace-wide. `provider` is `claude` or `codex`, `effort` is `low`, `medium`, `high` or null, `model` a non-empty token. Audited with the entry it replaced. Stored and served only: worker Jobs do not use it yet (`applied: false`).",
+        "description": "Admin only: it decides which credentials and spend every Job uses. A token confined to a project is refused (403): the configuration is workspace-wide. `provider` is `claude` or `codex`, `effort` is `low`, `medium`, `high` or null, `model` a non-empty token. Audited with the entry it replaced. Worker Jobs use it where the chart has a kernel.worker.providers template for the provider (`applied: true`); otherwise they run kernel.worker.agents (`applied: false`, with the `reason`).",
         "requestBody": {
           "required": true,
           "content": {

@@ -1603,6 +1603,10 @@ def test_providers_change_only_their_own_lines_and_a_template_needs_an_argv(
 
     ENV = ("SORTYARD_WORKER_PROVIDERS", "SORTYARD_WORKER_AGENTS")
     assert without(docs) == without(base)
+    # A view command is optional, and rendered when given.
+    assert "\\nview = " not in json.dumps(base)
+    viewer = {"agents": {**AGENTS, "view": ["viewer"]}, "providers": {}}
+    assert 'view = [\\"viewer\\"]' in json.dumps(render(*kernel_values(tmp_path, worker=viewer)))
     # A template-only install (no agents) renders; an empty argv does not.
     worker = {"agents": {"build": [], "fix": [], "review": []}, "providers": providers}
     assert "[agents]" in json.dumps(render(*kernel_values(tmp_path, worker=worker)))
