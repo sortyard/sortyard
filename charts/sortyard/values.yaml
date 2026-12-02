@@ -151,6 +151,10 @@ engine:
 # when one is missing. Nothing here is a credential's value.
 kernel:
   enabled: false
+  # The API's credential store: an entry point of the sortyard.credential_stores group
+  # (SORTYARD_CREDENTIAL_STORE); empty is kubernetes. With any other the chart renders no Secrets,
+  # Role or cluster access for credentials.
+  credentialStore: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
@@ -222,11 +226,12 @@ kernel:
     # the Role below grants, in the worker namespace) and `ca.crt` (the CA of the server's
     # certificate).
     clusterSecret: ""
-    # Required when sameCluster is false: like clusterSecret, but for the API's credential
-    # store only, never the kernel's token. Its `token` is allowed, in the worker namespace,
-    # only what the Role of a same-cluster install grants the API: create on secrets, and get,
-    # update and delete on the four sortyard-credential-* Secrets (update is needed to
-    # replace a credential). The chart cannot render that Role in the other cluster.
+    # Optional, for sameCluster=false with the kubernetes credential store: like clusterSecret,
+    # but for the API's credential store only, never the kernel's token. Its `token` needs, in
+    # the worker namespace, only what a same-cluster install grants the API: get and update on
+    # the four sortyard-credential-* Secrets, which must exist (empty, labelled
+    # sortyard.io/credential) because it must not be allowed to create Secrets. The chart
+    # cannot render those in the other cluster. Unset, the kubernetes store has no access.
     apiClusterSecret: ""
     # false: the server's certificate is verified against the image's trust store, and the
     # Secret needs no `ca.crt`.

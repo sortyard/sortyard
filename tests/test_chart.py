@@ -21,6 +21,7 @@ from sortyard.engine.testing import local_engine
 from sortyard.kernel import policy
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, manifest
+from sortyard.secrets.slots import secret_names
 from sortyard.services import kernel, red_main
 from sortyard.services.api import load_lanes
 from tests import pg
@@ -918,6 +919,7 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("RoleBinding", "sy-sortyard-api"),
         ("ConfigMap", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-lanes"),
+        *(("Secret", n) for n in secret_names()),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -1075,9 +1077,7 @@ def test_rendering_fails_when_a_required_secret_reference_is_missing(
     ]
     assert password["valueFrom"]["secretKeyRef"] == {"name": "pg", "key": "password"}
     remote = {"sameCluster": False, "clusterSecret": "lanes"}
-    assert "kernel.workers.apiClusterSecret is required" in render_fails(
-        *kernel_values(tmp_path, workers=remote)
-    )
+    render(*kernel_values(tmp_path, workers=remote))  # apiClusterSecret is optional
     render(*kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "api"}))
     assert "must differ from kernel.workers.clusterSecret" in render_fails(
         *kernel_values(tmp_path, workers={**remote, "apiClusterSecret": "lanes"})
@@ -1581,7 +1581,7 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
 def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_namespace(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The API's Role: create on Secrets, get/update/delete on the four credential Secrets."""
+    """The API's Role: get/update on the four credential Secrets, no create, no delete."""
     from sortyard.secrets.slots import secret_names
 
     for namespace in ("", "lanes"):
@@ -1593,11 +1593,22 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
             namespace or NAMESPACE
         )
         by_verbs = {tuple(rule["verbs"]): rule for rule in role["rules"]}
-        assert len(role["rules"]) == 2
+        assert len(role["rules"]) == 1
         for rule in role["rules"]:
             assert rule["apiGroups"] == [""] and rule["resources"] == ["secrets"]
-        assert "resourceNames" not in by_verbs[("create",)]
-        named_rule = by_verbs[("get", "update", "delete")]
+        named_rule = by_verbs[("get", "update")]
+        pre = sorted(
+            d["metadata"]["name"]
+            for d in on.values()
+            if d["kind"] == "Secret"
+            and d["metadata"].get("labels", {}).get("sortyard.io/credential")
+        )
+        assert pre == sorted(secret_names())
+        assert {
+            d["metadata"]["namespace"]
+            for d in on.values()
+            if d["kind"] == "Secret" and d["metadata"]["name"] in pre
+        } == {namespace or NAMESPACE}
         assert sorted(named_rule["resourceNames"]) == sorted(secret_names())
         subject = on[("RoleBinding", "sy-sortyard-api")]["subjects"][0]
         assert subject["name"] == "sy-sortyard-api"
@@ -1605,6 +1616,20 @@ def test_the_apis_role_covers_only_the_credential_secret_names_in_the_worker_nam
         assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
         env = env_of(container_of(api, "api"))
         assert env["SORTYARD_WORKER_NAMESPACE"]["value"] == (namespace or NAMESPACE)
+
+
+def test_another_credential_store_renders_no_kubernetes_credential_access(
+    tmp_path: pathlib.Path,
+) -> None:
+    docs = render(*kernel_values(tmp_path, credentialStore="vault"))
+    assert ("Role", "sy-sortyard-api") not in keyed(docs)
+    assert not [d for d in docs if d["metadata"].get("name", "").startswith("sortyard-credential-")]
+    env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+    assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "vault"
+    remote = {"sameCluster": False, "clusterSecret": "lanes"}
+    docs = render(*kernel_values(tmp_path, credentialStore="vault", workers=remote))
+    env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+    assert "SORTYARD_KUBE_URL" not in env
 
 
 def test_the_apis_credential_store_reaches_the_cluster_the_workers_run_in(

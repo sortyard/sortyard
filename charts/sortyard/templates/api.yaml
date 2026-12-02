@@ -1,9 +1,10 @@
 {{- $name := printf "%s-api" (include "sortyard.fullname" .) }}
 {{- $selector := dict "root" . "component" "api" }}
 {{- $clusterSecret := "" }}
-{{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) }}
-{{- $clusterSecret = required "kernel.workers.apiClusterSecret is required when kernel.workers.sameCluster=false: the name of a Secret with the keys server, token and ca.crt for the credential store's access to the worker cluster (not the kernel's)" .Values.kernel.workers.apiClusterSecret }}
-{{- if eq $clusterSecret .Values.kernel.workers.clusterSecret }}
+{{- $kubeStore := eq (.Values.kernel.credentialStore | default "kubernetes") "kubernetes" }}
+{{- if and .Values.kernel.enabled (not .Values.kernel.workers.sameCluster) $kubeStore }}
+{{- $clusterSecret = .Values.kernel.workers.apiClusterSecret | default "" }}
+{{- if and $clusterSecret (eq $clusterSecret .Values.kernel.workers.clusterSecret) }}
 {{- fail "kernel.workers.apiClusterSecret must differ from kernel.workers.clusterSecret: the API must not mount the kernel's worker-cluster token" }}
 {{- end }}
 {{- end }}
@@ -88,6 +89,10 @@ spec:
             # Admission checks an item against the lane capability files the kernel reads.
             - name: SORTYARD_LANES_DIR
               value: /etc/sortyard/lanes
+            {{- if .Values.kernel.credentialStore }}
+            - name: SORTYARD_CREDENTIAL_STORE
+              value: {{ .Values.kernel.credentialStore | quote }}
+            {{- end }}
             # Where the credential store (sortyard.secrets) keeps a slot's Secret.
             - name: SORTYARD_WORKER_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
@@ -159,11 +164,29 @@ metadata:
   labels:
     {{- include "sortyard.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
-{{- if .Values.kernel.workers.sameCluster }}
+{{- if and .Values.kernel.workers.sameCluster $kubeStore }}
 ---
-# The credential store (src/sortyard/secrets) in the worker namespace: get, update and delete
-# on exactly the four credential Secrets, and create on Secrets (a create cannot be limited by
-# name). The API never reads a value back: describe asks for metadata only. Nothing else.
+# The four credential Secrets, empty: the API only replaces them. It has no create on Secrets
+# (a create cannot be limited by name, and with it a compromised API could create a
+# service-account-token Secret and read another account's token). A helm upgrade leaves the
+# data a put wrote: the chart declares none.
+{{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
+---
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: sortyard-credential-{{ $slot }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" $ }}
+  labels:
+    {{- include "sortyard.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: api
+    sortyard.io/credential: "true"
+{{- end }}
+---
+# The credential store (src/sortyard/secrets) in the worker namespace: get and update on exactly
+# the four credential Secrets. No create, no delete (a remove blanks the Secret). The API never
+# reads a value back: describe asks for metadata only. Nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -175,14 +198,11 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create"]
-  - apiGroups: [""]
-    resources: ["secrets"]
     resourceNames:
       {{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
       - sortyard-credential-{{ $slot }}
       {{- end }}
-    verbs: ["get", "update", "delete"]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

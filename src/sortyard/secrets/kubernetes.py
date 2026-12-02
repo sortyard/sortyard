@@ -2,7 +2,11 @@
 
 Secret `sortyard-credential-<slot with / as ->`, labelled `sortyard.io/credential`, with its
 last write as the label `sortyard.io/updated-at` (epoch seconds: a label can be read as
-metadata without the data). Writes are a create, or a replace when the Secret exists: never an
+metadata without the data). The chart pre-creates the four Secrets empty so the API's Role
+needs no create on Secrets (a create cannot be limited by name, and a Secret of any type could
+mint a ServiceAccount token); `remove` therefore blanks a Secret instead of deleting it, and
+a Secret with no data is "not set". Writes are a replace, or a create when the Secret is
+absent: never an
 apply or a patch, and no annotation, so no `last-applied-configuration` copy of a value is
 ever made. `describe` reads metadata only and never receives the data.
 """
@@ -61,30 +65,36 @@ class KubernetesCredentialStore:
             },
             "data": {key: base64.b64encode(value).decode() for key, value in files.items()},
         }
-        if self._call("POST", self._path, body, absent=409) is None:
-            self._call("PUT", f"{self._path}/{name}", body)
+        if self._call("PUT", f"{self._path}/{name}", body, absent=404) is None:
+            self._call("POST", self._path, body)
 
     def remove(self, slot: str) -> None:
         name = secret_name(slot)
-        self._call(
-            "DELETE", f"{self._path}/{name}", {"propagationPolicy": "Background"}, absent=404
-        )
+        body = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {"name": name, "labels": {LABEL: "true"}},
+        }
+        self._call("PUT", f"{self._path}/{name}", body, absent=404)
 
     def describe(self, slot: str) -> dict[str, Any]:
         found = self._call(
             "GET", f"{self._path}/{secret_name(slot)}", absent=404, accept=METADATA_ONLY
         )
-        if found is None:
+        # Metadata only: the keys cannot be listed, so a Secret is set when it carries the
+        # write stamp (put always labels it; a blanked or empty one has none).
+        stamp = ((found or {}).get("metadata", {}).get("labels") or {}).get(UPDATED)
+        updated = _iso(stamp)
+        if updated is None:
             return {"set": False, "keys": [], "updated_at": None}
-        # The keys are the slot's own: a stored Secret only ever has them (put enforces it).
-        stamp = (found["metadata"].get("labels") or {}).get(UPDATED)
-        return {"set": True, "keys": sorted(keys_of(slot)), "updated_at": _iso(stamp)}
+        return {"set": True, "keys": sorted(keys_of(slot)), "updated_at": updated}
 
     def read(self, slot: str) -> dict[str, bytes]:
         found = self._call("GET", f"{self._path}/{secret_name(slot)}", absent=404)
-        if found is None:
+        data = (found or {}).get("data") or {}
+        if not data:
             raise CredentialStoreError(f"credential slot {slot!r} is not set")
-        data = found.get("data") or {}
         return {key: base64.b64decode(value) for key, value in data.items()}
 
 
@@ -119,6 +129,9 @@ def _connect(environ: Mapping[str, str]) -> KubeJobs:
 
 
 def _iso(stamp: str | None) -> str | None:
-    if not stamp or not stamp.isdigit():
+    if not stamp or not stamp.isascii() or not stamp.isdigit():
         return None
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(stamp)))
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(stamp)))
+    except (OverflowError, OSError, ValueError):
+        return None

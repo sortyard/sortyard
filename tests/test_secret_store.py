@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import pathlib
-import sys
+import re
 from collections.abc import Iterator
 from importlib import metadata
 from typing import Any
@@ -62,7 +62,9 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     assert store.read("byos/claude") == {".credentials.json": b"second"}
     store.remove("byos/claude")
     store.remove("byos/claude")  # not set: not an error
-    assert cluster.names("secret") == []
+    assert store.describe("byos/claude") == {"set": False, "keys": [], "updated_at": None}
+    with pytest.raises(CredentialStoreError, match="not set"):
+        store.read("byos/claude")
     methods = {(e.method) for e in cluster.exchanges}
     assert methods <= {"GET", "POST", "PUT", "DELETE"}  # never PATCH: no apply
     assert cluster.violations == []
@@ -80,7 +82,7 @@ def test_slots_are_fixed_and_a_put_carries_exactly_their_keys(cluster: FakeClust
 
 
 def test_a_refused_call_names_the_request_and_no_value(cluster: FakeCluster) -> None:
-    cluster.refuse[("POST", "secret")] = 403
+    cluster.refuse[("PUT", "secret")] = 403
     with pytest.raises(CredentialStoreError) as error:
         store_for(cluster).put("byos/claude", CLAUDE)
     assert "403" in str(error.value) and "s3cret-value" not in str(error.value)
@@ -114,13 +116,27 @@ def test_the_api_service_refuses_to_start_on_an_unknown_store(
     assert "nope" in capsys.readouterr().err
 
 
+def test_an_empty_or_oddly_stamped_secret_is_not_reported_set(cluster: FakeCluster) -> None:
+    store = store_for(cluster)
+    store.put("byok/openai", {"OPENAI_API_KEY": b"k"})
+    store.remove("byok/openai")  # blanked: the Secret stays, empty
+    assert cluster.names("secret") == ["sortyard-credential-byok-openai"]
+    assert store.describe("byok/openai") == {"set": False, "keys": [], "updated_at": None}
+    from sortyard.secrets.kubernetes import _iso
+
+    assert _iso("9" * 30) is None and _iso("٣") is None and _iso("x") is None
+
+
 def test_the_api_never_calls_read() -> None:
-    root = pathlib.Path(sys.modules["sortyard.api"].__file__ or "").parent
-    for path in root.glob("*.py"):
-        assert "secrets" not in path.read_text().replace("# ", "") or ".read(" not in (
-            path.read_text()
-        ), path
-    _: Any = None
+    import sortyard.api
+    import sortyard.services.api
+
+    paths = list(pathlib.Path(sortyard.api.__file__ or "").parent.glob("*.py"))
+    paths.append(pathlib.Path(sortyard.services.api.__file__ or ""))
+    for path in paths:
+        # A read of a store (not a socket or file read): `<...store|secrets|credential...>.read(`.
+        found = re.search(r"(store|secrets|credential\w*)\s*\.read\(", path.read_text())
+        assert found is None, path
 
 
 def test_the_default_store_uses_the_worker_cluster_when_one_is_named(
