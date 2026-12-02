@@ -195,3 +195,6 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `stage_run_id` (`issueServiceAccountToken`): the StageRun a `build-worker` token is confined
   to, so a worker can claim only its own context packet and submit only its own stage result.
   It scopes the token; no §3 object carries it as a field of the same name on this request.
+- `provider` (`updateProviderConfig`): which agent CLI a stage runs on, `claude` (Claude Code) or `codex` (Codex CLI). Stored in `sortyard.provider_config`; worker Jobs do not use it yet, so reads report `applied: false`.
+- `model` (`updateProviderConfig`): the model the provider is asked for, a token of letters, digits and `. _ : / -` (at most 128 characters, no whitespace).
+- `effort` (`updateProviderConfig`): the reasoning effort, `low`, `medium` or `high`, or null to leave it to the provider.
