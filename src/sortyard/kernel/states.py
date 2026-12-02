@@ -324,15 +324,16 @@ def load(text: str) -> StateTable:
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
-    edges = {state.name: _targets(state) - {ORIGIN} for state in states.values()}
+    edges = {state.name: _targets(state) for state in states.values()}
     leads_from: dict[str, set[str]] = {}
     for name, targets in edges.items():
         for target in targets:
             leads_from.setdefault(target, set()).add(name)
+    forward = {name: targets - {ORIGIN} for name, targets in edges.items()}
     ends = {state.name for state in states.values() if state.terminal}
     for start, graph, why in (
         (ends, leads_from, "has no exit: no path from it reaches a terminal state"),
-        ({initial[0]}, edges, "cannot be reached from the initial state"),
+        ({initial[0]}, forward, "cannot be reached from the initial state"),
     ):
         seen, todo = set(start), list(start)
         while todo:
