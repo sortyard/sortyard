@@ -180,8 +180,8 @@ token-age = {{ int . }}
 {{- range $name, $p := $w.providers }}
 
 [providers.{{ $name }}]
-{{- if not $p.argv }}
-{{- fail (printf "kernel.worker.providers.%s.argv is required and not empty" $name) }}
+{{- if or (not (kindIs "slice" $p.argv)) (not $p.argv) (not (kindIs "slice" (default (list) $p.secrets))) }}
+{{- fail (printf "kernel.worker.providers.%s.argv (not empty) and .secrets must be lists" $name) }}
 {{- end }}
 argv = {{ toJson $p.argv }}
 secrets = {{ toJson (default (list) $p.secrets) }}

@@ -215,7 +215,8 @@ def build(
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
             with suppress(LookupError):
-                got = launcher.chosen(tenant, str(transition["state"])) or {}
+                job = worker.job_name(tenant, item, int(transition["dispatch"]))
+                got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
                 named = {k: got[k] for k in ("provider", "model") if k in got}
                 transition = {**transition, "detail": {**transition["detail"], **named}}
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":

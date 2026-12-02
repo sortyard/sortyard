@@ -49,6 +49,7 @@ from sortyard.lane.worker import (
     TOKEN_DIR,
     TOKEN_FILE_ENV,
     Launcher,
+    Provider,
     Work,
     WorkerConfig,
     item_label,
@@ -56,7 +57,6 @@ from sortyard.lane.worker import (
     outcome_of,
     probes,
 )
-from sortyard.services.kernel import Provider
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
@@ -1013,9 +1013,8 @@ def test_a_review_jobs_argv_comes_from_the_codex_template_and_without_one_the_ag
     with world() as w:  # no templates at all: nothing about the Job changes
         w.launcher().launch(call("ITEM-1", "reviewing", 1))
         assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
-        assert CHOSEN not in w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["metadata"].get(
-            "annotations", {}
-        )
+        note = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["metadata"]["annotations"]
+        assert json.loads(note[CHOSEN])["agent"] == AGENTS["review"]
 
 
 def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with_the_reason() -> (
@@ -1029,9 +1028,7 @@ def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with
             state: w.launcher().launch(call("ITEM-1", state, n))
             for n, state in enumerate(("building", "fixing", "reviewing"))
         }
-        assert answers["fixing"] is None and w.cluster.names("job") == [
-            job_name(TENANT, "ITEM-1", 1)
-        ]
+        assert answers["fixing"] is None
         for state in ("building", "reviewing"):
             reply = answers[state]
             assert reply is not None
@@ -1061,3 +1058,54 @@ def test_an_embedded_effort_is_substituted_and_only_an_exact_one_is_dropped() ->
     assert flagged("m", None)[0] == ["t", "-m", "m", "--x="]
     other = Provider(["t", "-c", "{effort}", "{model}"], [], "-e")  # not its flag: kept
     assert other("m", None)[0] == ["t", "-c", "m"]
+
+
+def test_a_retry_puts_back_the_brief_of_the_job_that_exists_even_after_a_lost_race() -> None:
+    """A fallback Job's brief keeps its agents argv; a call that read no Job, then lost the
+    creation race, publishes the winner's argv and not its own."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        w.stored["review"] = ("other", "m", None)  # no template: the agents argv
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        kube = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        kube._delete(f"{kube._core}/configmaps/{job_name(TENANT, 'ITEM-1', 1)}")
+        w.stored["review"] = ("codex", "m", None)
+        loser, real = w.launcher(), kube.get
+
+        class Blind(KubeJobs):  # reads no Job, as a call that ran before the winner's POST
+            seen = False
+
+            def get(self, name: str) -> Mapping[str, Any] | None:
+                first, self.seen = not self.seen, True
+                return None if first else super().get(name)
+
+        loser._jobs = Blind(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        loser.launch(call("ITEM-1", "reviewing", 1))
+        assert real(job_name(TENANT, "ITEM-1", 1)) is not None
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+        assert "CODEX_KEY" not in _env(w, "ITEM-1", 1)
+
+
+def test_a_provider_template_must_be_lists_and_render_a_command() -> None:
+    with pytest.raises(ValueError):
+        Provider.parse({"argv": "codex"})
+    with pytest.raises(ValueError):
+        Provider.parse({"argv": ["codex"], "secrets": "KEY"})
+    only = Provider(["{effort}"], [], "")
+    config = WorkerConfig(agents=AGENTS, providers={"claude": only})
+    with world(config) as w:
+        reply = w.launcher().launch(call("ITEM-1", "building", 1))
+        assert reply is not None and "renders no command" in reply["detail"]["finding"]
+
+
+def test_an_effort_flag_goes_only_with_the_placeholder_directly_after_it() -> None:
+    template = Provider(["codex", "-e", "-e", "{effort}", "{effort}"], [], "-e")
+    assert template("m", None)[0] == ["codex", "-e"]
+
+
+def test_a_stage_with_no_command_still_deletes_the_earlier_jobs() -> None:
+    config = WorkerConfig(agents={"fix": ["a"]}, providers={"claude": TEMPLATES["claude"]})
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 1))
+        w.stored["build"] = ("codex", "m", None)
+        assert w.launcher().launch(call("ITEM-1", "building", 2)) is not None
+        assert w.cluster.names("job") == []

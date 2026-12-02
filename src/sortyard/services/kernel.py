@@ -89,7 +89,7 @@ from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API, HttpGitHub
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import WorkerConfig
+from sortyard.lane.worker import Provider, WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
 
@@ -140,14 +140,7 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
-        providers = {
-            name: Provider(
-                [str(a) for a in p["argv"]],
-                [str(x) for x in p.get("secrets", [])],
-                str(p.get("effort-flag", "")),
-            )
-            for name, p in dict(raw.get("providers", {})).items()
-        }
+        providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         return WorkerConfig(
             providers=providers,
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
@@ -157,25 +150,6 @@ def worker_config(text: str) -> WorkerConfig:
         )
     except (ValueError, KeyError, TypeError) as error:
         raise SettingsError(f"SORTYARD_WORKER_CONFIG: {type(error).__name__}: {error}") from None
-
-
-@dataclass(frozen=True)
-class Provider:
-    """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced. An
-    element that is exactly `{effort}` goes when no effort is set, and `effort_flag` before it."""
-
-    argv: Sequence[str]
-    secrets: Sequence[str] = ()
-    effort_flag: str = ""
-
-    def __call__(self, model: str, effort: str | None) -> tuple[list[str], Sequence[str]]:
-        out: list[str] = []
-        for part in self.argv:
-            if part != "{effort}" or effort:
-                out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
-            elif self.effort_flag and out[-1:] == [self.effort_flag]:
-                out.pop()
-        return out, self.secrets
 
 
 @dataclass(frozen=True)
