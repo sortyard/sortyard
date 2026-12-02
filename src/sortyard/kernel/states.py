@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from importlib import resources
 from typing import Any
@@ -404,6 +404,18 @@ def shipped_text() -> str:
 
 def shipped() -> StateTable:
     return load(shipped_text())
+
+
+def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTable:
+    """`table` with the checking state's limit set to `limit` (its text kept in words); the
+    table itself when `limit` is None, a lane that declares none keeping the table's own."""
+    if limit is None:
+        return table
+    state = table.states["checking"]
+    assert state.limit is not None and state.limit.kind == "duration"
+    text = f"{int(limit.total_seconds())}s"  # lane limits are whole seconds, shown as such
+    changed = replace(state, limit=replace(state.limit, text=text, duration=limit))
+    return replace(table, states={**table.states, "checking": changed})
 
 
 def merged_states(table: StateTable | None = None) -> list[str]:

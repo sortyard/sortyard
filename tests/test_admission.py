@@ -19,7 +19,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -549,6 +549,27 @@ def test_an_engine_that_does_not_take_the_start_leaves_no_item_behind() -> None:
         assert rows(api) == before
 
 
+@requires_postgres
+def test_an_item_is_started_by_its_lanes_own_start_when_it_has_one() -> None:
+    """Admission starts an item of a lane with a check-limit through that lane's start, and an
+    item of a lane declaring none through the default start."""
+    from datetime import timedelta
+
+    from tests.api_harness import FakeStarts
+
+    long_lane = replace(LANE, name="slowlane", check_limit=timedelta(minutes=150))
+    default, special = FakeStarts(), FakeStarts()
+    kernel = handlers.Kernel(
+        {LANE.name: LANE, long_lane.name: long_lane}, default, {long_lane.name: special}
+    )
+    for api in running_api(kernel=kernel):
+        assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
+        slow = api.ws("POST", "/items", "operator", body("ITEM-2", lane="slowlane"))
+        assert slow.status == 201, slow.body
+    assert [started[1] for started in default.started] == ["ITEM-1"]
+    assert [started[1] for started in special.started] == ["ITEM-2"]
+
+
 def test_an_item_id_must_be_usable_in_a_branch_name() -> None:
     """`sortyard/<id>` must be a ref name git accepts (git-check-ref-format) and not look like
     an option: admission refuses an id that is not, before a worker finds out at push."""
@@ -607,6 +628,81 @@ def test_the_api_service_admits_on_its_own_configuration(tmp_path: pathlib.Path)
                 finally:
                     server.shutdown()
                     server.server_close()
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
+def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathlib.Path) -> None:
+    """Through the service built from `Config` (its own starters, nothing injected): an item of
+    a lane declaring check-limit waits in checking on a timer of that limit, one of a lane
+    declaring none on the 10m limit."""
+    from tests.test_item_workflow import SILENT as QUIET
+    from tests.test_item_workflow import Fakes, one_timer
+    from tests.test_item_workflow import until as until_idle
+
+    (tmp_path / "walwarden.toml").write_text(
+        LANE_TEXT.replace('gap-limit = "2h"\n', "").replace(
+            "slots = 2", 'slots = 2\ncheck-limit = "30m"'
+        )
+    )
+    (tmp_path / "plain.toml").write_text(LANE_TEXT.replace('lane = "walwarden"', 'lane = "plain"'))
+
+    async def scenario() -> None:
+        fakes = Fakes(script={"checking": [QUIET, QUIET]})
+        registry = Registry()
+        async with local_engine() as local:
+            owners = {s.owner: fakes.owner for s in shipped().states.values() if s.owner}
+            register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+            worker = asyncio.create_task(local.engine.run_worker(registry))
+            try:
+                for seeded in running_api(kernel=None):
+                    config = api_service.Config(
+                        host="127.0.0.1",
+                        port=0,
+                        database_host=os.environ["PGHOST"],
+                        database_port=int(os.environ.get("PGPORT", "5432")),
+                        database_name=str(
+                            psycopg.conninfo.conninfo_to_dict(seeded.conninfo)["dbname"]
+                        ),
+                        database_user=os.environ["PGUSER"],
+                        database_password=os.environ["PGPASSWORD"],
+                        engine_target=local.target,
+                        lanes_dir=str(tmp_path),
+                    )
+                    server = api_service.make_server(config)
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    try:
+                        api = replace(seeded, base=f"http://127.0.0.1:{server.server_address[1]}")
+                        for item, lane, limit in (
+                            ("ITEM-1", "walwarden", timedelta(minutes=30)),
+                            ("ITEM-2", "plain", timedelta(minutes=10)),
+                        ):
+                            asked = body(item, lane=lane)
+                            reply = await asyncio.to_thread(
+                                api.ws, "POST", "/items", "operator", asked
+                            )
+                            assert reply.status == 201, reply.body
+                            identifier = workflow_id(WS, item)
+
+                            async def read(identifier: str = identifier) -> Any:
+                                return await local.engine.recorded(identifier)
+
+                            def waiting(r: Any, item: str = item) -> bool:
+                                return bool(
+                                    r.idle
+                                    and fakes.states()[-1:] == ["checking"]
+                                    and any(c["item"] == item for c in fakes.calls_for("checking"))
+                                )
+
+                            recorded = await until_idle(read, waiting, f"{item} in checking")
+                            one_timer(recorded, limit)
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(scenario())
 
