@@ -34,14 +34,14 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.request import HTTPSHandler, build_opener
+
+from sortyard.lane.github import _NoRedirect
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
 # Labels: a Job's pods carry its name; a Job and what it created carry the item and dispatch.
-JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (
-    "sortyard.dev/job",
-    "sortyard.dev/item",
-    "sortyard.dev/dispatch",
-)
+JOB_LABEL, ITEM_LABEL = "sortyard.dev/job", "sortyard.dev/item"
+DISPATCH_LABEL = "sortyard.dev/dispatch"
 # The annotation of a per-job secret that says when its token was minted.
 MINTED = "sortyard.dev/token-minted-at"
 # The container whose termination message is the Job's result.
@@ -56,13 +56,6 @@ IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
 class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect is an error, not a place to send the Authorization header."""
-
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
 
 
 @dataclass(frozen=True)
@@ -128,6 +121,8 @@ class KubeJobs:
     ) -> None:
         self.base_url, self.namespace = base_url.rstrip("/"), namespace
         self.token, self.context, self._timeout = token, context, timeout
+        # No redirects: a 3xx is an error, never a place to send the bearer token.
+        self._opener = build_opener(_NoRedirect, HTTPSHandler(context=context))
         self._core = f"/api/v1/namespaces/{namespace}"
         self._batch = f"/apis/batch/v1/namespaces/{namespace}"
 
@@ -148,13 +143,6 @@ class KubeJobs:
             token=lambda: (root / "token").read_text().strip(),
             context=ssl.create_default_context(cafile=str(root / "ca.crt")),
         )
-
-    def _opener(self) -> urllib.request.OpenerDirector:
-        """No redirects: a 3xx is an error, never a place to send the bearer token."""
-        handlers: list[Any] = [_NoRedirect]
-        if self.context is not None:
-            handlers.append(urllib.request.HTTPSHandler(context=self.context))
-        return urllib.request.build_opener(*handlers)
 
     def _call(
         self,
@@ -177,7 +165,7 @@ class KubeJobs:
             request.add_header("Content-Type", content)
         what = f"{method} {path.split('?')[0]}"
         try:
-            with self._opener().open(request, timeout=self._timeout) as response:
+            with self._opener.open(request, timeout=self._timeout) as response:
                 answer = json.loads(response.read())
         except urllib.error.HTTPError as error:
             with error:
