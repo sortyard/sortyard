@@ -30,11 +30,13 @@ import json
 import logging
 import os
 import pathlib
+import re
 import signal
 import socket
 import struct
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -116,6 +118,95 @@ def postgres_answers(host: str, port: int, timeout: float) -> bool:
             return conn.recv(1) in (b"S", b"N")
     except OSError:
         return False
+
+
+CONSOLE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "console" / "static"
+#: A built asset carries its content hash behind an explicit marker (`index.hash-DOiHJBWJ.js`, set
+#: by console/vite.config.ts): safe to cache for good. The name is never guessed from the hash's
+#: letters, so a plain file such as `logo-FreeDark.svg` stays no-cache.
+HASHED_ASSET = re.compile(r"^assets/[^/]+\.hash-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+CONSOLE_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".map": "application/json",
+}
+
+
+def decode_fully(text: str) -> str:
+    """`text` with percent-escapes decoded until none is left, in one linear pass: every decoded
+    character goes back onto the input to be rescanned, and each decoding shortens the input."""
+    pending = list(reversed(text))
+    out: list[str] = []
+    hexdigits = "0123456789abcdefABCDEF"
+    while pending:
+        char = pending.pop()
+        escape = char == "%" and len(pending) >= 2
+        if escape and pending[-1] in hexdigits and pending[-2] in hexdigits:
+            high = pending.pop()
+            low = pending.pop()
+            decoded = chr(int(high + low, 16))
+            # The new character may complete an escape begun by the two characters before it
+            # (`%%32e`): put them back to be rescanned. Each decoding shortens the text by two,
+            # so the rescans stay linear.
+            back = [out.pop() for _ in range(min(2, len(out)))]
+            pending.append(decoded)
+            pending.extend(back)
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
+    """The file under the console's static directory that `sub` (the path after /console/, still
+    percent-encoded) names, and its relative name; index.html for any path that names no file.
+    None when the path tries to leave the directory."""
+    decoded = urllib.parse.unquote(sub)
+    # Further decodings are only checked, to refuse encoded traversal however deeply nested.
+    text = decode_fully(decoded)
+    if "\x00" in text or "\\" in text or ".." in text.split("/"):
+        return None
+    root = CONSOLE_ROOT.resolve()
+    if any(segment in ("", ".") for segment in decoded.split("/")):
+        # An empty or dot segment is no file name (pathlib would drop it): a client route.
+        return root / "index.html", "index.html"
+    try:
+        candidate = (root / decoded).resolve()
+        if candidate != root and not candidate.is_relative_to(root):
+            return None
+        if decoded and not decoded.endswith("/") and candidate.is_file():
+            return candidate, candidate.relative_to(root).as_posix()
+    except OSError:
+        pass  # a name too long for the filesystem names no file: a client route
+    return root / "index.html", "index.html"
+
+
+def accepts_gzip(fields: list[str]) -> bool:
+    """Whether the Accept-Encoding fields allow gzip: its own q-value, else the `*` one."""
+    quality: dict[str, float] = {}
+    for part in ",".join(fields).split(","):
+        coding, *params = (piece.strip() for piece in part.split(";"))
+        value = 1.0
+        for param in params:
+            name, _, number = param.partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    value = float(number.strip())
+                except ValueError:
+                    value = 0.0
+        if coding:
+            quality.setdefault(coding.lower(), value)
+    return quality.get("gzip", quality.get("*", 0.0)) > 0
 
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
@@ -203,8 +294,50 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {"name": "sortyard", "version": __version__, "services": sorted(SERVICES)},
             )
+        elif path.startswith("/console/"):
+            self._console(path[len("/console/") :])
         else:
             self._operation("GET")
+
+    def _console_missing(self) -> None:
+        payload = json.dumps({"error": "not_found"}).encode()
+        self.send_response(HTTPStatus.NOT_FOUND)
+        self.send_header("Content-Type", "application/json")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _console(self, sub: str) -> None:
+        found = console_file(sub)
+        if found is None:
+            self._console_missing()
+            return
+        file, name = found
+        gz = file.with_name(file.name + ".gz")
+        use_gz = accepts_gzip(self.headers.get_all("Accept-Encoding", []))
+        try:
+            root = CONSOLE_ROOT.resolve()
+            use_gz = use_gz and gz.is_file() and gz.resolve().is_relative_to(root)
+            if not file.resolve().is_relative_to(root):
+                raise OSError("outside static")
+            payload = (gz if use_gz else file).read_bytes()
+        except OSError:
+            self._console_missing()
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", CONTENT_TYPES.get(file.suffix, "application/octet-stream"))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        cache = "public, max-age=31536000, immutable" if HASHED_ASSET.match(name) else "no-cache"
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_POST(self) -> None:
         self._operation("POST")
