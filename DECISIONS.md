@@ -1064,14 +1064,15 @@ provenance; where they conflict, the amendment wins.
      | Right | owner | admin | role=member | viewer |
      |---|---|---|---|---|
      | Invite, and the roles an invite may carry | yes: any role | yes: `admin`, `role=member`, `viewer` (never `owner`) | no | no |
-     | Change a role / remove a principal | any, last owner protected | `role=member`, `viewer` only; not owners or other admins | no | no |
+     | Change a role / remove a principal | any to any role, last owner protected | only between `role=member` and `viewer` (source and destination both in that set); never to or from `admin` or `owner`, so never a promotion above `role=member` | no | no |
      | Set, rotate, remove **workspace-shared** credentials | yes | yes | no | no |
      | Set, rotate, remove **own personal** credentials | yes | yes | yes | no |
      | Act on another principal's personal credential (read, use, rotate, remove) | no | no | no | no |
      | Start build, fix, review stages | yes | yes | yes | no |
      | View (items, dashboards, logs, the credential list without secrets) | yes | yes | yes | yes |
 
-     An invite never creates a role above the inviter's own. Owners and admins hold personal
+     An invite never creates a role above the inviter's own, and a role change never moves
+     anyone to a role above the changer's own (an admin cannot make an owner or another admin). Owners and admins hold personal
      credentials on the same terms as `role=member`; no role can read any secret back (use is
      by reference, through the credential store). Removing a principal deletes or disables
      their personal credentials in that workspace.
@@ -1103,7 +1104,10 @@ provenance; where they conflict, the amendment wins.
      for another provider than the stage's, personal to another principal, or not permitted
      to the bound principal (role or narrowed rights) stops the stage before it starts with
      the reason named (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`).
-     A pin to a personal credential is valid only for its owner's runs. There is also no
+     A pin to a personal credential is valid only for its owner's runs. **A pin must name a
+     credential of the run's own workspace** (shared, or personal to the bound principal in
+     that workspace), checked on lookup; a credential of another workspace, even one the
+     principal can use there, is `pin_unauthorized` with no fall through. There is also no
      silent fall through to another principal's personal credential or to a different provider.
   4. **Binding a run to an actor and principal.** Each stage run is bound once, when the run
      is created, by the first event that applies: *build*: the authorized **start** action
@@ -1111,8 +1115,9 @@ provenance; where they conflict, the amendment wins.
      to start unattended: the binding comes from the standing start authorization in 4.2 of
      (4), never from the system principal); *review*: the authorized **review start** action, or, when review
      starts automatically after build, the actor and principal the build was bound to (4a below); *fix*: the
-     authorized fix or retry action, or, when started automatically from a failed check or
-     review, the actor and principal the failed run was bound to (4a). The binding (actor, principal) is
+     authorized fix or retry action, or, when started automatically from a failed check,
+     a failed review or a **merge conflict** (the kernel's automatic entry into `fixing`),
+     the actor and principal the failed or conflicted run was bound to (4a). The binding (actor, principal) is
      stored on the run and never recomputed. Unrelated item actions (comments, edits to
      other fields, a view, a pin change on another run, a move) never rebind a run or change
      the principal of the next run. Only a start, fix or retry action by an authorized
@@ -1122,7 +1127,7 @@ provenance; where they conflict, the amendment wins.
      principal has since been removed, lost the start right, or the credential is gone, the
      run is held for an authorized principal to restart, not rebound by the system.
      **4a. What carries forward.** An automatic transition (review after build, fix after a
-     failed check or review, retry, resume) inherits the *whole* binding: the same acting
+     failed check, failed review or merge conflict, retry, resume) inherits the *whole* binding: the same acting
      identity, the same principal and the same `standing_authorization_id` (when the run was
      bound through one, with its personal-credential restriction), never the principal alone. Before each such transition
      and each retry, the effective rights are recomputed now as `principal_rights ∩
@@ -1142,7 +1147,9 @@ provenance; where they conflict, the amendment wins.
   7. The BYOS, BYOK and Providers screens ship **workspace-level first** and do not wait on
      this record; the personal scope and the precedence rule land later behind them.
 
-  **(4) Two-party audit.** Every action and every credential use writes the AuditLog entry with
+  **(4) Two-party audit.** Every action, every credential use **and every read of a protected
+  resource (view: item, run log, dashboard, credential list without secrets; action `read`,
+  with resource id, no content)** writes the AuditLog entry with
   both `actor` (the acting identity, or the principal itself when acting directly) and
   `on_behalf_of` (the accountable human principal), plus the workspace and, for credential
   use, the credential id and scope. An action that runs under a run binding also records
@@ -1179,7 +1186,14 @@ provenance; where they conflict, the amendment wins.
      principal's personal credentials only if the principal says so in the authorization
      (`allow_personal_credentials`, default false); otherwise the resolver skips step (c) for those runs. A stage or item **pin** to a personal
      credential of such a run is not skipped: it is an unusable pin and stops the stage with
-     `pin_unauthorized` (3.3), never a silent fall through to another credential. At run
+     `pin_unauthorized` (3.3), never a silent fall through to another credential. **Several
+     authorizations (from different principals, or one principal's several) may cover the
+     same item. Dispatch picks exactly one, deterministically: the earliest-created active
+     (unrevoked, unexpired) authorization whose rule covers the item, ties broken by lowest
+     id; never a union, and never by who acted last.** If that one is later unusable (revoked,
+     expired, its principal removed) the run is held, and the system does not move to the next
+     authorization, because that would change the audit principal and whose personal credential
+     may be used; a new dispatch (a new run) re-selects among the active ones. At run
      creation the run is bound to that (actor, principal) and to the authorization's id; the
      binding stores `standing_authorization_id` beside actor, principal and acting identity, and the
      use is audited as such. Every automatic review, fix, retry and resume inherits the
@@ -1197,8 +1211,7 @@ provenance; where they conflict, the amendment wins.
      `declared` principal and flagged as such in the entry; the declaration includes the
      expected `issuer` and either a `verified_email` for that human or, for an issuer whose
      tokens carry no `email_verified` (the generic Entra ID-token path), the `expected_subject`:
-     the issuer's stable subject for that human as the adapter will report it, read from the
-     directory); the token records it and every
+     the subject exactly as the adapter reports it, which for Entra is the application-specific `sub`, NOT the directory object ID (`oid`) that Graph and the portal show. It is obtained with a supported probe, `sortyard auth whoami`: the human signs in through the configured adapter with an asserted second factor and the command prints the verified issuer and subject (the same values redemption compares), which the human passes to the operator out of band. The probe creates no principal, session or membership); the token records it and every
      action it takes copies it. A token issued without it is refused at issue. **First
      owner:** the bootstrap call creates the owner membership for the `declared` principal
      and a single-use, expiring claim code, and records `on_behalf_of` = that declared
@@ -1287,7 +1300,9 @@ agent products.
    `tests/test_principals.py` (an identity never exceeds its principal; widening refused;
    removal revokes sessions and identities; invite cannot grant above the inviter; last owner
    kept; every cell of the (2).4 permission table **except** the credential rows, which item 4
-   tests against real credentials, including admins not inviting owners).
+   tests against real credentials, including admins not inviting owners, **and an admin changing a role: `role=member` to
+   `viewer` and back accepted; any change to `admin` or `owner`, or of an owner or admin,
+   refused**).
 4. **`sy-credential-precedence`**: *Credential precedence.* Outcome: workspace-shared and
    personal BYOS/BYOK credentials with the set/rotate/remove rights of (2) (the credential
    rows of the permission table, incl. nobody acting on another's personal credential), and a
@@ -1300,7 +1315,14 @@ agent products.
    to another principal's credential; review resolves independently of build; unrelated item
    actions never change the binding; a retry by another principal rebinds the run to them;
    an unattended run reuses the binding and is held when the principal was removed;
-   `credential_kind` cases: item `key` with stage unset resolves `key`; item `key` with stage
+   a pin to a credential of another workspace, held by a principal who has access to both
+   workspaces and otherwise passing the provider, ownership and permission checks, is refused
+   with `pin_unauthorized` and does not fall through; an automatic fix entered on a merge
+   conflict carries the same acting identity and standing authorization into credential
+   resolution as one entered on a failed check; **rollout: this entry only stores and
+   resolves bindings and does not enforce them: with `run_binding_required` off (the
+   default until entry 7), queued and in-flight items with no binding still dispatch into
+   preflight and build as today, tested end to end**; `credential_kind` cases: item `key` with stage unset resolves `key`; item `key` with stage
    `subscription` resolves `subscription`; both unset resolves `prefer_subscription`; a pin
    overrides kind; automatic review, fix, retry and resume inherit the actor and principal,
    and are held, with the reason stored on the run, when the acting identity is revoked, or
@@ -1320,7 +1342,8 @@ agent products.
    party are refused; **during the transition, an ordinary human operator token still
    accepted on protected routes records `actor` = the token and `on_behalf_of` = the reserved
    `legacy_operator` principal, a non-human record flagged `legacy_operator` in the entry,
-   so those routes keep working and are never refused or recorded with an empty party**).
+   so those routes keep working and are never refused or recorded with an empty party**;
+   **a protected read (`getItem`) writes a `read` entry with both parties and no content**).
    Entry 6 replaces it with a named human at issue and entry 8 ends the routes.
 6. **`sy-bootstrap-first-owner`**: *First owner and operator-token attribution.* Outcome: the
    bootstrap call and `--on-behalf-of` on every operator token per (4).3, with the
@@ -1332,7 +1355,8 @@ agent products.
    email; a different MFA-authenticated account with the code, the right account without
    `email_verified` and no `expected_subject`, a wrong issuer, an expired or over-attempted code are each refused and
    leave no usable owner**; the right account binds its (issuer, subject) and clears
-   `declared`).
+   `declared`; **for an Entra-shaped issuer the subject printed by `sortyard auth whoami` redeems
+   the code, and the directory object ID (`oid`) entered as `expected_subject` is refused**).
 7. **`sy-standing-start-authorization`**: *Standing start authorization.* Outcome: unattended
    dispatch of admitted items per (4).2(a). Depends on items 4 and 5. Acceptance test:
    `tests/test_standing_start.py` (dispatch binds to the authorization's (actor, principal);
@@ -1343,7 +1367,13 @@ agent products.
    does not fall through; with it, both resolve; an acting identity cannot create an authorization
    broader than its own rights, by omitting itself or naming another identity; automatic review,
    fix, retry and resume carry the `standing_authorization_id`, keep its credential
-   restriction, and are held when it is revoked**).
+   restriction, and are held when it is revoked; with several covering authorizations the
+   earliest-created active one (lowest id on a tie) is chosen, whoever created the others,
+   and when it is revoked the run is held, not moved to another; **activation: this entry
+   sets `run_binding_required` on in the same change, with a migration: items queued with no
+   binding wait for a standing authorization or a person's start, and runs in flight finish
+   under their stored (legacy) binding; a test dispatches an item through preflight and
+   build before the flip (entries 4 to 6) and after it with an authorization**).
 8. **`sy-session-cutover`**: *Session cutover for people.* Outcome: every protected API route
    authorizes people by an MFA-asserted session bound to a principal; ordinary human operator
    tokens are no longer accepted on those routes (machine, bootstrap and break-glass tokens
