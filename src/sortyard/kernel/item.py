@@ -352,8 +352,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds = 0  # stays entered with a finding since a person last decided
-    quiet = 0  # version 4: the fix rounds in a row that ended no-change
+    rounds, quiet = 0, 0  # fix rounds since a person last decided; v4: those in a row no-change
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -462,8 +461,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 # A decision starts progress over: the findings seen before it no longer count.
                 findings.clear()
             elif source == "policy":
-                # A person's request was granted: the round budget starts again, except that
-                # version 4's cap on all the item's fix rounds is for its life. The request
+                # A granted request restarts the round budget (version 4: not the life cap) and
                 # completed no fix round, so the no-change streak stands.
                 rounds *= table.version > 3
             target = state.next[answer]
@@ -483,7 +481,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 resume = interrupted
             elif interrupted is not None and table.version > 3:
                 lost = table.state(interrupted[0]).limit
-                rounds += lost is not None and lost.kind == "repeat-finding"  # abandoned, yet spent
+                spent = lost is not None and lost.kind == "repeat-finding"  # abandoned, yet spent
+                rounds, quiet = rounds + spent, quiet * (not spent)
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
             slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)
@@ -508,8 +507,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         repeated, cause, unknown = False, "limit", None
         tracked = not resumed and declared_limit.kind == "repeat-finding"
         if tracked and table.version > 3:  # progress is a round that fixed, not a finding
-            spent = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
-            repeated = any(0 < cap <= used for cap, used in spent)
+            caps = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
+            repeated = any(0 < cap <= used for cap, used in caps)
         elif tracked and isinstance(detail.get("finding"), str):
             repeated = detail["finding"] in findings
             findings.append(detail["finding"])
@@ -563,7 +562,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             continue
         if outcome is None:
             if table.version > 3 and declared_limit.kind == "repeat-finding" and not repeated:
-                rounds += 1  # a fix round that timed out or failed still spent budget
+                rounds, quiet = rounds + 1, 0  # timed out or failed: spent, and not no-change
             move = {
                 **here,
                 "cause": cause,
@@ -575,8 +574,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             retries_used.pop(state.name, None)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
-            ended = outcome[0] in ("fixed", "no-change")  # a fix round that ended
-            if table.version > 3 and declared_limit.kind == "repeat-finding" and ended:
+            if table.version > 3 and declared_limit.kind == "repeat-finding":
                 rounds, quiet = rounds + 1, (quiet + 1) * (outcome[0] == "no-change")
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

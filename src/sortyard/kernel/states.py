@@ -54,10 +54,9 @@ class Limit:
     """How long an item may stay in a state.
 
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
-    `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
-    budget in `rounds`, 0 for none, and from version 4 `stalled`, the consecutive no-change
-    rounds that reach it, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
-    records and the tracker view.
+    `repeat-finding` (by progress, with a time bound by risk tier in `by_tier`, a round budget
+    in `rounds` and, from version 4, `stalled` no-change rounds in a row, 0 for none),
+    `same-pass` or `none`. `text` is the limit in words, for records and the tracker view.
     """
 
     kind: str
@@ -151,8 +150,9 @@ def _limit(name: str, raw: Any) -> Limit:
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
         if by == "repeat-finding" and durations:
-            budget = f"{stalled} rounds of no change in a row, {rounds} in all, "
-            words = f"{budget}or by risk tier: {text}"
+            old = f", more than {rounds} findings" if rounds else ""
+            new = f"{stalled} rounds of no change in a row, {rounds} in all"
+            words = f"{new if stalled else 'the same finding twice' + old}, or by risk tier: {text}"
             return Limit("repeat-finding", words, by_tier=durations, rounds=rounds, stalled=stalled)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
@@ -292,7 +292,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
 
 def _targets(state: State) -> set[str]:
     to = state.default.to if state.default else None
-    return {*state.next.values(), *([to] if to else [])}
+    return {*state.next.values(), *([] if to is None else [to])}
 
 
 def load(text: str) -> StateTable:
@@ -371,7 +371,7 @@ def to_record(table: StateTable) -> dict[str, Any]:
             "next": dict(state.next),
             "limit": limit
             and {
-                **asdict(limit),  # its durations as seconds:
+                **{k: v for k, v in asdict(limit).items() if v or k != "stalled"},  # durations:
                 "duration": seconds(limit.duration),
                 "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
             },

@@ -1937,3 +1937,24 @@ def test_a_workflow_started_on_version_3_replays_and_a_new_one_applies_version_4
     assert len(fakes.calls_for("fixing")) == 2  # version 3: stopped on the repeated finding
     fresh = Fakes(script={"reviewing": [finding("F-1")] * 3})
     assert run_to_the_end(fresh)[-1] == "merged" and fresh.questions == []
+
+
+def test_a_capacity_round_spends_a_fix_round_and_ends_the_no_change_streak() -> None:
+    """No-change, capacity, no-change are not two in a row, so the item still merges; the
+    capacity round counts, so a cap of twelve is reached by capacity rounds too."""
+    fakes = no_change_rounds("no-change", "capacity", "no-change", "fixed")
+
+    async def scenario() -> None:
+        async with kernel(fakes) as k:
+            now = (await k.clock.now()).timestamp()
+            reset = datetime.fromtimestamp(now + 60, UTC).isoformat()
+            wait = {"head": "h3", **capacity_wait(reset, now)}
+            fakes.script["fixing"][1] = {"outcome": "capacity", "detail": wait}
+            identifier = await k.start()
+            await k.idle_in(identifier, "waiting")
+            await k.clock.advance(timedelta(hours=1))
+            await k.result(identifier)
+
+    asyncio.run(scenario())
+    assert fakes.states()[-1] == "merged" and fakes.questions == []
+    assert len(fakes.calls_for("fixing")) == 4
