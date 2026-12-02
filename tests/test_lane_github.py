@@ -38,7 +38,7 @@ from sortyard.lane.github import (
     Token,
     branch_of,
 )
-from sortyard.services.check_output import CHECKS, ROOM, CheckOutput
+from sortyard.services.check_output import ROOM, CheckOutput
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
 
@@ -140,18 +140,16 @@ def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> N
         assert test["summary"] == "(none given)" and test["log"].startswith("unavailable")
         # The finding names the checks and nothing of what was read.
         assert red["detail"]["finding"] == "checks failed: docs, lint, test"
-        # A run that is not listed says so; and any number of failed checks stay bounded.
+        # A run that is not listed says so; every failed check, however many, has its entry
+        # and its share of the output.
         token = w.port.token(REPO, {"checks": "read"})
-        names = [f"c{n}" for n in range(CHECKS + 5)]
+        names = [f"c{n}" for n in range(205)]
         for name in names:
             w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
         many = w.port.failed_output(token, REPO, pull.head, [*names, "ghost"])
-        assert len(many) == CHECKS + 1 and many[-1]["check"].startswith(
-            f"(and {len(names) + 1 - CHECKS} more ["
-        )
+        assert [e["check"] for e in many] == [*names, "ghost"]
         assert (
-            sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many)
-            < ROOM + CHECKS * 150
+            sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many) < ROOM + 206 * 150
         )
         assert all(e["summary"].endswith("[cut]") for e in many[:-1])  # each had its share
         ghost = w.port.failed_output(token, REPO, pull.head, ["ghost"])
@@ -183,7 +181,7 @@ def test_a_red_answer_with_many_long_failed_names_stays_under_the_configmap_limi
         red = CiAdapter(w.port, w.target_of)(call("checking"))
         assert red is not None and red["outcome"] == "red"
         sent = json.dumps(red["detail"], ensure_ascii=False).encode()
-        assert len(sent) < 400_000 and " more [" in red["detail"]["output"][-1]["check"]
+        assert len(sent) < 400_000 and len(red["detail"]["output"]) == 256
         assert len(red["detail"]["failed"]) == 256  # every name stays whole, for the repeat key
 
 
@@ -1103,7 +1101,7 @@ def test_the_deadline_holds_when_a_read_never_returns(monkeypatch: pytest.Monkey
         real = check_output.CheckOutput._gather
 
         def stuck(self: Any, *args: Any) -> Any:
-            if args[-1] > 0:
+            if args[-2] > 0:
                 release.wait(10)
             return real(self, *args)
 
@@ -1114,4 +1112,56 @@ def test_the_deadline_holds_when_a_read_never_returns(monkeypatch: pytest.Monkey
         began = time.monotonic()
         (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"])
         release.set()
-        assert time.monotonic() - began < 2 and "unavailable" in entry["output"]
+        assert time.monotonic() - began < 2 and "not read" in entry["output"]
+
+
+def test_a_deadline_keeps_what_was_read_and_marks_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        release, reads = threading.Event(), []
+        monkeypatch.setattr(check_output, "SECONDS", 0.5)
+        real = check_output.CheckOutput._log
+
+        def second_stalls(self: Any, *args: Any) -> Any:
+            reads.append(args)
+            if len(reads) == 2:
+                release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_log", second_stalls)
+        pull = w.open()
+        for name in ("a", "b", "c"):
+            w.fake.check(w.repo, pull.head, name, "failure", output={"title": name}, log=b"seen\n")
+        token = w.port.token(REPO, {"checks": "read"})
+        a, b, c = w.port.failed_output(token, REPO, pull.head, ["a", "b", "c"])
+        release.set()
+        assert a["log"].endswith("): seen") and a["title"] == "a"
+        assert b["title"] == "b" and b["log"].startswith("unavailable: not read")
+        assert c["output"].startswith("not read")
+
+
+def test_a_refused_log_token_is_asked_for_once_and_not_cut_as_log_text() -> None:
+    with world() as w:  # the installation grants no Actions permission
+        pull = w.open()
+        names = [f"c{n}" for n in range(20)]
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
+        token = w.port.token(REPO, {"checks": "read"})
+        before = len(w.fake.minted())
+        entries = w.port.failed_output(token, REPO, pull.head, names)
+        assert len(w.fake.minted()) - before <= 1
+        logs = {e["log"] for e in entries}
+        assert len(logs) == 1 and logs.pop().startswith("unavailable: ")
+
+
+def test_a_log_that_needs_little_leaves_the_summary_its_room() -> None:
+    from sortyard.services import check_output as co
+
+    mine = [{"summary": "s" * 4000, "log": "l"} for _ in range(6)]
+    co._share(mine)
+    assert all(len(e["summary"]) >= 3990 and e["log"] == "l" for e in mine)
+    assert sum(len(e["summary"]) + len(e["log"]) for e in mine) <= ROOM

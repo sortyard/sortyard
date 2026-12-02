@@ -6,12 +6,13 @@ the check run's conclusion, title and summary (the check-runs API) and the last 
 job's log (the Actions job-logs API, which answers with a redirect to a download URL).
 
 Every piece is bounded, and nothing is left out without saying so: a check whose output could
-not be read, a log not read, a summary or log cut, each says it in the entry. The bounds keep
-the whole brief far below Kubernetes' 1 MiB ConfigMap limit for any number of failed checks:
-`ROOM` characters of summaries and logs together, `CHECKS` entries at most. Each check gets a
-fair share of what is left. Everything one call does (the run listing, the token, the log
+not be read, a log not read, a summary or log cut, each says it in the entry. Every failed check
+has an entry. The bounds keep the brief small: `ROOM` characters of summaries and logs together,
+each check a fair share of what is left (the worker cuts the brief itself if it still passes
+Kubernetes' 1 MiB ConfigMap limit). Everything one call does (the run listing, the token, the log
 downloads) is read against one deadline (`SECONDS`), each request with no more time than the
-deadline leaves, logs as a stream keeping only their tail.
+deadline leaves, logs as a stream keeping only their tail. What was read when the deadline
+passes is kept; the reads not finished are marked not read.
 
 It lives outside the counted kernel packages (SY-DEC-010, SY-DEC-022): GitHub wiring; the lane
 sees only the port.
@@ -20,7 +21,6 @@ sees only the port.
 from __future__ import annotations
 
 import copy
-import hashlib
 import http.client
 import threading
 import time
@@ -32,7 +32,8 @@ from typing import Any
 from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, Token
 
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
-ROOM, CHECKS, SECONDS = 24_000, 200, 15  # all summaries and logs; entries; one deadline for logs
+ROOM, SECONDS = 24_000, 15  # all summaries and logs together; one deadline for the reads
+UNREAD = "unavailable: "
 READ = {"actions": "read", "checks": "read"}
 FAILED = (
     OSError,
@@ -63,15 +64,23 @@ def _done(run: dict[str, Any]) -> bool:
 
 def _share(entries: list[dict[str, str]]) -> None:
     """Cut summaries and logs to `ROOM` together: those that fit keep all they have, and the
-    rest share what is left equally (the smallest first, so nothing that fits is cut)."""
-    kept = sorted(entries, key=lambda e: len(e["summary"]) + len(e["log"]))
+    rest share what is left equally (the smallest first, so nothing that fits is cut). A log
+    that could not be read is a few words about why, not text to cut."""
+
+    def read(entry: dict[str, str]) -> str:
+        return "" if entry["log"].startswith(UNREAD) else entry["log"]
+
+    kept = sorted(entries, key=lambda e: len(e["summary"]) + len(read(e)))
     room = ROOM
     for left, entry in zip(range(len(kept), 0, -1), kept, strict=True):
-        share = room // left
-        if len(entry["summary"]) + len(entry["log"]) > share:
-            entry["summary"] = _clean(entry["summary"], min(len(entry["summary"]), share // 2))
-            entry["log"] = _tail(entry["log"], share - len(entry["summary"]))
-        room -= len(entry["summary"]) + len(entry["log"])
+        share, log = room // left, read(entry)
+        if len(entry["summary"]) + len(log) > share:
+            # the summary keeps half the share, or more when the log leaves the rest unused
+            keep = min(len(entry["summary"]), max(share // 2, share - len(log) - 6))
+            entry["summary"] = _clean(entry["summary"], keep)
+            if log:
+                entry["log"] = _tail(log, share - len(entry["summary"]))
+        room -= len(entry["summary"]) + len(read(entry))
 
 
 def _tail(log: str, limit: int) -> str:
@@ -89,31 +98,50 @@ class CheckOutput(HttpGitHub):
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str]
     ) -> list[dict[str, str]]:
-        """One entry per failed check (the first `CHECKS`, then one entry that counts the rest):
-        its conclusion, title and summary, and `log`, its job's last lines or why not."""
+        """One entry per failed check: its conclusion, title and summary, and `log`, its job's
+        last lines or why not. When the deadline passes, what was read is kept and the rest
+        says "not read"."""
         stop = time.monotonic() + SECONDS
-        box: list[list[dict[str, str]]] = []
+        entries: list[dict[str, str]] = []
         # A thread, so that the deadline holds however slowly GitHub answers: the caller waits no
-        # longer than `SECONDS`, then gets every check marked not read (a spent clock reads none).
-        args = (token, repository, sha, names)
-        threading.Thread(target=lambda: box.append(self._gather(*args, stop)), daemon=True).start()
-        deadline = time.monotonic() + SECONDS
-        while not box and time.monotonic() < deadline:
-            time.sleep(0.05)
-        return box[0] if box else self._gather(*args, 0.0)
+        # longer than `SECONDS`, then takes the entries finished so far.
+        done = threading.Event()
+
+        def work() -> None:
+            self._gather(token, repository, sha, names, stop, entries)
+            done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+        done.wait(SECONDS)
+        got = [dict(entry) for entry in entries]  # the thread may still be working: a copy
+        for name in names[len(got) :]:
+            got.append({"check": _clean(name, TITLE), "output": "not read: time is spent"})
+        texts = [e for e in got if "log" in e]
+        _share(texts)
+        for entry in texts:
+            if not entry["log"].startswith(UNREAD):
+                entry["log"] = f"the last lines of its job's log (data): {entry['log']}"
+        return got
 
     def _gather(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], stop: float
-    ) -> list[dict[str, str]]:
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        names: Sequence[str],
+        stop: float,
+        entries: list[dict[str, str]],
+    ) -> None:
+        """Append the entry of each name to `entries`, each whole (its log not read, until it
+        is)."""
         try:
             runs = self._within(stop)._runs(token, repository, sha, stop)
         except FAILED as error:
             runs, said = {}, f"unavailable: {_why(error)}"
         else:
             said = "unavailable: GitHub lists no run of that name for the commit"
-        texts: list[dict[str, str]] = []
-        entries, logs = [], None
-        for name in names[:CHECKS]:
+        logs: Token | Exception | None = None
+        for name in names:
             run = runs.get(name)
             if run is None or str(run.get("conclusion")) in PASSED or not _done(run):
                 now = (
@@ -127,35 +155,29 @@ class CheckOutput(HttpGitHub):
             entry = {
                 "check": _clean(name, TITLE),
                 "conclusion": _clean(run.get("conclusion"), TITLE),
+                "title": (
+                    _clean(out.get("title"), TITLE) or "(none given)"
+                    if out is not None
+                    else "not read: no readable output"
+                ),
+                "summary": (_clean(out.get("summary"), SUMMARY) if out is not None else "")
+                or "(none given)",
+                "log": f"{UNREAD}not read: time is spent",
             }
-            entry["title"] = (
-                _clean(out.get("title"), TITLE) or "(none given)"
-                if out is not None
-                else "not read: no readable output"
-            )
-            summary = _clean(out.get("summary"), SUMMARY) if out is not None else ""
-            entry["summary"] = summary or "(none given)"
+            entries.append(entry)
             try:
                 if time.monotonic() >= stop:
                     raise GitHubError(0, "GET", "", "not read: time is spent")
-                logs = logs or self._within(stop).token(repository, READ)
-                log = self._within(stop)._log(logs, repository, int(run["id"]), LOG, stop)
-                entry["log"] = log
+                if logs is None:  # one token for every log; a refusal is the same for each
+                    try:
+                        logs = self._within(stop).token(repository, READ)
+                    except FAILED as error:
+                        logs = error
+                if isinstance(logs, Exception):
+                    raise logs
+                entry["log"] = self._within(stop)._log(logs, repository, int(run["id"]), LOG, stop)
             except FAILED as error:
-                entry["log"] = f"unavailable: {_why(error)}"
-            entries.append(entry)
-            texts.append(entry)
-        _share(texts)
-        for entry in texts:
-            if not entry["log"].startswith("unavailable: "):
-                entry["log"] = f"the last lines of its job's log (data): {entry['log']}"
-        if len(names) > CHECKS:
-            rest, n = names[CHECKS:], len(names) - CHECKS
-            digest = hashlib.sha256("\0".join(rest).encode()).hexdigest()[:12]
-            check = f"(and {n} more [{digest}])"
-            said = f"not read: too many; they are {_clean(', '.join(rest), 300)}"
-            entries.append({"check": check, "output": said})
-        return entries
+                entry["log"] = f"{UNREAD}{_why(error)}"
 
     def _within(self, stop: float) -> CheckOutput:
         """This client with a request timeout the deadline leaves room for (at most 5 s)."""

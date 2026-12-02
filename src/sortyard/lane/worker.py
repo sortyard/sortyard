@@ -173,6 +173,9 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     if mode == FIX:
+        if len(names := detail.get("failed") or []) > 200:  # the names are bounded too
+            detail["failed"] = [*names[:199], f"(and {len(names) - 199} more)"]
+            detail["finding"] = CHECKS_FAILED + ", ".join(detail["failed"])
         made["finding"] = detail
         lines += [
             "Fix each finding listed in findings, and nothing else; if one is not caused by this "
@@ -211,9 +214,9 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
-    if "output" in detail and len(json.dumps(made, ensure_ascii=False).encode()) > 1_000_000:
-        if isinstance(detail.pop("output"), list):  # the ConfigMap holds 1 MiB: the marker too
-            detail["output"] = "left out: the brief would pass the ConfigMap limit"
+    size = len(json.dumps(made, ensure_ascii=False).encode())
+    if isinstance(detail.get("output"), list) and size > 1_000_000:
+        detail["output"] = "left out: the brief would pass the ConfigMap limit"  # 1 MiB
         return brief(mode, work, {**call, "detail": detail}, config)
     return made
 
