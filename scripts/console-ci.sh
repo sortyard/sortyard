@@ -27,7 +27,7 @@ if [ -z "$base" ] && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; th
 fi
 
 if [ -n "$base" ]; then
-  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others --exclude-standard -- "${paths[@]}")"
+  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others -- "${paths[@]}")"
   if [ -z "$changed" ]; then
     echo "console-ci: console/ and static/ match the base; nothing to build"
     exit 0
@@ -43,7 +43,8 @@ npx vitest run
 cd "$root"
 static=src/sortyard/console/static
 # Untracked rebuilt files are invisible to git diff; list them and fail, then compare to the index, so a staged regenerated bundle passes.
-untracked="$(git ls-files --others --exclude-standard -- "$static")"
+# No --exclude-standard: .gitignore'd output (build/ directories) is missing from a clean checkout too.
+untracked="$(git ls-files --others -- "$static")"
 if [ -n "$untracked" ]; then
   echo "console-ci: the rebuild produced files that are not committed:" >&2
   echo "$untracked" >&2

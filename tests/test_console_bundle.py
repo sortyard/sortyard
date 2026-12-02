@@ -81,15 +81,14 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
 
 def shipped_gzip_total(static: Path = STATIC) -> int:
     """Everything under static/ except MANIFEST.json: its .gz sibling's size, or its own size
-    where it has none. A .gz file is counted as the sibling of its original, not twice. This
-    bounds any initial load from above, so nothing is parsed for what loads at startup."""
+    where it has none. A .gz file is itself a file with no sibling, so it counts at its own
+    size too. This bounds any initial load from above, so nothing is parsed for what loads at
+    startup."""
     names = {p.relative_to(static).as_posix() for p in static.rglob("*") if p.is_file()} - {
         "MANIFEST.json"
     }
     total = 0
     for name in names:
-        if name.endswith(".gz") and name[:-3] in names:
-            continue
         gz = f"{name}.gz"
         total += (static / (gz if gz in names else name)).stat().st_size
     return total
@@ -106,12 +105,12 @@ def test_adding_any_file_counts_toward_the_budget(tmp_path: Path) -> None:
     (static / "MANIFEST.json").write_text("{}" * 10000)
     (static / "index.html").write_bytes(b"x" * 5000)
     (static / "index.html.gz").write_bytes(b"x" * 100)
-    assert shipped_gzip_total(static) == 100
+    assert shipped_gzip_total(static) == 200
     (static / "assets" / "a.png").write_bytes(b"y" * 7000)  # no sibling: its own size
-    assert shipped_gzip_total(static) == 7100
+    assert shipped_gzip_total(static) == 7200
     (static / "assets" / "b.js").write_bytes(b"z" * 900)
     (static / "assets" / "b.js.gz").write_bytes(b"z" * 50)
-    assert shipped_gzip_total(static) == 7150
+    assert shipped_gzip_total(static) == 7300
     (static / "sub").mkdir()
     (static / "sub" / "big.bin").write_bytes(b"q" * (BUDGET + 1))
     assert shipped_gzip_total(static) > BUDGET
