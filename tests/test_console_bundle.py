@@ -4,6 +4,7 @@ as it is (SY-DEC-023). No node needed: this runs on every pytest run."""
 import gzip
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -42,12 +43,18 @@ def _manifest() -> dict[str, object]:
     return manifest
 
 
+def _files_under(root: Path) -> set[str]:
+    """Every file under root, following directory symlinks as setuptools' graft does
+    (Path.rglob does not)."""
+    found: set[str] = set()
+    for dirpath, _dirs, filenames in os.walk(root, followlinks=True):
+        for f in filenames:
+            found.add((Path(dirpath) / f).relative_to(root).as_posix())
+    return found
+
+
 def _built() -> set[str]:
-    return {
-        p.relative_to(STATIC).as_posix()
-        for p in STATIC.rglob("*")
-        if p.is_file() and p.relative_to(STATIC).as_posix() != "MANIFEST.json"
-    }
+    return _files_under(STATIC) - {"MANIFEST.json"}
 
 
 def test_committed_files_match_the_manifest() -> None:
@@ -110,9 +117,7 @@ def shipped_gzip_total(static: Path = STATIC) -> int:
     where it has none. A .gz file follows the same rule: it counts at its own
     size unless a .gz.gz sibling exists. This bounds any initial load from above, so
     nothing is parsed for what loads at startup."""
-    names = {p.relative_to(static).as_posix() for p in static.rglob("*") if p.is_file()} - {
-        "MANIFEST.json"
-    }
+    names = _files_under(static) - {"MANIFEST.json"}
     total = 0
     for name in names:
         gz = f"{name}.gz"

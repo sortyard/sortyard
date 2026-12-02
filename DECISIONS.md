@@ -1000,7 +1000,9 @@ provenance; where they conflict, the amendment wins.
   gzipped total of everything shipped to 400 KiB. `tests/test_console_build.py` runs `scripts/console-ci.sh`,
   which, only when console/ or static/ differ from the base (merge-base with origin/main, HEAD^
   on main; no base, as in a shallow clone, counts as changed), runs `npm ci`, `npm run build`,
-  `npx vitest run` and `git diff --exit-code src/sortyard/console/static`. With npm missing the
+  `npx vitest run`, then compares the rebuild (made in a temporary directory) with both the index and the
+  working tree under `static/`, and fails on any file there the index lacks, ignored ones
+  included (an ignored `static/.DS_Store` alone also triggers the rebuild). With npm missing the
   test skips with the reason; with `CI=true` it fails. Node and npm come from the machine.
 - **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
   placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
