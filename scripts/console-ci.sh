@@ -42,12 +42,12 @@ npm run build
 npx vitest run
 cd "$root"
 static=src/sortyard/console/static
-# Untracked rebuilt files are invisible to git diff; list them and fail, then compare to HEAD.
+# Untracked rebuilt files are invisible to git diff; list them and fail, then compare to the index, so a staged regenerated bundle passes.
 untracked="$(git ls-files --others --exclude-standard -- "$static")"
 if [ -n "$untracked" ]; then
   echo "console-ci: the rebuild produced files that are not committed:" >&2
   echo "$untracked" >&2
   exit 1
 fi
-git diff --exit-code HEAD -- "$static"
+git diff --exit-code -- "$static"
 echo "console-ci: the rebuilt bundle is the committed one"

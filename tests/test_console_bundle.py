@@ -93,6 +93,11 @@ def _css_refs(text: str) -> list[str]:
 def _runs_at_once(text: str, m: re.Match[str]) -> bool:
     """An arrow-wrapped import() (`x(()=>import("./a.js"),deps).then(...)`, Vite's entry shape)
     is lazy unless the wrapping call is chained at once; `onclick=()=>import(..)` is lazy."""
+    if re.search(
+        r"\bawait\s+[\w$.]+\(\s*(?:\(\s*\)|[\w$]+)\s*=>\s*$",
+        text[max(0, m.start() - 120) : m.start()],
+    ):
+        return True  # top-level await of the wrapper starts the download now
     return bool(re.match(r"\s*(?:,[^;{}]{0,300}?)?\)\s*\.then\(", text[m.end() : m.end() + 400]))
 
 
@@ -137,20 +142,31 @@ def _initial_files(static: Path) -> set[str]:
         r"""\b(src|href|srcset|imagesrcset|poster|data|content)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""",
         re.I,
     )
-    for m in attr.finditer(html):
-        value = m.group(2) or m.group(3) or m.group(4) or ""
-        parts = value.split(",") if m.group(1).lower().endswith("srcset") else [value]
-        for part in parts:
-            url = part.split()[0] if part.split() else ""
-            if url.startswith("/console/"):
-                pending.append(url[len("/console/") :])
-            elif (
-                url
-                and m.group(1).lower() != "content"
-                and not re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|/|#)", url, re.I)
-            ):
-                # document-relative: index.html is served at /console/
-                pending.append(posixpath.normpath(url))
+    tag = re.compile(r"""<([a-zA-Z][\w-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>""")
+    not_loaded = re.compile(
+        r"canonical|alternate|next|prev|author|help|license|search|prefetch|prerender", re.I
+    )
+    for t in tag.finditer(html):
+        name_, attrs = t.group(1).lower(), t.group(2)
+        rel = re.search(r"""\brel\s*=\s*["']?([^"'>]*)""", attrs, re.I)
+        for m in attr.finditer(attrs):
+            kind = m.group(1).lower()
+            # navigation links are requested only when followed
+            if kind == "href" and (name_ != "link" or (rel and not_loaded.search(rel.group(1)))):
+                continue
+            value = m.group(2) or m.group(3) or m.group(4) or ""
+            parts = value.split(",") if kind.endswith("srcset") else [value]
+            for part in parts:
+                url = part.split()[0] if part.split() else ""
+                if url.startswith("/console/"):
+                    pending.append(url[len("/console/") :])
+                elif (
+                    url
+                    and kind != "content"
+                    and not re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|/|#)", url, re.I)
+                ):
+                    # document-relative: index.html is served at /console/
+                    pending.append(posixpath.normpath(url))
     # inline CSS: <style> blocks and style="" attributes; the document is served at /console/
     inline = re.findall(r"<style\b[^>]*>(.*?)</style>", html, re.I | re.S)
     inline += [
@@ -183,14 +199,31 @@ def _initial_files(static: Path) -> set[str]:
             # assets the entry script renders: string literals naming a file in the bundle, but
             # not lazy chunks: dynamic import() targets and Vite's dependency table for them
             lazy = text
+            # Vite's dependency arrays follow each wrapped import(): only the eager calls' count
+            table_m = re.search(r"\.f\s*=\s*\[([^\]]*)\]", text)
+            table = re.findall(r"""["']([^"']+)["']""", table_m.group(1)) if table_m else []
+            deps_re = re.compile(r"\s*\)?\s*,\s*(?:__vite__mapDeps\(\[([\d,\s]*)\]\)|\[([^\]]*)\])")
+            deps: list[str] = []
+            for _a, b in eager:
+                d = deps_re.match(text, b)
+                if d and d.group(1) is not None:
+                    deps += [
+                        table[int(i)] for i in re.findall(r"\d+", d.group(1)) if int(i) < len(table)
+                    ]
+                elif d:
+                    deps += re.findall(r"""["']([^"']+)["']""", d.group(2))
             for a, b in reversed(eager):
                 lazy = lazy[:a] + lazy[b:]  # counted above as imports
-            lazy = re.sub(r"""\bimport\(\s*["'`][^"'`]*["'`]\s*\)""", "import()", lazy)
-            if not eager:
-                lazy = re.sub(r"\b\w+\.f\s*=\s*\[[^\]]*\]", "", lazy)
-            for lit in re.findall(
+            lazy = re.sub(
+                r"""\bimport\(\s*["'`][^"'`]*["'`]\s*\)(?:\s*\)?\s*,\s*(?:__vite__mapDeps\(\[[\d,\s]*\]\)|\[[^\]]*\]))?""",
+                "import()",
+                lazy,
+            )
+            lazy = re.sub(r"\b[\w$]+\.f\s*=\s*\[[^\]]*\]", "", lazy)
+            lits = re.findall(
                 r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", lazy
-            ):
+            )
+            for lit in lits + deps:
                 lit = lit.split("#")[0].split("?")[0]
                 # Vite resolves preload paths (assets/x.css) against /console/, not the chunk
                 cands = (
@@ -373,3 +406,37 @@ def test_initial_load_ignores_image_set_format_hints(tmp_path: Path) -> None:
     )
     (tmp_path / "assets" / "i.webp").write_bytes(b"x")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/i.webp"}
+
+
+def _site(tmp_path: Path, html: str, entry: str, files: dict[str, bytes]) -> set[str]:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(html)
+    (tmp_path / "assets" / "entry.js").write_text(entry)
+    for n, b in files.items():
+        (tmp_path / "assets" / n).write_bytes(b)
+    return _initial_files(tmp_path)
+
+
+_SCRIPT = '<script type="module" src="/console/assets/entry.js"></script>'
+
+
+def test_initial_load_counts_a_top_level_await_of_a_wrapped_import(tmp_path: Path) -> None:
+    entry = 'const m=await x(()=>import("./big.js"),["assets/big.js"]);'
+    got = _site(tmp_path, _SCRIPT, entry, {"big.js": b"x"})
+    assert "assets/big.js" in got
+
+
+def test_initial_load_charges_only_eager_imports_their_vite_deps(tmp_path: Path) -> None:
+    entry = (
+        'function __vite__mapDeps(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/a.js","assets/b.js"])))'
+        "{return i.map(i=>d[i])}"
+        'await x(()=>import("./a.js"),__vite__mapDeps([0]));'
+        'onclick=()=>x(()=>import("./b.js"),__vite__mapDeps([1]));'
+    )
+    got = _site(tmp_path, _SCRIPT, entry, {"a.js": b"x", "b.js": b"x"})
+    assert "assets/a.js" in got and "assets/b.js" not in got
+
+
+def test_initial_load_ignores_navigation_links(tmp_path: Path) -> None:
+    html = _SCRIPT + '<a href="/console/views">views</a><link rel="canonical" href="/console/">'
+    assert _site(tmp_path, html, "1;", {}) == {"index.html", "assets/entry.js"}
