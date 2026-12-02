@@ -176,6 +176,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "project_id": "proj-a",
         "item_id": "item-1",
         "backlog_entry_id": "bl-contract",
+        "stage": "build",
     }
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
@@ -212,6 +213,7 @@ BODIES: dict[str, Any] = {
             "acceptance": [{"test": "tests/test_api_contract.py", "name": "it is listed"}],
         },
     },
+    "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
@@ -318,6 +320,8 @@ def test_unauthenticated_calls_are_refused(api: Api, op_id: str) -> None:
 SCENARIO: list[tuple[str, str, int]] = [
     ("getSession", "viewer", 200),
     ("listItemProjects", "grooming-agent", 200),
+    ("getProviderConfig", "conductor", 200),
+    ("updateProviderConfig", "admin", 200),
     ("getProjectQueue", "grooming-agent", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
