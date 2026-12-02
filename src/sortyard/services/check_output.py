@@ -20,6 +20,7 @@ sees only the port.
 from __future__ import annotations
 
 import copy
+import hashlib
 import http.client
 import time
 import urllib.error
@@ -32,7 +33,15 @@ from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, T
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
 ROOM, CHECKS, SECONDS = 24_000, 50, 15  # all summaries and logs; entries; one deadline for logs
 READ = {"actions": "read", "checks": "read"}
-FAILED = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, GitHubError)
+FAILED = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    http.client.HTTPException,
+    GitHubError,
+)
 
 
 def _clean(value: Any, limit: int) -> str:
@@ -44,6 +53,35 @@ def _clean(value: Any, limit: int) -> str:
 def _why(error: Exception) -> str:
     """Why a read failed, as text that is safe in the finding (no NUL, bounded)."""
     return _clean(getattr(error, "said", None) or type(error).__name__, 300)
+
+
+def _done(run: dict[str, Any]) -> bool:
+    """A run that has finished (a rerun in progress is not the failure the gate saw)."""
+    return bool(run.get("status", "completed") == "completed")
+
+
+def _share(entries: list[dict[str, str]]) -> None:
+    """Cut summaries and logs to `ROOM` together: those that fit keep all they have, and the
+    rest share what is left equally (the smallest first, so nothing that fits is cut)."""
+    kept = sorted(entries, key=lambda e: len(e["summary"]) + len(e["log"]))
+    room = ROOM
+    for left, entry in zip(range(len(kept), 0, -1), kept, strict=True):
+        share = room // left
+        if len(entry["summary"]) + len(entry["log"]) > share:
+            entry["summary"] = _clean(entry["summary"], min(len(entry["summary"]), share // 2))
+            entry["log"] = _tail(entry["log"], share - len(entry["summary"]))
+        room -= len(entry["summary"]) + len(entry["log"])
+
+
+def _tail(log: str, limit: int) -> str:
+    """The last `limit` characters of a log, marked when anything was cut."""
+    if len(log) <= limit:
+        return log
+    return (
+        "[cut] " + log.removeprefix("[cut] ")[-limit:]
+        if limit > 0
+        else "not read: the output budget is spent"
+    )
 
 
 class CheckOutput(HttpGitHub):
@@ -59,42 +97,50 @@ class CheckOutput(HttpGitHub):
             runs, said = {}, f"unavailable: {_why(error)}"
         else:
             said = "unavailable: GitHub lists no run of that name for the commit"
-        entries, room, logs = [], ROOM, None
-        for left, name in zip(range(min(len(names), CHECKS), 0, -1), names, strict=False):
+        texts: list[dict[str, str]] = []
+        entries, logs = [], None
+        for name in names[:CHECKS]:
             run = runs.get(name)
-            if run is None or str(run.get("conclusion")) in PASSED:
-                now = said if run is None else "not read: its latest run has since passed"
+            if run is None or str(run.get("conclusion")) in PASSED or not _done(run):
+                now = (
+                    said
+                    if run is None
+                    else "not read: its latest run has since passed or is running again"
+                )
                 entries.append({"check": _clean(name, TITLE), "output": now})
                 continue
-            share = room // left  # what is left, shared by the checks still to read
-            out = run.get("output") or {}
-            summary = _clean(out.get("summary"), min(SUMMARY, share // 2))
-            if not out.get("summary"):
-                summary = "(none given)"
-            elif not summary:
-                summary = "not read: the output budget is spent"
-            room -= len(summary)
+            out = run.get("output") if isinstance(run.get("output"), dict) else None
             entry = {
                 "check": _clean(name, TITLE),
-                "conclusion": str(run.get("conclusion")),
-                "title": _clean(out.get("title"), TITLE),
-                "summary": summary,
+                "conclusion": _clean(run.get("conclusion"), TITLE),
             }
+            entry["title"] = (
+                _clean(out.get("title"), TITLE)
+                if out is not None
+                else "not read: no readable output"
+            )
+            summary = _clean(out.get("summary"), SUMMARY) if out is not None else ""
+            entry["summary"] = summary or "(none given)"
             try:
-                limit = min(LOG, share - len(summary))
-                if limit <= 0 or time.monotonic() >= stop:
-                    raise GitHubError(0, "GET", "", "not read: the output budget or time is spent")
+                if time.monotonic() >= stop:
+                    raise GitHubError(0, "GET", "", "not read: time is spent")
                 logs = logs or self._within(stop).token(repository, READ)
-                log = self._within(stop)._log(logs, repository, int(run["id"]), limit, stop)
-                room -= len(log)
-                entry["log"] = f"the last lines of its job's log (data): {log}"
+                log = self._within(stop)._log(logs, repository, int(run["id"]), LOG, stop)
+                entry["log"] = log
             except FAILED as error:
                 entry["log"] = f"unavailable: {_why(error)}"
             entries.append(entry)
+            texts.append(entry)
+        _share(texts)
+        for entry in texts:
+            if not entry["log"].startswith("unavailable: "):
+                entry["log"] = f"the last lines of its job's log (data): {entry['log']}"
         if len(names) > CHECKS:
-            entries.append(
-                {"check": f"(and {len(names) - CHECKS} more)", "output": "not read: too many"}
-            )
+            rest, n = names[CHECKS:], len(names) - CHECKS
+            digest = hashlib.sha256("\0".join(rest).encode()).hexdigest()[:12]
+            check = f"(and {n} more [{digest}])"
+            said = f"not read: too many; they are {_clean(', '.join(rest), 300)}"
+            entries.append({"check": check, "output": said})
         return entries
 
     def _within(self, stop: float) -> CheckOutput:
@@ -152,7 +198,7 @@ class CheckOutput(HttpGitHub):
         tail, cut = b"", False
         try:
             with self._opener.open(urllib.request.Request(where), timeout=self._timeout) as log:
-                while chunk := log.read(65_536):
+                while chunk := log.read1(65_536):  # one receive: the deadline is checked after each
                     tail = tail + chunk
                     cut, tail = cut or len(tail) > 4 * limit, tail[-4 * limit :]
                     if time.monotonic() > stop:
@@ -162,8 +208,5 @@ class CheckOutput(HttpGitHub):
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise GitHubError(0, "GET", path, f"log not read ({type(error).__name__})") from None
         lines = tail.decode(errors="replace").replace("\0", "").rstrip("\n").split("\n")
-        if cut and len(lines) > 1:
-            lines = lines[1:]  # the first is the rest of a line
-            cut = False
-        text = "\n".join(lines[-LINES:])
+        text = "\n".join(lines[-LINES:])  # a cut tail starts inside a line: marked below
         return "[cut] " + text[-limit:] if cut or len(text) > limit else text

@@ -211,6 +211,9 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
+    if isinstance(detail.get("output"), list) and len(json.dumps(made)) > 900_000:
+        left = {**detail, "output": "left out: the brief would pass the ConfigMap limit"}
+        return brief(mode, work, {**call, "detail": left}, config)
     return made
 
 

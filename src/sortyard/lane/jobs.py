@@ -211,9 +211,8 @@ class KubeJobs:
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING:
-            return JobStatus(RUNNING)
-        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+        pods = self._labelled(f"{self._core}/pods", JOB_LABEL, name) if phase != RUNNING else ()
+        for pod in pods:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:

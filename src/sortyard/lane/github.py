@@ -346,7 +346,7 @@ class HttpGitHub:
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         def shape(reply: Any) -> tuple[int, list[Check]]:
-            runs = [
+            return int(reply["total_count"]), [
                 Check(
                     str(run["name"]),
                     str(run["status"]),
@@ -355,7 +355,6 @@ class HttpGitHub:
                 )
                 for run in reply["check_runs"]
             ]
-            return int(reply["total_count"]), runs
 
         found: list[Check] = []
         page = 1

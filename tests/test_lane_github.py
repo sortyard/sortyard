@@ -146,8 +146,8 @@ def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> N
         for name in names:
             w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
         many = w.port.failed_output(token, REPO, pull.head, [*names, "ghost"])
-        assert (
-            len(many) == CHECKS + 1 and many[-1]["check"] == f"(and {len(names) + 1 - CHECKS} more)"
+        assert len(many) == CHECKS + 1 and many[-1]["check"].startswith(
+            f"(and {len(names) + 1 - CHECKS} more ["
         )
         assert (
             sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many)
@@ -183,7 +183,7 @@ def test_a_red_answer_with_many_long_failed_names_stays_under_the_configmap_limi
         red = CiAdapter(w.port, w.target_of)(call("checking"))
         assert red is not None and red["outcome"] == "red"
         sent = json.dumps(red["detail"], ensure_ascii=False).encode()
-        assert len(sent) < 100_000 and "more)" in red["detail"]["finding"]
+        assert len(sent) < 100_000 and " more [" in red["detail"]["finding"]
 
 
 def test_a_log_that_ends_early_is_unavailable_not_read() -> None:
@@ -1055,3 +1055,18 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_fitting_output_is_not_cut_and_a_cut_log_is_marked() -> None:
+    from sortyard.services import check_output as co
+
+    mine = [
+        {"summary": "s" * 4000, "log": "l" * 15_000},
+        {"summary": "s" * 4000, "log": "l" * 5},
+    ]
+    co._share(mine)
+    assert len(mine[0]["log"]) == 15_000 and len(mine[0]["summary"]) == 4000
+    big = [{"summary": "s", "log": "l" * 20_000} for _ in range(5)]
+    co._share(big)
+    assert all(e["log"].startswith("[cut] ") for e in big)
+    assert sum(len(e["summary"]) + len(e["log"]) for e in big) <= ROOM + 30
