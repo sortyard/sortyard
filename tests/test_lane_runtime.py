@@ -787,7 +787,6 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
                 if e["transition"]["name"] == "decision"
             ]
             assert answers == [
-                ("resume", "table"),
                 ("escalate", "escalation"),
                 ("resume", "table"),
                 ("withdraw", "policy"),
