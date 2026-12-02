@@ -44,6 +44,12 @@ class Kernel:
 
     lanes: Mapping[str, Lane]
     start_item: Callable[[str, str, str], None]
+    #: A lane's own start, for a lane whose items run on a table of its own (its check-limit);
+    #: it takes the same arguments as `start_item`, which serves every lane not named here.
+    lane_starts: Mapping[str, Callable[[str, str, str], None]] = field(default_factory=dict)
+
+    def start_for(self, lane: str) -> Callable[[str, str, str], None]:
+        return self.lane_starts.get(lane, self.start_item)
 
 
 @dataclass
@@ -1565,7 +1571,7 @@ def admit(
         ) from None
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier)
+        req.kernel.start_for(asked.lane)(req.workspace_id, asked.item, asked.risk_tier)
     except ValueError:
         pass  # started by an earlier admission of the same item
     except (EngineUnavailable, TimeoutError):
