@@ -271,10 +271,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         limit=limit,
         default=default,
         next=transitions,
-        initial=flags["initial"],
-        queue=flags["queue"],
-        decision=flags["decision"],
         lifecycle=lifecycle,
+        **flags,  # terminal is False here
     )
 
 
@@ -326,18 +324,21 @@ def load(text: str) -> StateTable:
 
     # Every state has a way to a terminal state. A decision's "back to where it came from" is
     # not counted: an exit has to lead somewhere by itself.
-    reaches_end = {state.name for state in states.values() if state.terminal}
-    while more := {s.name for s in states.values() if _targets(s) & reaches_end} - reaches_end:
-        reaches_end |= more
-    reachable, frontier = {initial[0]}, [initial[0]]
-    while frontier:
-        new = _targets(states[frontier.pop()]) - {ORIGIN} - reachable
-        reachable |= new
-        frontier += new
-    for seen, why in (
-        (reaches_end, "has no exit: no path from it reaches a terminal state"),
-        (reachable, "cannot be reached from the initial state"),
+    edges = {state.name: _targets(state) - {ORIGIN} for state in states.values()}
+    leads_from: dict[str, set[str]] = {}
+    for name, targets in edges.items():
+        for target in targets:
+            leads_from.setdefault(target, set()).add(name)
+    ends = {state.name for state in states.values() if state.terminal}
+    for start, graph, why in (
+        (ends, leads_from, "has no exit: no path from it reaches a terminal state"),
+        ({initial[0]}, edges, "cannot be reached from the initial state"),
     ):
+        seen, todo = set(start), list(start)
+        while todo:
+            more = graph.get(todo.pop(), set()) - seen
+            seen |= more
+            todo += more
         for name in states:
             if name not in seen:
                 raise _fail(name, why)
@@ -385,11 +386,10 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
         by_tier = {tier: _duration(v) for tier, v in (limit or {}).get("by_tier", {}).items()}
         states[name] = State(
             name,
-            **{key: raw[key] for key in _PLAIN},
+            **{key: raw[key] for key in (*_PLAIN, "next")},
             limit=limit  # a record made before the round budget has no rounds: 0
             and Limit(**{**limit, "duration": _duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
-            next=raw["next"],
             lifecycle=raw.get("lifecycle"),
         )
     return StateTable(record["version"], record["reasons"], states, record["initial"], "")
