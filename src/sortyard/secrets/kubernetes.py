@@ -65,8 +65,14 @@ class KubernetesCredentialStore:
             },
             "data": {key: base64.b64encode(value).decode() for key, value in files.items()},
         }
-        if self._call("PUT", f"{self._path}/{name}", body, absent=404) is None:
-            self._call("POST", self._path, body)
+        path = f"{self._path}/{name}"
+        if self._call("PUT", path, body, absent=404) is not None:
+            return
+        # Absent: create. A concurrent put may have created it first (409): replace then.
+        if self._call("POST", self._path, body, absent=409) is not None:
+            return
+        if self._call("PUT", path, body, absent=404) is None:
+            raise CredentialStoreError(f"credential Secret {name} vanished during put")
 
     def remove(self, slot: str) -> None:
         name = secret_name(slot)

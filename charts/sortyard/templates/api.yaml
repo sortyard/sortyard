@@ -169,10 +169,11 @@ metadata:
     app.kubernetes.io/component: api
 {{- if and .Values.kernel.workers.sameCluster $kubeStore }}
 ---
-# The four credential Secrets, empty: the API replaces them. A helm upgrade leaves the data a
-# put wrote: the chart declares none. helm.sh/resource-policy keep: selecting another store
-# later drops them from the release without deleting the credentials in them (a put replaces
-# the metadata, so a written Secret carries no annotation).
+# The four credential Secrets, empty, created once by a pre-install hook: the API replaces
+# them (a put replaces the metadata, so a written Secret carries no annotation, and helm.sh/
+# resource-policy would not survive it). A hook resource is not part of the release's
+# manifest, so an upgrade, selecting another store or disabling the kernel never prunes the
+# credentials in them; an uninstall leaves them too.
 {{- range $slot := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
 ---
 apiVersion: v1
@@ -182,7 +183,7 @@ metadata:
   name: sortyard-credential-{{ $slot }}
   namespace: {{ include "sortyard.kernel.workers.namespace" $ }}
   annotations:
-    helm.sh/resource-policy: keep
+    helm.sh/hook: pre-install
   labels:
     {{- include "sortyard.labels" $ | nindent 4 }}
     app.kubernetes.io/component: api

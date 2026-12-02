@@ -226,12 +226,12 @@ kernel:
     # the Role below grants, in the worker namespace) and `ca.crt` (the CA of the server's
     # certificate).
     clusterSecret: ""
-    # Optional, for sameCluster=false with the kubernetes credential store: like clusterSecret,
-    # but for the API's credential store only, never the kernel's token. Its `token` needs, in
-    # the worker namespace, only what a same-cluster install grants the API: get and update on
-    # the four sortyard-credential-* Secrets, which must exist (empty, labelled
-    # sortyard.io/credential) because it must not be allowed to create Secrets. The chart
-    # cannot render those in the other cluster. Unset, the kubernetes store has no access.
+    # Required for sameCluster=false with the kubernetes credential store (the render fails
+    # without it): like clusterSecret, but for the API's credential store only, never the
+    # kernel's token, and a different Secret. Its `token` needs, in the worker namespace, only
+    # what a same-cluster install grants the API: get, update and delete on the four
+    # sortyard-credential-* Secrets and create on Secrets (a create cannot be limited by name;
+    # put creates a missing slot's Secret).
     apiClusterSecret: ""
     # false: the server's certificate is verified against the image's trust store, and the
     # Secret needs no `ca.crt`.
