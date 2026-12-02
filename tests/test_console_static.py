@@ -70,6 +70,7 @@ def test_index_client_route_and_asset(port: int) -> None:
         "/console/..%2fapi.py",
         "/console/assets/%2e%2e/%2e%2e/__init__.py",
         "/console/%252e%252e/x",
+        "/console/%25252e%25252e/services/api.py",
         "/console/a%00b",
     ],
 )

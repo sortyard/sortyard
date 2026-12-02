@@ -148,10 +148,15 @@ def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
     percent-encoded) names, and its relative name; index.html for any path that names no file.
     None when the path tries to leave the directory."""
     decoded = urllib.parse.unquote(sub)
-    # A second decoding is only checked, to refuse double-encoded traversal.
-    for text in (decoded, urllib.parse.unquote(decoded)):
+    # Further decodings are only checked, to refuse encoded traversal however deeply nested.
+    text = decoded
+    while True:
         if "\x00" in text or "\\" in text or ".." in text.split("/"):
             return None
+        again = urllib.parse.unquote(text)
+        if again == text:
+            break
+        text = again
     root = CONSOLE_ROOT.resolve()
     if any(segment in ("", ".") for segment in decoded.split("/")):
         # An empty or dot segment is no file name (pathlib would drop it): a client route.
