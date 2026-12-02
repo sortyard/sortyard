@@ -778,7 +778,7 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
             question = facts["question"]
             assert (question["state"], question["cause"], question["action"]) == (
                 "fixing",
-                "limit",
+                "rounds",
                 "narrow-or-split",
             )
             answers = [

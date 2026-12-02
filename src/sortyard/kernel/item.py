@@ -509,6 +509,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if tracked and table.version > 3:  # progress is a round that fixed, not a finding
             caps = [(declared_limit.rounds, rounds), (declared_limit.stalled, quiet)]
             repeated = any(0 < cap <= used for cap, used in caps)
+            if 0 < declared_limit.rounds <= rounds:
+                cause = "rounds"  # the overall cap, as before: the table does not answer it
         elif tracked and isinstance(detail.get("finding"), str):
             repeated = detail["finding"] in findings
             findings.append(detail["finding"])

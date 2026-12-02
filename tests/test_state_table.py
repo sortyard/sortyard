@@ -229,7 +229,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
     assert fixing is not None and fixing.kind == "repeat-finding"
     assert (fixing.rounds, fixing.stalled) == (12, 2)  # the round limits, from the table
-    assert "2 rounds of no change in a row, 12 in all" in fixing.text
+    assert "2 rounds of no change in a row or 12 rounds in all" in fixing.text
     assert set(fixing.by_tier) == {"low", "medium", "high"}  # bounded by time as well
     assert waiting is not None and waiting.kind == "by-need"
 
@@ -353,3 +353,14 @@ def test_no_state_but_a_wait_on_an_outside_event_redispatches_without_bound() ->
         assert dispatched_without_bound(looping) == ["reviewing"], default
     loose = shipped_text().replace("fresh limit: only", "fresh limit: e.g.")
     assert header_rule(loose) != header_rule(shipped_text())
+
+
+def test_version_four_fix_limit_words_follow_the_declared_caps() -> None:
+    def words(limit: str) -> str:
+        text = shipped_text().replace("rounds = 12, stalled = 2", limit)
+        fixing = load(text).state("fixing").limit
+        assert fixing is not None
+        return fixing.text
+
+    assert words("rounds = 5").startswith("5 rounds in all,")
+    assert words("stalled = 3").startswith("3 rounds of no change in a row,")

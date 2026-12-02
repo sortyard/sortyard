@@ -133,7 +133,7 @@ def _fail(state: str, message: str) -> StateTableError:
     return StateTableError(f"state {state!r}: {message}")
 
 
-def _limit(name: str, raw: Any) -> Limit:
+def _limit(name: str, raw: Any, version: int) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
@@ -150,9 +150,21 @@ def _limit(name: str, raw: Any) -> Limit:
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
         if by == "repeat-finding" and durations:
-            old = f", more than {rounds} findings" if rounds else ""
-            new = f"{stalled} rounds of no change in a row, {rounds} in all"
-            words = f"{new if stalled else 'the same finding twice' + old}, or by risk tier: {text}"
+            if version > 3:
+                parts = [
+                    f"{n} {what}"
+                    for n, what in (
+                        (stalled, "rounds of no change in a row"),
+                        (rounds, "rounds in all"),
+                    )
+                    if n
+                ]
+                lead = " or ".join(parts) or "no round limit"
+            else:
+                lead = "the same finding twice" + (
+                    f", more than {rounds} findings" if rounds else ""
+                )
+            words = f"{lead}, or by risk tier: {text}"
             return Limit("repeat-finding", words, by_tier=durations, rounds=rounds, stalled=stalled)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
@@ -210,7 +222,7 @@ def _default(name: str, raw: Any) -> Default:
     )
 
 
-def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
+def _state(name: str, raw: Any, reasons: Mapping[str, str], version: int) -> State:
     if name.strip().lower() in FORBIDDEN_NAMES:
         raise _fail(name, "there is no blocked state; an item waits on a named need or a decision")
     if not isinstance(raw, Mapping):
@@ -251,7 +263,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     owner = raw["owner"]
     if not isinstance(owner, str) or not owner.strip():
         raise _fail(name, "has no owner")
-    limit = _limit(name, raw["limit"])
+    limit = _limit(name, raw["limit"], version)
     default = _default(name, raw["default"])
     if not transitions:
         raise _fail(name, "has no exit: next is empty")
@@ -311,7 +323,9 @@ def load(text: str) -> StateTable:
     states_raw = raw.get("states")
     if not isinstance(states_raw, Mapping) or not states_raw:
         raise StateTableError("the table declares no states")
-    states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
+    states = {
+        str(name): _state(str(name), body, reasons, version) for name, body in states_raw.items()
+    }
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:

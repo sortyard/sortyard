@@ -820,7 +820,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                 w.open(asked["item"])
                 return {"outcome": "built"}
             # A fix that changes nothing about the failing check.
-            head = w.fake.push(w.repo, branch_of(asked["item"]))
+            head = w.repo.pull_of(branch_of(asked["item"])).head  # it commits nothing
             w.fake.check(w.repo, head, "test", "failure")
             return {"outcome": "no-change"}
 

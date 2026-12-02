@@ -1847,7 +1847,7 @@ def test_twelve_fix_rounds_that_all_fixed_reach_the_limit() -> None:
     fakes = no_change_rounds(*["fixed"] * 13)
     run_to_the_end(fakes, wait_for="escalated")
     assert len(fakes.calls_for("fixing")) == 12
-    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "limit")]
+    assert [(q["state"], q["cause"]) for q in fakes.questions][:1] == [("fixing", "rounds")]
     limit = shipped().state("fixing").limit
     assert limit is not None and (limit.rounds, limit.stalled) == (12, 2)  # from the table
 
