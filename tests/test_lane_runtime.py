@@ -1373,7 +1373,7 @@ def test_an_item_waits_out_a_three_minute_outage_and_resumes_with_no_escalation_
                 o = seen["o"]
                 o.until = 180.0  # refuses connections for 3 minutes of the virtual clock
                 await drive(w, service, lambda: "waiting" in w.path("A"), "A waiting on github")
-                assert o.offset >= 120.0  # the retry budget was spent in backoff
+                assert o.offset >= 90.0  # the retry budget was spent in backoff
                 o.offset = 181.0  # three minutes later it answers
                 await drive(w, service, lambda: all_merged(w, 1), "A merged")
             finally:

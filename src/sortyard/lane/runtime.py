@@ -260,8 +260,8 @@ def build(
         with connect() as conn:  # recorded by an attempt that then stopped: the cleanup is left
             done = conn.execute(_IN_STATE, [tenant, item, transition["state"]]).fetchone()
         try:
-            token = github.token(spec.repository, {"pull_requests": "read"})
-            found = github.find_pull(token, spec.repository, branch)
+            token = probe_github.token(spec.repository, {"pull_requests": "read"})
+            found = probe_github.find_pull(token, spec.repository, branch)
             pull: Any = found.number if found is not None and found.open else None
         except GitHubError as error:  # the item ends all the same; the record says why not
             found, pull = None, f"not read: {error}"
@@ -276,7 +276,7 @@ def build(
             ledger.record({**transition, "left_open": left, "detail": detail})
         gaps.settle(tenant, item)  # it waits on no capability-gap item any more
         try:
-            jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
+            probe_jobs.delete_earlier(label := worker.item_label(tenant, item), 2**31)
         except JobsError as error:  # past the limit: escalated once, then no longer retried
             if waited < max(CLEANUP_ESCALATE_AFTER, UNREAD_FIRST_AFTER):
                 raise
