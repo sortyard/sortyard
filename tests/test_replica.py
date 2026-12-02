@@ -42,7 +42,6 @@ import yaml
 from sortyard.kernel import capabilities
 from sortyard.lane.github import HttpGitHub
 from sortyard.lane.worker import Work, WorkerConfig, brief
-from sortyard.secrets.slots import secret_names
 from sortyard.services import api as api_service
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
@@ -432,7 +431,9 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
         ("ServiceAccount", "sortyard-api"),
         ("Role", "sortyard-api"),
         ("RoleBinding", "sortyard-api"),
-        *(("Secret", n) for n in secret_names()),
+        # ... and the admission policy that confines its Secret writes to the Opaque slots.
+        ("ValidatingAdmissionPolicy", "sortyard-api-credential-secrets"),
+        ("ValidatingAdmissionPolicyBinding", "sortyard-api-credential-secrets"),
     }
     # The API Deployment is the deployment's own, image tag aside.
     api_default = default[("Deployment", "sortyard-api")]
