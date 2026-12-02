@@ -118,3 +118,11 @@ def test_only_content_hashed_names_are_immutable() -> None:
         "assets/logo-FREEDARK.svg",
     ):
         assert not api.HASHED_ASSET.match(plain)
+
+
+def test_a_deeply_percent_encoded_client_route_is_index(port: int) -> None:
+    index = (api.CONSOLE_ROOT / "index.html").read_bytes()
+    status, _, body = get(port, "/console/search/%" + "25" * 12 + "41")
+    assert status == 200 and body == index
+    status, _, _ = get(port, "/console/%" + "25" * 30 + "2e%" + "25" * 30 + "2e/x")
+    assert status == 404
