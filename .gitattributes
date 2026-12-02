@@ -1,0 +1,5 @@
+# The console bundle is hashed byte for byte (SY-DEC-023): check out sources and built text as LF
+# whatever core.autocrlf says, and gzip files untouched.
+console/** text eol=lf
+src/sortyard/console/static/** text eol=lf
+src/sortyard/console/static/**/*.gz -text
