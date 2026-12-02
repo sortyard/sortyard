@@ -88,14 +88,21 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     assert source_digest(copy, names) != _manifest()["source_digest"]
 
 
-def test_an_ignored_file_is_not_a_source() -> None:
-    ignored = CONSOLE / ".DS_Store"
-    assert not ignored.exists()
-    ignored.write_bytes(b"x")
-    try:
-        assert source_digest() == _manifest()["source_digest"]
-    finally:
-        ignored.unlink()
+def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
+    import subprocess
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / ".gitignore").write_text(".DS_Store\n", encoding="utf-8")
+    (tmp_path / "console").mkdir()
+    (tmp_path / "console" / "a.ts").write_text("a\n", encoding="utf-8")
+    git("add", ".")
+    tree = tmp_path / "console"
+    before = source_digest(tree)
+    (tree / ".DS_Store").write_bytes(b"x")
+    assert source_digest(tree) == before
 
 
 def shipped_gzip_total(static: Path = STATIC) -> int:

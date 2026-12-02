@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Console build check (SY-DEC-023), run from tests/test_console_build.py.
 # Only when console/ or src/sortyard/console/static differ from the base (the merge-base with
-# origin/main, or HEAD^ when HEAD is the merge-base, i.e. on main) does it run: npm ci, npm run build, vitest, and a check that
+# origin/main, or HEAD^ on main) does it run: npm ci, npm run build, vitest, and a check that
 # the rebuilt bundle is the committed one. Otherwise it returns at once. With no base to compare
 # against (a shallow clone), it assumes a change and runs.
 set -euo pipefail
@@ -10,15 +10,23 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 paths=(console src/sortyard/console/static)
 
+on_main() {
+  # On main: the branch is main, or a detached HEAD is origin/main itself.
+  local br
+  br="$(git symbolic-ref -q --short HEAD 2>/dev/null || true)"
+  if [ -n "$br" ]; then
+    [ "$br" = "main" ]
+  else
+    [ "$(git rev-parse -q --verify origin/main 2>/dev/null || true)" = "$(git rev-parse HEAD)" ]
+  fi
+}
+
 find_base() {
-  local mb
-  mb="$(git merge-base origin/main HEAD 2>/dev/null || true)"
-  # On main (or a detached checkout of it) the merge-base is HEAD itself: compare to its parent.
-  # Without a merge-base nothing is assumed: HEAD^ is the base only on main, never on a branch.
-  if [ -n "$mb" ] && [ "$mb" = "$(git rev-parse HEAD)" ]; then
+  # On main the base is HEAD^; on any other branch it is the merge-base with origin/main.
+  if on_main; then
     git rev-parse --verify -q 'HEAD^' 2>/dev/null || true
   else
-    echo "$mb"
+    git merge-base origin/main HEAD 2>/dev/null || true
   fi
 }
 
@@ -65,6 +73,11 @@ if [ -n "$untracked" ]; then
 fi
 if ! diff -r "$index" "$work/built"; then
   echo "console-ci: the rebuilt bundle differs from the committed one" >&2
+  exit 1
+fi
+# The checkout itself (unstaged edits and deletions included) must be the rebuild too.
+if ! diff -r "$root/$static" "$work/built"; then
+  echo "console-ci: the checkout's $static differs from the rebuilt bundle" >&2
   exit 1
 fi
 echo "console-ci: the rebuilt bundle is the committed one"
