@@ -8,7 +8,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   base: "/console/",
   build: {
-    outDir: "../src/sortyard/console/static",
+    outDir: process.env.SORTYARD_CONSOLE_OUT ?? "../src/sortyard/console/static",
     emptyOutDir: true,
     sourcemap: false,
   },

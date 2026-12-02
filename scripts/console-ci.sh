@@ -14,7 +14,8 @@ find_base() {
   local mb
   mb="$(git merge-base origin/main HEAD 2>/dev/null || true)"
   # On main (or a detached checkout of it) the merge-base is HEAD itself: compare to its parent.
-  if [ -z "$mb" ] || [ "$mb" = "$(git rev-parse HEAD)" ]; then
+  # Without a merge-base nothing is assumed: HEAD^ is the base only on main, never on a branch.
+  if [ -n "$mb" ] && [ "$mb" = "$(git rev-parse HEAD)" ]; then
     git rev-parse --verify -q 'HEAD^' 2>/dev/null || true
   else
     echo "$mb"
@@ -22,8 +23,8 @@ find_base() {
 }
 
 base="$(find_base)"
-# actions/checkout fetches one commit, so origin/main or HEAD^ may be missing: fetch the history
-# (and origin/main) before falling back to a build.
+# actions/checkout fetches one commit, so the merge-base or HEAD^ may be missing: fetch the
+# history (and origin/main) before falling back to a build.
 if [ -z "$base" ] && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
   git fetch -q --no-tags --unshallow origin '+refs/heads/main:refs/remotes/origin/main' 2>/dev/null || true
   base="$(find_base)"
@@ -39,19 +40,31 @@ else
   echo "console-ci: no base to compare with; building"
 fi
 
+static=src/sortyard/console/static
+# Rebuild outside the checkout: the build empties its output directory, which must not be a
+# working tree holding files that are not committed yet.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 cd console
 npm ci
-npm run build
+SORTYARD_CONSOLE_OUT="$work/built" npm run build
 npx vitest run
 cd "$root"
-static=src/sortyard/console/static
-# Untracked rebuilt files are invisible to git diff; list them and fail, then compare to the index, so a staged regenerated bundle passes.
-# No --exclude-standard: .gitignore'd output (build/ directories) is missing from a clean checkout too.
+# Compare the rebuild to the index (a staged regenerated bundle passes), file by file. Files in
+# the checkout that the index lacks are listed too; .gitignore'd ones are not exempt: they are
+# missing from a clean checkout as well.
+mkdir "$work/index"
+git ls-files -z -- "$static" | xargs -0 -r git checkout-index --prefix="$work/index/" --
+index="$work/index/$static"
+mkdir -p "$index"
 untracked="$(git ls-files --others -- "$static")"
 if [ -n "$untracked" ]; then
-  echo "console-ci: the rebuild produced files that are not committed:" >&2
+  echo "console-ci: the checkout has files under $static that are not committed:" >&2
   echo "$untracked" >&2
   exit 1
 fi
-git diff --exit-code -- "$static"
+if ! diff -r "$index" "$work/built"; then
+  echo "console-ci: the rebuilt bundle differs from the committed one" >&2
+  exit 1
+fi
 echo "console-ci: the rebuilt bundle is the committed one"

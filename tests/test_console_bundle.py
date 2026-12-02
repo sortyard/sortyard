@@ -4,6 +4,7 @@ as it is (SY-DEC-023). No node needed: this runs on every pytest run."""
 import gzip
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,15 +17,22 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def source_digest(console: Path = CONSOLE) -> str:
+def _source_files(console: Path) -> list[str]:
+    """Files git tracks or would add under console/: ignored files (.DS_Store, node_modules)
+    are not sources."""
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=console,
+        capture_output=True,
+        check=True,
+    ).stdout.decode()
+    return sorted({f for f in out.split("\0") if f and (console / f).is_file()})
+
+
+def source_digest(console: Path = CONSOLE, files: list[str] | None = None) -> str:
     """The twin of sourceDigest() in console/scripts/manifest.mjs."""
-    files = sorted(
-        p.relative_to(console).as_posix()
-        for p in console.rglob("*")
-        if p.is_file() and "node_modules" not in p.relative_to(console).parts[:1]
-    )
     h = hashlib.sha256()
-    for f in files:
+    for f in _source_files(console) if files is None else sorted(files):
         h.update(f"{f}\0{_sha((console / f).read_bytes())}\n".encode())
     return h.hexdigest()
 
@@ -53,12 +61,14 @@ def test_committed_files_match_the_manifest() -> None:
 def test_every_built_file_has_a_gz_sibling() -> None:
     built = _built()
     for name in built:
-        if not name.endswith(".gz"):
+        # A .gz file is itself a built file: with a .gz.gz sibling it is that sibling's
+        # payload and is charged at the sibling, so the sibling must be a real gzip of it.
+        if not name.endswith(".gz") or f"{name}.gz" in built:
             assert f"{name}.gz" in built, name
             assert (
                 gzip.decompress((STATIC / f"{name}.gz").read_bytes())
                 == (STATIC / name).read_bytes()
-            )
+            ), name
 
 
 def test_source_digest_matches_console_tree() -> None:
@@ -69,14 +79,23 @@ def test_source_digest_matches_console_tree() -> None:
 
 def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     copy = tmp_path / "console"
-    for p in CONSOLE.rglob("*"):
-        rel = p.relative_to(CONSOLE)
-        if p.is_file() and rel.parts[0] != "node_modules":
-            (copy / rel).parent.mkdir(parents=True, exist_ok=True)
-            (copy / rel).write_bytes(p.read_bytes())
-    assert source_digest(copy) == _manifest()["source_digest"]
+    names = _source_files(CONSOLE)
+    for name in names:
+        (copy / name).parent.mkdir(parents=True, exist_ok=True)
+        (copy / name).write_bytes((CONSOLE / name).read_bytes())
+    assert source_digest(copy, names) == _manifest()["source_digest"]
     (copy / "src" / "App.tsx").write_text("// changed\n", encoding="utf-8")
-    assert source_digest(copy) != _manifest()["source_digest"]
+    assert source_digest(copy, names) != _manifest()["source_digest"]
+
+
+def test_an_ignored_file_is_not_a_source() -> None:
+    ignored = CONSOLE / ".DS_Store"
+    assert not ignored.exists()
+    ignored.write_bytes(b"x")
+    try:
+        assert source_digest() == _manifest()["source_digest"]
+    finally:
+        ignored.unlink()
 
 
 def shipped_gzip_total(static: Path = STATIC) -> int:

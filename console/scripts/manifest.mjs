@@ -3,13 +3,16 @@
 // sha256 of every built file and source_digest (SY-DEC-023). tests/test_console_bundle.py
 // recomputes both; keep sourceDigest() and its Python twin identical.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "fflate";
 
 const consoleDir = join(dirname(fileURLToPath(import.meta.url)), "..");
-const staticDir = join(consoleDir, "..", "src", "sortyard", "console", "static");
+// SORTYARD_CONSOLE_OUT: build somewhere else (scripts/console-ci.sh rebuilds outside the checkout).
+const staticDir =
+  process.env.SORTYARD_CONSOLE_OUT ?? join(consoleDir, "..", "src", "sortyard", "console", "static");
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
@@ -26,12 +29,18 @@ function walk(dir, skip = () => false) {
 
 const rel = (base, path) => relative(base, path).split(sep).join("/");
 
-// Sources: every file under console/ except node_modules, package-lock.json included.
+// Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
+// node_modules are not sources), package-lock.json included.
 function sourceDigest() {
   const h = createHash("sha256");
-  const files = walk(consoleDir, (p) => rel(consoleDir, p) === "node_modules")
-    .map((p) => rel(consoleDir, p))
-    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: consoleDir,
+    maxBuffer: 1 << 28,
+  })
+    .toString("utf8")
+    .split("\0")
+    .filter((f) => f && existsSync(join(consoleDir, f)));
+  const files = [...new Set(listed)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
   for (const f of files) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
   return h.digest("hex");
 }
