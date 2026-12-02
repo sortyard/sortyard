@@ -151,6 +151,9 @@ def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
         if "\x00" in text or "\\" in text or ".." in text.split("/"):
             return None
     root = CONSOLE_ROOT.resolve()
+    if any(segment in ("", ".") for segment in decoded.split("/")):
+        # An empty or dot segment is no file name (pathlib would drop it): a client route.
+        return root / "index.html", "index.html"
     try:
         candidate = (root / decoded).resolve()
         if candidate != root and not candidate.is_relative_to(root):

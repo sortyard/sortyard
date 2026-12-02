@@ -88,3 +88,18 @@ def test_an_asset_name_with_a_trailing_slash_is_a_client_route(port: int) -> Non
     status, h, body = get(port, f"/console/assets/{asset()}/")
     assert status == 200 and body == index
     assert "immutable" not in h["Cache-Control"]
+
+
+@pytest.mark.parametrize("tail", ["/.", "/%2e", "/%2E/"])
+def test_an_asset_name_followed_by_a_dot_segment_is_a_client_route(port: int, tail: str) -> None:
+    index = (api.CONSOLE_ROOT / "index.html").read_bytes()
+    status, h, body = get(port, f"/console/assets/{asset()}{tail}")
+    assert status == 200 and body == index
+    assert "immutable" not in h["Cache-Control"]
+
+
+def test_an_empty_path_segment_is_a_client_route(port: int) -> None:
+    index = (api.CONSOLE_ROOT / "index.html").read_bytes()
+    for path in ("/console//workspaces/ws/tasks", "/console//", "/console///etc/passwd"):
+        status, _, body = get(port, path)
+        assert status == 200 and body == index
