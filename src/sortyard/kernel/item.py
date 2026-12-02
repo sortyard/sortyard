@@ -130,10 +130,10 @@ def register(
 def _is_answer(candidate: Any, state: State) -> bool:
     """A decision answer counts only if it names one of the state's answers and says how to
     reverse it."""
-    given = candidate if isinstance(candidate, Mapping) else {}
-    answer, reverse = given.get("answer"), given.get("reverse")
-    named = isinstance(answer, str) and answer in state.next
-    return named and isinstance(reverse, str) and bool(reverse.strip())
+    if not isinstance(candidate, Mapping):
+        return False
+    answer, reverse = candidate.get("answer"), candidate.get("reverse")
+    return answer in state.next and isinstance(reverse, str) and bool(reverse.strip())
 
 
 async def start_item(
@@ -509,6 +509,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif not repeated:
+            left = None if deadline is None else deadline - ctx.now()
             call = {
                 **who,
                 "state": state.name,
@@ -519,14 +520,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "action": move.get("action"),
                 "detail": detail,
                 # What is left of the stay's limit: work the owner starts need not outlive it.
-                "limit_seconds": None
-                if deadline is None
-                else (deadline - ctx.now()).total_seconds(),
+                "limit_seconds": None if left is None else left.total_seconds(),
             }
             try:
-                reply = await ctx.step(
-                    OWNER_STEP, call, limit=None if deadline is None else deadline - ctx.now()
-                )
+                reply = await ctx.step(OWNER_STEP, call, limit=left)
             except (LimitPassed, StepFailed) as error:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:

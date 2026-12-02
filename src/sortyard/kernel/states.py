@@ -245,14 +245,14 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     if not transitions:
         raise _fail(name, "has no exit: next is empty")
 
-    if (limit.kind == "none") != flags["queue"]:
-        raise _fail(name, 'only a queue state (queue = true) has limit "none", and it must')
-    if (default.kind == "none") != flags["queue"]:
-        raise _fail(name, 'only a queue state has default "none", and it must')
-    if (limit.kind == "same-pass") != flags["decision"]:
-        raise _fail(name, 'only a decision state has limit "same-pass", and it must')
-    if (default.kind == "answer") != flags["decision"]:
-        raise _fail(name, "only a decision state has a default answer, and it must")
+    for holds, flag, why in (
+        (limit.kind == "none", "queue", 'only a queue state (queue = true) has limit "none"'),
+        (default.kind == "none", "queue", 'only a queue state has default "none"'),
+        (limit.kind == "same-pass", "decision", 'only a decision state has limit "same-pass"'),
+        (default.kind == "answer", "decision", "only a decision state has a default answer"),
+    ):
+        if holds != flags[flag]:
+            raise _fail(name, f"{why}, and it must")
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
@@ -331,9 +331,9 @@ def load(text: str) -> StateTable:
         reaches_end |= more
     reachable, frontier = {initial[0]}, [initial[0]]
     while frontier:
-        for target in _targets(states[frontier.pop()]) - {ORIGIN} - reachable:
-            reachable.add(target)
-            frontier.append(target)
+        new = _targets(states[frontier.pop()]) - {ORIGIN} - reachable
+        reachable |= new
+        frontier += new
     for seen, why in (
         (reaches_end, "has no exit: no path from it reaches a terminal state"),
         (reachable, "cannot be reached from the initial state"),
@@ -344,6 +344,14 @@ def load(text: str) -> StateTable:
     return StateTable(version, reasons, states, initial[0], text)
 
 
+def _seconds(value: timedelta | None) -> float | None:
+    return None if value is None else value.total_seconds()
+
+
+def _duration(value: float | None) -> timedelta | None:
+    return None if value is None else timedelta(seconds=value)
+
+
 def to_record(table: StateTable) -> dict[str, Any]:
     """The checked table as plain JSON values, for handing to a workflow.
 
@@ -351,10 +359,6 @@ def to_record(table: StateTable) -> dict[str, Any]:
     with `from_record`, which checks nothing. So an item is never refused, mid-flight, by rules
     the loader gained after the item started.
     """
-
-    def seconds(value: timedelta | None) -> float | None:
-        return None if value is None else value.total_seconds()
-
     states: dict[str, Any] = {}
     for state in table.states.values():
         limit, default = state.limit, state.default
@@ -364,8 +368,8 @@ def to_record(table: StateTable) -> dict[str, Any]:
             "limit": limit
             and {
                 **asdict(limit),  # its durations as seconds:
-                "duration": seconds(limit.duration),
-                "by_tier": {tier: seconds(value) for tier, value in limit.by_tier.items()},
+                "duration": _seconds(limit.duration),
+                "by_tier": {tier: _seconds(value) for tier, value in limit.by_tier.items()},
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
@@ -375,21 +379,15 @@ def to_record(table: StateTable) -> dict[str, Any]:
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
     """Rebuild a table from `to_record`'s output. Nothing is checked: it was, when it was made."""
-
-    def duration(value: float | None) -> timedelta | None:
-        return None if value is None else timedelta(seconds=value)
-
     states: dict[str, State] = {}
     for name, raw in record["states"].items():
         limit, default = raw["limit"], raw["default"]
-        by_tier = {
-            tier: timedelta(seconds=v) for tier, v in (limit or {}).get("by_tier", {}).items()
-        }
+        by_tier = {tier: _duration(v) for tier, v in (limit or {}).get("by_tier", {}).items()}
         states[name] = State(
             name,
             **{key: raw[key] for key in _PLAIN},
             limit=limit  # a record made before the round budget has no rounds: 0
-            and Limit(**{**limit, "duration": duration(limit["duration"]), "by_tier": by_tier}),
+            and Limit(**{**limit, "duration": _duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
             next=raw["next"],
             lifecycle=raw.get("lifecycle"),
