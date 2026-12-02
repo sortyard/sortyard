@@ -404,7 +404,8 @@ def test_the_brief_of_a_fix_carries_the_finding_and_each_job_gets_the_token_its_
             assert key in fix["text"]
         # A review with several findings: the fixer fixes each, and names any not caused by it.
         assert "Fix each finding listed in findings, and nothing else" in fix["text"]
-        assert "say so for that finding and fix the others" in fix["text"]
+        assert "if one is not caused by this change, say so for that finding" in fix["text"]
+        assert "and fix the others" in fix["text"]
         # A review finding is shown whole: nothing to reproduce.
         assert "reproduce the failed checks" not in fix["text"]
 
@@ -954,7 +955,7 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
                 w.cluster.get("configmap", job_name(TENANT, item, dispatch))["data"][BRIEF_KEY]
             )["text"]
             assert "run the steps of the repository's CI workflow (.github/workflows)" in text
-            assert "starting with its install step" in text
+            assert "that your work can affect, starting with its install step" in text
             assert "Before committing, run the steps" in text
             assert "commit only when they pass, or when the finding explains why one cannot" in (
                 " ".join(text.split())
