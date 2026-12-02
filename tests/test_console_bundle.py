@@ -115,7 +115,9 @@ def _initial_files(static: Path) -> set[str]:
         else:
             found = re.findall(r"""(?:\bfrom|\bimport)\s*['"]([^'"]+)['"]""", text)
             # assets the entry script renders: string literals naming a file in the bundle
-            for lit in re.findall(r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5})["'`]""", text):
+            for lit in re.findall(
+                r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", text
+            ):
                 lit = lit.split("#")[0].split("?")[0]
                 cand = (
                     lit[len("/console/") :]
@@ -197,3 +199,11 @@ def test_initial_load_counts_single_quoted_html_and_script_rendered_images(tmp_p
         "assets/i.webp",
         "assets/j.webp",
     }
+
+
+def test_initial_load_counts_script_images_with_a_query_string(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<script type=module src="/console/assets/a.js"></script>')
+    (tmp_path / "assets" / "a.js").write_text('const u="/console/assets/k.webp?v=2";')
+    (tmp_path / "assets" / "k.webp").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.js", "assets/k.webp"}
