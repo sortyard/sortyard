@@ -369,27 +369,19 @@ def _lane(check_limit: str | int | None) -> Lane:
 def test_a_lane_check_limit_keeps_its_items_in_checking_and_none_keeps_ten_minutes() -> None:
     import asyncio
 
-    from tests.test_item_workflow import SILENT, Fakes, kernel
+    from tests.test_item_workflow import SILENT, Fakes, kernel, one_timer
 
-    async def scenario(limit: str | None) -> int:
+    async def scenario(limit: str | None, expected: timedelta) -> None:
         fakes = Fakes(script={"checking": [SILENT, SILENT]})
         table = with_checking_limit(shipped(), _lane(limit).check_limit)
         async with kernel(fakes, table) as k:
             identifier = await k.start(table=table)
-            await k.idle_in(identifier, "checking")
-            await k.clock.advance(timedelta(minutes=11))
-            if limit is None:  # the 10m limit passed: the checks are rerun
-                await asyncio.sleep(0)
-                for _ in range(200):
-                    if len(fakes.calls_for("checking")) == 2:
-                        break
-                    await asyncio.sleep(0.05)
-            else:
-                await asyncio.sleep(0.5)
-            return len(fakes.calls_for("checking"))
+            one_timer(await k.idle_in(identifier, "checking"), expected)
+            assert len(fakes.calls_for("checking")) == 1
 
-    assert asyncio.run(scenario("30m")) == 1  # past 10m, still the first dispatch
-    assert asyncio.run(scenario(None)) == 2  # no declaration: the 10m limit, one retry
+    # The checking timer is the lane's limit, so nothing retries before it (30m: past 10m).
+    asyncio.run(scenario("30m", timedelta(minutes=30)))
+    asyncio.run(scenario(None, timedelta(minutes=10)))  # no declaration: the 10m limit
 
 
 def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refused() -> None:

@@ -290,8 +290,9 @@ def load(text: str) -> Lane:
     check_limit: timedelta | None = None
     if check_limit_text is not None:
         try:
-            if not isinstance(check_limit_text, str):
-                raise ValueError(f"not a duration: {check_limit_text!r} (use a string such as 30m)")
+            text = check_limit_text
+            if not isinstance(text, str) or not re.fullmatch(r"[0-9]+[smhd]", text):
+                raise ValueError(f"not a duration: {text!r} (use a string such as 30m)")
             check_limit = parse_duration(check_limit_text)
         except ValueError as error:
             raise _fail("malformed-file", lane, f"check-limit: {error}") from error

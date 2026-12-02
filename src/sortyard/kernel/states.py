@@ -23,7 +23,7 @@ from typing import Any
 
 ORIGIN = "@origin"
 FORBIDDEN_NAMES = frozenset({"blocked"})
-_DURATION = re.compile(r"(\d{1,9})([smhd])")
+_DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 # The fields of a `State` that a record carries as they are.
@@ -40,7 +40,7 @@ class StateTableError(ValueError):
 
 def parse_duration(text: str) -> timedelta:
     """`"90s"`, `"10m"`, `"2h"`, `"7d"`: a positive whole number and one unit."""
-    match = _DURATION.fullmatch(text)
+    match = _DURATION.match(text)
     if not match or int(match.group(1)) == 0:
         raise ValueError(f"not a duration: {text!r} (use a positive number and s, m, h or d)")
     duration = timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})
@@ -427,8 +427,7 @@ def with_checking_limit(table: StateTable, limit: timedelta | None) -> StateTabl
         return table
     state = table.states["checking"]
     assert state.limit is not None and state.limit.kind == "duration"
-    seconds = int(limit.total_seconds())
-    text = f"{seconds // 60}m" if seconds % 60 == 0 else f"{seconds}s"
+    text = f"{int(limit.total_seconds())}s"  # lane limits are whole seconds, shown as such
     changed = replace(state, limit=replace(state.limit, text=text, duration=limit))
     return replace(table, states={**table.states, "checking": changed})
 
