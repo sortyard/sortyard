@@ -71,12 +71,14 @@ if [ -n "$untracked" ]; then
   echo "$untracked" >&2
   exit 1
 fi
-if ! diff -r "$index" "$work/built"; then
+# diff -r follows symlinks and ignores the executable bit: compare file types and that bit too.
+kinds() { (cd "$1" && find . -printf '%y %m %P\n' | awk '{ t = $1; x = (substr($2, length($2)-2, 1) % 2) ? "x" : "-"; $1 = ""; $2 = ""; print t, x, $0 }' | LC_ALL=C sort); }
+if ! diff -r "$index" "$work/built" || ! diff <(kinds "$index") <(kinds "$work/built"); then
   echo "console-ci: the rebuilt bundle differs from the committed one" >&2
   exit 1
 fi
 # The checkout itself (unstaged edits and deletions included) must be the rebuild too.
-if ! diff -r "$root/$static" "$work/built"; then
+if ! diff -r "$root/$static" "$work/built" || ! diff <(kinds "$root/$static") <(kinds "$work/built"); then
   echo "console-ci: the checkout's $static differs from the rebuilt bundle" >&2
   exit 1
 fi
