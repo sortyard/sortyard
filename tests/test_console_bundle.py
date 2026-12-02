@@ -40,7 +40,7 @@ def _built() -> set[str]:
     return {
         p.relative_to(STATIC).as_posix()
         for p in STATIC.rglob("*")
-        if p.is_file() and p.name != "MANIFEST.json"
+        if p.is_file() and p.relative_to(STATIC).as_posix() != "MANIFEST.json"
     }
 
 
@@ -119,11 +119,16 @@ def _initial_files(static: Path) -> set[str]:
         if path.suffix == ".css":
             found = re.findall(r"url\(\s*['\"]?([^'\")\s]+)", text)
             found += re.findall(r"@import\s*['\"]([^'\"]+)", text)
+            for iset in re.findall(r"image-set\(((?:[^()]|\([^()]*\))*)\)", text, re.I):
+                found += re.findall(r"""['"]([^'"]+)['"]""", iset)
         else:
             found = re.findall(r"""(?:\bfrom|\bimport)\s*['"]([^'"]+)['"]""", text)
-            # assets the entry script renders: string literals naming a file in the bundle
+            # assets the entry script renders: string literals naming a file in the bundle, but
+            # not lazy chunks: dynamic import() targets and Vite's dependency table for them
+            lazy = re.sub(r"""\bimport\(\s*["'`][^"'`]*["'`]\s*\)""", "import()", text)
+            lazy = re.sub(r"\b\w+\.f\s*=\s*\[[^\]]*\]", "", lazy)
             for lit in re.findall(
-                r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", text
+                r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", lazy
             ):
                 lit = lit.split("#")[0].split("?")[0]
                 # Vite resolves preload paths (assets/x.css) against /console/, not the chunk
@@ -226,7 +231,7 @@ def test_initial_load_counts_vite_preload_paths_and_document_relative_urls(tmp_p
     (tmp_path / "index.html").write_text(
         '<script type=module src="/console/assets/a.js"></script><img src="./assets/banner.webp">'
     )
-    (tmp_path / "assets" / "a.js").write_text('m.f=["assets/s.css"];')
+    (tmp_path / "assets" / "a.js").write_text('const s="assets/s.css";')
     (tmp_path / "assets" / "s.css").write_text("x{}")
     (tmp_path / "assets" / "banner.webp").write_bytes(b"x")
     assert _initial_files(tmp_path) == {
@@ -235,3 +240,32 @@ def test_initial_load_counts_vite_preload_paths_and_document_relative_urls(tmp_p
         "assets/s.css",
         "assets/banner.webp",
     }
+
+
+def test_initial_load_counts_quoted_image_set_urls(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<link rel="stylesheet" href="/console/assets/a.css">')
+    (tmp_path / "assets" / "a.css").write_text(
+        "a{background:image-set(\"./i.png\" 1x, url(j.png) 2x)} b{background:image-set('k.png' 1x)}"
+    )
+    for n in ("i.png", "j.png", "k.png"):
+        (tmp_path / "assets" / n).write_bytes(b"x")
+    assert _initial_files(tmp_path) == {
+        "index.html",
+        "assets/a.css",
+        "assets/i.png",
+        "assets/j.png",
+        "assets/k.png",
+    }
+
+
+def test_initial_load_excludes_lazy_chunks_and_their_dependency_table(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<script type=module src="/console/assets/a.js"></script>')
+    (tmp_path / "assets" / "a.js").write_text(
+        'const d=(m.f||(m.f=["assets/panel.js","assets/panel.css"]));'
+        'btn.onclick=()=>import("./panel.js");'
+    )
+    (tmp_path / "assets" / "panel.js").write_text("export{}")
+    (tmp_path / "assets" / "panel.css").write_text("x{}")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.js"}

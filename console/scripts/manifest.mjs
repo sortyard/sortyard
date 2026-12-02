@@ -90,7 +90,7 @@ writeFileSync(
 );
 
 for (const path of walk(staticDir)) {
-  if (path.endsWith(".gz") || path.endsWith("MANIFEST.json")) continue;
+  if (path.endsWith(".gz") || rel(staticDir, path) === "MANIFEST.json") continue;
   writeFileSync(`${path}.gz`, gzipSync(readFileSync(path), { level: 9, mtime: 0 }));
 }
 
