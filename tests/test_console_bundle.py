@@ -81,9 +81,56 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     assert source_digest(copy) != _manifest()["source_digest"]
 
 
+def _css_refs(text: str) -> list[str]:
+    found = re.findall(r"url\(\s*['\"]?([^'\")\s]+)", text)
+    found += re.findall(r"@import\s*['\"]([^'\"]+)", text)
+    for iset in re.findall(r"image-set\(((?:[^()]|\([^()]*\))*)\)", text, re.I):
+        iset = re.sub(r"\btype\([^)]*\)", "", iset, flags=re.I)  # format hints, not files
+        found += re.findall(r"""['"]([^'"]+)['"]""", iset)
+    return found
+
+
+def _runs_at_once(text: str, m: re.Match[str]) -> bool:
+    """An arrow-wrapped import() (`x(()=>import("./a.js"),deps).then(...)`, Vite's entry shape)
+    is lazy unless the wrapping call is chained at once; `onclick=()=>import(..)` is lazy."""
+    return bool(re.match(r"\s*(?:,[^;{}]{0,300}?)?\)\s*\.then\(", text[m.end() : m.end() + 400]))
+
+
+def _top_level_dynamic_imports(text: str) -> list[tuple[int, int]]:
+    """Spans of import("...") calls outside any function body (brace depth 0): the module
+    runs them on load, so their targets are initial load. Calls inside functions are lazy."""
+    spans, depth, i, quote = [], 0, 0, ""
+    call = re.compile(r"""import\(\s*["'`][^"'`]*["'`]\s*\)""")
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c in "\"'`":
+            m = call.match(text, i - 7) if text[max(0, i - 7) : i].endswith("import(") else None
+            if (
+                m
+                and depth == 0
+                and (not text[: m.start()].endswith("=>") or _runs_at_once(text, m))
+            ):
+                spans.append(m.span())
+                i = m.end() - 1
+            else:
+                quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth = max(0, depth - 1)
+        i += 1
+    return spans
+
+
 def _initial_files(static: Path) -> set[str]:
     """index.html plus everything it loads, transitively: stylesheet url()/@import and static JS
-    imports, resolved against the referencing file. Dynamic import() is not initial load."""
+    imports, resolved against the referencing file. import() inside a function is lazy; at module
+    top level it runs on load and counts."""
     html = (static / "index.html").read_text()
     pending = []
     attr = re.compile(
@@ -104,6 +151,16 @@ def _initial_files(static: Path) -> set[str]:
             ):
                 # document-relative: index.html is served at /console/
                 pending.append(posixpath.normpath(url))
+    # inline CSS: <style> blocks and style="" attributes; the document is served at /console/
+    inline = re.findall(r"<style\b[^>]*>(.*?)</style>", html, re.I | re.S)
+    inline += [
+        a or b for a, b in re.findall(r"""\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')""", html, re.I)
+    ]
+    for ref in (r for t in inline for r in _css_refs(t)):
+        if ref.startswith("/console/"):
+            pending.append(ref[len("/console/") :])
+        elif not re.match(r"(?:data:|[a-z][a-z0-9+.-]*:|//|/|#)", ref, re.I):
+            pending.append(posixpath.normpath(ref))
     assert pending, "index.html references no assets"
     seen = {"index.html"}
     while pending:
@@ -117,16 +174,20 @@ def _initial_files(static: Path) -> set[str]:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if path.suffix == ".css":
-            found = re.findall(r"url\(\s*['\"]?([^'\")\s]+)", text)
-            found += re.findall(r"@import\s*['\"]([^'\"]+)", text)
-            for iset in re.findall(r"image-set\(((?:[^()]|\([^()]*\))*)\)", text, re.I):
-                found += re.findall(r"""['"]([^'"]+)['"]""", iset)
+            found = _css_refs(text)
         else:
             found = re.findall(r"""(?:\bfrom|\bimport)\s*['"]([^'"]+)['"]""", text)
+            eager = _top_level_dynamic_imports(text)
+            for a, b in eager:
+                found += re.findall(r"""["']([^"']+)["']""", text[a:b])
             # assets the entry script renders: string literals naming a file in the bundle, but
             # not lazy chunks: dynamic import() targets and Vite's dependency table for them
-            lazy = re.sub(r"""\bimport\(\s*["'`][^"'`]*["'`]\s*\)""", "import()", text)
-            lazy = re.sub(r"\b\w+\.f\s*=\s*\[[^\]]*\]", "", lazy)
+            lazy = text
+            for a, b in reversed(eager):
+                lazy = lazy[:a] + lazy[b:]  # counted above as imports
+            lazy = re.sub(r"""\bimport\(\s*["'`][^"'`]*["'`]\s*\)""", "import()", lazy)
+            if not eager:
+                lazy = re.sub(r"\b\w+\.f\s*=\s*\[[^\]]*\]", "", lazy)
             for lit in re.findall(
                 r"""["'`]([^"'`\s]+\.[A-Za-z0-9]{2,5}(?:[?#][^"'`\s]*)?)["'`]""", lazy
             ):
@@ -269,3 +330,46 @@ def test_initial_load_excludes_lazy_chunks_and_their_dependency_table(tmp_path: 
     (tmp_path / "assets" / "panel.js").write_text("export{}")
     (tmp_path / "assets" / "panel.css").write_text("x{}")
     assert _initial_files(tmp_path) == {"index.html", "assets/a.js"}
+
+
+def test_initial_load_counts_a_vite_wrapped_import_chained_at_once(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<script type=module src="/console/assets/a.js"></script>')
+    (tmp_path / "assets" / "a.js").write_text(
+        'P(()=>import("./page.js"),__vite__mapDeps([0])).then(m=>m.mount());'
+    )
+    (tmp_path / "assets" / "page.js").write_text("export const mount=()=>{};")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.js", "assets/page.js"}
+
+
+def test_initial_load_counts_inline_css_urls(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text(
+        "<style>body{background:url(/console/assets/a.png)}</style>"
+        '<i style="background:url(b.png)">'
+    )
+    for n in ("a.png", "b.png"):
+        (tmp_path / "assets" / n).write_bytes(b"x")
+    (tmp_path / "b.png").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.png", "b.png"}
+
+
+def test_initial_load_counts_a_chunk_the_entry_imports_at_once(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<script type=module src="/console/assets/a.js"></script>')
+    (tmp_path / "assets" / "a.js").write_text(
+        'import("./page.js").then(m=>m.mount());function f(){return import("./lazy.js")}'
+    )
+    (tmp_path / "assets" / "page.js").write_text("export const mount=()=>{};")
+    (tmp_path / "assets" / "lazy.js").write_text("x")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.js", "assets/page.js"}
+
+
+def test_initial_load_ignores_image_set_format_hints(tmp_path: Path) -> None:
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text('<link rel="stylesheet" href="/console/assets/a.css">')
+    (tmp_path / "assets" / "a.css").write_text(
+        'a{background:image-set("i.webp" type("image/webp") 1x)}'
+    )
+    (tmp_path / "assets" / "i.webp").write_bytes(b"x")
+    assert _initial_files(tmp_path) == {"index.html", "assets/a.css", "assets/i.webp"}
