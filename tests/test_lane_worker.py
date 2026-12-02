@@ -93,6 +93,7 @@ class World:
     tokens: Tokens = field(default_factory=Tokens)
     repositories: dict[str, str] = field(default_factory=dict)
     now: float = 1_000_000.0
+    stored: list[Any] = field(default_factory=lambda: [("", "", None)])  # the stored settings
 
     def lookup(self, tenant: str, item: str) -> Work:
         assert tenant == TENANT, tenant
@@ -105,7 +106,7 @@ class World:
             jobs=jobs,
             lookup=self.lookup,
             tokens=self.tokens,
-            config=self.config,
+            config=replace(self.config, stages=lambda tenant, mode: self.stored[-1]),
             clock=lambda: self.now,
         )
 
@@ -1000,9 +1001,51 @@ def test_a_review_jobs_argv_comes_from_the_codex_template_and_without_one_the_ag
     )
     names = [
         e["name"]
-        for e in manifest("n", LANE, config, 60, None, "codex")["spec"]["template"]["spec"][
+        for e in manifest("n", LANE, config, 60, None, stage)["spec"]["template"]["spec"][
             "containers"
         ][0]["env"]
     ]
     assert "CODEX_KEY" in names
     assert "CODEX_KEY" not in str(manifest("n", LANE, config, 60))
+
+
+def _brief_of(w: World, item: str, dispatch: int) -> dict[str, Any]:
+    name = job_name(TENANT, item, dispatch)
+    brief: dict[str, Any] = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+    return brief
+
+
+def test_the_launcher_reads_the_stored_settings_and_pins_them_on_the_job_through_a_retry() -> None:
+    """The launcher reads the stage's stored settings; a retried launch keeps the Job's own."""
+    from sortyard.services.kernel import Provider
+
+    templates = {
+        "codex": Provider(["codex", "-m", "{model}"], ["CODEX_KEY"]),
+        "claude": Provider(["claude", "-m", "{model}"], ["CLAUDE_KEY"]),
+    }
+    with world(WorkerConfig(agents={}, providers=templates)) as w:
+        w.stored.append(("codex", "gpt-x", None))
+        launcher = w.launcher()
+        assert launcher.owners()["reviewer"](call("ITEM-1", "reviewing", 1)) is None
+        assert _brief_of(w, "ITEM-1", 1)["agent"] == ["codex", "-m", "gpt-x"]
+        job = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))
+        assert json.loads(job["metadata"]["annotations"]["sortyard.io/stage"])[0] == "codex"
+        # The settings change; a launch again of the same dispatch does not re-resolve them.
+        w.stored.append(("claude", "opus", None))
+        launcher.launch(call("ITEM-1", "reviewing", 1))
+        assert _brief_of(w, "ITEM-1", 1)["agent"] == ["codex", "-m", "gpt-x"]
+        # No template and no agents command for the stage: the dispatch fails, saying so.
+        w.stored.append(("other", "m", None))
+        with pytest.raises(ValueError, match=r"providers\.other template or agents\.build"):
+            launcher.launch(call("ITEM-2", "building", 1))
+
+
+def test_a_provider_template_renders_an_unset_effort_only_beside_its_flag() -> None:
+    from sortyard.services.kernel import Provider
+
+    plain = Provider(["tool", "--label", "", "{effort}"])
+    assert plain.render("m", None) == ["tool", "--label", ""]
+    flagged = Provider(["tool", "-e", "{effort}"], effort_flag="-e")
+    assert flagged.render("m", None) == ["tool"]
+    with pytest.raises(ValueError):
+        Provider([])

@@ -1566,6 +1566,7 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     base = render(*kernel_values(tmp_path))
     assert "[providers" not in json.dumps(base)
     assert "SORTYARD_WORKER_PROVIDERS" not in json.dumps(base)
+    assert render(*kernel_values(tmp_path, worker={"agents": AGENTS, "providers": {}})) == base
     providers = {
         "claude": {"argv": ["claude", "--model", "{model}"], "secrets": ["CLAUDE_KEY"]},
         "codex": {"argv": ["codex", "-m", "{model}"], "effortFlag": "-e"},
@@ -1574,3 +1575,42 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     text = json.dumps(docs)
     assert "[providers.codex]" in text and 'effort-flag = \\"-e\\"' in text
     assert '"value": "claude,codex"' in text
+
+
+def test_providers_change_only_their_own_lines_and_a_template_needs_an_argv(
+    tmp_path: pathlib.Path,
+) -> None:
+    import re
+
+    base = render(*kernel_values(tmp_path))
+    providers = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex", "{model}"]}}
+    docs = render(*kernel_values(tmp_path, worker={"agents": AGENTS, "providers": providers}))
+
+    def without(node: Any) -> Any:  # what the providers add, taken out again
+        if isinstance(node, str):
+            return re.sub(
+                r"\n\n\[providers\.\w+\]\nargv = [^\n]*\nsecrets = [^\n]*(\neffort-flag = [^\n]*)?",
+                "",
+                node,
+            )
+        if isinstance(node, list):
+            kept = [n for n in node if not (isinstance(n, dict) and n.get("name") == ENV)]
+            return [without(n) for n in kept]
+        if isinstance(node, dict):  # the pod's checksum of the configuration follows its text
+            return {k: without(v) for k, v in node.items() if not k.startswith("checksum/")}
+        return node
+
+    ENV = "SORTYARD_WORKER_PROVIDERS"
+    assert without(docs) == without(base)
+    # A template-only install (no agents) renders; an empty argv does not.
+    worker = {"agents": {"build": [], "fix": [], "review": []}, "providers": providers}
+    assert "[agents]" in json.dumps(render(*kernel_values(tmp_path, worker=worker)))
+    empty = {"agents": AGENTS, "providers": {"codex": {"argv": []}}}
+    assert "kernel.worker.providers.codex.argv" in render_fails(
+        *kernel_values(tmp_path, worker=empty)
+    )
+    assert "kernel.worker.agents.build" in render_fails(
+        *kernel_values(
+            tmp_path, worker={"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
+        )
+    )

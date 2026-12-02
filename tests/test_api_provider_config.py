@@ -167,3 +167,13 @@ def test_a_stage_with_a_chart_template_is_applied_and_a_fallback_says_why(
     assert got[stage]["applied"] is False
     assert "kernel.worker.providers.codex" in got[stage]["reason"]
     assert f"kernel.worker.agents.{stage}" in got[stage]["reason"]
+
+
+@requires_postgres
+def test_view_is_never_applied_because_no_job_runs_it(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude,codex")
+    got = read(api)
+    assert got["view"]["applied"] is False and "view" in got["view"]["reason"]
+    assert all(got[s]["applied"] is True for s in ("build", "fix", "review"))

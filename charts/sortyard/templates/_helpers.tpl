@@ -169,16 +169,21 @@ token-age = {{ int . }}
 [agents]
 {{- range $mode := list "build" "fix" "review" }}
 {{- $argv := index $w.agents $mode }}
-{{- if not $argv }}
-{{- fail (printf "kernel.worker.agents.%s is required when kernel.enabled=true: the agent command (an argv) for %s work" $mode $mode) }}
+{{- if and (not $argv) (not $w.providers) }}
+{{- fail (printf "kernel.worker.agents.%s is required when kernel.enabled=true and kernel.worker.providers is empty: the agent command (an argv) for %s work" $mode $mode) }}
 {{- end }}
+{{- if $argv }}
 {{ $mode }} = {{ toJson $argv }}
+{{- end }}
 {{- end }}
 
 {{- range $name, $p := $w.providers }}
 
 [providers.{{ $name }}]
-argv = {{ toJson (required (printf "kernel.worker.providers.%s.argv is required" $name) $p.argv) }}
+{{- if not $p.argv }}
+{{- fail (printf "kernel.worker.providers.%s.argv is required and not empty" $name) }}
+{{- end }}
+argv = {{ toJson $p.argv }}
 secrets = {{ toJson (default (list) $p.secrets) }}
 {{- with $p.effortFlag }}
 effort-flag = {{ toJson . }}

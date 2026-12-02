@@ -62,6 +62,7 @@ from sortyard.lane.jobs import (
     SUCCEEDED,
     TOKEN_KEY,
     Jobs,
+    JobStatus,
 )
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
@@ -109,6 +110,7 @@ WorkLookup = Callable[[str, str], Work]
 # A stage's (provider, model, effort); "no provider" runs the `agents` commands.
 Stage = tuple[str, str, str | None]
 NO_STAGE: Stage = ("", "", None)
+NOTE = "sortyard.io/stage"  # on the Job: the stage it launched on, read back by a retry
 
 
 @dataclass(frozen=True)
@@ -116,17 +118,20 @@ class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
     `agents` gives the agent command (an argv; the brief text is its standard input) for each
-    of `BUILD`, `FIX` and `REVIEW`. `secrets` maps a secret name the lane declares to the
-    Kubernetes Secret and key holding it; a name not listed is read from the Secret named
-    after it in lower case with dashes, under the key of the same name. `services` maps a
-    declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
-    call names no limit, `ttl` is how long a finished Job is kept, and `token_age` is how old
-    a running Job's token may get before `observe` replaces it. `providers` gives each provider's
-    agent command template, an object with `secrets` and `render(model, effort)`: an argv.
+    of `BUILD`, `FIX` and `REVIEW`; with `providers` it may be partial, and a stage on a
+    provider with no template and no `agents` command fails its dispatch. `secrets` maps a
+    secret name the lane declares to the Kubernetes Secret and key holding it; a name not
+    listed is read from the Secret named after it in lower case with dashes, under the key of
+    the same name. `services` maps a declared service name to the URL its probe calls. In
+    seconds: `deadline` bounds a Job whose call names no limit, `ttl` is how long a finished Job
+    is kept, and `token_age` is how old a running Job's token may get before `observe` replaces
+    it. `providers` gives each provider's command template (`secrets`, `render(model, effort)`:
+    an argv); `stages(tenant, kind)` gives the kind's stage.
     """
 
     agents: Mapping[str, Sequence[str]]
     providers: Mapping[str, Any] = field(default_factory=dict)
+    stages: Callable[[str, str], Stage] = lambda *_: NO_STAGE
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -134,10 +139,6 @@ class WorkerConfig:
     deadline: int = 7200
     ttl: int = 86400
     token_age: int = 1800
-
-    def __post_init__(self) -> None:
-        if missing := sorted({BUILD, FIX, REVIEW} - {m for m, a in self.agents.items() if a}):
-            raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:
         return self.secrets.get(name) or (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-"), name)
@@ -158,8 +159,10 @@ def brief(
 ) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
-    provider, model, effort = stage
-    template = config.providers.get(provider)
+    template = config.providers.get(stage[0])
+    agent = template.render(*stage[1:]) if template else list(config.agents.get(mode) or ())
+    if not agent:
+        raise ValueError(f"no kernel.worker.providers.{stage[0]} template or agents.{mode} command")
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
     seconds = int(limit) if isinstance(limit, int | float) and limit >= 1 else config.deadline
     made: dict[str, Any] = {
@@ -173,7 +176,7 @@ def brief(
         "base": work.base,
         "branch": branch(item),
         "spec": dict(work.spec),
-        "agent": template.render(model, effort) if template else list(config.agents[mode]),
+        "agent": agent,
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -231,7 +234,7 @@ def manifest(
     config: WorkerConfig,
     deadline: int,
     labels: Mapping[str, str] | None = None,
-    provider: str = "",
+    stage: Stage = NO_STAGE,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -252,7 +255,7 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
-    extra = config.providers[provider].secrets if provider in config.providers else ()
+    extra = config.providers[stage[0]].secrets if stage[0] in config.providers else ()
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in dict.fromkeys([*lane.secrets, *extra])
@@ -287,7 +290,7 @@ def manifest(
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "labels": labels},
+        "metadata": {"name": name, "labels": labels, "annotations": {NOTE: json.dumps(stage)}},
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
@@ -334,10 +337,9 @@ class Launcher:
         tokens: TokenSource,
         config: WorkerConfig,
         clock: Callable[[], float] = time.time,
-        stages: Callable[[str, str], Stage] = lambda *_: NO_STAGE,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        self._config, self._clock, self._stages = config, clock, stages
+        self._config, self._clock = config, clock
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -347,8 +349,11 @@ class Launcher:
         """The item's work, and how to mint the token a Job of `state` needs."""
         work, mode = self._lookup(tenant, item), MODES[state]
         repository = work.lane.repositories[work.lane.check(Need(REPOSITORY, work.repository)).name]
-        review = {"contents": "read", "pull_requests": "read"}
-        wanted = review if mode == REVIEW else {"contents": "write"}
+        wanted = (
+            {"contents": "read", "pull_requests": "read"}
+            if mode == REVIEW
+            else {"contents": "write"}
+        )
         permissions = permissions_for(wanted, repository.workflow_files)
         return work, lambda: self._tokens(work.repository, permissions)
 
@@ -359,17 +364,19 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch = int(call["dispatch"])
         work, mint = self._mint(tenant, item, state)
-        stage = self._stages(tenant, MODES[state])
+        name = job_name(tenant, item, dispatch)
+        there = (self._jobs.status(name) or JobStatus("")).annotations.get(NOTE)
+        stage = tuple(json.loads(there)) if there else self._config.stages(tenant, MODES[state])
         made, label = brief(MODES[state], work, call, self._config, stage), item_label(tenant, item)
         self._jobs.delete_earlier(label, dispatch)
         self._jobs.launch(
             manifest(
-                job_name(tenant, item, dispatch),
+                name,
                 work.lane,
                 self._config,
                 made["limit_seconds"],
                 {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
-                stage[0],
+                stage,
             ),
             brief=json.dumps(made),
             token=mint,
@@ -397,11 +404,7 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        found = outcome_of(state, status.message, self._clock())
-        provider, model, _ = self._stages(tenant, MODES[state])
-        if found and provider in self._config.providers:  # for the chain view
-            found = {**found, "detail": {**found["detail"], "provider": provider, "model": model}}
-        return found
+        return outcome_of(state, status.message, self._clock())
 
 
 def _http_status(url: str, timeout: float) -> int:

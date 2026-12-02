@@ -66,6 +66,7 @@ namespace; no port exists yet that exercises a named pool.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import logging
 import os
@@ -85,11 +86,12 @@ from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
+from sortyard.kernel.item import Payload
 from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API, HttpGitHub
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import Stage, WorkerConfig
+from sortyard.lane.worker import MODES, NO_STAGE, Stage, WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
 
@@ -134,11 +136,16 @@ class Provider:
     secrets: Sequence[str] = ()
     effort_flag: str = ""
 
+    def __post_init__(self) -> None:
+        if not self.argv:
+            raise ValueError("a provider template has an empty argv")
+
     def render(self, model: str, effort: str | None) -> list[str]:
         out: list[str] = []
         for part in self.argv:
             if part == "{effort}" and not effort:
-                out = out[:-1] if out and out[-1] == self.effort_flag else out
+                if self.effort_flag and out and out[-1] == self.effort_flag:
+                    out.pop()
             else:
                 out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
         return out
@@ -174,8 +181,13 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        agents = {mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()}
+        if not raw.get("providers") and (
+            missing := {"build", "fix", "review"} - {m for m, a in agents.items() if a}
+        ):
+            raise ValueError(f"no agent command for {sorted(missing)}")
         return WorkerConfig(
-            agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
+            agents=agents,
             providers={
                 name: Provider(
                     [str(a) for a in p["argv"]],
@@ -318,16 +330,25 @@ def assemble(settings: Settings) -> Runtime:
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
-    return build(
+    config = dataclasses.replace(settings.worker, stages=stage_of(settings.conninfo))
+    runtime = build(
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
         github=github,
         jobs=jobs,
-        config=settings.worker,
+        config=config,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
-        stages=stage_of(settings.conninfo),
     )
+
+    def record(transition: Payload) -> None:
+        """The record of a stay of worker work names the provider and model it runs on."""
+        mode = MODES.get(str(transition["state"]))
+        provider, model, _ = config.stages(str(transition["tenant"]), mode) if mode else NO_STAGE
+        named = {"provider": provider, "model": model} if provider in config.providers else {}
+        runtime.record({**transition, "detail": {**transition["detail"], **named}})
+
+    return dataclasses.replace(runtime, record=record)
 
 
 async def serve(

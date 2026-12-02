@@ -1320,6 +1320,8 @@ _PROVIDER_ROW = (
 
 
 def _applied(entry: Doc) -> Doc:
+    if entry["stage"] == "view":  # no state of the item workflow dispatches a view Job
+        return {**entry, "reason": "no Job runs view work: nothing reads this entry yet"}
     if entry["provider"] in os.environ.get("SORTYARD_WORKER_PROVIDERS", "").split(","):
         return {**entry, "applied": True, "reason": None}
     why = f"the chart has no kernel.worker.providers.{entry['provider']} template"

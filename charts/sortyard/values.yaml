@@ -166,7 +166,9 @@ kernel:
   decisionPolicy: ""
   # How workers run in this deployment; rendered into the worker configuration file.
   worker:
-    # The agent command (an argv) for each kind of work. All three are required. The worker
+    # The agent command (an argv) for each kind of work. All three are required unless
+    # `providers` below is set: then a stage whose provider has no template and no command
+    # here fails its dispatch. The worker
     # image of every lane must contain the command (README, "Worker image").
     agents:
       build: []

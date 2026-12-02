@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
@@ -64,6 +64,7 @@ class JobStatus:
 
     phase: str
     message: str = ""
+    annotations: Mapping[str, str] = field(default_factory=dict, compare=False)
 
 
 class Jobs(Protocol):
@@ -210,15 +211,15 @@ class KubeJobs:
         job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
         if job is None:
             return None
-        phase = _phase(job)
+        phase, notes = _phase(job), job["metadata"].get("annotations") or {}
         if phase == RUNNING:
-            return JobStatus(RUNNING)
+            return JobStatus(RUNNING, annotations=notes)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""))
-        return JobStatus(phase)
+                    return JobStatus(phase, str(terminated.get("message") or ""), notes)
+        return JobStatus(phase, annotations=notes)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
