@@ -1,0 +1,83 @@
+"""Acceptance: the API serves the packaged console bundle at /console/, without a token."""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import threading
+from collections.abc import Iterator
+
+import pytest
+
+from sortyard.services import api
+
+
+@pytest.fixture
+def port() -> Iterator[int]:
+    def no_db() -> object:
+        raise OSError("no database in this test")
+
+    server = api.make_server(
+        api.Config(host="127.0.0.1", port=0),
+        connect=no_db,  # type: ignore[arg-type]
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield int(server.server_address[1])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def get(port: int, path: str, **headers: str) -> tuple[int, http.client.HTTPMessage, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", path, headers=headers)
+        r = conn.getresponse()
+        return r.status, r.headers, r.read()
+    finally:
+        conn.close()
+
+
+def asset() -> str:
+    return next((api.CONSOLE_ROOT / "assets").glob("*.js")).name
+
+
+def test_index_client_route_and_asset(port: int) -> None:
+    index = (api.CONSOLE_ROOT / "index.html").read_bytes()
+    for path in ("/console/", "/console/workspaces/x/tasks"):
+        status, h, body = get(port, path)
+        assert status == 200 and body == index
+        assert h["Content-Security-Policy"].startswith("default-src 'self'")
+        assert "frame-ancestors 'none'" in h["Content-Security-Policy"]
+        assert h["X-Content-Type-Options"] == "nosniff"
+        assert "immutable" not in h["Cache-Control"]
+    name = asset()
+    raw = (api.CONSOLE_ROOT / "assets" / name).read_bytes()
+    status, h, body = get(port, f"/console/assets/{name}")
+    assert status == 200 and body == raw and h.get("Content-Encoding") is None
+    assert "immutable" in h["Cache-Control"]
+    status, h, body = get(port, f"/console/assets/{name}", **{"Accept-Encoding": "gzip"})
+    assert h["Content-Encoding"] == "gzip" and gzip.decompress(body) == raw
+    assert h["Content-Type"].startswith("text/javascript")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/console/../services/api.py",
+        "/console/%2e%2e/services/api.py",
+        "/console/..%2fapi.py",
+        "/console/assets/%2e%2e/%2e%2e/__init__.py",
+        "/console/%252e%252e/x",
+        "/console/a%00b",
+    ],
+)
+def test_traversal_is_404(port: int, path: str) -> None:
+    assert get(port, path)[0] == 404
+
+
+def test_v1_still_needs_token(port: int) -> None:
+    status, _, _ = get(port, "/v1/workspaces/ws/tasks")
+    assert status in (401, 403)
+    assert get(port, "/healthz")[0] == 200

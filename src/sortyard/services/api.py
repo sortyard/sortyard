@@ -30,11 +30,13 @@ import json
 import logging
 import os
 import pathlib
+import re
 import signal
 import socket
 import struct
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -116,6 +118,45 @@ def postgres_answers(host: str, port: int, timeout: float) -> bool:
             return conn.recv(1) in (b"S", b"N")
     except OSError:
         return False
+
+
+CONSOLE_ROOT = pathlib.Path(__file__).resolve().parent.parent / "console" / "static"
+#: A built asset carries its content hash in the name (`index-DOiHJBWJ.js`): safe to cache for good.
+HASHED_ASSET = re.compile(r"^assets/.+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$")
+CONSOLE_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".map": "application/json",
+}
+
+
+def console_file(sub: str) -> tuple[pathlib.Path, str] | None:
+    """The file under the console's static directory that `sub` (the path after /console/, still
+    percent-encoded) names, and its relative name; index.html for any path that names no file.
+    None when the path tries to leave the directory."""
+    decoded = urllib.parse.unquote(sub)
+    # A second decoding is only checked, to refuse double-encoded traversal.
+    for text in (decoded, urllib.parse.unquote(decoded)):
+        if "\x00" in text or "\\" in text or ".." in text.split("/"):
+            return None
+    root = CONSOLE_ROOT.resolve()
+    candidate = (root / decoded).resolve()
+    if candidate != root and not candidate.is_relative_to(root):
+        return None
+    if decoded and candidate.is_file():
+        return candidate, candidate.relative_to(root).as_posix()
+    return root / "index.html", "index.html"
 
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
@@ -203,8 +244,46 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {"name": "sortyard", "version": __version__, "services": sorted(SERVICES)},
             )
+        elif path == "/console":
+            self.send_response(HTTPStatus.PERMANENT_REDIRECT)
+            self.send_header("Location", "/console/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path.startswith("/console/"):
+            self._console(path[len("/console/") :])
         else:
             self._operation("GET")
+
+    def _console(self, sub: str) -> None:
+        found = console_file(sub)
+        if found is None:
+            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        file, name = found
+        gz = file.with_name(file.name + ".gz")
+        gzip_ok = any(
+            part.split(";")[0].strip().lower() == "gzip"
+            and not re.search(r";\s*q=0(\.0*)?\s*$", part)
+            for part in self.headers.get("Accept-Encoding", "").split(",")
+        )
+        use_gz = gzip_ok and gz.is_file()
+        try:
+            payload = (gz if use_gz else file).read_bytes()
+        except OSError:
+            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", CONTENT_TYPES.get(file.suffix, "application/octet-stream"))
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        cache = "public, max-age=31536000, immutable" if HASHED_ASSET.match(name) else "no-cache"
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_POST(self) -> None:
         self._operation("POST")
