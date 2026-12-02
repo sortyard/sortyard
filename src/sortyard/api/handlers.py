@@ -1385,7 +1385,7 @@ def update_provider_config(req: Request) -> Reply:
             " VALUES (%s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (workspace_id, stage) DO UPDATE SET provider = excluded.provider,"
             "  model = excluded.model, effort = excluded.effort,"
-            "  updated_by = excluded.updated_by, updated_at = now()"
+            "  updated_by = excluded.updated_by, updated_at = clock_timestamp()"
             " RETURNING stage, provider, model, effort, updated_by, updated_at",
             (req.workspace_id, stage, provider, model, effort, Jsonb(req.actor)),
         ).fetchone()
