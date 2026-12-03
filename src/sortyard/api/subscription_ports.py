@@ -63,3 +63,6 @@ class CodexIssuer(Protocol):
 class Credentials:
     store: CredentialStore
     codex: CodexIssuer
+    #: The one workspace the installation's credentials belong to (kernel.credentialWorkspace,
+    #: SORTYARD_CREDENTIAL_WORKSPACE). None: they belong to none, and the operations answer 503.
+    workspace: str | None = None

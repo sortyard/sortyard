@@ -407,7 +407,8 @@ def open_credentials(environ: Mapping[str, str] = os.environ) -> Credentials | N
     except (secrets.CredentialStoreError, KeyError, OSError) as error:
         log.warning("no credential store: %s", type(error).__name__)
         return None
-    return Credentials(store, HttpCodexIssuer.from_env(environ))
+    workspace = environ.get("SORTYARD_CREDENTIAL_WORKSPACE") or None
+    return Credentials(store, HttpCodexIssuer.from_env(environ), workspace)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:

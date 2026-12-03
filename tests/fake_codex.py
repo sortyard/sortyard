@@ -15,7 +15,9 @@ production (k3s-harness control-plane/auth.py codex_start, codex_poll, _codex_ex
 A request with another content type, a body field it does not know or a missing one, or the
 wrong client id or redirect URI is a violation, kept in `violations` and answered 400. The
 tokens are JWT-shaped (unsigned): the id token carries an e-mail and the ChatGPT account id,
-the access token its expiry. `outage` makes every endpoint answer 503.
+the access token its expiry. `outage` makes every endpoint answer 503, `exchange_outage` only
+the token exchange (before it uses the code); `partial` makes the exchange answer without a
+refresh token; `truncate` cuts every answer short (fewer bytes than its Content-Length).
 """
 
 from __future__ import annotations
@@ -47,6 +49,9 @@ def jwt(claims: dict[str, Any]) -> str:
 class FakeCodex:
     device_code_off: bool = False
     outage: bool = False
+    exchange_outage: bool = False
+    partial: bool = False
+    truncate: bool = False
     violations: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
     # device_auth_id -> {user_code, approved, code, verifier}
@@ -70,9 +75,11 @@ class FakeCodex:
                 payload = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(len(payload) + (50 if fake.truncate else 0)))
                 self.end_headers()
                 self.wfile.write(payload)
+                if fake.truncate:
+                    self.close_connection = True
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -143,6 +150,8 @@ class FakeCodex:
         return 200, {"authorization_code": grant["code"], "code_verifier": grant["verifier"]}
 
     def _exchange(self, body: dict[str, Any]) -> tuple[int, Any]:
+        if self.exchange_outage:
+            return 503, {"error": "unavailable"}
         wanted = {"grant_type", "client_id", "code", "redirect_uri", "code_verifier"}
         if set(body) != wanted:
             return self._refuse(f"oauth/token: body {sorted(body)}")
@@ -165,5 +174,7 @@ class FakeCodex:
             "access_token": jwt({"exp": now + ACCESS_LIFETIME, "sub": "user"}),
             "refresh_token": "rt-" + secrets.token_hex(12),
         }
+        if self.partial:
+            del tokens["refresh_token"]
         self.issued.append(tokens)
         return 200, tokens

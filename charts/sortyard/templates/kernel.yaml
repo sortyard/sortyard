@@ -231,6 +231,10 @@ spec:
             - name: SORTYARD_CREDENTIAL_STORE
               value: {{ . | quote }}
             {{- end }}
+            {{- with $k.credentialWorkspace }}
+            - name: SORTYARD_CREDENTIAL_WORKSPACE
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $clusterSecret }}
             # The worker Jobs run in another cluster: its API server, a token and its CA.
             - name: SORTYARD_KUBE_URL

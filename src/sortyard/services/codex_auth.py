@@ -19,6 +19,7 @@ no error text carries a response body: an answer is described by its status only
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -63,9 +64,12 @@ class HttpCodexIssuer:
             with _OPENER.open(request, timeout=self._timeout) as response:
                 status, raw = response.status, response.read()
         except urllib.error.HTTPError as error:
-            with error:
-                status, raw = error.code, error.read()
-        except (OSError, ValueError) as error:  # no answer: DNS, refused, timeout
+            # An error answer is its status: its body is not read (nothing here uses it, and a
+            # body that stalls or is cut short would turn a refusal into a lost answer).
+            error.close()
+            return error.code, None
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            # No answer, or one cut short: DNS, refused, timeout, a truncated body.
             raise CodexError(
                 f"the issuer did not answer ({type(error).__name__})", transient=True
             ) from None
@@ -118,9 +122,14 @@ class HttpCodexIssuer:
             },
         )
         _check(status, "token exchange")
-        if not isinstance(body, dict) or not isinstance(body.get("access_token"), str):
-            raise CodexError("the token exchange answered an unexpected shape")
-        return body
+        # The Codex CLI needs all three (codex-rs login token_data.rs): a partial answer is
+        # refused before anything is written, so it never replaces a working sign-in.
+        tokens = ("id_token", "access_token", "refresh_token")
+        if not isinstance(body, dict) or not all(
+            isinstance(body.get(name), str) and body[name] for name in tokens
+        ):
+            raise CodexError("the token exchange answered without an id, access and refresh token")
+        return {name: body[name] for name in tokens}
 
 
 def _check(status: int, what: str) -> None:

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -35,6 +36,9 @@ from sortyard.secrets.store import CredentialStoreError
 
 LABEL = "sortyard.io/credential"
 STAMP = "updated-at.sortyard.io/"
+# The writer's revision of a credential, when it gave one (a sign-in's flow id): what a status
+# recorded about that write is bound to. A write without one clears it.
+REVISION = "revision.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
@@ -62,13 +66,15 @@ class KubernetesCredentialStore:
             "PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH
         )
 
-    def put(self, slot: str, files: dict[str, bytes]) -> None:
+    def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> None:
         kind, name = split(slot)
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
+        if revision is not None and not _LABEL_VALUE.fullmatch(revision):
+            raise ValueError("a revision is 1-63 letters, digits, dashes, dots or underscores")
         data = {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
-        stamp = {STAMP + name: str(int(self._clock()))}
+        stamp = {STAMP + name: str(int(self._clock())), REVISION + name: revision}
         if self._patch(kind, {"metadata": {"labels": stamp}, "data": data}) is None:
             raise CredentialStoreError(
                 f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
@@ -78,7 +84,8 @@ class KubernetesCredentialStore:
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in keys_of(kind)}
-        self._patch(kind, {"metadata": {"labels": {STAMP + name: None}}, "data": data})
+        labels = {STAMP + name: None, REVISION + name: None}
+        self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
     def list(self, kind: str) -> list[dict[str, Any]]:
         found = self._call(
@@ -91,14 +98,21 @@ class KubernetesCredentialStore:
             updated = _iso(stamp) if label.startswith(STAMP) else None
             if updated is not None:
                 keys = sorted(keys_of(kind))
-                listed.append({"name": name, "set": True, "keys": keys, "updated_at": updated})
+                found = {"name": name, "set": True, "keys": keys, "updated_at": updated}
+                if labels.get(REVISION + name):
+                    found["revision"] = labels[REVISION + name]
+                listed.append(found)
         return listed
 
     def describe(self, slot: str) -> dict[str, Any]:
         kind, name = split(slot)
         for found in self.list(kind):
             if found["name"] == name:
-                return {key: found[key] for key in ("set", "keys", "updated_at")}
+                return {
+                    key: found[key]
+                    for key in ("set", "keys", "updated_at", "revision")
+                    if key in found
+                }
         return {"set": False, "keys": [], "updated_at": None}
 
     def read(self, slot: str) -> dict[str, bytes]:
@@ -113,6 +127,9 @@ class KubernetesCredentialStore:
         if not name or None in wanted.values():
             raise CredentialStoreError(f"credential {kind}/{name or '<default>'} is not set")
         return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
+
+
+_LABEL_VALUE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
 
 
 def namespace_of(environ: Mapping[str, str]) -> str | None:

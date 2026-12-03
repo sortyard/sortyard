@@ -106,6 +106,11 @@ With the kubernetes store, the workers in the release's cluster and the kernel o
 on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
 uninstall leaves them in place.
 
+The store holds one set of credentials per release, and they belong to one workspace:
+`kernel.credentialWorkspace` names it (the API and the kernel get it as
+`SORTYARD_CREDENTIAL_WORKSPACE`). Left empty, the credentials belong to no workspace and every
+credential, subscription and sign-in operation answers 503; any other workspace gets 404.
+
 The first thing the API writes there is a Codex (ChatGPT) sign-in by device code
 (`startCodexSignIn`, then `pollCodexSignIn` until it is complete): it stores the Codex CLI's
 `auth.json` as the named credential `byos/codex/<name>`. The API calls the issuer at

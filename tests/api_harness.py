@@ -415,7 +415,7 @@ def credential_fakes(stack: contextlib.ExitStack) -> tuple[Credentials, FakeClus
     codex = stack.enter_context(FakeCodex())
     client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
     return (
-        Credentials(KubernetesCredentialStore(client), HttpCodexIssuer(codex.url)),
+        Credentials(KubernetesCredentialStore(client), HttpCodexIssuer(codex.url), WS),
         cluster,
         codex,
     )
@@ -424,7 +424,7 @@ def credential_fakes(stack: contextlib.ExitStack) -> tuple[Credentials, FakeClus
 def running_api(
     signal_item: Any = None,
     kernel: handlers.Kernel | bool | None = True,
-    credentials: bool = True,
+    credentials: bool | Credentials = True,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -432,11 +432,18 @@ def running_api(
     `FakeSignals` that knows one running workflow, the seeded item's. `kernel` is what
     admission stands on: by default the example lane and `FakeStarts`; None for a service
     that runs without one. `credentials`: the credential store and the Codex issuer, each over
-    its strict fake (`Api.cluster`, `Api.codex`); False for a service without a store.
+    its strict fake (`Api.cluster`, `Api.codex`); False for a service without a store, or the
+    Credentials to serve with.
     """
     for database in fresh_database():
         stack = contextlib.ExitStack()
-        creds, cluster, codex = credential_fakes(stack) if credentials else (None, None, None)
+        cluster = codex = None
+        if isinstance(credentials, Credentials):
+            creds: Credentials | None = credentials
+        elif credentials:
+            creds, cluster, codex = credential_fakes(stack)
+        else:
+            creds = None
         proc = database.migrate()
         assert proc.returncode == 0, proc.stderr
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
