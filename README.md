@@ -336,6 +336,38 @@ the same image), and give the agent's command line in `kernel.worker.agents`. Th
 in the item's clone with the brief on standard input, and never holds the GitHub token.
 `replica/worker/` is a complete example with a scripted agent.
 
+To let the dashboard's provider configuration (`getProviderConfig`, Settings › Providers) pick
+the agent, give a command template per provider in `kernel.worker.providers`:
+
+```yaml
+kernel:
+  worker:
+    providers:
+      claude:
+        argv: ["my-claude-agent", "--model", "{model}", "--effort", "{effort}"]
+        effortFlag: "--effort"
+        secrets: [CLAUDE_CODE_OAUTH_TOKEN]
+      codex:
+        argv: ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}"]
+        secrets: [OPENAI_API_KEY]
+```
+
+`{effort}` as a whole element (the claude example) is dropped together with its `effortFlag`
+when the stage has no effort, so the command reads `my-claude-agent --model opus`. Embedded in a
+longer element (the codex example, since `codex exec -c` takes `key=value`), it is replaced by
+the empty string when there is none. Give every stage that runs on such a template an effort
+(the review stage's default is `high`), or put the command in a wrapper script that leaves the
+setting out when it is empty.
+
+A build, fix or review Job runs its stage's provider template, with `{model}` and `{effort}`
+replaced by the stored choice, or the stage's default when nothing is stored. An element that
+is exactly `{effort}` is dropped when no effort is set, and so is the `effortFlag` just before
+it. `secrets` are more lane-style secret names given to the agent. A stage whose provider has
+no template runs `kernel.worker.agents` as before. With neither, the dispatch ends at once and
+gives the reason. `getProviderConfig` reports `applied: true` for the stages a template covers.
+The Job's stay records the provider and model, and a retried dispatch reuses the argv and
+secrets its Job was made with.
+
 The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
 `limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job
 was launched for (a longer tier gives a longer figure), or the configured deadline
