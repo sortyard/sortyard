@@ -68,6 +68,13 @@ describe("Board", () => {
     expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(Array(4).fill("#/overview"));
   });
 
+  test("an id_param fills the route's placeholder, one href per item", () => {
+    const c = board({ items, group_by: "state", route: "/overview/{id}", id_param: "id" });
+    expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href")).sort()).toEqual(
+      items.map((i) => `#/overview/${i.id}`).sort(),
+    );
+  });
+
   test("a route that is unknown, or lacks the id_param's placeholder, leaves cards unlinked", () => {
     expect(board({ items, group_by: "state", route: "/nowhere" }).querySelector("a")).toBeNull();
     cleanup();

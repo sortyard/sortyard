@@ -280,7 +280,7 @@
    }
   },
   {
-   "valid": false,
+   "valid": true,
    "component": {
     "id": "k",
     "component": "Link",
@@ -566,6 +566,27 @@
     "component": "Board",
     "items": [],
     "group_by": "owner"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "route": "/nowhere"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "route": "/overview/{id}",
+    "id_param": "id"
    }
   },
   {

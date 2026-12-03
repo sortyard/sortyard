@@ -13,7 +13,7 @@ import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
-import { InertText, literal, routeHref, safeHttpUrl } from "./text";
+import { InertText, literal, ROUTES, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
@@ -80,7 +80,7 @@ export function isValidComponent(raw: unknown): boolean {
   if (!check || !check.safeParse(raw).success) return false;
   // The route list is the schema's: a literal route outside it is invalid; a path is resolved later.
   const route = (raw as { route?: unknown }).route;
-  return name !== "Link" || typeof route !== "string" || routeHref(route, []) !== null;
+  return (name !== "Link" && name !== "Board") || typeof route !== "string" || ROUTES.includes(route);
 }
 
 type Resolved = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -435,4 +435,11 @@ export const Board = define(
       </div>
     );
   },
+  // A definition the schema rejects shows no board; a route it carried is shown as inert text.
+  (p) =>
+    literal(p.route) !== "" ? (
+      <p className="break-words text-xs text-slate-500">
+        <InertText value={p.route} />
+      </p>
+    ) : null,
 );

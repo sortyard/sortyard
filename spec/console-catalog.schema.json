@@ -309,6 +309,7 @@
       "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view).",
       "enum": [
         "/overview",
+        "/overview/{id}",
         "/settings"
       ]
     },

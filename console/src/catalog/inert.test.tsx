@@ -259,7 +259,7 @@ describe("hostile values the console does not link", () => {
     ok.unmount();
     const cases: Json[] = [
       { label: "go", route: "/nowhere" },
-      { label: "go", route: "/overview/{id}", params: [{ name: "id", value: "x" }] },
+      { label: "go", route: "/overview/{id}", params: [{ name: "other", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }, { name: "id", value: "y" }] },
       { label: "go", route: "/overview", params: [{ name: "bad-name", value: "x" }] },

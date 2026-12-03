@@ -54,7 +54,7 @@ export class V0Point8Adapter extends BaseVersionAdapter {
     }
     const m = /\/@a2ui\/web_core\/src\/(v0_[89]|v1_0)\/standard_defs\.js$/.exec(id);
     if (!m) return null;
-    const name = { v0_8: "V08_STANDARD_DEFS", v0_9: "V09_STANDARD_DEFS", v1_0: "V10_STANDARD_DEFS" }[m[1]];
+    const name = ({ v0_8: "V08_STANDARD_DEFS", v0_9: "V09_STANDARD_DEFS", v1_0: "V10_STANDARD_DEFS" } as Record<string, string>)[m[1]];
     const out = code.replace(new RegExp(`export const ${name} = \\{[\\s\\S]*?\\n\\};`), `export const ${name} = {};`);
     return out === code ? null : out;
   },
