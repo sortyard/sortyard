@@ -43,6 +43,7 @@ from sortyard.lane.github import (
     Token,
     branch_of,
 )
+from sortyard.services import check_output
 from sortyard.services.check_output import CAP, ENTRIES, CheckOutput, clip, field
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
@@ -1092,9 +1093,8 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         assert w.calls("checks/list-for-ref") == listed + 6  # the verdict's own listing only
         assert w.calls("actions/download-job-logs-for-workflow-run") == logs
         assert spent["detail"]["failed"] == detail["failed"]
-        assert all(
-            e["log"].startswith("output unavailable: ") for e in spent["detail"]["output"]["checks"]
-        )
+        gone = spent["detail"]["output"]["checks"]
+        assert len(gone) == 5 and all(e["log"].startswith("output unavailable: ") for e in gone)
 
 
 def test_long_and_escaped_names_never_push_the_observation_past_its_cap_or_drop_the_first_5() -> (
@@ -1114,14 +1114,33 @@ def test_long_and_escaped_names_never_push_the_observation_past_its_cap_or_drop_
             assert len(json.dumps(red["detail"])) < 150_000
 
 
-def test_a_call_from_before_deadline_is_held_to_its_limit_seconds() -> None:
-    """an owner call with no time left (limit_seconds 0) reads no log"""
+def test_a_call_from_before_deadline_is_held_to_its_limit_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """an owner call with no time left (limit_seconds 0) reads no log, and the seconds a call
+    from before `deadline` had are counted from when it began, not from when collection starts"""
     with world() as w:
         ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=b"L\n")
         legacy = call("checking") | {"limit_seconds": 0}
         legacy.pop("deadline", None)
         red = ci(legacy)
         assert red is not None and w.calls("actions/download-job-logs-for-workflow-run") == 0
+    monkeypatch.setattr(check_output, "LOOKUP", 0.0)
+    asked: list[Any] = []
+
+    class Counted(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            asked.append(args)  # (path, token, deadline, ...)
+            raise GitHubError(0, "GET", "", "lost")
+
+    # One second to spend, and the verdict calls before collection took two of it.
+    spent = {"begun": time.monotonic() - 2, "limit_seconds": 1}
+    out = Counted("1", PEM, base_url="http://x").failed_output(
+        Token("t", "", {}), "o/r", "sha", ["test"], spent
+    )
+    # Every request is held to the call's start plus its second, already past.
+    assert asked and all(deadline <= spent["begun"] + 1 for _, _, deadline, *_ in asked)
+    assert out["checks"][0]["log"].startswith("output unavailable: ")
 
 
 def test_the_output_field_is_under_its_cap_for_any_input() -> None:
@@ -1147,7 +1166,7 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
             for _ in range(ENTRIES)
         ]
         made = field(entries, rng.randrange(5000))
-        assert len(json.dumps(made)) <= CAP < 150_000
+        assert max(len(json.dumps(made)), engine_bytes(made)) <= CAP < 150_000
         assert "\\u0000" not in json.dumps(made)
     # Whole texts that fit are kept as they are; a cut says so.
     assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
@@ -1184,7 +1203,7 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
             return json.dumps(odd).encode(), 0
 
     out = Odd("1", PEM, base_url="http://x").failed_output(
-        Token("t", "", {}), "o/r", "sha", ["test"], None, time.monotonic()
+        Token("t", "", {}), "o/r", "sha", ["test"], {"begun": time.monotonic(), "deadline": None}
     )
     assert out["checks"][0]["log"].startswith("output unavailable: ")
 
@@ -1346,7 +1365,8 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
     client._log = lambda *a: "log"  # type: ignore[method-assign]
-    out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], None, time.monotonic())
+    unbounded = {"begun": time.monotonic(), "deadline": None}
+    out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
     (found,) = out["checks"]
     assert found["title"].startswith("the listing was cut short") and found["log"] == "log"
 
@@ -1362,22 +1382,33 @@ def test_the_listing_stops_at_the_deadline_and_a_deep_reply_is_unavailable() -> 
     assert runs == {} and lost.startswith("output unavailable: ")
 
 
-def test_five_entries_fit_whatever_the_name_length_allows() -> None:
-    """with 514 distinct long names the observation is under 150,000 bytes and, where five
-    entries fit, it carries five: the share narrows, the entries do not vanish"""
-    for width in (67, 137, 145):
+def engine_bytes(value: Any) -> int:
+    """Bytes of `value` as the engine's payload converter stores it: the engine's default JSON
+    converter (temporalio.converter.JSONPlainPayloadConverter.to_payload) writes exactly this.
+    Only src/sortyard/engine may import the SDK (tests/test_engine_boundary.py)."""
+    return len(json.dumps(value, separators=(",", ":"), sort_keys=True).encode())
+
+
+def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
+    """with 514 distinct long names the field has its fixed shares: five entries, each name
+    whole or left to its index, the literal conclusion never cut, measured as the engine
+    stores it"""
+    for width in (67, 137, 142, 1_200):
         names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
         with world() as w:
-            ci, _ = red_world(w, names)
+            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
             red = ci(call("checking"))
             assert red is not None
             detail = red["detail"]
-            size = len(json.dumps(detail))
             checks = detail["output"]["checks"]
-            assert detail["failed"] == sorted(names)
-            assert size < 150_000 or not checks, (width, size)
-            if width <= 137:
-                assert len(checks) == 5, (width, len(checks))
+            assert detail["failed"] == sorted(names) and len(checks) == 5, width
+            assert engine_bytes(detail["output"]) <= CAP
+            assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            for e in checks:
+                assert e.get("check", detail["failed"][e["index"]]) == detail["failed"][e["index"]]
+                assert ("check" in e) == (width < 1_000)
+            if width <= 142:  # names this long still leave the observation under its cap
+                assert engine_bytes(detail) < 150_000, width
 
 
 def test_an_older_run_does_not_replace_a_newer_run_that_cannot_be_read() -> None:
@@ -1410,3 +1441,55 @@ def test_a_redirect_that_ends_early_is_not_readable_output() -> None:
         red = ci(call("checking"))
         assert red is not None and red["outcome"] == "red"
         assert red["detail"]["output"]["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_a_slow_name_lookup_never_outlasts_the_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """collection never outlives the owner activity's deadline, a name lookup included: with
+    little time left none starts, and the one that starts has `LOOKUP` held back for it"""
+    import socket
+
+    looked: list[float] = []
+
+    def slow(*args: Any, **more: Any) -> Any:
+        looked.append(time.monotonic())
+        time.sleep(0.3)
+        raise socket.gaierror("slow")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    client = CheckOutput("1", PEM, base_url="http://slow.invalid:1")
+    for lookup, left in ((check_output.LOOKUP, 0.05), (0.5, 0.6)):
+        monkeypatch.setattr(check_output, "LOOKUP", lookup)
+        looked.clear()
+        begun = time.monotonic()
+        by = datetime.fromtimestamp(time.time() + left, UTC).isoformat()
+        out = client.failed_output(
+            Token("t", "", {}), "o/r", "sha", ["test"], {"begun": begun, "deadline": by}
+        )
+        assert time.monotonic() - begun < left + 0.1, (lookup, left)
+        assert len(looked) == (lookup < 1), (lookup, left)
+        assert out["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_an_unreadable_first_page_of_the_output_listing_marks_each_check() -> None:
+    """a failed output listing marks the checks it would have read 'output unavailable', with
+    why; the verdict and the names are as without it"""
+    with world() as w:
+        ci, _ = red_world(w, ["lint", "test"], log=b"L\n")
+        listed = 0
+
+        def lose(seen: Any) -> None:
+            nonlocal listed
+            listed += seen.operation == "checks/list-for-ref"
+            # the verdict's listing is the first; the output's own is the second
+            w.fake.truncate = seen.operation == "checks/list-for-ref" and listed == 2
+
+        w.fake.arriving = lose
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red" and listed == 2
+        assert red["detail"]["failed"] == ["lint", "test"]
+        out = red["detail"]["output"]
+        assert "more" not in out and [e["index"] for e in out["checks"]] == [0, 1]
+        for e in out["checks"]:
+            assert e["title"].startswith("output unavailable: ") and e["log"] == e["title"]
+            assert e["log"] != "output unavailable: not listed"  # why the listing failed
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 0

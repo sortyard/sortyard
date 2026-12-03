@@ -162,9 +162,9 @@ class GitHub(Protocol):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], by: Any, begun: float
+        self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
     ) -> dict[str, Any]:
-        """What the failed checks said, read by `by` (the stay's deadline) and `begun` + 50 s."""
+        """What the failed checks said, read within the time the owner call `call` has left."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -441,7 +441,9 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        return {"outcome": self.outcome, "detail": dict(self.detail)} if self.outcome else None
+        if self.outcome is None:
+            return None
+        return {"outcome": self.outcome, "detail": dict(self.detail)}
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -520,11 +522,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            by = call.get("deadline", call.get("limit_seconds"))
-            args = (target.repository, pull.head, names, by, call["begun"])
-            output = self._port.failed_output(token, *args)
-            finding = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            return Observation("red", {**seen, **finding, "output": output})
+            said = self._port.failed_output(token, target.repository, pull.head, names, call)
+            finding = CHECKS_FAILED + ", ".join(names)
+            return Observation("red", {**seen, "finding": finding, "failed": names, "output": said})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})

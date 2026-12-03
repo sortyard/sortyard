@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
+from sortyard.kernel.item import Payload
 from sortyard.lane.github import Check, Pull, Ref, Token
 from sortyard.services.check_output import CheckOutput
 
@@ -127,9 +128,9 @@ class Apps(Generic[C]):
         return self.of(repository).checks(token, repository, sha)
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], by: Any, begun: float
+        self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
     ) -> dict[str, Any]:
-        return self.of(repository).failed_output(token, repository, sha, names, by, begun)
+        return self.of(repository).failed_output(token, repository, sha, names, call)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)
