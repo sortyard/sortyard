@@ -74,11 +74,19 @@ function build(node: Json, path: string[] | null, leaf: unknown, top = true): un
     if (path !== null && path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf, false);
     return out;
   }
+  if (node.const !== undefined) return node.const;
+  if (node.enum) return node.enum[0];
+  if (node.type === "number" || node.type === "integer") return node.minimum ?? (node.exclusiveMinimum !== undefined ? node.exclusiveMinimum + 1 : 0);
+  if (node.type === "boolean") return false;
   return "p";
 }
 
 function component(entry: RegistryEntry, props: Json): Json[] {
-  const root: Json = { id: "root", component: entry.name, ...entry.base, ...props };
+  // The registry's valid fixture wins for every prop that carries no Text or Url (the generated
+  // value for it is only a stand-in); a prop that does carry one takes the generated value.
+  const carriers = new Set(textPaths(defs[entry.name]).map((p) => p[0]));
+  const fixture = Object.fromEntries(Object.entries(entry.base).filter(([k]) => !carriers.has(k)));
+  const root: Json = { id: "root", component: entry.name, ...entry.base, ...props, ...fixture };
   const out = [root];
   if (entry.childProp) {
     out.push({ id: "kid", component: "Text", text: "kid" });

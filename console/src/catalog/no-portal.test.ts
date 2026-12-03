@@ -12,6 +12,11 @@ test("nothing under console/src/catalog, subdirectories included, uses createPor
   expect(sources.length).toBeGreaterThan(0);
   for (const f of sources) {
     const text = readFileSync(join(dir, f), "utf8");
+    // Read `\u0061ttachShadow`, `\u{61}ttachShadow` and `\x61` spellings as the engine does.
+    const decoded = text
+      .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})/g, (_, a, b) => String.fromCharCode(parseInt(a ?? b, 16)));
+    expect(decoded, f).not.toMatch(/createPortal|attachShadow/);
     expect(text, f).not.toMatch(/createPortal|attachShadow/);
   }
 });

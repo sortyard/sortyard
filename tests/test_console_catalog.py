@@ -172,15 +172,12 @@ def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
     """`pattern` as ECMA 262 reads it (the dialect JSON Schema names, which the console's
     JavaScript uses): `$` ends the string only, never before a trailing newline as Python's does.
     A pattern with \\p{...} classes (the u flag, as the message processor's identifier rule has)
-    is evaluated by node itself, not Python's `re` or `str.isidentifier`, whose Unicode tables
-    are older than the processor's (U+11F04 is an identifier there, not in Python 3.11)."""
+    is evaluated by node itself (every pattern, so an inner `$` or lookahead reads as ECMA 262
+    too), not Python's `re` or `str.isidentifier`, whose Unicode tables are older than the
+    processor's (U+11F04 is an identifier there, not in Python 3.11)."""
     if not isinstance(instance, str):
         return
-    if "\\p{" in pattern:
-        matched = _node_matches(pattern, instance)
-    else:
-        assert pattern.endswith("$") and not pattern.endswith("\\$"), pattern
-        matched = re.search(pattern[:-1] + r"\Z", instance) is not None
+    matched = _node_matches(pattern, instance)
     if not matched:
         yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
 

@@ -510,6 +510,16 @@
      "@path": "/constructors/x"
     }
    }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructor\n"
+    }
+   }
   }
  ]
 }
