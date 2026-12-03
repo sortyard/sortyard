@@ -56,6 +56,11 @@ sortyard-exit-report = "sortyard.report.exit_report:main"
 # The backlog's command line (SORTYARD-275, SY-DEC-021): a client of the public API.
 sortyard-backlog = "sortyard.services.backlog:main"
 
+# Credential stores (sortyard.secrets): SORTYARD_CREDENTIAL_STORE names one of these; an estate
+# adds its own under the same group.
+[project.entry-points."sortyard.credential_stores"]
+kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

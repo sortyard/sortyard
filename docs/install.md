@@ -94,6 +94,17 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 
 `--from-file` keeps the value off the command line and out of your shell history.
 
+### Credential store (groundwork)
+
+The release includes the store that the console's Settings screens will keep model credentials
+in (`kernel.credentialStore`, default `kubernetes`). There is nothing to enter yet: the API
+does not offer it until those screens ship, and this section will then say how to use them.
+With the kubernetes store, the workers in the release's cluster and the kernel on (or
+`kernel.credentialStore=kubernetes` set), the chart makes four empty Secrets
+`sortyard-credential-*` in the worker namespace. It also gives the API get, update and patch
+on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
+uninstall leaves them in place.
+
 ## Lanes and their checks
 
 A lane is a capability file (format: `src/sortyard/kernel/lane_example.toml`) given as a value,
