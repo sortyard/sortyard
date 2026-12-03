@@ -2,8 +2,9 @@
 
 - An admin adds, rotates and removes named credentials; the list shows set, keys and
   updated_at, and no response, audit row, event, database row or captured log holds a value.
-- An operator or viewer write is 403; an unknown kind, a malformed name or wrong keys are 422;
-  a body over 64 KiB is 413; a project-confined admin is 403.
+- An operator or viewer write is 403, but an operator removes a subscription (byos) credential
+  (SY-DEC-033), never an API key; an unknown kind, a malformed name or wrong keys are 422; a
+  body over 64 KiB is 413; a project-confined admin or operator is 403.
 - Only the installation's credential workspace has credentials: another workspace's admin gets
   404, and with none configured every operation answers 503. Concurrent writes to one slot
   answer one 201 and then 200s, audited in write order. A write answers from the store's own
@@ -64,9 +65,19 @@ def api() -> Iterator[Api]:
         other = role_binding("rb-other-admin", "operator", "op-other-admin", "admin")
         other["workspace_id"] = OTHER_WS
         handle.insert("role_binding", other)
+        other_op = role_binding("rb-other-operator", "operator", "op-other-admin", "operator")
+        other_op["workspace_id"] = OTHER_WS
+        handle.insert("role_binding", other_op)
+        confined = role_binding("rb-cred-operator", "operator", "op-cred-admin", "operator")
+        confined["scope"] = {"kind": "project", "ref": "proj-a"}
+        handle.insert("role_binding", confined)
         with handle.db() as conn:
             handle.tokens["project-admin"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["project-operator"] = auth.issue_operator_token(
+                conn, confined["id"]
+            ).token
             handle.tokens["other-admin"] = auth.issue_operator_token(conn, other["id"]).token
+            handle.tokens["other-operator"] = auth.issue_operator_token(conn, other_op["id"]).token
         yield handle
 
 
@@ -111,7 +122,7 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     kinds = listed(api)
     assert list(kinds) == ["byos/claude", "byos/codex", "byok/anthropic", "byok/openai"]
     assert kinds["byok/anthropic"]["keys"] == ["ANTHROPIC_API_KEY"]
-    assert kinds["byos/claude"]["keys"] == [".credentials.json"]
+    assert kinds["byos/claude"]["keys"] == ["CLAUDE_CODE_OAUTH_TOKEN"]
 
     added = call(
         "PUT", "/credentials/byok/anthropic/team", {"files": {"ANTHROPIC_API_KEY": SECRET}}
@@ -122,7 +133,9 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     assert added.body["updated_by"]["id"] and added.body["status"] is None
     spare = call("PUT", "/credentials/byok/anthropic/spare", {"files": {"ANTHROPIC_API_KEY": "x"}})
     assert spare.status == 201
-    login = call("PUT", "/credentials/byos/claude/default", {"files": {".credentials.json": LOGIN}})
+    login = call(
+        "PUT", "/credentials/byos/claude/default", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN}}
+    )
     assert login.status == 201, login.body
     got = names(api, "byok/anthropic")
     assert sorted(got) == ["spare", "team"]
@@ -200,6 +213,38 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
 
 
 @requires_postgres
+def test_an_operator_removes_a_subscription_but_never_an_api_key(api: Api) -> None:
+    login = {"files": {"auth.json": "{}"}}
+    key = {"files": {"OPENAI_API_KEY": SECRET}}
+    assert api.ws("PUT", "/credentials/byos/codex/op-gone", "admin", login).status == 201
+    assert api.ws("PUT", "/credentials/byok/openai/op-kept", "admin", key).status == 201
+    # Neither an operator nor a project-confined token writes one.
+    assert api.ws("PUT", "/credentials/byos/codex/op-new", "operator", login).status == 403
+    # An API key is an admin's to remove: refused to an operator before it is looked up.
+    for slot in ("/credentials/byok/openai/op-kept", "/credentials/byok/openai/not-set"):
+        refused = api.ws("DELETE", slot, "operator")
+        assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
+    assert "op-kept" in names(api, "byok/openai")
+    # A viewer and a project-confined operator remove nothing.
+    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "viewer").status == 403
+    confined = api.call(
+        "DELETE",
+        f"/v1/workspaces/{WS}/credentials/byos/codex/op-gone",
+        token=api.tokens["project-operator"],
+    )
+    assert confined.status == 403 and confined.body["reason_code"] == "project_scope"
+    assert "op-gone" in names(api, "byos/codex")
+    # A workspace-wide operator removes a subscription, audited with its actor.
+    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "operator").status == 204
+    assert "op-gone" not in names(api, "byos/codex")
+    removed = audited(api, "byos/codex/op-gone")[-1]
+    assert removed["action"] == "delete" and removed["before"] == {"keys": ["auth.json"]}
+    assert removed["actor"]["id"]
+    assert api.ws("DELETE", "/credentials/byos/codex/op-gone", "operator").status == 404
+    assert api.ws("DELETE", "/credentials/byok/openai/op-kept", "admin").status == 204
+
+
+@requires_postgres
 def test_a_body_over_64_kib_is_refused_unread(api: Api) -> None:
     url = urllib.parse.urlsplit(api.base)
     conn = http.client.HTTPConnection(url.hostname or "", url.port)
@@ -244,6 +289,12 @@ def test_another_workspace_has_no_credentials_here(api: Api) -> None:
         r = api.call(method, base + rest, token=token, body=sent)
         assert r.status == 404, (method, r.body)
         assert SECRET not in json.dumps(r.body)
+    # Another workspace's operator: an API key is refused by role before the workspace is
+    # looked at (SY-DEC-033); a subscription is 404 there, as for its admin.
+    other_op = api.tokens["other-operator"]
+    refused = api.call("DELETE", base + "/byok/openai/mine", token=other_op)
+    assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
+    assert api.call("DELETE", base + "/byos/codex/mine", token=other_op).status == 404
     assert "mine" in names(api, "byok/openai")
     assert api.ws("DELETE", "/credentials/byok/openai/mine", "admin").status == 204
 
@@ -307,9 +358,21 @@ def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api
     assert api.ws("DELETE", "/credentials/byos/codex/kept", "admin").status == 204
 
 
+CODEX_SIGN_IN = "/credentials/byos/codex/sign-in"
+CLAUDE_SIGN_IN = "/credentials/byos/claude/sign-in"
+
+
 @requires_postgres
 def test_a_store_that_cannot_be_opened_answers_503() -> None:
-    for handle in running_api(credentials=False):
+    """The credential operations, the subscriptions list and the Codex sign-in answer 503 when
+    the store cannot be opened; a deployment whose chart names no kernel.signIn.image opens no
+    Claude sign-in channel, and says that, store or no store."""
+    for handle in running_api(credentials=False, claude=False):
+        r = handle.ws("POST", CODEX_SIGN_IN, "admin", {"name": "default"})
+        assert r.status == 503 and r.body["reason_code"] == "credential_store", r.body
+        assert handle.ws("GET", "/subscriptions", "viewer").status == 503
+        r = handle.ws("POST", CLAUDE_SIGN_IN, "admin", {})
+        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
         for method, rest, body in (
             ("GET", "/credentials", None),
             ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
@@ -328,7 +391,12 @@ def test_a_store_that_cannot_be_opened_answers_503() -> None:
 
 @requires_postgres
 def test_without_a_credential_workspace_every_operation_answers_503() -> None:
+    """Nothing is shared by default: the installation's credentials belong to no workspace."""
     for handle in running_api(credential_workspace=None):
+        r = handle.ws("POST", CODEX_SIGN_IN, "admin", {"name": "default"})
+        assert r.status == 503 and r.body["reason_code"] == "credential_workspace", r.body
+        listed = handle.ws("GET", "/subscriptions", "viewer")
+        assert listed.status == 503 and listed.body["reason_code"] == "credential_workspace"
         for method, rest, body in (
             ("GET", "/credentials", None),
             ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
@@ -337,6 +405,77 @@ def test_without_a_credential_workspace_every_operation_answers_503() -> None:
             r = handle.ws(method, rest, "admin", body)
             assert r.status == 503, (method, r.body)
             assert r.body["reason_code"] == "credential_workspace"
+        # An operator's API-key removal is refused by role first (SY-DEC-033); its
+        # subscription removal answers 503 like the rest.
+        refused = handle.ws("DELETE", "/credentials/byok/openai/x", "operator")
+        assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
+        assert handle.ws("DELETE", "/credentials/byos/codex/x", "operator").status == 503
         assert handle.cluster is not None and not [
             e for e in handle.cluster.exchanges if e.method == "PATCH"
         ]
+
+
+@requires_postgres
+def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api: Api) -> None:
+    """SY-DEC-031: a credential a Job ran out of quota on is `exhausted` until its reset; one
+    rotated since, or whose reset passed, is `ok`. Still no value."""
+    from datetime import UTC, datetime, timedelta
+
+    from sortyard.secrets.capacity import EXHAUST, marker_of
+
+    rest = "/credentials/byok/openai/quota"
+    body = {"files": {"OPENAI_API_KEY": SECRET}}
+    assert api.ws("PUT", rest, "admin", body).status == 201
+    listed = names(api, "byok/openai")["quota"]
+    assert listed["capacity"] == {"state": "ok", "until": None}
+    assert api.cluster is not None
+    from sortyard.lane.jobs import KubeJobs
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+
+    cluster = api.cluster
+    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    (found,) = [
+        f for f in KubernetesCredentialStore(client).list("byok/openai") if f["name"] == "quota"
+    ]
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+    with api.db() as conn:  # as the kernel marks it after a Job's capacity outcome
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until])
+    exhausted = names(api, "byok/openai")["quota"]["capacity"]
+    assert exhausted["state"] == "exhausted"
+    assert datetime.fromisoformat(exhausted["until"]) == until
+    # A reset that has passed is ok again.
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until - timedelta(hours=3)])
+    assert names(api, "byok/openai")["quota"]["capacity"]["state"] == "ok"
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until])
+    # A rotation is a new credential, even within the same second: no longer out of quota.
+    rotated = api.ws("PUT", rest, "admin", {"files": {"OPENAI_API_KEY": ROTATED}})
+    assert rotated.status == 200 and rotated.body["capacity"] == {"state": "ok", "until": None}
+    assert names(api, "byok/openai")["quota"]["capacity"] == {"state": "ok", "until": None}
+    assert SECRET not in json.dumps(api.ws("GET", "/credentials", "viewer").body)
+    assert api.ws("DELETE", rest, "admin").status == 204
+    # A subscription's capacity is in Settings > Subscriptions' list too.
+    login = "/credentials/byos/claude/main"
+    assert (
+        api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": SECRET}}).status == 201
+    )
+    (found,) = [
+        f for f in KubernetesCredentialStore(client).list("byos/claude") if f["name"] == "main"
+    ]
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byos/claude/main", marker_of(found), until])
+
+    def subscription() -> dict[str, Any]:
+        listed = api.ws("GET", "/subscriptions", "admin")
+        assert listed.status == 200, listed.body
+        (claude,) = [p for p in listed.body["items"] if p["provider"] == "claude"]
+        (main,) = [c for c in claude["credentials"] if c["name"] == "main"]
+        return dict(main["capacity"])
+
+    assert subscription()["state"] == "exhausted"
+    assert datetime.fromisoformat(subscription()["until"]) == until
+    assert (
+        api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": ROTATED}}).status == 200
+    )
+    assert subscription() == {"state": "ok", "until": None}

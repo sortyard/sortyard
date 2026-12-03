@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from typing import Any
 
 import psycopg
 import psycopg.conninfo
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, handlers
@@ -31,10 +33,11 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
+from sortyard.services.claude_signin import CHANNEL, ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster, add_credential_secrets
-from tests.pg import fresh_database
+from tests.pg import migrated_database
 
 WS = "ws-a"
 OTHER_WS = "ws-b"
@@ -407,11 +410,63 @@ class Api:
         )
 
 
+class _Kept(psycopg.Connection[Any]):
+    """A connection that, leaving its `with` block, ends its transaction as psycopg's does
+    (commit, or roll back on an error) and goes back to its pool instead of closing."""
+
+    pool: queue.SimpleQueue[_Kept]
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self.closed:
+            return
+        try:
+            if exc_type:
+                self.rollback()
+            else:
+                self.commit()
+        except psycopg.Error:
+            self.close()
+            raise
+        if self.info.transaction_status == TransactionStatus.IDLE:
+            self.pool.put(self)
+        else:
+            self.close()
+
+
+class _Pool:
+    """The service's connections in these tests: kept open between requests, so a request
+    does not pay for a new Postgres session (the service as deployed opens one per request;
+    no handler keeps session state: its locks are transaction-scoped)."""
+
+    def __init__(self, conninfo: str) -> None:
+        self.conninfo = conninfo
+        self.idle: queue.SimpleQueue[_Kept] = queue.SimpleQueue()
+        self.made: list[_Kept] = []
+
+    def __call__(self) -> psycopg.Connection[Any]:
+        while True:
+            try:
+                conn = self.idle.get_nowait()
+            except queue.Empty:
+                break
+            if not conn.closed:
+                return conn
+        conn = _Kept.connect(self.conninfo)
+        conn.pool = self.idle
+        self.made.append(conn)
+        return conn
+
+    def close(self) -> None:
+        for conn in self.made:
+            conn.close()
+
+
 def running_api(
     signal_item: Any = None,
     kernel: handlers.Kernel | bool | None = True,
     credentials: bool = True,
     credential_workspace: str | None = WS,
+    claude: bool = True,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -421,11 +476,11 @@ def running_api(
     that runs without one. `credentials`: the credential store is the Kubernetes store on the
     fake cluster; False leaves the service to open its own (it cannot, outside a pod).
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
-    The Codex issuer is its strict fake (`Api.codex`).
+    The Codex issuer is its strict fake (`Api.codex`). `claude`: the Claude sign-in channel
+    Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
+    sign-in image is configured.
     """
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
         with psycopg.connect(conninfo, autocommit=True) as conn:
             for table, doc in seed_rows():
@@ -453,15 +508,22 @@ def running_api(
             cluster.url, cluster.namespace, token=functools.partial(str, cluster.token)
         )
         codex = FakeCodex().__enter__()
+        if claude:
+            cluster.add_secret(CHANNEL, {})
+        pool = _Pool(conninfo)
         server = api.make_server(
             config,
-            connect=connect,
+            connect=pool,
             signal_item=signals,
             kernel=door,
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
+            claude=ApiChannel(client) if claude else None,
         )
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A short poll: shutdown waits for the loop's next look, half a second by default.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         handle = Api(
             f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
         )
@@ -474,5 +536,6 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
+            pool.close()
             codex.__exit__(None, None, None)
             cluster.__exit__(None, None, None)

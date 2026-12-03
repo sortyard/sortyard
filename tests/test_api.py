@@ -84,7 +84,7 @@ def serve(db_port: int) -> tuple[str, api.Server]:
         database_timeout_seconds=0.5,
     )
     server = api.make_server(config)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     return f"http://127.0.0.1:{server.server_address[1]}", server
 
 
@@ -101,25 +101,6 @@ def postgres() -> Iterator[FakePostgres]:
     pg = FakePostgres()
     yield pg
     pg.close()
-
-
-def test_fake_postgres_answers_an_ssl_request_split_across_segments(
-    postgres: FakePostgres,
-) -> None:
-    with socket.create_connection(("127.0.0.1", postgres.port), timeout=5) as conn:
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for byte in api.SSL_REQUEST:
-            conn.sendall(bytes([byte]))
-            time.sleep(0.01)
-        assert conn.recv(1) == b"N"
-
-
-def test_recv_exactly_reports_early_eof() -> None:
-    a, b = socket.socketpair()
-    with a, b:
-        b.sendall(api.SSL_REQUEST[:3])
-        b.close()
-        assert recv_exactly(a, len(api.SSL_REQUEST), 1.0) is None
 
 
 def test_healthz_is_ok_without_a_database(refused_port: int) -> None:

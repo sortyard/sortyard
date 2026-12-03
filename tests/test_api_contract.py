@@ -22,6 +22,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard.api import permissions
+from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
 from tests.pg import requires_postgres
 
@@ -191,6 +192,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "provider": "anthropic",
         "name": "contract",
     }
+    if op_id == "removeCredential" and role == "operator":
+        # An operator removes a subscription only (SY-DEC-033): aim it at one.
+        ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
     body: Any = BODIES.get(op_id)
@@ -229,6 +233,8 @@ BODIES: dict[str, Any] = {
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
     "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
+    "startClaudeSignIn": {"name": "contract"},
+    "submitClaudeSignIn": {"code": "good-code"},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
@@ -308,26 +314,28 @@ BODIES: dict[str, Any] = {
 
 
 @requires_postgres
-@pytest.mark.parametrize("op_id", sorted(permissions.OPERATIONS))
-def test_roles_outside_the_matrix_are_forbidden(api: Api, op_id: str) -> None:
-    method, _, op = SPEC_OPS[op_id]
-    path, body = target(op_id)
-    for role in ROLES:
-        if role in op["x-sortyard-roles"]:
-            continue
-        r = api.call(method, path, role, body)
-        assert r.status == 403, (op_id, role, r.status, r.body)
-        check_response(op_id, r)
+def test_roles_outside_the_matrix_are_forbidden(api: Api) -> None:
+    """Every operation refuses every role outside its x-sortyard-roles with the 403 the spec
+    declares."""
+    for op_id in sorted(permissions.OPERATIONS):
+        method, _, op = SPEC_OPS[op_id]
+        path, body = target(op_id)
+        for role in ROLES:
+            if role in op["x-sortyard-roles"]:
+                continue
+            r = api.call(method, path, role, body)
+            assert r.status == 403, (op_id, role, r.status, r.body)
+            check_response(op_id, r)
 
 
 @requires_postgres
-@pytest.mark.parametrize("op_id", sorted(permissions.OPERATIONS))
-def test_unauthenticated_calls_are_refused(api: Api, op_id: str) -> None:
-    method, _, _ = SPEC_OPS[op_id]
-    path, body = target(op_id)
-    r = api.call(method, path, None, body)
-    assert r.status == 401
-    check_response(op_id, r)
+def test_unauthenticated_calls_are_refused(api: Api) -> None:
+    for op_id in sorted(permissions.OPERATIONS):
+        method, _, _ = SPEC_OPS[op_id]
+        path, body = target(op_id)
+        r = api.call(method, path, None, body)
+        assert r.status == 401, (op_id, r.status)
+        check_response(op_id, r)
 
 
 # A successful call of every routed operation, in an order the state machines accept; each
@@ -344,6 +352,10 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("setCredential", "admin", 201),
     ("listCredentials", "viewer", 200),
     ("removeCredential", "admin", 204),
+    ("startClaudeSignIn", "admin", 201),
+    ("pollClaudeSignIn", "admin", 200),  # run after the loop, on the flow started in it
+    ("submitClaudeSignIn", "admin", 200),  # likewise, once the Job waits for the code
+    ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
@@ -417,14 +429,16 @@ def test_the_scenario_covers_every_routed_operation() -> None:
 
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
-    flow = ""
+    flow = claude = ""
     for op_id, role, expect in SCENARIO:
         method, _, op = SPEC_OPS[op_id]
         assert role in op["x-sortyard-roles"], (op_id, role)
         path, body = target(op_id, role)
         if op_id in ("instructIntegrator", "admitBacklogEntry", "pollCodexSignIn"):
             continue
-        if op_id == "cancelCodexSignIn":
+        if op_id in ("cancelCodexSignIn", "pollClaudeSignIn", "submitClaudeSignIn"):
+            continue
+        if op_id == "cancelClaudeSignIn":
             continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
@@ -433,11 +447,26 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         check_response(op_id, r)
         if op_id == "startCodexSignIn":
             flow = r.body["flow_id"]
+        if op_id == "startClaudeSignIn":
+            claude = r.body["flow_id"]
     # The sign-in the loop started: polled while pending, then cancelled.
     for op_id in ("pollCodexSignIn", "cancelCodexSignIn"):
         method, _, _ = SPEC_OPS[op_id]
         path = target(op_id)[0].replace("flow-contract", flow)
         r = api.call(method, path, "admin")
+        assert r.status == 200, (op_id, r.status, r.body)
+        check_response(op_id, r)
+    # The Claude sign-in the loop started: polled, its code handed over once the Job (here
+    # the channel written by hand) waits for one, then cancelled.
+    assert api.cluster is not None
+    notes = api.cluster.objects[("secret", CHANNEL)]["metadata"]["annotations"]
+    for op_id in ("pollClaudeSignIn", "submitClaudeSignIn", "cancelClaudeSignIn"):
+        if op_id == "submitClaudeSignIn":
+            notes[PREFIX + "state"] = "awaiting_code"
+            notes[PREFIX + "authorize-url"] = "https://claude.ai/oauth/authorize?x=1"
+        method, _, _ = SPEC_OPS[op_id]
+        path = target(op_id)[0].replace("flow-contract", claude)
+        r = api.call(method, path, "admin", BODIES.get(op_id))
         assert r.status == 200, (op_id, r.status, r.body)
         check_response(op_id, r)
     # The entry the loop admits is dropped by then: admit one of its own.

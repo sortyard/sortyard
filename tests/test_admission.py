@@ -611,7 +611,7 @@ def test_the_api_service_admits_on_its_own_configuration(tmp_path: pathlib.Path)
                     lanes_dir=str(tmp_path),
                 )
                 server = api_service.make_server(config)
-                threading.Thread(target=server.serve_forever, daemon=True).start()
+                threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
                 try:
                     api = replace(seeded, base=f"http://127.0.0.1:{server.server_address[1]}")
                     reply = await asyncio.to_thread(api.ws, "POST", "/items", "operator", body())
@@ -671,7 +671,7 @@ def test_the_api_service_starts_an_item_on_its_lanes_check_limit(tmp_path: pathl
                         lanes_dir=str(tmp_path),
                     )
                     server = api_service.make_server(config)
-                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
                     try:
                         api = replace(seeded, base=f"http://127.0.0.1:{server.server_address[1]}")
                         for item, lane, limit in (

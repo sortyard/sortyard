@@ -46,18 +46,40 @@ jobs:
     env:
       SORTYARD_REQUIRE_HELM: "1"
       SORTYARD_REQUIRE_POSTGRES: "1"
+      # The console bundle is built below, never committed (SY-DEC-030): its checks fail here
+      # rather than skip when it is missing.
+      SORTYARD_REQUIRE_CONSOLE: "1"
       PGHOST: localhost
       PGPORT: "5432"
       PGUSER: postgres
       PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v4
+      # The image builds from the checkout alone, so it builds while the checks below run
+      # (I103); "Container image build" waits for it and fails the job on its failure.
+      - name: Container image build (started)
+        run: |
+          # The status is written whether the build passes or fails (the step's shell is
+          # `bash -e`), and appears whole: written aside, then moved into place.
+          (
+            if docker build -t ghcr.io/sortyard/sortyard:ci . > /tmp/image-build.log 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            echo "$status" > /tmp/image-build.status.part
+            mv /tmp/image-build.status.part /tmp/image-build.status
+          ) > /dev/null 2>&1 &
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
+      # The Node the image's console stage uses (Dockerfile).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
       - name: Install
         run: |
           pip install -e '.[dev]'
@@ -70,8 +92,22 @@ jobs:
           ruff format --check .
       - name: Typecheck
         run: mypy
+      # The console (SY-DEC-030): its own checks, and the bundle the tests and the API serve.
+      - name: Console install
+        working-directory: console
+        run: npm ci --no-audit --no-fund
+      - name: Console typecheck
+        working-directory: console
+        run: npm run typecheck
+      - name: Console tests
+        working-directory: console
+        run: npx vitest run
+      - name: Console build
+        working-directory: console
+        run: npm run build
+      # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
       - name: Test
-        run: pytest tests
+        run: pytest tests -n auto --durations=50
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)
         run: pytest spec
@@ -80,7 +116,12 @@ jobs:
       - name: Helm chart render
         run: helm template sortyard charts/sortyard > /dev/null
       - name: Container image build
-        run: docker build -t ghcr.io/sortyard/sortyard:ci .
+        run: |
+          # Bounded: ten minutes, far past the build's usual half minute.
+          for _ in $(seq 1 600); do [ -f /tmp/image-build.status ] && break; sleep 1; done
+          cat /tmp/image-build.log
+          test -f /tmp/image-build.status
+          test "$(cat /tmp/image-build.status)" = 0
       - name: Container image smoke
         run: |
           docker run --rm ghcr.io/sortyard/sortyard:ci sortyard-api --help
@@ -89,3 +130,16 @@ jobs:
           docker run --rm ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-kernel; test $? -eq 2'
           docker run --rm -e SORTYARD_RESULT=/tmp/result ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-worker | grep -q usage'
           docker run --rm ghcr.io/sortyard/sortyard:ci git --version
+          # The console the image built (Dockerfile, console stage): built from the same sources
+          # as the checkout's (one source digest), and /console/ and the hashed asset its page
+          # names both answer exactly 200.
+          built=$(python -c 'import json; print(json.load(open("src/sortyard/console/static/MANIFEST.json"))["source_digest"])')
+          image=$(docker run --rm ghcr.io/sortyard/sortyard:ci python -c 'import json, sortyard.services.api as a; print(json.load(open(a.CONSOLE_ROOT / "MANIFEST.json"))["source_digest"])')
+          test "$built" = "$image"
+          docker run -d --name sortyard-console-smoke -p 127.0.0.1:18080:8080 ghcr.io/sortyard/sortyard:ci
+          trap 'docker rm -f sortyard-console-smoke >/dev/null' EXIT
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/healthz && break; sleep 1; done
+          test "$(curl -s -o /tmp/sortyard-console.html -w '%{http_code}' http://127.0.0.1:18080/console/)" = 200
+          asset=$(grep -o 'assets/[^"]*\.hash-[^"]*\.js' /tmp/sortyard-console.html | head -n 1)
+          test -n "$asset"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/console/$asset")" = 200

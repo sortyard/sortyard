@@ -50,12 +50,15 @@ import psycopg.conninfo
 from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.api.store import ApiError
-from sortyard.api.subscription_ports import CodexIssuer
+from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
+from sortyard.lane.jobs import KubeJobs
+from sortyard.secrets.kubernetes import namespace_of
 from sortyard.services import SERVICES
+from sortyard.services.claude_signin import ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 
 log = logging.getLogger("sortyard.api")
@@ -241,6 +244,7 @@ class Server(ThreadingHTTPServer):
         kernel: handlers.Kernel | None = None,
         credentials: secrets.CredentialStore | None = None,
         codex: CodexIssuer | None = None,
+        claude: ClaudeChannel | None = None,
     ) -> None:
         self.config = config
         # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
@@ -252,6 +256,7 @@ class Server(ThreadingHTTPServer):
             self.credential_store,
             config.credential_workspace,
             codex if codex is not None else HttpCodexIssuer.from_env(),
+            claude,
         )
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
@@ -333,7 +338,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _console_not_built(self) -> None:
+        payload = json.dumps(
+            {
+                "error": "console_not_built",
+                "detail": "this install has no console: it is built from console/ "
+                "(npm ci && npm run build), as the image build does",
+            }
+        ).encode()
+        self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+        self.send_header("Content-Type", "application/json")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _console(self, sub: str) -> None:
+        # The bundle is a build output (SY-DEC-030): an install from source without it serves
+        # everything else and says so here.
+        if not (CONSOLE_ROOT / "index.html").is_file():
+            self._console_not_built()
+            return
         found = console_file(sub)
         if found is None:
             self._console_missing()
@@ -425,8 +451,23 @@ def make_server(
     kernel: handlers.Kernel | None = None,
     credentials: secrets.CredentialStore | None = None,
     codex: CodexIssuer | None = None,
+    claude: ClaudeChannel | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel, credentials, codex)
+    return Server(config, connect, signal_item, kernel, credentials, codex, claude)
+
+
+def claude_channel(environ: Mapping[str, str] = os.environ) -> ClaudeChannel | None:
+    """The API's side of the Claude sign-in channel when the chart turned the sign-in on
+    (kernel.signIn.image sets SORTYARD_CLAUDE_SIGN_IN), else None: startClaudeSignIn then
+    answers 503 sign_in_unavailable. The channel Secret is in the worker namespace."""
+    if not environ.get("SORTYARD_CLAUDE_SIGN_IN"):
+        return None
+    try:
+        client = KubeJobs.in_cluster(namespace_of(environ), environ=environ)
+    except (KeyError, OSError, ValueError) as error:
+        log.warning("no Claude sign-in channel: %s", type(error).__name__)
+        return None
+    return ApiChannel(client)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
@@ -540,7 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except secrets.CredentialStoreError as error:
         print(f"sortyard-api: {error}", file=sys.stderr)
         return 2
-    server = make_server(Config.from_env())
+    server = make_server(Config.from_env(), claude=claude_channel())
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)

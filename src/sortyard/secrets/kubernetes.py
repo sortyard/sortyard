@@ -26,12 +26,13 @@ from __future__ import annotations
 
 import base64
 import os
+import secrets
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets.slots import data_key, default_name, keys_of, secret_name, split
+from sortyard.secrets.slots import RETIRED, data_key, default_name, keys_of, secret_name, split
 from sortyard.secrets.store import CredentialStoreError
 
 LABEL = "sortyard.io/credential"
@@ -42,6 +43,9 @@ STATUS = "status.sortyard.io/"
 # The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
 # sign-in recorded about that write is bound to. A write without one clears it.
 REVISION = "revision.sortyard.io/"
+# A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
+# within the second of the write before it is a new write all the same.
+GENERATION = "generation.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
@@ -86,12 +90,14 @@ class KubernetesCredentialStore:
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
-        data = {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
+        data: dict[str, str | None] = {data_key(name, key): None for key in RETIRED.get(kind, ())}
+        data |= {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
         # A new value has no status yet: what a keeper said of the old one is cleared.
         labels = {
             STAMP + name: str(int(self._clock())),
             STATUS + name: None,
             REVISION + name: revision,
+            GENERATION + name: secrets.token_hex(8),
         }
         answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
         if answer is None:
@@ -104,8 +110,9 @@ class KubernetesCredentialStore:
 
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
-        data = {data_key(name, key): None for key in keys_of(kind)}
+        data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
         labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
+        labels[GENERATION + name] = None
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
     def list(self, kind: str) -> list[dict[str, Any]]:
@@ -133,6 +140,15 @@ class KubernetesCredentialStore:
             name = default_name(n for n in names if _iso(labels[STAMP + n]) is not None) or ""
         data = found.get("data") or {}
         wanted = {key: data.get(data_key(name, key)) for key in keys_of(kind)}
+        if (
+            name
+            and None in wanted.values()
+            and any(data.get(data_key(name, k)) for k in RETIRED.get(kind, ()))
+        ):
+            raise CredentialStoreError(
+                f"credential {kind}/{name} holds only a file of an earlier format "
+                f"({', '.join(RETIRED[kind])}): sign in again or set it anew"
+            )
         if not name or None in wanted.values():
             raise CredentialStoreError(f"credential {kind}/{name or '<default>'} is not set")
         return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
@@ -145,8 +161,9 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
 
 
 def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
-    """One credential as its Secret's labels tell it: set, keys, updated_at and status, and
-    `revision` when its last write gave one."""
+    """One credential as its Secret's labels tell it: set, keys, updated_at and status,
+    `revision` when its last write gave one, and the write's `generation` (none before
+    SY-DEC-031)."""
     updated = _iso(labels.get(STAMP + name))
     if updated is None:
         return {"set": False, "keys": [], "updated_at": None, "status": None}
@@ -154,6 +171,8 @@ def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any
     found = {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
     if labels.get(REVISION + name):
         found["revision"] = labels[REVISION + name]
+    if labels.get(GENERATION + name):
+        found["generation"] = labels[GENERATION + name]
     return found
 
 

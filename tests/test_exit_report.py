@@ -20,7 +20,7 @@ from sortyard.api import store
 from sortyard.kernel.ledger import Ledger
 from sortyard.report.exit_report import main, render, report
 from tests.api_harness import OTHER_WS, WS
-from tests.kernel_db import PROJECTS, Connect, database, enter
+from tests.kernel_db import PROJECTS, Connect, database, enter, kept
 from tests.pg import requires_postgres
 
 PROJECT = PROJECTS[WS]
@@ -99,6 +99,13 @@ def connect() -> Iterator[Connect]:
     yield from database()
 
 
+@pytest.fixture
+def write(connect: Connect) -> Iterator[Connect]:
+    """How the tests record transitions: on one connection, each write one statement."""
+    with kept(connect) as one:
+        yield one
+
+
 class Clock:
     """Hands out transition times a minute apart, so the items end in the order made."""
 
@@ -133,7 +140,7 @@ def exit_report(connect: Connect, since: datetime = WINDOW[0]) -> dict[str, Any]
 
 @requires_postgres
 def test_the_report_counts_the_longest_run_of_merged_items_with_no_request_and_breaks_the_run_at_an_item_with_one(  # noqa: E501
-    connect: Connect,
+    connect: Connect, write: Connect
 ) -> None:
     """the report counts the longest run of merged items with no request and breaks the run at
     an item with one"""
@@ -143,12 +150,12 @@ def test_the_report_counts_the_longest_run_of_merged_items_with_no_request_and_b
     paths = [STRAIGHT] * 5 + [REQUESTED] + [STRAIGHT, FIX_ROUNDS, GAP_CLOSED] + [STRAIGHT] * 7
     names = [f"w-{index:02d}" for index in range(len(paths))]
     for name, path in zip(names, paths, strict=True):
-        through(connect, clock, name, path)
+        through(write, clock, name, path)
     # Not this project, not this tenant: neither counts nor breaks anything.
-    through(connect, clock, "elsewhere", REQUESTED, project="proj-b")
-    through(connect, clock, "theirs", REQUESTED, tenant=OTHER_WS, project=PROJECTS[OTHER_WS])
+    through(write, clock, "elsewhere", REQUESTED, project="proj-b")
+    through(write, clock, "theirs", REQUESTED, tenant=OTHER_WS, project=PROJECTS[OTHER_WS])
     # Still open: listed by count only.
-    through(connect, clock, "open", STRAIGHT[:3])
+    through(write, clock, "open", STRAIGHT[:3])
 
     with connect() as conn:
         # Admitting an item is how it starts, not a hand.
@@ -177,7 +184,7 @@ def test_the_report_counts_the_longest_run_of_merged_items_with_no_request_and_b
     # The ledger is append-only, so a break in the middle is made the way it happens: a hand
     # on an item. A run from w-06 to w-late is 11; an operator act on w-10 (an audit entry of
     # a request the workflow never put to a decision) breaks it into 4 and 6.
-    through(connect, clock, "w-late", STRAIGHT)
+    through(write, clock, "w-late", STRAIGHT)
     assert exit_report(connect)["longest_hands_off_run"]["length"] == 11
     with connect() as conn:
         store.audit(
@@ -208,9 +215,9 @@ def test_the_report_counts_the_longest_run_of_merged_items_with_no_request_and_b
 
     # An item that ended without merging (withdrawn on a request) breaks the run too, and is
     # never counted as merged.
-    through(connect, clock, "w-withdrawn", WITHDRAWN)
+    through(write, clock, "w-withdrawn", WITHDRAWN)
     for index in range(7):
-        through(connect, clock, f"w-after-{index}", STRAIGHT)
+        through(write, clock, f"w-after-{index}", STRAIGHT)
     found = exit_report(connect)
     withdrawn = next(entry for entry in found["items"] if entry["item"] == "w-withdrawn")
     assert not withdrawn["merged"] and not withdrawn["hands_off"]
@@ -225,12 +232,12 @@ def test_the_report_counts_the_longest_run_of_merged_items_with_no_request_and_b
 
 @requires_postgres
 def test_the_report_lists_each_item_with_its_transitions_by_owner_and_cause(
-    connect: Connect,
+    connect: Connect, write: Connect
 ) -> None:
     """the report lists each item with its transitions by owner and cause"""
     clock = Clock()
-    through(connect, clock, "gap", GAP_CLOSED)
-    through(connect, clock, "asked", REQUESTED)
+    through(write, clock, "gap", GAP_CLOSED)
+    through(write, clock, "asked", REQUESTED)
 
     found = exit_report(connect)
     gap, asked = found["items"]

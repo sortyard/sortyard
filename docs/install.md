@@ -105,11 +105,11 @@ default `kubernetes`). Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`,
 | Operation | Who | What |
 |---|---|---|
 | `GET /v1/workspaces/{ws}/credentials` | admin, operator, viewer | Each kind's file names and its credentials: name, keys, when and by whom last written, status. Never a value. |
-| `PUT /v1/workspaces/{ws}/credentials/{source}/{provider}/{name}` with `{"files": {...}}` | admin | Adds a name (201) or rotates it (200). `files` carries exactly the kind's file names: `.credentials.json`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. |
-| `DELETE` on the same path | admin | Removes that one credential (204). |
+| `PUT /v1/workspaces/{ws}/credentials/{source}/{provider}/{name}` with `{"files": {...}}` | admin | Adds a name (201) or rotates it (200). `files` carries exactly the kind's file names: `CLAUDE_CODE_OAUTH_TOKEN`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. |
+| `DELETE` on the same path | admin; operator for `byos` only | Removes that one credential (204). An operator may remove a subscription (`byos/...`), never an API key (`byok/...`, 403). |
 
 A value goes to the store only: no response, audit entry or log line holds it. The audit
-entry names the credential, its keys and the admin. A body over 64 KiB is refused.
+entry names the credential, its keys and who wrote or removed it. A body over 64 KiB is refused.
 
 The chart settings:
 
@@ -134,8 +134,27 @@ sign-in by device code (`startCodexSignIn`, then `pollCodexSignIn` until it is c
 stores the Codex CLI's `auth.json` as the named credential `byos/codex/<name>`. The API calls the issuer at
 `https://auth.openai.com` (`SORTYARD_CODEX_ISSUER` overrides it), so its pod needs egress there,
 and the ChatGPT account needs "Allow device code login" turned on (ChatGPT, Settings,
-Security). Worker Jobs do not read the store yet; the console's Settings > Subscriptions page
-will start and show these sign-ins.
+Security).
+
+Claude Code signs in by authorize link and code (`startClaudeSignIn`, `pollClaudeSignIn` until it
+shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows, `pollClaudeSignIn` until
+complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
+claude CLI, such as a lane's worker image, by digest. The kernel starts a short Job from it that
+runs `claude setup-token` and writes the token to `byos/claude/<name>` (as
+`CLAUDE_CODE_OAUTH_TOKEN`) itself, so the token never passes through the API; the Job needs
+egress to claude.ai and console.anthropic.com. The chart then makes the channel Secret
+`sortyard-sign-in-claude` and the Job's service account `<release>-sign-in`, which may get and
+patch that Secret and patch `sortyard-credential-byos-claude`, nothing else; the API gets the
+channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
+
+A workspace-wide admin or operator starts, polls and cancels either sign-in (Codex completes
+when a poll finds the code approved at the issuer; Claude also takes `submitClaudeSignIn` with
+the code Claude shows), sees the pending ones in `listSubscriptions`, and removes a subscription.
+A project-confined token is refused (403) by the sign-in operations; its `listSubscriptions`
+answers each subscription's state without the pending sign-ins.
+
+Worker Jobs do not read the store yet; the console's Settings > Subscriptions page will start and
+show these sign-ins.
 
 ## Lanes and their checks
 

@@ -101,6 +101,18 @@ docker run -d --name sortyard-pg -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:1
 PGHOST=localhost PGUSER=postgres PGPASSWORD=pw pytest tests/test_migrations.py   # needs psql
 ```
 
+The console (`/console/`) is a build output, not in git (SY-DEC-030). Build it from `console/`
+(Node 24, the version the image uses) before serving or testing it:
+
+```sh
+cd console && npm ci && npm run typecheck && npx vitest run && npm run build   # writes src/sortyard/console/static
+```
+
+Without the build, `sortyard-api` serves everything else and answers `/console/` with 503
+`console_not_built`, and the bundle checks (`tests/test_console_bundle.py`) skip, naming the
+build; CI sets `SORTYARD_REQUIRE_CONSOLE=1`, so there they fail instead. The image builds the
+bundle itself (the Dockerfile's `console` stage), so an installed image always has it.
+
 ## API service (Phase 1)
 
 `sortyard-api` is the only door (design §4). Under `/v1/workspaces/{workspace_id}/` it serves
@@ -368,6 +380,34 @@ gives the reason. `getProviderConfig` reports `applied: true` for the stages a t
 The Job's stay records the provider and model, and a retried dispatch reuses the argv and
 secrets its Job was made with.
 
+A template can run on the credentials entered in Settings, not a fixed lane secret, by naming
+their kinds in order of preference (DECISIONS.md SY-DEC-031):
+
+```yaml
+      claude:
+        argv: ["my-claude-agent", "--model", "{model}"]
+        credentials: ["byos/claude", "byok/anthropic"]
+      codex:
+        argv: ["codex", "exec", "-m", "{model}"]
+        credentials: ["byos/codex", "byok/openai"]
+        credentialPaths: {"byos/codex": "/home/worker/.codex/auth.json"}
+```
+
+The Job gets the first usable credential by reference to its Secret, never as a copy. An API
+key becomes the environment variable of its name. A login file is mounted read-only at its
+`credentialPaths` entry; the kernel does not start when a template names a file kind without
+one. While a credential is in use, no lane or template secret of the same purpose reaches the
+agent (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` for the Claude
+kinds, `OPENAI_API_KEY` and `CODEX_API_KEY` for the OpenAI kinds), and the preflight accepts
+the stored credential for a lane's secret need of those names.
+
+When a Job reports `capacity`, its credential is out of quota until the reset, and the same
+stage runs again at once on the next usable credential. This is the same stay, with what is
+left of its limit, as Job `<job>-f1`, then `-f2`, and so on. The item waits only when every
+credential of those kinds is out of quota, until the first one is back. Writing one of them
+again ends that wait at once. Settings › API keys shows which keys are out of quota and until
+when. With no credential stored, Jobs run on the lane secrets as before.
+
 The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
 `limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job
 was launched for (a longer tier gives a longer figure), or the configured deadline
@@ -501,7 +541,8 @@ the render. With `image.digest` empty the chart names the image by tag, as befor
 | `src/sortyard/models/` | The §3 data models, generated from `spec/` (`codegen.py` is the generator). |
 | `charts/sortyard/` | The Helm chart: API Deployment + Service, Postgres StatefulSet + Service + Secret, the migration Job, and (opt-in) the workflow engine server on Postgres and the kernel service with its worker Role. |
 | `charts/sortyard/migrations/` | The SQL migrations (§3 tables + event ledger; 0002: the API token store) and `migrate.sh`, the Job's runner. |
-| `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). |
+| `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). Its first stage builds the console bundle from `console/`. |
+| `console/` | The console source (React, TypeScript, Tailwind; Vitest). `npm run build` writes the bundle to `src/sortyard/console/static/`, which git ignores. |
 | `spec/` | Phase 0: the §3 JSON Schemas and the OpenAPI spec, with their tests. |
 | `replica/` | The one-command local replica: `replica.sh` (kind + this chart + fake outside providers), its kind config, values overrides, fakes, its lane file, its bootstrap declaration (`bootstrap.toml`) and its worker image (`replica/worker/`). |
 | `tests/` | Tests for the package, chart, CI, replica, this quickstart and `AGENTS.md`. |

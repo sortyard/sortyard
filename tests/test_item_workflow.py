@@ -110,10 +110,13 @@ class Kernel:
         return await asyncio.wait_for(self.engine.result(identifier), DEADLINE)
 
     async def idle_in(self, identifier: str, state: str) -> Recorded:
-        """Wait until the item is waiting in `state`, and return what the engine recorded."""
+        """Wait until the item is waiting in `state`, and return what the engine recorded. The
+        item's own last state: another item's events may come after it."""
+        item = identifier.split(":", 3)[3]
 
         async def read() -> tuple[Recorded, list[str]]:
-            return await self.engine.recorded(identifier), self.fakes.states()
+            mine = [event["state"] for event in self.fakes.events if event["item"] == item]
+            return await self.engine.recorded(identifier), mine
 
         recorded, _ = await until(
             read, lambda seen: seen[0].idle and seen[1][-1:] == [state], f"the wait in {state}"
@@ -1713,12 +1716,6 @@ def test_a_persons_answer_sends_an_escalated_item_through_the_scheduler_again() 
     }
 
 
-def short_waits(name: str) -> StateTable:
-    """A frozen state table with its wait on a need cut to a few seconds."""
-    text = (pathlib.Path(__file__).parent / name).read_text()
-    return load(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
-
-
 @pytest.mark.parametrize(
     ("code", "table"),
     [(item_v2, "item_states_v2.toml"), (item_v2_capacity, "item_states_v2_capacity.toml")],
@@ -1732,18 +1729,21 @@ def test_a_workflow_on_the_version_2_table_replays_its_history_under_the_new_cod
     with the table of e7eb7b2), and as the release live since 2026-11-28 18:51Z runs it
     (`tests/item_v2_capacity.py`, e1b9f50). Its history, re-armed twice, replays under the
     current code on the path it took, and a person's answer then takes it on as version 2 did:
-    straight to the work, not through the queue. The v2 wait is cut to a few seconds: the
-    engine's development server runs on the wall clock."""
+    straight to the work, not through the queue."""
     fakes = Fakes(script={"OLD/building": [{"outcome": "no-change"}] * 2})
+    # The engine's development server runs on the wall clock: the wait is cut to a second.
+    frozen = load(
+        (pathlib.Path(__file__).parent / table)
+        .read_text()
+        .replace('otherwise = "24h"', 'otherwise = "1s"')
+    )
 
     async def scenario() -> Recorded:
         async with local_engine() as local:
             engine = local.engine
             old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
             async with serving(engine, fakes, code):
-                identifier = await start_item(
-                    engine, "OLD", tenant="acme", table=short_waits(table)
-                )
+                identifier = await start_item(engine, "OLD", tenant="acme", table=frozen)
                 await old.idle_in(identifier, "escalated")
                 await until(
                     lambda: asyncio.sleep(0, fakes.calls_for("escalated")),

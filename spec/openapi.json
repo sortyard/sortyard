@@ -18200,7 +18200,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, and refused (403) to a token confined to a project: credentials are workspace-wide. `files` carries exactly the file names of the kind (byos/claude: `.credentials.json`; byos/codex: `auth.json`; byok/anthropic: `ANTHROPIC_API_KEY`; byok/openai: `OPENAI_API_KEY`), each a non-empty string. A name not yet set is added (201); a set one is rotated (200). The value goes to the credential store only: no response, audit entry, event, problem or log line holds it; the audit entry names the credential, its keys and the actor. A body over 64 KiB is refused unread (413). The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. Writes to one credential are serialized: of concurrent adds of a new name one answers 201 and the rest 200, audited in the order they were written.",
+        "description": "Admin only, and refused (403) to a token confined to a project: credentials are workspace-wide. `files` carries exactly the file names of the kind (byos/claude: `CLAUDE_CODE_OAUTH_TOKEN`; byos/codex: `auth.json`; byok/anthropic: `ANTHROPIC_API_KEY`; byok/openai: `OPENAI_API_KEY`), each a non-empty string. A name not yet set is added (201); a set one is rotated (200). The value goes to the credential store only: no response, audit entry, event, problem or log line holds it; the audit entry names the credential, its keys and the actor. A body over 64 KiB is refused unread (413). The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. Writes to one credential are serialized: of concurrent adds of a new name one answers 201 and the rest 200, audited in the order they were written.",
         "requestBody": {
           "required": true,
           "content": {
@@ -18299,7 +18299,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, and refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
+        "description": "Admin, or operator for a subscription only: an operator removing any credential other than byos (an API key) is refused (403, reason_code `role`) before anything is looked up. Refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
         "responses": {
           "204": {
             "description": "Removed"
@@ -18332,10 +18332,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -18351,7 +18357,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "For each provider (claude, codex) the named credentials of its kind in the credential store, each with its state: valid, expiring, refresh-failed, expired, or unknown (set without a sign-in here, so nothing is known of its expiry). A provider with none listed is missing. Never a value or token: the store answers metadata only. A workspace-wide admin also gets the pending sign-ins, with their user codes, so a sign-in can be resumed; nobody else sees a user code.",
+        "description": "For each provider (claude, codex) the named credentials of its kind in the credential store, each with its state: valid, expiring, refresh-failed, expired, or unknown (set without a sign-in here, so nothing is known of its expiry). A provider with none listed is missing. Never a value or token: the store answers metadata only. A workspace-wide admin or operator (who may sign in) also gets the pending sign-ins, with their user codes, so a sign-in can be resumed; nobody else sees a user code.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18401,7 +18407,8 @@
                                 "reason",
                                 "signed_in_as",
                                 "last_success",
-                                "access_expires_at"
+                                "access_expires_at",
+                                "capacity"
                               ],
                               "properties": {
                                 "name": {
@@ -18449,6 +18456,31 @@
                                     "null"
                                   ],
                                   "format": "date-time"
+                                },
+                                "capacity": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "state",
+                                    "until"
+                                  ],
+                                  "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+                                  "properties": {
+                                    "state": {
+                                      "type": "string",
+                                      "enum": [
+                                        "ok",
+                                        "exhausted"
+                                      ]
+                                    },
+                                    "until": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "format": "date-time"
+                                    }
+                                  }
                                 }
                               }
                             }
@@ -18476,12 +18508,13 @@
                           "provider": {
                             "type": "string",
                             "enum": [
-                              "codex"
+                              "codex",
+                              "claude"
                             ]
                           },
                           "name": {
                             "type": "string",
-                            "description": "The named credential the sign-in writes, byos/codex/<name>."
+                            "description": "The named credential the sign-in writes, byos/<provider>/<name>."
                           },
                           "state": {
                             "type": "string",
@@ -18513,6 +18546,11 @@
                           "interval_seconds": {
                             "type": "integer",
                             "description": "While pending: how often to poll."
+                          },
+                          "authorize_url": {
+                            "type": "string",
+                            "format": "uri",
+                            "description": "Claude, while waiting for the code: where the person signs in."
                           }
                         }
                       }
@@ -18575,7 +18613,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide (a project-confined token is refused, 403). Asks the issuer for a device code and answers the user code and where to enter it; the flow expires in 15 minutes. A poll (pollCodexSignIn) that finds it approved writes the Codex CLI's auth.json to the named credential byos/codex/<name> (default `default`). One pending flow per name (409). 422 with reason_code device_code_off when device-code login is turned off for the ChatGPT account.",
+        "description": "Admin or operator, workspace-wide (a project-confined token is refused, 403). Asks the issuer for a device code and answers the user code and where to enter it; the flow expires in 15 minutes. A poll (pollCodexSignIn) that finds it approved writes the Codex CLI's auth.json to the named credential byos/codex/<name> (default `default`). One pending flow per name (409). 422 with reason_code device_code_off when device-code login is turned off for the ChatGPT account.",
         "requestBody": {
           "required": false,
           "content": {
@@ -18617,12 +18655,13 @@
                     "provider": {
                       "type": "string",
                       "enum": [
-                        "codex"
+                        "codex",
+                        "claude"
                       ]
                     },
                     "name": {
                       "type": "string",
-                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
                     },
                     "state": {
                       "type": "string",
@@ -18654,6 +18693,11 @@
                     "interval_seconds": {
                       "type": "integer",
                       "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
                     }
                   }
                 }
@@ -18691,10 +18735,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -18718,7 +18768,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. pending while the person has not approved the code (a provider that does not answer keeps it pending, with the reason); complete once approved, the tokens exchanged and written to the credential store (the answer never carries a token); failed (with the provider's or the store's reason, or cancelled); expired after 15 minutes. An ended flow answers the same on every later poll.",
+        "description": "Admin or operator, workspace-wide. pending while the person has not approved the code (a provider that does not answer keeps it pending, with the reason); complete once approved, the tokens exchanged and written to the credential store (the answer never carries a token); failed (with the provider's or the store's reason, or cancelled); expired after 15 minutes. An ended flow answers the same on every later poll.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18742,12 +18792,13 @@
                     "provider": {
                       "type": "string",
                       "enum": [
-                        "codex"
+                        "codex",
+                        "claude"
                       ]
                     },
                     "name": {
                       "type": "string",
-                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
                     },
                     "state": {
                       "type": "string",
@@ -18779,6 +18830,11 @@
                     "interval_seconds": {
                       "type": "integer",
                       "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
                     }
                   }
                 }
@@ -18810,10 +18866,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       },
       "delete": {
@@ -18822,7 +18884,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. A pending flow ends failed, with the reason that it was cancelled; an ended one is answered as it is.",
+        "description": "Admin or operator, workspace-wide. A pending flow ends failed, with the reason that it was cancelled; an ended one is answered as it is.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18846,12 +18908,13 @@
                     "provider": {
                       "type": "string",
                       "enum": [
-                        "codex"
+                        "codex",
+                        "claude"
                       ]
                     },
                     "name": {
                       "type": "string",
-                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
                     },
                     "state": {
                       "type": "string",
@@ -18883,6 +18946,11 @@
                     "interval_seconds": {
                       "type": "integer",
                       "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
                     }
                   }
                 }
@@ -18914,10 +18982,560 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "startClaudeSignIn",
+        "summary": "Start a Claude Code sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin or operator, workspace-wide. Claude Code has no device code: the kernel service starts a short sign-in Job (from kernel.signIn.image, the image that holds the claude CLI) that runs `claude setup-token`; a poll answers its authorize URL, the person signs in there and submits the code it shows (submitClaudeSignIn); the Job writes the long-lived token to the named credential byos/claude/<name> (default `default`) itself, so no token passes through the API. One Claude sign-in at a time in a deployment (409), and a cancelled one holds its place until the kernel service has stopped its Job. 503 with reason_code sign_in_unavailable when no sign-in image is configured. Expires in 15 minutes.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex",
+                        "claude"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "flow_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "pollClaudeSignIn",
+        "summary": "Poll a Claude Code sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin or operator, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex",
+                        "claude"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      },
+      "post": {
+        "operationId": "submitClaudeSignIn",
+        "summary": "Hand the code Claude showed to the sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. A body other than exactly `{code}` is refused (422) without naming what it held.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "minLength": 4,
+                    "maxLength": 512,
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex",
+                        "claude"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ]
+      },
+      "delete": {
+        "operationId": "cancelClaudeSignIn",
+        "summary": "Cancel a Claude Code sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin or operator, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex",
+                        "claude"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/<provider>/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    },
+                    "authorize_url": {
+                      "type": "string",
+                      "format": "uri",
+                      "description": "Claude, while waiting for the code: where the person signs in."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
         ]
       }
     }
@@ -19415,7 +20033,8 @@
           "keys",
           "updated_at",
           "updated_by",
-          "status"
+          "status",
+          "capacity"
         ],
         "properties": {
           "kind": {
@@ -19461,6 +20080,31 @@
               "null"
             ],
             "description": "What a keeper last reported of the credential (for example whether it still signs in); null until a keeper reports one."
+          },
+          "capacity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state",
+              "until"
+            ],
+            "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "exhausted"
+                ]
+              },
+              "until": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
           }
         }
       }

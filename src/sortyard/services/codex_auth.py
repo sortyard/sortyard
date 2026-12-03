@@ -10,7 +10,9 @@ codex_start, codex_poll and _codex_exchange):
 - `POST {issuer}/oauth/token` {grant_type authorization_code, the code, the verifier,
   redirect_uri {issuer}/deviceauth/callback, the Codex client id} -> the tokens.
 
-Every body is JSON, as the legacy client sent it in production.
+Every body is JSON, as the legacy client sent it in production. Every request names itself
+(`User-Agent: sortyard/<version>`): the issuer's edge answers urllib's default User-Agent with
+HTTP 530 (a Cloudflare 1xxx route error), so with it no sign-in could start.
 
 The issuer is SORTYARD_CODEX_ISSUER (default https://auth.openai.com), so a test or a replica
 points it at a fake. No redirect is followed (a redirect would carry the grant elsewhere), and
@@ -27,12 +29,15 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+from sortyard import __version__
 from sortyard.api.subscription_ports import CodexError, DeviceCode, DeviceCodeOff, Grant
 
 ISSUER = "https://auth.openai.com"
 #: The Codex CLI's public OAuth client id.
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 TIMEOUT_SECONDS = 15.0
+#: Sent on every request: the issuer's edge refuses urllib's default (HTTP 530).
+USER_AGENT = f"sortyard/{__version__}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -58,7 +63,11 @@ class HttpCodexIssuer:
             self._issuer + path,
             data=json.dumps(body).encode(),
             method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            },
         )
         try:
             with _OPENER.open(request, timeout=self._timeout) as response:

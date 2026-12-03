@@ -77,10 +77,13 @@ PATH_LIKE = re.compile(r"`((?:\.?[\w.-]+/)+[\w.-]*|[\w.-]+\.(?:md|py|yaml|yml|to
 
 # Named by the brief precisely because they are missing (its Known gaps section).
 KNOWN_MISSING: set[str] = set()
+#: What `npm run build` writes into src/sortyard/console/: a build output, not in a checkout
+#: (SY-DEC-030); tests/test_console_bundle.py checks it once built.
+BUILT = {"static/", "MANIFEST.json"}
 
 
 def exists(name: str) -> bool:
-    if "NNNN" in name:  # a naming pattern, not a file
+    if "NNNN" in name or name in BUILT:  # a naming pattern, or a build output
         return True
     if "/" not in name.rstrip("/"):  # a bare file name, named next to its directory
         return any(ROOT.rglob(name))

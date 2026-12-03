@@ -143,7 +143,10 @@ class FakeCluster:
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # Polled often: `shutdown` waits for the next poll, 0.5 s by default, on every exit.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         self._thread.start()
         return self
 
@@ -252,6 +255,13 @@ class FakeCluster:
             # removes a key. Anything else in a patch is refused.
             merged = copy.deepcopy(current)
             meta = request.get("metadata") or {}
+            # A resourceVersion in a patch is a precondition, as the API server makes it: the
+            # patch applies only to that version of the object, else 409 Conflict.
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(
+                    409, "Conflict", f'{resource}s "{name}": the object has been modified'
+                )
             for part in ("labels", "annotations"):
                 if part in meta:
                     merged["metadata"][part] = _merge(merged["metadata"].get(part), meta[part])
@@ -264,7 +274,7 @@ class FakeCluster:
                     del merged["metadata"][part]
             if (
                 set(request) - {"metadata", "data", "stringData"}
-                or set(meta) - {"labels", "annotations"}
+                or set(meta) - {"labels", "annotations", "resourceVersion"}
                 or self.contract.errors("io.k8s.api.core.v1.Secret", merged)
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
@@ -375,10 +385,16 @@ class FakeCluster:
         """A Secret that was in the namespace before any Job: one a lane declares."""
         with self._lock:
             encoded = {k: base64.b64encode(v.encode()).decode() for k, v in data.items()}
+            self._serial += 1
             self.objects[("secret", name)] = {
                 "kind": "Secret",
                 "apiVersion": "v1",
-                "metadata": {"name": name, "namespace": self.namespace, "uid": str(uuid.uuid4())},
+                "metadata": {
+                    "name": name,
+                    "namespace": self.namespace,
+                    "uid": str(uuid.uuid4()),
+                    "resourceVersion": str(self._serial),
+                },
                 "type": "Opaque",
                 "data": encoded,
             }
@@ -405,6 +421,13 @@ class FakeCluster:
                     self.objects
                 ):
                     missing.append(f"secret {volume['secret']['secretName']}")
+                elif "secret" in volume:  # a projected key that is not there stops the pod too
+                    held = self.objects[("secret", volume["secret"]["secretName"])]
+                    for item in volume["secret"].get("items") or ():
+                        if item["key"] not in (held.get("data") or {}):
+                            missing.append(
+                                f"secret {volume['secret']['secretName']} key {item['key']}"
+                            )
             for container in [*spec.get("initContainers", ()), *spec["containers"]]:
                 for variable in container.get("env") or ():
                     ref = (variable.get("valueFrom") or {}).get("secretKeyRef")

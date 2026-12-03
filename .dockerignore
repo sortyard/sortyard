@@ -8,7 +8,10 @@ venv
 .mypy_cache
 .ruff_cache
 charts
-spec
+spec/*
+!spec/console-catalog.schema.json
 tests
-node_modules
+**/node_modules
+# A local console build: the image builds its own (Dockerfile, console stage).
+src/sortyard/console/static
 replica

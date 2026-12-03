@@ -4,7 +4,9 @@ Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`, `byok/openai`) holds a
 named credentials. `listCredentials` answers, for every kind, each credential's name, whether it
 is set, its keys, when and by whom it was last written, and its status (null until a keeper
 reports one): never a value. `setCredential` adds a name (201) or rotates one (200);
-`removeCredential` removes one name (204). The writes are admin's alone, as `createSecret` is.
+`removeCredential` removes one name (204). `setCredential` is admin's alone, as `createSecret`
+is; `removeCredential` is admin's, and an operator's for a subscription (byos) only (SY-DEC-033):
+an operator signs subscriptions in (subscriptions.py) and removes them, never an API key.
 
 A value goes from the request body straight to the CredentialStore (`sortyard.secrets`): no
 database row, audit entry, event, log line, problem body or response holds it. The audit entry
@@ -22,7 +24,9 @@ across API replicas.
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from sortyard.api import store
@@ -34,8 +38,9 @@ from sortyard.api.handlers import (
     object_body,
     workspace_wide,
 )
-from sortyard.api.store import ApiError, Doc, unprocessable
+from sortyard.api.store import ApiError, Doc, forbidden, unprocessable
 from sortyard.secrets import CredentialStore, CredentialStoreError
+from sortyard.secrets.capacity import marked
 from sortyard.secrets.slots import KINDS, keys_of, split
 
 #: The largest setCredential body the service reads (a subscription login is a few KiB).
@@ -109,7 +114,17 @@ def _writers(req: Request) -> dict[str, Doc]:
     return {row[0]: row[1] for row in rows}
 
 
-def _entry(kind: str, found: Doc, writers: dict[str, Doc]) -> Doc:
+def capacity_of(until: datetime | None) -> Doc:
+    """A credential's capacity: exhausted until a time (a Job ran out of quota on it, and it
+    has not been written since), else ok (SY-DEC-031)."""
+    if until is None:
+        return {"state": "ok", "until": None}
+    return {"state": "exhausted", "until": until.astimezone(UTC).isoformat().replace("+00:00", "Z")}
+
+
+def _entry(
+    kind: str, found: Doc, writers: dict[str, Doc], out: Mapping[str, datetime] | None = None
+) -> Doc:
     name = found["name"]
     return {
         "kind": kind,
@@ -119,6 +134,7 @@ def _entry(kind: str, found: Doc, writers: dict[str, Doc]) -> Doc:
         "updated_at": found["updated_at"],
         "updated_by": writers.get(f"{kind}/{name}"),
         "status": found.get("status"),
+        "capacity": capacity_of((out or {}).get(f"{kind}/{name}")),
     }
 
 
@@ -131,10 +147,12 @@ def _serialize(req: Request, slot: str) -> None:
 def list_credentials(req: Request) -> Reply:
     credentials = open_store(credential_access(req))
     writers = _writers(req)
+    listed = {kind: _call(functools.partial(credentials.list, kind)) for kind in KINDS}
+    every = {f"{k}/{f['name']}": f for k, found in listed.items() for f in found if f.get("set")}
+    out = marked(req.conn, every, time.time())
     kinds = []
     for kind in KINDS:
-        listed = _call(functools.partial(credentials.list, kind))
-        entries = [_entry(kind, found, writers) for found in listed if found.get("set")]
+        entries = [_entry(kind, f, writers, out) for f in listed[kind] if f.get("set")]
         kinds.append({"kind": kind, "keys": list(keys_of(kind)), "credentials": entries})
     return Reply(200, {"kinds": kinds})
 
@@ -180,6 +198,15 @@ def set_credential(req: Request) -> Reply:
 
 @handles("removeCredential")
 def remove_credential(req: Request) -> Reply:
+    # An operator removes a subscription, never an API key: refused before anything else is
+    # looked at (the credential workspace, the slot), as a role outside the matrix is, so the
+    # answer says nothing of what is set or where (SY-DEC-033).
+    if req.principal.role != "admin" and req.params.get("source") != "byos":
+        raise forbidden(
+            f"role {req.principal.role!r} may remove a subscription (byos) credential only;"
+            " an API key (byok) is an admin's to remove",
+            "role",
+        )
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
