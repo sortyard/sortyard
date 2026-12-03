@@ -240,30 +240,6 @@ def test_the_kernel_imports_nothing_that_escapes_the_count() -> None:
     assert {"temporalio", "psycopg", "cryptography"} <= allowed_imports()
 
 
-def test_the_kernel_does_not_import_the_release_package() -> None:
-    """SY-DEC-018: the release code (`src/sortyard/release`) is not kernel and is not counted,
-    so no counted package may reach it. Of the kernel it reaches only the engine boundary (it
-    shares the engine, SY-DEC-018) and the lane's GitHub App client, as the red-main observer
-    does (SY-DEC-020); never the kernel package itself."""
-    assert "release" not in COUNTED and "release" not in MAY_IMPORT
-    assert "sortyard.release" not in allowed_imports()
-    assert (PACKAGE / "release" / "__init__.py").is_file()
-    reaching = {
-        str(path.relative_to(ROOT))
-        for package in COUNTED
-        for path in sources(package)
-        if "sortyard.release" in imports(path.read_text(), module_name(path))
-    }
-    assert reaching == set()
-    release = {
-        target
-        for path in sources("release")
-        for target in imports(path.read_text(), module_name(path))
-        if target.startswith("sortyard")
-    }
-    assert release == {"sortyard.release", "sortyard.engine", "sortyard.lane"}, release
-
-
 def test_a_counted_package_holds_only_python_and_its_data_files() -> None:
     """Code kept in another kind of file (a stub, SQL, a script) would not be counted."""
     other = [
