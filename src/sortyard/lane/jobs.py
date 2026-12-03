@@ -207,9 +207,11 @@ class KubeJobs:
         return created is not None
 
     def status(self, name: str) -> JobStatus | None:
-        if (job := self._call("GET", f"{self._batch}/jobs/{name}", absent=404)) is None:
+        job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        if job is None:
             return None
-        if (phase := _phase(job)) == RUNNING:
+        phase = _phase(job)
+        if phase == RUNNING:
             return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():

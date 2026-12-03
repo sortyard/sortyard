@@ -143,7 +143,8 @@ class PgGapRegistry:
 
     def get(self, gap_id: str) -> GapItem:
         with self._connect() as conn:
-            if (row := conn.execute(_GAP + " WHERE g.id = %s", (gap_id,)).fetchone()) is None:
+            row = conn.execute(_GAP + " WHERE g.id = %s", (gap_id,)).fetchone()
+            if row is None:
                 raise KeyError(gap_id)
             return self._gap(conn, row)
 

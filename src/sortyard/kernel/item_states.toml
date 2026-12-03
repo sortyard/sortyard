@@ -101,13 +101,15 @@
 # dispatched again with no decision and no retry spent (sortyard.kernel.preflight
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
-# dependency:github-actions (checking): at each checking limit the lane reads the CI provider's
-# status. Not operational: checking's observation is dependency-unavailable, and the item waits
-# on that need (a decision at the final limit answers wait, the retries start over). Operational
-# and no check run for the head: red, and the fix pushes a new commit. A status that cannot be
-# read is never operational: the limit does what it did. The wait is polled and ends
-# `operational` with a fresh checking stay; no GitHub write restarts CI (SY-DEC-022).
-#
+# dependency:github-actions (checking, final-check): at each checking limit the lane reads the CI
+# provider's status first; the final limit goes to final-check, a stay that reads it once more
+# before the decision. Not operational: the observation is dependency-unavailable, and the item
+# waits on that need. Operational and no check run for the head: red, and the fix pushes a new
+# commit. A status that cannot be read is never operational: the limit does what it did. The
+# wait is polled and ends `operational` with a fresh checking stay; no GitHub write restarts CI
+# (SY-DEC-022). An item keeps the table it started on: one from before version 4 has no such
+# outcome, so its limits go as they did (an observation it lacks waits out the limit).
+
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -116,8 +118,8 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+# back and ends at its limit; version 4 the first with final-check and the CI outage wait. An item keeps the rules of the version it started on.
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -159,7 +161,14 @@ next = { built = "checking", no-change = "decision", capacity = "waiting" }
 [states.checking]
 owner = "ci-adapter"
 limit = "10m"
-default = { retry = 1, then = "decision", action = "rerun-checks" }
+default = { retry = 1, then = "final-check", action = "rerun-checks" }
+reason = "checks-running"
+next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
+
+[states.final-check]
+owner = "ci-adapter"
+limit = "1m"
+default = { to = "decision" }
 reason = "checks-running"
 next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
 

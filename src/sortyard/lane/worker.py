@@ -300,7 +300,8 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
-    if not isinstance(head := result.get("head"), str) or not _HEAD.fullmatch(head):
+    head = result.get("head")
+    if not isinstance(head, str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:

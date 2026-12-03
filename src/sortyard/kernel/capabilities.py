@@ -98,7 +98,8 @@ class Need:
             if separator:
                 raise CapabilityError("malformed-need", f"{text!r}: {kind} takes no name")
             return cls(kind)
-        if not (_REPOSITORY_NAME if kind == REPOSITORY else _NAME).fullmatch(name):
+        pattern = _REPOSITORY_NAME if kind == REPOSITORY else _NAME
+        if not pattern.fullmatch(name):
             form = "owner/name" if kind == REPOSITORY else "a name"
             raise CapabilityError("malformed-need", f"{text!r}: {kind} needs {form} after ':'")
         return cls(kind, name)
@@ -182,7 +183,8 @@ def _text(raw: Mapping[str, Any], key: str, lane: str, where: str = "") -> str:
 
 def _image(raw: Mapping[str, Any], key: str, lane: str) -> Image:
     reference = _text(raw, key, lane, "images.")
-    if not (match := _DIGEST.fullmatch(reference)):
+    match = _DIGEST.fullmatch(reference)
+    if not match:
         raise _fail(
             "image-by-digest",
             lane,
@@ -193,7 +195,8 @@ def _image(raw: Mapping[str, Any], key: str, lane: str) -> Image:
 
 def _limit(raw: Mapping[str, Any], key: str, lane: str, strict: bool) -> timedelta | None:
     """A duration the file may give under `key`; `strict` takes only a string such as 30m."""
-    if (text := raw.get(key)) is None:
+    text = raw.get(key)
+    if text is None:
         return None
     try:
         if strict and (not isinstance(text, str) or not re.fullmatch(r"[0-9]+[smhd]", text)):
@@ -214,7 +217,8 @@ def _entries(raw: Mapping[str, Any], section: str, lane: str) -> list[Mapping[st
         name = entry.get("name")
         if not isinstance(name, str) or not pattern.fullmatch(name):
             raise _fail("malformed-file", lane, f"{section}: {name!r} is not a valid name")
-        if unknown := sorted(set(entry) - _ENTRY_KEYS[section]):
+        unknown = sorted(set(entry) - _ENTRY_KEYS[section])
+        if unknown:
             raise _fail("unknown-key", lane, f"{section} {name!r} has unknown keys {unknown}")
         if name in seen:
             raise _fail("duplicate", lane, f"{section} declares {name!r} twice")
@@ -233,13 +237,15 @@ def load(text: str) -> Lane:
         raise CapabilityError("missing-field", f"lane must be a name, not {lane!r}")
     if type(raw.get("version")) is not int or raw["version"] != 1:
         raise _fail("malformed-file", lane, f"version must be 1, not {raw.get('version')!r}")
-    if unknown := sorted(set(raw) - _TOP_KEYS):
+    unknown = sorted(set(raw) - _TOP_KEYS)
+    if unknown:
         raise _fail("unknown-key", lane, f"unknown keys {unknown}")
 
     images = raw.get("images")
     if not isinstance(images, Mapping):
         raise _fail("missing-field", lane, '[images] must give worker (and ci, or ci = "checks")')
-    if unknown := sorted(set(images) - {"worker", "ci"}):
+    unknown = sorted(set(images) - {"worker", "ci"})
+    if unknown:
         raise _fail("unknown-key", lane, f"images has unknown keys {unknown}")
     # Its CI is an image (images.ci) or the checks its repositories name (ci = "checks"), not both.
     ci_is_checks = raw.get("ci") == "checks"
@@ -247,7 +253,8 @@ def load(text: str) -> Lane:
         why = 'ci = "checks" says its CI is checks, and then [images] names no ci'
         raise _fail("ci-is-checks-or-image", lane, f"ci = {raw['ci']!r}: {why}")
     worker = _image(images, "worker", lane)
-    if (ci := None if ci_is_checks else _image(images, "ci", lane)) and worker.digest != ci.digest:
+    ci = None if ci_is_checks else _image(images, "ci", lane)
+    if ci and worker.digest != ci.digest:
         digests = f"worker {worker.digest}, ci {ci.digest}"
         raise _fail("worker-image-is-ci-image", lane, f"the image digests differ: {digests}")
 
@@ -280,7 +287,8 @@ def load(text: str) -> Lane:
     ids = [p if isinstance(p, str) else "" for p in projects] if isinstance(projects, list) else []
     if projects != () and (not ids or len({*ids}) < len(ids) or not all(map(_id, ids))):
         raise _fail("malformed-file", lane, f"projects must be distinct project ids: {projects!r}")
-    gap_limit_text, gap_limit = raw.get("gap-limit"), _limit(raw, "gap-limit", lane, strict=False)
+    gap_limit_text = raw.get("gap-limit")
+    gap_limit = _limit(raw, "gap-limit", lane, strict=False)
     check_limit = _limit(raw, "check-limit", lane, strict=True)
 
     declared = Lane(

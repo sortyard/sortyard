@@ -139,9 +139,8 @@ def build(
     ci_outage: Outage = lambda: None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports.
-    `ci_outage` is the CI provider's status read (`sortyard.services.ci_status`): true while it
-    is not operational, false when it is, none when it could not be read."""
+    replaces the repository, secret, service or worker-image probe of the two ports. `ci_outage`
+    is the CI provider's status read: true when down, false when up, none when not read."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -174,7 +173,8 @@ def build(
     ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
-        if (reply := launcher.observe(stay)) is not None and reply["outcome"] in PUSHED:
+        reply = launcher.observe(stay)
+        if reply is not None and reply["outcome"] in PUSHED:
             ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
         return reply
 
@@ -269,13 +269,6 @@ def build(
 
         return guarded
 
-    answer: Any = (policy or policies.shipped()).decide
-
-    def decide(question: Mapping[str, Any]) -> Any:
-        """The final checking limit reads the provider too, as the retry's dispatch did."""
-        if (question["state"], question["cause"]) == ("checking", "limit") and ci_outage():
-            return {"answer": "wait", "reverse": "Close the need.", "detail": {"need": DEPENDENCY}}
-        return answer(question)
-
+    decide: Any = (policy or policies.shipped()).decide
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

@@ -224,10 +224,8 @@ class HttpGitHub:
         timeout: float = 20.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        if not isinstance(
-            (key := serialization.load_pem_private_key(private_key, password=None)),
-            rsa.RSAPrivateKey,
-        ):
+        key = serialization.load_pem_private_key(private_key, password=None)
+        if not isinstance(key, rsa.RSAPrivateKey):
             raise ValueError("a GitHub App key is an RSA private key")
         if not base_url.startswith(("https://", "http://")):
             raise ValueError("base_url must be an http(s) URL")
@@ -240,13 +238,20 @@ class HttpGitHub:
         """The App's JSON web token (RS256), valid nine minutes; GitHub allows ten."""
         now = int(self._clock())
         claims = {"iat": now - 60, "exp": now + 480, "iss": self._app_id}
-        parts = ({"alg": "RS256", "typ": "JWT"}, claims)
-        signed = ".".join(_b64(json.dumps(p, separators=(",", ":")).encode()) for p in parts)
+        signed = ".".join(
+            _b64(json.dumps(part, separators=(",", ":")).encode())
+            for part in ({"alg": "RS256", "typ": "JWT"}, claims)
+        )
         signature = self._key.sign(signed.encode(), padding.PKCS1v15(), hashes.SHA256())
         return f"{signed}.{_b64(signature)}"
 
     def _call(
-        self, method: str, path: str, bearer: str, body: _Map = None, query: _Map = None
+        self,
+        method: str,
+        path: str,
+        bearer: str,
+        body: Mapping[str, Any] | None = None,
+        query: Mapping[str, Any] | None = None,
     ) -> Any:
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -292,7 +297,8 @@ class HttpGitHub:
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         app = Token(self._app_token(), "", {})
-        if (installation := self._installations.get(repository)) is None:
+        installation = self._installations.get(repository)
+        if installation is None:
             path = f"/repos/{repository}/installation"
             installation = self._read(lambda r: int(r["id"]), "GET", path, app)
             self._installations[repository] = installation
@@ -386,9 +392,10 @@ class HttpGitHub:
         return status in ("identical", "behind")
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
-        path = f"/repos/{repository}/git/matching-refs/{prefix}"
-        shape = lambda reply: tuple(Ref(str(e["ref"]), str(e["object"]["sha"])) for e in reply)  # noqa: E731
-        return self._read(shape, "GET", path, token)
+        def shape(reply: Any) -> tuple[Ref, ...]:
+            return tuple(Ref(str(each["ref"]), str(each["object"]["sha"])) for each in reply)
+
+        return self._read(shape, "GET", f"/repos/{repository}/git/matching-refs/{prefix}", token)
 
     def create_ref(self, token: Token, repository: str, ref: str, sha: str) -> None:
         self._call("POST", f"/repos/{repository}/git/refs", token.value, {"ref": ref, "sha": sha})
@@ -416,9 +423,6 @@ class Target:
 
 # From (tenant, item) to the item's repository and base branch.
 TargetLookup = Callable[[str, str], Target]
-
-
-_Map = Mapping[str, Any] | None
 Outage = Callable[[], bool | None]  # the CI provider's status: true down, false up, none unread
 
 
@@ -463,7 +467,8 @@ class _Adapter:
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
         branch = branch_of(call["item"])
-        if (pull := self._port.find_pull(token, target.repository, branch)) is None:
+        pull = self._port.find_pull(token, target.repository, branch)
+        if pull is None:
             return self._stuck(f"no pull request for branch {branch}")
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
@@ -494,15 +499,16 @@ class _Adapter:
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts."""
-        if (names := target.checks) is None:
+        names = target.checks
+        if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         latest: dict[str, Check] = {}
-        for run in sorted(
-            self._port.checks(token, target.repository, pull.head), key=lambda r: r.at
-        ):
+        runs = self._port.checks(token, target.repository, pull.head)
+        for run in sorted(runs, key=lambda run: run.at):
             latest[run.name] = run
         wanted = sorted(latest if names is None else set(names))
-        if failed := [name for name in wanted if name in latest and latest[name].failed]:
+        failed = [name for name in wanted if name in latest and latest[name].failed]
+        if failed:
             return "red", failed
         # A wanted check with no run has not reported: it is pending, not passed.
         if any(name not in latest or not latest[name].done for name in wanted):
@@ -520,6 +526,11 @@ class CiAdapter(_Adapter):
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
+        # At a checking limit the provider's status is read first, whatever the checks say; a
+        # status that was not read is never operational. No write here restarts CI.
+        down = self._outage() if call.get("action") == RERUN else None
+        if down:
+            return Observation("dependency-unavailable", {**seen, "need": DEPENDENCY})
         state, names = self._checks(token, target, pull)
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
@@ -527,14 +538,9 @@ class CiAdapter(_Adapter):
             return Observation(
                 "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             )
-        # At checking's limit the provider's status is read (never a write to restart CI).
-        down = self._outage() if state == "pending" and call.get("action") == RERUN else None
-        if down is not None:
-            if down:
-                return Observation("dependency-unavailable", {**seen, "need": DEPENDENCY})
-            if not self._port.checks(token, target.repository, pull.head):
-                return Observation("red", {**seen, "finding": NO_RUN + pull.head})
         if state == "pending":
+            if down is False and not self._port.checks(token, target.repository, pull.head):
+                return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
 
@@ -565,9 +571,9 @@ class MergeAdapter(_Adapter):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
             parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2 or not self._port.on_branch(
-                token, repository, pull.base, parents[1]
-            ):
+            if len(parents) != 2:
+                return False
+            if not self._port.on_branch(token, repository, pull.base, parents[1]):
                 return False
             sha = parents[0]
         return bool(sha == reviewed)
@@ -606,9 +612,8 @@ class MergeAdapter(_Adapter):
                 raise
             # GitHub would not. Look again before saying why: it may be merged by now (this
             # call delivered twice), or the head moved under the call.
-            if (
-                now := self._port.find_pull(token, repository, branch_of(call["item"]))
-            ) is not None and now.merged:
+            now = self._port.find_pull(token, repository, branch_of(call["item"]))
+            if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if error.status == 409 or now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
@@ -647,7 +652,8 @@ class RepositoryProbe:
             short = sorted(k for k, level in wanted.items() if token.permissions.get(k) != level)
             if short:
                 return ProbeResult(False, f"the token for {need.name} lacks {', '.join(short)}")
-            if not (heads := self._port.refs(token, need.name, "heads")):
+            heads = self._port.refs(token, need.name, "heads")
+            if not heads:
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
             self._port.create_ref(token, need.name, ref, heads[0].sha)
         except GitHubError as error:

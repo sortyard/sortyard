@@ -1285,7 +1285,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Acceptance (SY-DEP-OUTAGE-WAIT-CI-2): at a checking limit (the retry's dispatch, and the
-    final limit's decision) the provider's status is read. Not operational: the observation is
+    final-check stay) the provider's status is read. Not operational: the observation is
     dependency-unavailable, the table routes it to waiting on dependency:github-actions, and the
     wait polls the status and returns to checking when it is operational. Operational with no
     check run for the head: red, with a finding the fix brief answers with a push. A status that
@@ -1353,17 +1353,13 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         assert resumed == {"outcome": "operational", "detail": {}}
         w.fake.check(w.repo, pull.head, "test", None)
         assert look(retry) is None  # a head with a run is read the ordinary way
-        # The final limit is a decision: an outage answers wait on the need, else the policy.
-        question = {
-            "state": "checking",
-            "cause": "limit",
-            "outcome": None,
-            "action": "rerun-checks",
-        }
+        # The final limit is a stay of its own, read like the retry: never a decision first.
+        retries, last = table.state("checking").default, table.state("final-check").default
+        assert retries and retries.to == "final-check" and last and last.to == "decision"
+        assert table.state("final-check").next == table.state("checking").next
         status[0] = True
-        answer = built.decide(question)
-        assert answer is not None and answer["answer"] == "wait"
-        assert answer["detail"] == {"need": DEPENDENCY}
-        status[0] = None
-        assert built.decide(question) is None  # the table's own answer (resume) stands
+        with monkeypatch.context() as unreadable:  # the checks cannot be read: outage found first
+            unreadable.setattr(w.port, "checks", MagicMock(side_effect=RuntimeError("no checks")))
+            down = look(retry)
+        assert down is not None and down["outcome"] == "dependency-unavailable"
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))

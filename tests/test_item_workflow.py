@@ -46,6 +46,7 @@ HAPPY: dict[str, Reply] = {
     "preflight": {"outcome": "ready"},
     "building": {"outcome": "built"},
     "checking": {"outcome": "green"},
+    "final-check": {"outcome": "green"},
     "reviewing": {"outcome": "approved"},
     "fixing": {"outcome": "fixed"},
     "merging": {"outcome": "merged"},
@@ -246,7 +247,13 @@ def test_an_owner_is_told_what_is_left_of_the_stays_limit() -> None:
 def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> None:
     """A limit that passes applies the declared default and records it."""
     # The reviewer takes the review twice and never reports. The checks, later, never report.
-    fakes = Fakes(script={"reviewing": [SILENT, SILENT], "checking": [None, SILENT, SILENT]})
+    fakes = Fakes(
+        script={
+            "reviewing": [SILENT, SILENT],
+            "checking": [None, SILENT, SILENT],
+            "final-check": [SILENT],
+        }
+    )
     fakes.script["checking"][0] = HAPPY["checking"]
     half_hour, ten_minutes = timedelta(minutes=30), timedelta(minutes=10)
 
@@ -278,7 +285,10 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             )
             one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
             await k.clock.advance(ten_minutes)
-            # The decision (table default: resume) sends it back to checking, which is green.
+            # The final limit is final-check's stay, which reads the provider once more.
+            one_timer(await k.idle_in(identifier, "final-check"), timedelta(minutes=1))
+            await k.clock.advance(timedelta(minutes=1))
+            # The decision (table default: resume) sends it back to final-check, which is green.
             return await k.result(identifier)
 
     result = asyncio.run(scenario())
@@ -296,8 +306,21 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             "retry 2, then decision (review-failed)",
             "review-failed",
         ),
-        ("checking", "checking", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
-        ("checking", "decision", "limit", "retry 1, then decision (rerun-checks)", "rerun-checks"),
+        (
+            "checking",
+            "checking",
+            "limit",
+            "retry 1, then final-check (rerun-checks)",
+            "rerun-checks",
+        ),
+        (
+            "checking",
+            "final-check",
+            "limit",
+            "retry 1, then final-check (rerun-checks)",
+            "rerun-checks",
+        ),
+        ("final-check", "decision", "limit", "to decision", None),
     ]
     # The owner dispatched after a default is told the attempt and the default's action.
     assert [call["attempt"] for call in fakes.calls_for("reviewing")] == [1, 2, 3]
@@ -305,11 +328,15 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
         (1, "outcome", None),
         (2, "outcome", None),
         (3, "limit", "rerun-checks"),
-        (4, "decision", None),
+    ]
+    assert [(c["cause"], c["action"]) for c in fakes.calls_for("final-check")] == [
+        ("limit", "rerun-checks"),
+        ("decision", None),
     ]
     assert fakes.states() == [
         *["admitted", "preflight", "building", "checking"],
-        *["reviewing", "reviewing", "fixing", "checking", "checking", "decision", "checking"],
+        *["reviewing", "reviewing", "fixing", "checking", "checking", "final-check", "decision"],
+        *["final-check"],
         *["reviewing", "merging", "merged"],
     ]
 
@@ -971,7 +998,9 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
     """An operator withdraw request takes an item from any state to withdrawn and nothing
     drives it afterwards."""
     stays = {s.name for s in shipped().states.values() if not (s.terminal or s.decision)}
-    assert set(PARKED) == stays  # any state: a state added to the table must be added here
+    # Any state: a state added to the table must be added here. final-check is only reached by
+    # checking's second limit, and is left like checking.
+    assert set(PARKED) == stays - {"final-check"}
     fakes = Ruled()
 
     def mine(item: str, entries: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:

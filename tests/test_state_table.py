@@ -31,6 +31,9 @@ SECTION_3_1 = {
     "preflight": "capability-checker",
     "building": "executor",
     "checking": "ci-adapter",
+    # Not a section 3.1 state: the stay of the final checking limit, which reads the CI provider
+    # once more before the decision (SY-DEP-OUTAGE-WAIT-CI-2).
+    "final-check": "ci-adapter",
     "reviewing": "reviewer",
     "fixing": "executor",
     "merging": "merge-adapter",
@@ -219,7 +222,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert limit("merging") == timedelta(minutes=30)
     assert default("preflight") == ("to", "waiting", 0)
     assert default("building") == ("retry", "decision", 1)
-    assert default("checking") == ("retry", "decision", 1)
+    assert default("checking") == ("retry", "final-check", 1)  # then the last read, then decision
     # Dispatch the reviewer again, twice; then a decision, not a redispatch for ever.
     assert default("reviewing") == ("retry", "decision", 2)
     assert table.state("reviewing").default.action == "review-failed"  # type: ignore[union-attr]
@@ -258,9 +261,21 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 3
+    assert table.version == 4
     assert [state.kind for state in table.states.values()] == [
-        *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
+        *[
+            "queue",
+            "work",
+            "work",
+            "work",
+            "work",
+            "work",
+            "work",
+            "work",
+            "need",
+            "decision",
+            "need",
+        ],
         *["terminal", "terminal"],
     ]
 

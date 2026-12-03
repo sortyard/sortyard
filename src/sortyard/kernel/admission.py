@@ -116,7 +116,8 @@ def check(
     limits = [state.limit for state in (table or shipped()).states.values() if state.limit]
     if any(asked.risk_tier not in limit.by_tier for limit in limits if limit.by_tier):
         reasons.append(f"unknown-risk-tier: the state table has no limit for {asked.risk_tier!r}")
-    if (lane := lanes.get(asked.lane)) is None:
+    lane = lanes.get(asked.lane)
+    if lane is None:
         reasons.append(f"unknown-lane: no lane {asked.lane!r} (known: {sorted(lanes)})")
     else:
         if lane.projects and asked.project not in lane.projects:
@@ -160,7 +161,8 @@ def admit(
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it.
     """
-    if reasons := check(conn, lanes, asked, table):
+    reasons = check(conn, lanes, asked, table)
+    if reasons:
         raise Refused(reasons)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
