@@ -13,6 +13,7 @@ import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
+import { ChartBody } from "./chart";
 import { Table as UiTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
 
@@ -21,6 +22,7 @@ import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
 const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
+const CHART_KINDS = $defs.Chart.properties.kind.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
@@ -45,6 +47,14 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Chart: strict({
+    kind: z.enum(CHART_KINDS as [string, ...string[]]),
+    data: path,
+    x: KEY,
+    y: KEY,
+    label: Text.optional(),
+    xLabel: Text.optional(),
+  }),
   Table: strict({
     columns: z.array(z.object({ key: KEY, header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
     rows: path,
@@ -283,6 +293,12 @@ export const Link = define(
     );
   },
   (p) => plain(p),
+);
+
+export const Chart = define(
+  "Chart",
+  { kind: z.string(), data: z.union([z.array(z.unknown()), path]), x: z.string(), y: z.string(), label: Text.optional(), xLabel: Text.optional() },
+  (p) => <ChartBody {...p} />,
 );
 
 // ---- Table: rows from a data-model list, every cell a text node (or an in-console link) ----
