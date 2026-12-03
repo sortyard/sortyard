@@ -69,7 +69,7 @@ describe("Table", () => {
     cleanup();
     // Row fields fill the template's placeholders, percent-encoded as one segment each.
     const t = table({ route: "/overview/{id}", linkFields: [{ name: "id", field: "name" }] }, { rows: [{ name: "a b/c?#%" }, { name: "x" }, { name: "" }, { name: ".." }, { name: "." }] });
-    expect(Array.from(t.container.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(["#/overview/a%20b%2Fc%3F%23%25", "#/overview/x", "#/overview/%2E%2E", "#/overview/%2E"]);
+    expect(Array.from(t.container.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(["#/overview/a%20b%2Fc%3F%23%25", "#/overview/x"]);
     cleanup();
     // A param the template does not use, or a placeholder left unfilled, leaves no link; so does no route.
     for (const extra of [{ route: "/overview", linkFields: [{ name: "id", field: "name" }] }, { route: "/overview/{id}" }, {}]) {

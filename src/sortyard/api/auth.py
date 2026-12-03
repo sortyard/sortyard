@@ -14,9 +14,11 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   A project-scoped admin issues only tokens confined to its own project.
 - **Operator tokens** — the interim operator credential until OIDC sessions land
   (``sortyard-api --issue-operator-token <role-binding>``). The role is always the binding's
-  current role (admin, operator or viewer); changing or deleting the binding takes effect on
-  the next request. No token is issued for a disabled operator, and an operator's token is
-  refused while the operator is disabled.
+  current role (admin, operator, viewer or filer); changing or deleting the binding takes
+  effect on the next request. No token is issued for a disabled operator, and an operator's
+  token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
+  and reads) renews itself (``renewSession``): a fresh token of the same binding, the
+  presented one revoked.
 
 A binding whose scope is a project names that project (``scope.ref``; the RoleBinding schema
 refuses one without it at creation). One stored without it, from before that rule or written
@@ -40,6 +42,8 @@ from sortyard.api import permissions, store
 from sortyard.api.store import ApiError, Conn, Doc
 
 DEFAULT_TTL_SECONDS = 24 * 3600
+#: What --issue-operator-token gives when --ttl is not passed; a renewal gets the same.
+OPERATOR_TTL_SECONDS = 12 * 3600
 TOKEN_PREFIX = "sy_"
 
 
@@ -137,13 +141,15 @@ def _store_token(
     return Issued(token, token_id, role, expires_at, project_id, stage_run_id)
 
 
-def _binding(conn: Conn, role_binding_id: str, workspace_id: str | None = None) -> Doc | None:
+def _binding(
+    conn: Conn, role_binding_id: str, workspace_id: str | None = None, *, lock: bool = False
+) -> Doc | None:
     if workspace_id is None:
         row = conn.execute(
             "SELECT doc FROM sortyard.role_binding WHERE id = %s", [role_binding_id]
         ).fetchone()
         return None if row is None else dict(row[0])
-    return store.get(conn, "role_binding", workspace_id, role_binding_id)
+    return store.get(conn, "role_binding", workspace_id, role_binding_id, lock=lock)
 
 
 def unnamed_project(binding: Doc) -> bool:
@@ -179,6 +185,83 @@ def issue_operator_token(
             f"{binding['principal'].get('id')!r}, which is disabled"
         )
     return _store_token(conn, binding, binding["role"], ttl_seconds)
+
+
+def renew_filer_token(
+    conn: Conn, principal: Principal, ttl_seconds: int = DEFAULT_TTL_SECONDS
+) -> Issued:
+    """renewSession: a filer token for a fresh one of the same role binding, and the presented
+    token revoked in the same transaction (the caller's), both written to the AuditLog and the
+    ledger. Refused (401) when the token was revoked or expired meanwhile, or its binding is
+    gone or disabled; the lifetime is the one --issue-operator-token gives by default, capped
+    at the server's."""
+    refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
+    if principal.role != "filer":
+        raise store.forbidden("only a filer token renews itself", "role")
+    if ttl_seconds <= 0:
+        raise ApiError(
+            500, "Internal Server Error", "token lifetime must be positive", "invalid_token_ttl"
+        )
+    # Lock order is binding, then token: deleting a binding locks it first and cascades to its
+    # tokens, so the opposite order here could deadlock with it.
+    row = conn.execute(
+        "SELECT workspace_id, role_binding_id FROM sortyard.api_token WHERE id = %s",
+        [principal.token_id],
+    ).fetchone()
+    if row is None:
+        raise refused
+    # Locked, so a concurrent role change commits before this read or waits for our commit.
+    binding = _binding(conn, row[1], row[0], lock=True)
+    if (
+        binding is None
+        or binding.get("role") != "filer"
+        or binding.get("principal") != principal.actor
+        or unnamed_project(binding)
+    ):
+        raise refused
+    # The operator row is share-locked after the binding, so disabling the operator (an update
+    # of that row) either commits before the state is read below or waits until this renewal
+    # commits: a token is never issued after a disable has committed. The state is read by a
+    # separate statement once the lock is held, as for the token below.
+    conn.execute(
+        "SELECT 1 FROM sortyard.operator WHERE workspace_id = %s AND id = %s FOR SHARE",
+        [binding["workspace_id"], str(binding["principal"].get("id", ""))],
+    )
+    if operator_disabled(conn, binding["workspace_id"], binding["principal"]):
+        raise refused
+    # The token row is locked after the binding. Revocation and expiry are judged by a separate
+    # statement run after the lock is held: one SELECT ... FOR UPDATE may evaluate its
+    # predicates before the lock is acquired, so a token that expired or was revoked while we
+    # waited could still be exchanged.
+    locked = conn.execute(
+        "SELECT 1 FROM sortyard.api_token WHERE id = %s FOR UPDATE", [principal.token_id]
+    ).fetchone()
+    if locked is None:
+        raise refused
+    token = conn.execute(
+        "SELECT revoked_at IS NULL AND expires_at > clock_timestamp()"
+        " FROM sortyard.api_token WHERE id = %s",
+        [principal.token_id],
+    ).fetchone()
+    if token is None or not token[0]:
+        raise refused
+    conn.execute(
+        "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
+    )
+    issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
+    summary = {k: v for k, v in issued.body().items() if k != "token"}
+    store.record(
+        conn,
+        binding["workspace_id"],
+        principal.actor,
+        "api_token",
+        issued.token_id,
+        action="update",
+        transition="token_renewed",
+        before={"id": principal.token_id, "revoked": False},
+        after={**summary, "role_binding_id": binding["id"], "replaces": principal.token_id},
+    )
+    return issued
 
 
 def lock_principal(conn: Conn, workspace_id: str, principal: Doc) -> None:

@@ -1330,6 +1330,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
             jobs=MagicMock(),
             config=MagicMock(),
             probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
             ci_outage=outage,
         )
         limit = {**call("checking"), "cause": LIMIT_STATUS}
@@ -1371,3 +1372,73 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         w.fake.check(w.repo, pull.head, "test", None)
         assert look(limit) is None  # a head with a run is read the ordinary way
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))
+
+
+def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_the_ci_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (the release after SY-DEP-OUTAGE-WAIT-CI-4): the need owner's dispatch is the
+    CI-aware wait, and it still carries the stay's action. A preflight that ran out of its limit
+    enters waiting with open-capability-gap, and that dispatch opens (or links) the preflight's
+    gap item, as before the CI wait; a look never does. A wait on dependency:github-actions is
+    still the CI status poll, dispatched or looked at, and opens no gap item."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.preflight import NEED_OWNER, OPEN_GAP_ACTION, PREFLIGHT_NEED
+    from sortyard.lane.github import DEPENDENCY
+    from sortyard.lane.runtime import build
+    from tests.gap_registry import InMemoryGapRegistry
+    from tests.test_lane_github import REPO as REPOSITORY
+    from tests.test_lane_github import TENANT, call
+    from tests.test_lane_github import world as github_world
+
+    gaps = InMemoryGapRegistry()
+    monkeypatch.setattr(runtime, "PgGapRegistry", lambda connect: gaps)
+    declared = SimpleNamespace(workflow_files=False, checks=None)
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
+    spec = SimpleNamespace(
+        lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+    )
+    monkeypatch.setattr(
+        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+    )
+    status: list[bool | None] = [True]  # the CI provider is down throughout
+    reads: list[bool | None] = []
+
+    def outage() -> bool | None:
+        reads.append(status[0])
+        return status[0]
+
+    with github_world() as w:
+        built = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
+            ci_outage=outage,
+        )
+        dispatch, look = built.owners[NEED_OWNER], built.looks[NEED_OWNER]
+        timed_out = {**call("waiting", action=OPEN_GAP_ACTION), "cause": "limit"}
+        # A look at that wait opens nothing: only the dispatch acts on the action.
+        assert look(timed_out) is None and gaps.all() == ()
+        assert dispatch(timed_out) is None
+        (gap,) = gaps.all()
+        assert (gap.need, gap.items, gap.open) == (PREFLIGHT_NEED, (timed_out["item"],), True)
+        assert gap.output.startswith("the preflight did not finish within its limit")
+        assert [g.id for g in gaps.for_item(TENANT, timed_out["item"])] == [gap.id]
+        # A second item that runs out of its preflight links to the same gap item.
+        other = {**timed_out, "item": "ITEM-2"}
+        assert dispatch(other) is None
+        (same,) = gaps.all()
+        assert same.id == gap.id and set(same.items) == {"ITEM-1", "ITEM-2"}
+        assert reads == []  # no CI status was read for a preflight wait
+        # The CI wait is still the CI wait, dispatched or looked at: it polls, opens nothing.
+        ci_wait = {**call("waiting"), "detail": {"need": DEPENDENCY}}
+        assert dispatch(ci_wait) is None and look(ci_wait) is None
+        assert len(reads) == 2 and len(gaps.all()) == 1
+        status[0] = False
+        assert dispatch(ci_wait) == {"outcome": "operational", "detail": {}}

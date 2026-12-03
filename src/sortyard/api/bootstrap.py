@@ -120,7 +120,7 @@ def parse(text: str, installation_id: str) -> Declaration:
                 # to check the binding against; an admin grants those through the API.
                 reasons.append(
                     f"{where} ({doc['id']}): a declaration binds operators only, with the"
-                    " role admin, operator or viewer"
+                    " role admin, operator, viewer or filer"
                 )
                 continue
             if doc["id"] in seen:

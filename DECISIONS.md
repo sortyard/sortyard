@@ -1484,3 +1484,287 @@ open points; this record does not settle it.
    operator token refused; machine tokens still work; break-glass works and is flagged; a direct actor's project scope
    per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
    to principals and project scopes.
+
+## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
+
+- **Context:** SORTYARD item `sy-spend-design-33` (design; origin: owner intent I99, Sortyard's
+  next capabilities). Sortyard records no usage today: DESIGN.md puts "per-key budgets" in the
+  agent's model policy (Joe, 2026-11-04: budgets live per API key, not in the product), and
+  SY-DEC-017 only reacts to a model account that has run out. Owners now want to see and cap
+  what a workspace spends. **Starting decision** (origin: harness, the build coordinator's
+  default, not the owner's words; kept, no evidence changed it): usage is recorded in tokens and
+  shown with a list-price money equivalent; budgets are set in that money equivalent;
+  subscription usage counts at its list-price equivalent; a spent budget means no new
+  admissions and no new stages (kept in full: point (5).2 gates admission as well as dispatch).
+  Doc-only: this record changes no code; its "Build
+  entries" section is applied to the backlog by the build lead after the merge.
+- **Choice:**
+
+  **(1) The usage record of one stay.**
+  1. One record per stay (a building, fixing or reviewing stay; the view stage reports none).
+     Fields: `provider`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
+     `cache_write_tokens`, `wall_seconds`, `cost` (`amount`, `currency`, `basis`: what the
+     stay cost as money, for display), `list_equivalent` (`amount`, `currency`: the tokens
+     priced at the table's list price, written for every stay whose model has a price; **the
+     only amount a budget is charged**, point (5).1), `source` (`reported` or `computed`),
+     `price_version` (when anything was priced).
+  2. `cost.basis` is one of `reported` (the agent CLI reported a cost for the stay; kept as
+     given, never recomputed; it may differ from list price, which is why it is not what a budget
+     counts), `computed` (the tokens priced from the price table), `list_equivalent` (point 2
+     below), `unclassified` (a cost was reported but the billing mode is unknown: kept as data,
+     never totalled as billed money, point 2) or `unknown` (the model has no price in the table:
+     tokens are kept, the amounts are null, and the stay counts for token budgets only).
+  3. **The price table is a data file**, `src/sortyard/usage/prices.toml`: one entry per
+     (provider, model) with `input`, `output`, `cache_read`, `cache_write` per million tokens, a
+     `currency`, and `as_of` (the date of that price, per entry) with a `source` URL. The file
+     has a `version`. A computed cost records the version and the entry's `as_of`, so a later
+     price change never rewrites an earlier record's meaning. A model with several price tiers
+     (long context) is a separate entry; which tier a stay used is an open point of the build entry.
+  - **Rejected:** prices in code (every price change would be a code release); fetching prices
+    from a provider at run time (a network dependency in cost recording, and a price that changes
+    underneath a record); recomputing every cost from tokens even when the agent reports one (it
+    discards a figure the provider already stands behind, and disagrees with the provider's bill);
+    storing tokens only with no money figure (the owner asked for spend).
+
+  **(2) Subscription (BYOS) use.** A subscription has no per-call price. A stay run on a
+  subscription credential (SY-DEC-028 (3): credential kind `byos`) records tokens as usual and a
+  cost with `basis = "list_equivalent"`: the tokens priced at the table's list price. It is
+  never shown as billed money: every surface that shows it (API field, console, report) labels
+  it "list-price equivalent" and totals it apart from `reported` and `computed` money (the total
+  has two lines: billed-basis money, the `cost` of stays classified `api`, and list-price
+  equivalent; `unclassified` amounts get a third line, "unclassified", and are in neither).
+  **What a budget counts is one amount, `list_equivalent`,** for every stay, API or
+  subscription, as the starting decision says (budgets are in the list-price money equivalent).
+  An agent-reported API cost is displayed but is not charged to a budget, so a reported figure
+  that differs from list price (discounts, tiers, batch) cannot make two stays of equal tokens
+  pause work at different thresholds; the budget's view shows billed-basis money beside it.
+  Departure from the starting decision: none; the earlier text of this record summed reported
+  and list amounts, which is withdrawn. If the agent reports a cost on a subscription it is
+  kept as data but is not billed money.
+  **Classification.** A stay is `api` (billed) only if billing is established: before SY-DEC-028's
+  run binding exists, only when the parser returns `billing = "api"`; after it, by the credential
+  kind of the binding (`byok` is `api`, `byos` is subscription), which wins over the parser if
+  they disagree (the parser's value is kept in the record). With `billing = "unknown"` and no
+  binding, a reported cost is recorded `unclassified` and enters no billed-basis total, at
+  capture or later; the stay's `list_equivalent` is still charged. Per-CLI mappings of output to
+  `billing` are open points of `sy-usage-capture`.
+  - **Rejected:** counting subscription use as zero (a subscription-heavy workspace would never
+    hit a budget); counting only tokens (no single number across BYOK and BYOS); presenting the
+    equivalent as spend (it is not billed, and an owner would read it as an invoice).
+
+  **(3) Where usage lives.** In the stay's outcome detail, written by the worker's attested
+  answer (SY-DEC-012, SY-DEC-017: the entry point already keeps the command's attested answer
+  in every mode): the attested answer carries `usage` (what is parsed is stated in point (6).2: only
+  attested input); the workflow records it in
+  the stay's `item_run` detail as it records the outcome, as it does `recorded` for a review
+  (SY-DEC-024). **No second truth:** there is no usage table and no running counter; every
+  total (item, project, workspace, acting identity, period) is a query over `item_run` detail,
+  recomputed on read. A stay that gave no usage (killed, capacity wait, unreadable answer)
+  records none and counts as none; the record says `usage` absent, never zeros. Computed costs
+  are written once with the stay (with `price_version`), so a total does not move when the
+  price file changes. A report of usage is read-only and may be cached, but a cache is never
+  read by the budget check.
+  - **Rejected:** a `usage` table or counters beside `item_run` (two truths that drift; a replay
+    of an item could not reproduce them); a ledger Event per stay for usage (the ledger records
+    what happened to objects, and the stay's own row already says it); pricing at read time
+    (totals would change with the price file).
+
+  **(4) Attribution.** Each usage record names the **acting identity** and the **principal** of
+  SY-DEC-028 (2): `acting_identity_id` (null when the principal acted directly) and
+  `principal_id`, plus the credential id and scope that paid for the stay (SY-DEC-028 (3)),
+  taken from the run's binding, which is what the stay already carries. **Until SY-DEC-028's
+  build entries land**, the record names the **workspace** and the item's **admitting actor**
+  (the operator or token that admitted it) and leaves identity and principal null; the build
+  entry that adds the binding fills the fields for stays from then on and does not rewrite
+  earlier ones. Budgets that name an acting identity (point 5) match nothing before then and
+  are refused at creation with that reason.
+  - **Rejected:** attributing to the credential only (a shared credential hides who spent);
+    to the principal only (a digital twin's spend would be indistinguishable from its
+    principal's own); inventing a principal for pre-multiplayer stays.
+
+  **(5) Budgets.**
+  1. A budget has a **scope** (`workspace`, `project`, or `acting_identity`; until
+     SY-DEC-028 exists, `workspace` and `project`), a **period** (`month`, calendar month in
+     UTC; the only period for now), and a **limit** in money (the list-price money equivalent
+     of the starting decision, one currency per budget; each stay is charged its
+     `list_equivalent`, point (2)) or in tokens (input + output; cache tokens are not counted).
+     A budget is *spent* when the sum of its scope's stays this period is at or over its limit. Several budgets may cover one stay: the item is held if any is
+     spent.
+  2. **A spent budget pauses; it does not stop work in progress.** It gates two separate
+     operations (SY-DEC-021 keeps admission and first dispatch apart), as the starting decision
+     says:
+     - *Admission.* A new admission (`admitBacklogEntry`, `admitItem`) whose scope is covered by
+       a spent budget is refused with a budget-spent answer naming the budget and its reset;
+       nothing is created, a backlog entry stays open and keeps its rank, and admission
+       succeeds when the budget has room. It is a refusal of a request, not a need (no item
+       exists to wait), and not a failure of the entry.
+     - *Dispatch.* Before each dispatch of an already admitted item (a first build, and every
+       fix or review round: the next stage boundary) the workflow checks the
+       budgets covering the item. If one is spent, the item **waits on the need `budget`**, as
+     it waits on `model-capacity` (SY-DEC-017): the need is a by-need wait the item holds until
+     the period resets or its covering budgets all have room, whichever comes first. A stay already running
+     finishes, and its usage counts. Nothing is escalated to a person's decision, failed or
+     withdrawn for budget; no retry, repeat-wait or decision is spent (SY-DEC-015, SY-DEC-016).
+  3. **The wait gives the stay back, not the work.** SY-DEC-017's accepted cost (a wait returns
+     the item to preflight and rebuilds it, losing a fix round) must not apply: the budget check is
+     a gate *before* the dispatch of the stage the item is about to run, not an outcome of a
+     stay, so when the budget clears the item dispatches the *same* stage, with its branch and recorded
+     findings intact. The table needs no `@origin` exit for this; how the gate is expressed
+     (a pre-dispatch hold on the stage, not a new `waiting` outcome) is an open point of
+     `sy-budget-need`. The item gives its lane slot back while it waits (as SY-DEC-019 does
+     for an escalated item) so a budget hold does not stall the lane for other projects.
+  4. **The need ends by itself.** Its limit is the start of the next period. Any budget write
+     (a raised or lowered limit, an added or removed budget) triggers a recomputation for the
+     items holding the need, through the gap registry that closes needs today; an item's need
+     closes only when **every** budget covering it has room, so an increase still below current
+     usage, or a new budget with room beside another spent one, leaves it held. The check is by
+     recomputation (point (3)), so there is no stored "spent" flag to go stale.
+  5. **One escalation Event per budget episode,** not per item (as SY-DEC-017 does per lane
+     episode). An *episode* starts when a hold or refused admission finds the budget spent
+     and none is open, and ends at the first of: the period resetting, the budget's limit
+     being written (any change, up or down), or the budget being removed. Its Event id is the
+     tenant, the budget, the period and the budget's `limit_revision` (a counter every limit
+     write increments), so a $100 budget raised to $200 and lowered to $100 in one month opens a
+     new episode with a new id each time, and deduplication holds only within an episode. The
+     first item held (or request refused) writes it; the rest append nothing. It names the budget, its scope, the period, the limit and the
+     amount spent, and the time the period resets.
+  6. Budgets are written through the API by an owner or admin of the scope (SY-DEC-028's roles;
+     until then operator and admin tokens within their project scope, SY-DEC-021), each write an
+     AuditLog entry and a ledger Event. The budget record carries no spend.
+  - **Rejected:** failing or escalating the item (the money is the owner's to raise; a held item
+    loses nothing); killing a running stay (it wastes the money already spent and leaves the
+    branch half done); a hard per-stay cap (a different feature: a stay's limit is the lane's
+    deadline); a stored running total with a reset job (a second truth, and a missed reset job
+    holds items for ever); per-API-key budgets in the agent's model policy (DESIGN.md, 2026-11-04:
+    stays as the provider-side limit; this is the owner's view across keys); an alert per item
+    (a flood: SY-DEC-015).
+
+  **(6) The extension boundary.**
+  1. A *usage parser* reads one agent CLI's attested output into the usage record of (1). Parsers are
+     adapters behind a port in core, `sortyard.usage.ports.UsageParser`, discovered as Python
+     entry points in the group **`sortyard.usage_parsers`**, selected by the agent's name in the
+     lane's configuration (as auth providers are, SY-DEC-028 (1)). Core imports no agent CLI
+     or provider SDK; an architecture-boundary test enforces it.
+  2. **Port signature:**
+     `parse(agent: str, stdout: str, exit_code: int) -> ParsedUsage | None`,
+     where `ParsedUsage` is `provider`, `model`, the four token counts, `wall_seconds` (or
+     null: the worker measures it), `reported_cost: Money | None` and `billing: "api" |
+     "subscription" | "unknown"`. It returns `None` for output that carries no usage, and raises
+     `UsageUnreadable(reason)` for output it recognises but cannot read; core records neither
+     as zeros, and neither fails the stay (usage is evidence, not the outcome).
+     **Attested input.** SY-DEC-012 seals only the command's own stdout and exit status
+     (digest-keyed, other writers' output logged and not heard), so those are the only inputs
+     the port takes: it has no `stderr`, and a parser must not read any file the agent can
+     write. The usage the command's own process emits is attested as emitted by that Job's
+     command, not as true: the command can understate its own usage, so usage is evidence for
+     owners, not a security control, and a budget is not a defence against a hostile
+     command (the provider-side key limit is). A CLI that reports usage only on stderr or in a
+     file is not supported until the capture seals that channel too (open point of
+     `sy-usage-capture`). Where parsing runs (in the entry point, which holds stdout before
+     sealing, or in `push` from stdout kept under the digest) is also an open point, provided
+     the parsed `usage` or its raw input is under the digest.
+  3. **Strict fake** (`tests/usage_parser_fake.py`, the contract tests' reference
+     implementation): it accepts only the exact recorded fixture bytes it was built with and
+     fails the test on any other input, on a call with a wrong argument type, on a negative or
+     non-integer count, and on a result that omits a field; a core path that parses output it did
+     not hand the fake, or that treats `None` as zero, fails.
+  4. Each shipped parser (first: Claude Code, Codex) is tested on **recorded fixtures**: real
+     CLI output captured once and kept in `tests/fixtures/usage/<agent>/`, one per shape (API
+     key, subscription, a killed run, a version that changed the format), never on a live call.
+     A CLI format change is a new fixture and a parser change, not a core change.
+  - **Rejected:** parsing in the worker image per agent without a port (adding an agent changes
+    core); parsing in the kernel (the kernel reads no agent output); a plugin API over
+    HTTP (the worker has the output already; a hop adds nothing).
+
+- **Agreement with existing records:** SY-DEC-017 (the need `budget` follows `model-capacity`'s
+  wait, but as a gate before dispatch, so it does not inherit that record's rebuild cost);
+  SY-DEC-019 (a hold gives the slot back); SY-DEC-015/016 (nothing escalates per item or
+  repeats); SY-DEC-012 (usage is part of the attested answer); SY-DEC-021 (project scope on
+  budget writes); SY-DEC-024 (usage sits in a stay's detail beside `recorded`); SY-DEC-028
+  (principal, acting identity, credential kind and the extension style); SY-DEC-026 (this
+  adds kernel lines only in the build entries, which are measured, not gated per change).
+  SY-DEC-017's rollout rule holds: an item keeps the table it started on; an item whose table has
+  no budget gate is never held.
+- **To reverse:** stop reading `usage` from the answer and remove the gate; the `usage` in
+  existing `item_run` detail is ignored by older code. No table to drop.
+
+### Build entries
+
+Applied to the backlog by the build lead after the merge. Project `sortyard`; each is small
+enough for one item and the order is the dependency order (each depends only on earlier
+ones). None for agent products. Detail a build entry settles is listed as its open points;
+this record does not settle it.
+
+1. **`sy-usage-capture`**: *Usage record, price table and parser boundary.* Outcome: the
+   `UsageParser` port, entry-point discovery (`sortyard.usage_parsers`), Claude Code and Codex
+   parsers, `prices.toml` and its loader, the worker adding `usage` to its attested answer,
+   the workflow writing it into the stay's detail (points (1), (2), (3), (6)); the strict fake.
+   **Spec amendments:** the item's spec predates points (2) and (3) and must be edited so that
+   it (a) records `list_equivalent` for every priced stay beside `cost`, with `cost.basis` one of
+   `reported`, `computed`, `list_equivalent`, `unclassified`, `unknown`; (b) states the
+   classification rule of point (2) (`api` only when established, `unclassified` for a reported
+   cost with unknown billing, binding wins after SY-DEC-028); (c) says usage is written into the
+   stay's `item_run` detail and that no usage table or counter exists; (d) names
+   `src/sortyard/usage/prices.toml` with per-entry `as_of` and a file `version`; (e) gives the
+   port as `parse(agent, stdout, exit_code)` with attested input only, and drops any stderr
+   input; (f) removes any statement that recomputes a reported cost or presents a
+   list-price equivalent as billed. Acceptance additions: a reported cost with unknown billing
+   is in no billed-basis total; a reported API cost that differs from list leaves
+   `list_equivalent` unchanged. Acceptance test: `tests/test_usage_capture.py` (reported
+   cost kept; computed cost with `price_version`; no price gives `unknown` and a null amount;
+   subscription gives `list_equivalent`; absent usage records none, not zeros; unreadable output
+   does not fail the stay) and `tests/test_usage_boundary.py` (no core import of an agent CLI),
+   with fixtures under `tests/fixtures/usage/`. Open points: per-provider token and cost field
+   tables, price tiers, cache-write variants, how the worker measures `wall_seconds`, the
+   `prices.toml` update procedure, where parsing runs and what capture or transport changes
+   (keeping stdout under the digest, sealing another channel) the attested-input rule needs.
+2. **`sy-usage-api`**: *Usage totals through the API.* Outcome: read operations in
+   `spec/openapi.json` totalling usage by item, project, workspace, acting identity (when it
+   exists) and period, recomputed from `item_run` (point (3)), billed-basis money and
+   list-price equivalent shown as separate totals (point (2)). Depends on 1. **Spec
+   amendment: any "spend" or "cost" field in the item's spec must split `list_equivalent`
+   from the rest; none otherwise.** Acceptance test: `tests/test_usage_api.py` (totals equal a
+   hand sum over `item_run`; a changed price file does not move a total; the two lines are
+   never merged; scope respected). Open points: pagination, period boundaries and time zone
+   display, currency mixing.
+3. **`sy-budget-api`**: *Budget records.* Outcome: create, list, change and remove budgets
+   (scope, period `month`, limit in money or tokens) with audit and ledger Event, per (5).1
+   and (5).6; refuses an `acting_identity` scope until SY-DEC-028 exists. Depends on 2.
+   **Spec amendment: where the spec says budgets per API key or in an agent's policy, restate
+   as per workspace/project/identity (the provider-side key limit is unchanged).** Acceptance
+   test: `tests/test_budget_api.py`. Open points: currency per budget, who may remove a
+   budget that holds items, limit change semantics mid-period.
+4. **`sy-budget-need`**: *The `budget` need and the pre-dispatch gate.* Outcome: the check
+   before each dispatch of a stage, the need `budget`, the lane-slot release, the same-stage
+   resume, the one escalation Event per budget episode (points (5).2 to (5).5). Depends on 3.
+   **Spec amendment: the item's spec must say "a stay already running finishes", "fix or
+   review waits at the next stage boundary" and "a new admission is refused while a covering
+   budget is spent (the entry stays open)", that the need closes only when every covering
+   budget has room after any budget write, and the episode rule of (5).5 with
+   `limit_revision`; and must not say "escalated", "failed" or
+   "withdrawn" for budget (and none of the retry, decision or repeat-wait counts moves).**
+   State table: a new version, taken only by items started on it (as SY-DEC-017, SY-DEC-019).
+   Acceptance test: `tests/test_budget_need.py` (a spent budget holds a first dispatch and a
+   fix round; a running stay finishes; the item resumes the same stage with its branch;
+   raising the limit closes the need; the period reset closes it; one escalation per budget
+   episode and none per item; the lane slot is free during the wait; an older table's item is
+   never held; two budgets, one spent; a raise below usage leaves the item held; raise then
+   lower in one month gives two episode Events; admission refused with the entry kept open) plus a replay test of an older table's history. Open
+   points: how the table expresses the gate, the refusal's exact code and
+   shape at each admission entry point, races between two stays finishing at once.
+5. **`sy-usage-identity`**: *Attribution to principal and acting identity.* Outcome: usage
+   records carry `principal_id`, `acting_identity_id` and credential id and scope from the
+   run's binding; `acting_identity` budgets enabled (point (4)). Depends on 4 and on
+   SY-DEC-028 build entries 4 and 5 (`sy-credential-precedence`, `sy-two-party-audit`).
+   **Spec amendment: until those land, the item's spec says workspace and admitting actor;
+   no change to any SY-DEC-028 entry.** Acceptance test: `tests/test_usage_identity.py`
+   (a stay run by an acting identity names it and its principal; a direct stay has a null
+   identity; earlier records are not rewritten; an identity budget counts only its own
+   stays). Open points: stays with no run binding, a revoked identity's earlier usage.
+6. **`sy-console-usage`**: *Console: usage and budgets.* Outcome: the console shows totals
+   and the budgets (spent, held items, reset), with the list-price equivalent labelled as
+   such (point (2)); a budget set and raised from it. Depends on 2 and 3 (and 4 for the held
+   items). **Spec amendment: the console's usage view must show billed-basis and
+   list-price-equivalent money as separate lines, never one number; otherwise none.**
+   Acceptance test: console tests (`console/`) for the labels, the two lines and a spent
+   budget's held-items list. Open points: charts, export, a per-item usage panel.

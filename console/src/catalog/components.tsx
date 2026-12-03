@@ -323,21 +323,28 @@ function TableView({ p }: { p: Resolved }) {
   const cols = (Array.isArray(p.columns) ? p.columns : []).filter(
     (c: unknown): c is Col => typeof c === "object" && c !== null && typeof (c as Col).key === "string",
   );
+  // A column's identity for sorting: its key plus which same-keyed column it is, so reordering columns keeps the sort.
+  const seen = new Map<string, number>();
+  const ids = cols.map((c) => {
+    const n = seen.get(c.key) ?? 0;
+    seen.set(c.key, n + 1);
+    return `${n}:${c.key}`;
+  });
   const rows: Row[] = useMemo(
     () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
     [p.rows],
   );
-  const [sort, setSort] = useState<{ col: number; dir: 1 | -1 } | null>(null);
+  const [sort, setSort] = useState<{ col: string; dir: 1 | -1 } | null>(null);
   const [limit, setLimit] = useState(MAX_ROWS);
   const shown = useMemo(() => {
-    const col = sort ? cols[sort.col] : undefined;
+    const col = sort ? cols[ids.indexOf(sort.col)] : undefined;
     if (!sort || !col) return rows;
     const now = Date.now();
     return rows
       .map((r, i) => [r, i] as const)
       .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind, now) || i - j)
       .map(([r]) => r);
-  }, [rows, sort, cols]);
+  }, [rows, sort, cols, ids]);
   const params = (Array.isArray(p.linkFields) ? p.linkFields : []).filter(
     (q: unknown): q is { name: string; field: string } =>
       typeof q === "object" && q !== null && typeof (q as { field?: unknown }).field === "string",
@@ -368,11 +375,11 @@ function TableView({ p }: { p: Resolved }) {
       <TableHeader>
         <TableRow>
           {cols.map((c, i) => (
-            <TableHead key={i} aria-sort={sort?.col === i ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
+            <TableHead key={i} aria-sort={sort?.col === ids[i] ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
               <button
                 type="button"
-                className="font-medium hover:text-slate-900"
-                onClick={() => setSort((s) => (s?.col === i ? (s.dir === 1 ? { col: i, dir: -1 } : null) : { col: i, dir: 1 }))}
+                className="font-medium hover:underline"
+                onClick={() => setSort((s) => (s?.col === ids[i] ? (s.dir === 1 ? { col: ids[i], dir: -1 } : null) : { col: ids[i], dir: 1 }))}
               >
                 <InertText value={c.header} />
               </button>
