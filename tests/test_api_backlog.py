@@ -263,13 +263,18 @@ def test_rank_before_after_top_and_bottom(api: Api) -> None:
 def test_moves_into_one_gap_renumber_and_keep_one_order(api: Api) -> None:
     create(api, entry("gap-low", "proj-b"))
     create(api, entry("gap-high", "proj-b"))
-    create(api, entry("gap-mover", "proj-b"))
+    # The gap is closed to less than a midpoint's room, as a long run of moves into it leaves it
+    # (each halves it): the next move into it renumbers first.
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.backlog_entry SET rank = (SELECT rank FROM sortyard.backlog_entry"
+            " WHERE id = 'gap-low') + %s WHERE id = 'gap-high'",
+            [handlers.RANK_MIN_GAP / 2],
+        )
     expected = ["gap-low", "gap-high"]
-    # Every move goes just after gap-low, halving the gap each time, until it renumbers.
-    for n in range(80):
-        eid = "gap-mover" if n == 0 else f"gap-m{n}"
-        if n:
-            create(api, entry(eid, "proj-b"))
+    for n in range(3):
+        eid = f"gap-m{n}"
+        create(api, entry(eid, "proj-b"))
         assert rank(api, eid, {"after": "gap-low"}).status == 200
         expected.insert(1, eid)
     assert [each for each in order(api, "proj-b", limit="500") if each.startswith("gap-")] == (

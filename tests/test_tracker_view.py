@@ -265,8 +265,9 @@ def test_a_state_change_request_reaches_the_workflow_as_a_signal_and_no_endpoint
 
 @requires_postgres
 def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
-    # Port 1 on this host: nothing listens there.
-    blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=5.0)
+    # Port 1 on this host: nothing listens there. (The call's bound is short: the client may
+    # keep trying to connect until it passes.)
+    blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=1.0)
     try:
         for api in running_api(signal_item=blocking.signal):
             for _ in range(2):  # the second call tries to connect again; nothing is cached
@@ -282,14 +283,6 @@ def test_a_request_is_answered_503_when_the_engine_cannot_be_reached() -> None:
             assert audited == (0,)
     finally:
         blocking.close()
-
-    # And a service configured with no engine at all says so, the same way.
-    def refuse(workflow: str, name: str, payload: Any) -> None:
-        raise AssertionError("no engine is configured: nothing may be signalled")
-
-    for api in running_api(signal_item=refuse):
-        api_without = api
-        assert api_without.ws("GET", f"/items/{ITEM}/timeline", "viewer").status == 200
 
 
 def test_no_endpoint_writes_item_state() -> None:

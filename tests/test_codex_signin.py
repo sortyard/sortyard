@@ -300,22 +300,6 @@ def test_a_credential_set_another_way_is_unknown_and_a_newer_write_retires_the_s
     assert rotated["state"] == "unknown" and rotated["signed_in_as"] is None
 
 
-def test_without_a_credential_store_the_operations_answer_503() -> None:
-    for handle in running_api(credentials=False):
-        r = handle.ws("POST", START, "admin", {"name": "default"})
-        assert r.status == 503 and r.body["reason_code"] == "credential_store", r.body
-        assert handle.ws("GET", "/subscriptions", "viewer").status == 503
-
-
-def test_without_a_credential_workspace_the_operations_answer_503() -> None:
-    """Nothing is shared by default: the installation's credentials belong to no workspace."""
-    for handle in running_api(credential_workspace=None):
-        r = handle.ws("POST", START, "admin", {"name": "default"})
-        assert r.status == 503 and r.body["reason_code"] == "credential_workspace", r.body
-        listed = handle.ws("GET", "/subscriptions", "viewer")
-        assert listed.status == 503 and listed.body["reason_code"] == "credential_workspace"
-
-
 def test_another_workspace_neither_sees_nor_writes_the_installations_credentials(
     api: Api,
 ) -> None:

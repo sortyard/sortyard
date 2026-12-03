@@ -55,6 +55,21 @@ jobs:
       PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v4
+      # The image builds from the checkout alone, so it builds while the checks below run
+      # (I103); "Container image build" waits for it and fails the job on its failure.
+      - name: Container image build (started)
+        run: |
+          # The status is written whether the build passes or fails (the step's shell is
+          # `bash -e`), and appears whole: written aside, then moved into place.
+          (
+            if docker build -t ghcr.io/sortyard/sortyard:ci . > /tmp/image-build.log 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            echo "$status" > /tmp/image-build.status.part
+            mv /tmp/image-build.status.part /tmp/image-build.status
+          ) > /dev/null 2>&1 &
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -90,8 +105,9 @@ jobs:
       - name: Console build
         working-directory: console
         run: npm run build
+      # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
       - name: Test
-        run: pytest tests
+        run: pytest tests -n auto --durations=50
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)
         run: pytest spec
@@ -100,7 +116,12 @@ jobs:
       - name: Helm chart render
         run: helm template sortyard charts/sortyard > /dev/null
       - name: Container image build
-        run: docker build -t ghcr.io/sortyard/sortyard:ci .
+        run: |
+          # Bounded: ten minutes, far past the build's usual half minute.
+          for _ in $(seq 1 600); do [ -f /tmp/image-build.status ] && break; sleep 1; done
+          cat /tmp/image-build.log
+          test -f /tmp/image-build.status
+          test "$(cat /tmp/image-build.status)" = 0
       - name: Container image smoke
         run: |
           docker run --rm ghcr.io/sortyard/sortyard:ci sortyard-api --help

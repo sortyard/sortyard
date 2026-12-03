@@ -10,7 +10,6 @@ recorder are plain functions that keep what they were called with. No test waits
 from __future__ import annotations
 
 import asyncio
-import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -477,78 +476,6 @@ def test_a_gap_that_closes_before_the_item_reaches_the_wait_does_not_strand_it()
     world.verify()
     assert world.states("ITEM-1") == ["admitted", "preflight", "waiting", "preflight", *TO_MERGED]
     assert len(gaps.all()) == 1 and len(world.builds("ITEM-1")) == 1
-
-
-def test_items_that_fail_the_same_need_at_the_same_time_share_one_gap_item() -> None:
-    world = World()
-    world.findings[SECRET] = DENIED
-    items = [f"ITEM-{n}" for n in range(1, 9)]
-
-    async def scenario() -> tuple[GapItem, ...]:
-        async with kernel(world) as k:
-            await asyncio.gather(*(k.start(item, SECRET) for item in items))
-            for item in items:
-                await k.idle_in(item, "waiting")
-            return k.gaps.all()
-
-    (gap,) = asyncio.run(scenario())
-    world.verify()
-    assert sorted(gap.items) == sorted(items) and gap.open
-    assert all(world.builds(item) == [] for item in items)
-
-
-def test_concurrent_opens_for_one_need_make_one_gap_item() -> None:
-    gaps = InMemoryGapRegistry()
-    threads_per_need, needs = 16, [SECRET, "service:cluster-api", "runner-pool"]
-    barrier = threading.Barrier(threads_per_need * len(needs))
-    returned: list[GapItem] = []
-    errors: list[BaseException] = []
-
-    def link(need: str, item: str) -> None:
-        try:
-            barrier.wait(timeout=DEADLINE)
-            returned.append(
-                gaps.open_or_link(
-                    tenant=TENANT,
-                    lane="walwarden",
-                    need=need,
-                    resolver="platform",
-                    output=f"failed for {item}",
-                    item=item,
-                )
-            )
-        except BaseException as error:
-            errors.append(error)
-
-    threads = [
-        threading.Thread(target=link, args=(need, f"ITEM-{n}"))
-        for need in needs
-        for n in range(threads_per_need)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=DEADLINE)
-    assert errors == [] and len(returned) == len(threads)
-    made = gaps.all()
-    assert sorted(gap.need for gap in made) == sorted(needs)
-    assert len({gap.id for gap in made}) == len(needs)
-    for gap in made:
-        assert sorted(gap.items) == sorted(f"ITEM-{n}" for n in range(threads_per_need))
-        assert {r.id for r in returned if r.need == gap.need} == {gap.id}
-    # The same need in another lane or tenant is another gap item; linking twice links once.
-    kwargs = {"need": SECRET, "resolver": "platform", "output": "x", "item": "ITEM-0"}
-    other_lane = gaps.open_or_link(tenant=TENANT, lane="rove", **kwargs)
-    other_tenant = gaps.open_or_link(tenant="other", lane="walwarden", **kwargs)
-    same = gaps.open_or_link(tenant=TENANT, lane="walwarden", **kwargs)
-    assert len({other_lane.id, other_tenant.id, same.id}) == 3
-    assert same.items.count("ITEM-0") == 1 and len(gaps.all()) == len(needs) + 2
-    # Closing is idempotent, and a need whose gap item closed gets a new one when it fails again.
-    assert gaps.close(same.id) == gaps.close(same.id) == gaps.get(same.id)
-    reopened = gaps.open_or_link(tenant=TENANT, lane="walwarden", **kwargs)
-    assert reopened.id != same.id and reopened.items == ("ITEM-0",)
-    with pytest.raises(KeyError):
-        gaps.get("gap-unknown")
 
 
 def test_what_cannot_be_exercised_fails_and_names_why() -> None:

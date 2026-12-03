@@ -24,8 +24,6 @@ from email.message import Message
 from email.parser import BytesParser
 from importlib.metadata import version
 
-import pytest
-
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # The FSL-1.1-ALv2 template (getsentry/fsl.software) with the Notice line filled in. If the
@@ -55,9 +53,7 @@ class Distribution:
     licences: dict[str, bytes]
 
 
-@pytest.fixture(scope="module")
-def distributions(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Distribution]:
-    work = tmp_path_factory.mktemp("licence-build")
+def build_distributions(work: pathlib.Path) -> dict[str, Distribution]:
     source = work / "source"
     shutil.copytree(
         ROOT,
@@ -120,13 +116,6 @@ def distributions(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Distrib
     return {"sdist": source_distribution, "wheel": wheel_distribution}
 
 
-@pytest.fixture(params=["sdist", "wheel"])
-def distribution(
-    request: pytest.FixtureRequest, distributions: dict[str, Distribution]
-) -> Distribution:
-    return distributions[str(request.param)]
-
-
 def _flat(text: str) -> str:
     """Collapse line wrapping so wrapped prose compares equal to the one-line statement."""
     return " ".join(text.split())
@@ -138,53 +127,57 @@ def test_build_backend_is_provisioned_at_a_pinned_version() -> None:
     assert version("setuptools") == "80.9.0"
 
 
-def test_distribution_publishes_fsl_metadata_and_all_licence_files(
-    distribution: Distribution,
+def _distribution_publishes_fsl_metadata_and_all_licence_files(
+    distributions: dict[str, Distribution],
 ) -> None:
-    assert distribution.metadata["License-Expression"] == "FSL-1.1-ALv2"
-    assert set(distribution.metadata.get_all("License-File", [])) == LICENCE_FILES
-    assert set(distribution.licences) == LICENCE_FILES
-    assert distribution.metadata["License"] is None
-    assert not OPEN_SOURCE.search(str(distribution.metadata["Summary"]))
+    for distribution in distributions.values():
+        assert distribution.metadata["License-Expression"] == "FSL-1.1-ALv2"
+        assert set(distribution.metadata.get_all("License-File", [])) == LICENCE_FILES
+        assert set(distribution.licences) == LICENCE_FILES
+        assert distribution.metadata["License"] is None
+        assert not OPEN_SOURCE.search(str(distribution.metadata["Summary"]))
 
 
-def test_license_md_is_the_exact_fsl_text(distribution: Distribution) -> None:
-    data = distribution.licences["LICENSE.md"]
-    assert hashlib.sha256(data).hexdigest() == LICENSE_MD_SHA256
-    text = data.decode()
-    assert "FSL-1.1-ALv2" in text
-    assert "Copyright 2026 NONCE LOGIC LLC" in text
-    assert data.endswith(b".\n") and not data.endswith(b"\n\n")
+def _license_md_is_the_exact_fsl_text(distributions: dict[str, Distribution]) -> None:
+    for distribution in distributions.values():
+        data = distribution.licences["LICENSE.md"]
+        assert hashlib.sha256(data).hexdigest() == LICENSE_MD_SHA256
+        text = data.decode()
+        assert "FSL-1.1-ALv2" in text
+        assert "Copyright 2026 NONCE LOGIC LLC" in text
+        assert data.endswith(b".\n") and not data.endswith(b"\n\n")
 
 
-def test_notice_states_licence_conversion_spec_exception_and_earlier_versions(
-    distribution: Distribution,
+def _notice_states_licence_conversion_spec_exception_and_earlier_versions(
+    distributions: dict[str, Distribution],
 ) -> None:
-    notice = _flat(distribution.licences["NOTICE"].decode())
-    assert NOTICE_TEXT in notice
-    for phrase in (
-        "FSL-1.1-ALv2",
-        "Competing Use",
-        "Each version becomes available under the Apache License, Version 2.0 on the second "
-        "anniversary",
-        "The spec/ directory is licensed under the Apache License, Version 2.0",
-        "published before the commit that added this notice",
-        "remain available under it",
-    ):
-        assert phrase in notice, phrase
+    for distribution in distributions.values():
+        notice = _flat(distribution.licences["NOTICE"].decode())
+        assert NOTICE_TEXT in notice
+        for phrase in (
+            "FSL-1.1-ALv2",
+            "Competing Use",
+            "Each version becomes available under the Apache License, Version 2.0 on the second "
+            "anniversary",
+            "The spec/ directory is licensed under the Apache License, Version 2.0",
+            "published before the commit that added this notice",
+            "remain available under it",
+        ):
+            assert phrase in notice, phrase
 
 
-def test_published_readme_carries_notice_and_says_source_available(
-    distribution: Distribution,
+def _published_readme_carries_notice_and_says_source_available(
+    distributions: dict[str, Distribution],
 ) -> None:
-    assert distribution.metadata["Description-Content-Type"] == "text/markdown"
-    readme = distribution.metadata.get_payload()
-    assert isinstance(readme, str)
-    assert "## Licence" in readme
-    section = readme.split("## Licence", 1)[1].split("\n## ", 1)[0]
-    assert NOTICE_TEXT in _flat(section)
-    assert "source-available" in readme
-    assert not OPEN_SOURCE.search(readme)
+    for distribution in distributions.values():
+        assert distribution.metadata["Description-Content-Type"] == "text/markdown"
+        readme = distribution.metadata.get_payload()
+        assert isinstance(readme, str)
+        assert "## Licence" in readme
+        section = readme.split("## Licence", 1)[1].split("\n## ", 1)[0]
+        assert NOTICE_TEXT in _flat(section)
+        assert "source-available" in readme
+        assert not OPEN_SOURCE.search(readme)
 
 
 def test_checkout_licence_configuration() -> None:
@@ -197,12 +190,29 @@ def test_checkout_licence_configuration() -> None:
     assert not (ROOT / "LICENSE").exists()
 
 
-def test_distribution_preserves_the_apache_licence_for_spec_and_future_use(
-    distribution: Distribution,
+def _distribution_preserves_the_apache_licence_for_spec_and_future_use(
+    distributions: dict[str, Distribution],
 ) -> None:
-    data = distribution.licences["LICENSE-APACHE"]
-    assert hashlib.sha256(data).hexdigest() == APACHE_SHA256
-    assert (ROOT / "spec" / "LICENSE").read_bytes() == data
-    apache = data.decode()
-    assert "Apache License" in apache and "Version 2.0, January 2004" in apache
-    assert "END OF TERMS AND CONDITIONS" in apache
+    for distribution in distributions.values():
+        data = distribution.licences["LICENSE-APACHE"]
+        assert hashlib.sha256(data).hexdigest() == APACHE_SHA256
+        assert (ROOT / "spec" / "LICENSE").read_bytes() == data
+        apache = data.decode()
+        assert "Apache License" in apache and "Version 2.0, January 2004" in apache
+        assert "END OF TERMS AND CONDITIONS" in apache
+
+
+def test_the_sdist_and_the_wheel_built_from_it_publish_the_fsl_terms_and_licence_files(
+    tmp_path: pathlib.Path,
+) -> None:
+    """One build, one test: each check below runs on both distributions (I103: the build was
+    made again on every parallel worker that ran one of the checks)."""
+    distributions = build_distributions(tmp_path)
+    for check in (
+        _distribution_publishes_fsl_metadata_and_all_licence_files,
+        _license_md_is_the_exact_fsl_text,
+        _notice_states_licence_conversion_spec_exception_and_earlier_versions,
+        _published_readme_carries_notice_and_says_source_available,
+        _distribution_preserves_the_apache_licence_for_spec_and_future_use,
+    ):
+        check(distributions)

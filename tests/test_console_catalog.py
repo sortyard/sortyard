@@ -182,21 +182,33 @@ def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
         yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
+_NODE_LOOP = (
+    "const rl = require('readline').createInterface({input: process.stdin});"
+    "rl.on('line', (line) => { const [p, s] = JSON.parse(line);"
+    " process.stdout.write(String(new RegExp(p, 'u').test(s)) + '\\n'); });"
+)
+
+
+@functools.cache
+def _node() -> subprocess.Popen[str]:
+    """One node process for every match (a process per match cost seconds, I103)."""
+    return subprocess.Popen(
+        ["node", "-e", _NODE_LOOP],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
 @functools.cache
 def _node_matches(pattern: str, instance: str) -> bool:
-    out = subprocess.run(
-        [
-            "node",
-            "-e",
-            "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
-            pattern,
-            instance,
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return out.stdout == "true"
+    node = _node()
+    assert node.stdin is not None and node.stdout is not None
+    node.stdin.write(json.dumps([pattern, instance]) + "\n")
+    node.stdin.flush()
+    answer = node.stdout.readline().strip()
+    assert answer in ("true", "false"), answer
+    return answer == "true"
 
 
 _Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})

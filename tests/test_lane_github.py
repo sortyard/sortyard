@@ -998,12 +998,16 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
 BIG = 4 * 4096
 
 
-def red_world(w: World, names: list[str], **more: Any) -> tuple[CiAdapter, Any]:
-    """Every name failed on the pull request's head; `more` is given to each check."""
+def red_world(
+    w: World, names: list[str], first: dict[str, Any] | None = None, **more: Any
+) -> tuple[CiAdapter, Any]:
+    """Every name failed on the pull request's head; `more` is given to each check, and
+    `first`, when given, to the first five instead: the only ones whose output is read, so the
+    rest need not make every listing page megabytes long."""
     w.fake.granted["walwarden"]["actions"] = "read"
     head = w.open().head
-    for name in names:
-        w.fake.check(w.repo, head, name, "failure", **more)
+    for n, name in enumerate(names):
+        w.fake.check(w.repo, head, name, "failure", **(first if first and n < 5 else more))
     return CiAdapter(w.port, w.target_of), head
 
 
@@ -1055,7 +1059,7 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         "log": b"\xf0\x9f\x98\x80\n" * BIG,
     }
     with world() as w:
-        ci, _ = red_world(w, names, **heavy)
+        ci, _ = red_world(w, names, first=heavy, output={"title": "T", "summary": "S"}, log=b"L\n")
         red = ci(call("checking"))
         assert red is not None
         detail = red["detail"]
@@ -1162,10 +1166,15 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
     pool = ["é", "😀", "\0", "\n", '"', "\\", "\x01", "\x7f", "a", " ", "\ud800", "漢"]
 
     def text(limit: int) -> str:
+        if worst:  # as long as allowed, of the characters JSON writes longest
+            return "".join(rng.choice(["\ud800", "\x01", "\0"]) for _ in range(limit))
         return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
 
-    for _ in range(300):
-        share = rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
+    # Random texts, after the worst case at each share.
+    for round in range(40):
+        worst = round < 3
+        share = [LEAST, ENTRY, (LEAST + ENTRY) // 2][round] if worst else 0
+        share = share or rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
         entries = [
             entry_of(
                 text(500),
@@ -1244,7 +1253,7 @@ def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Endless)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1273,7 +1282,7 @@ def test_headers_that_drip_do_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1305,27 +1314,6 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
     )
     assert (list(runs), lost) == (list("BCDEZA"), "")
     assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
-
-
-def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
-    """with 514 failed checks the observation stays under 150,000 bytes and names every check:
-    the names and the finding are whole, and the field takes what they leave"""
-    for width in (57, 60):  # names of 67 and 70 characters, with five large outputs
-        names = [f"check-{n:03d}-" + "n" * width for n in range(514)]
-        heavy = {
-            "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
-            "log": b"\xf0\x9f\x98\x80\n" * BIG,
-        }
-        with world() as w:
-            ci, _ = red_world(w, names, **heavy)
-            red = ci(call("checking"))
-            assert red is not None
-            detail = red["detail"]
-            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
-            assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
-            checks = detail["output"]["checks"]
-            assert len(checks) == 5 and all(e["check"] in names for e in checks)
-            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks)
 
 
 def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
@@ -1416,11 +1404,17 @@ def engine_bytes(value: Any) -> int:
 def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
     """with 514 distinct long names the field has its fixed shares: five entries, each name
     whole or left to its index, the literal conclusion never cut, measured as the engine
-    stores it"""
-    for width in (67, 120, 137, 142, 1_200):
+    stores it; the names and the finding are whole, and the field takes what they leave, with
+    five large outputs too"""
+    heavy = {
+        "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
+        "log": b"\xf0\x9f\x98\x80\n" * BIG,
+    }
+    for width in (67, 70, 137, 142, 1_200):
         names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
         with world() as w:
-            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            light = {"output": {"title": "T", "summary": "S"}, "log": b"L\n"}
+            ci, _ = red_world(w, names, first=heavy, **light)
             red = ci(call("checking"))
             assert red is not None
             detail = red["detail"]
@@ -1431,8 +1425,11 @@ def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
                 continue
             checks = detail["output"]["checks"]
             assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["finding"].count(",") == 513, width
             assert engine_bytes(detail["output"]) <= CAP
             assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks), width
             for e in checks:
                 assert e["check"] == detail["failed"][e["index"]]
 
