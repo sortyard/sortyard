@@ -28,11 +28,13 @@ type Cred = {
 type Flow = Record<string, unknown> & { flow_id: string; provider: string; name: string; state: string };
 
 let store: Record<string, { cred: Cred; value: string }>;
-let flows: Record<string, Flow & { step: number }>;
+let flows: Record<string, Flow & { step: number; submitted?: boolean }>;
 let codexApproved: boolean;
 let claudeStart: number;
 let codes: string[];
 let startStatus: number;
+// Holds the answer to a call of `method` on a sign-in until `until` settles.
+let hold: { method: string; until: Promise<void> } | null;
 
 function seed() {
   store = {
@@ -54,10 +56,11 @@ function seed() {
   claudeStart = 0;
   codes = [];
   startStatus = 201;
+  hold = null;
 }
 
 function view(f: Flow & { step: number }): Flow {
-  const { step: _step, ...rest } = f;
+  const { step: _step, submitted: _submitted, ...rest } = f;
   return rest;
 }
 
@@ -112,7 +115,7 @@ function advance(f: Flow & { step: number }) {
     delete f.interval_seconds;
   }
   if (f.provider === "claude" && f.state === "pending") {
-    if (codes.length) {
+    if (f.submitted) {
       signedIn("claude", f.name, "claude account");
       Object.assign(f, { state: "complete", reason: "signed in" });
       delete f.authorize_url;
@@ -140,13 +143,14 @@ function fakeApi(role: string) {
           { type: "about:blank", title: "Service Unavailable", status: 503, detail: "Claude sign-in is not configured" },
           { status: 503 },
         );
-      expect(body).toEqual({ name: "default" });
+      expect(Object.keys(body)).toEqual(["name"]);
+      expect(body.name).toMatch(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/);
       const provider = start[1];
       const id = `${provider}-${Object.keys(flows).length + 1}`;
       const f: Flow & { step: number } = {
         flow_id: id,
         provider,
-        name: "default",
+        name: body.name,
         state: "pending",
         reason: null,
         expires_at: "2026-12-03T12:15:00Z",
@@ -163,6 +167,7 @@ function fakeApi(role: string) {
       if (!admin) return forbidden();
       const f = flows[one[2]];
       if (!f) return new Response("{}", { status: 404 });
+      if (hold && method === hold.method) await hold.until;
       if (method === "GET") {
         advance(f);
         return Response.json(view(f));
@@ -170,6 +175,7 @@ function fakeApi(role: string) {
       if (method === "POST") {
         expect(Object.keys(body)).toEqual(["code"]);
         codes.push(body.code);
+        f.submitted = true;
         delete f.authorize_url;
         return Response.json(view(f));
       }
@@ -255,9 +261,10 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
   expect(signed.getByText("dev@example.com")).toBeTruthy();
   expect(codex.queryByLabelText("User code")).toBeNull();
 
-  // Claude: starting, then the authorize link and a field for the code; the code is sent once
-  // and cleared from the page, and the sign-in completes on the next poll.
-  fireEvent.click(claude.getByRole("button", { name: "Sign in again" }));
+  // Claude: "Sign in again" on a credential signs that one in, not `default`. Starting, then the
+  // authorize link and a field for the code; the code is sent once and cleared from the page,
+  // and the sign-in completes on the next poll.
+  fireEvent.click(old.getByRole("button", { name: "Sign in again" }));
   expect(await claude.findByText("Starting Claude's sign-in…")).toBeTruthy();
   const link = await claude.findByRole("link", { name: "Claude's sign-in page" });
   expect(link.getAttribute("href")).toBe("https://claude.ai/oauth/authorize?code=true&state=abc");
@@ -265,7 +272,11 @@ test("Codex sign-in shows the user code and completes on poll; Claude sign-in su
   fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
   expect(await claude.findByRole("status")).toBeTruthy();
   expect(codes).toEqual([CODE]);
-  expect(within(await claude.findByRole("listitem", { name: "Claude Code default" })).getByText("Working")).toBeTruthy();
+  await waitFor(() =>
+    expect(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByText("Working")).toBeTruthy(),
+  );
+  expect(claude.queryByRole("listitem", { name: "Claude Code default" })).toBeNull();
+  expect(flows["claude-2"].name).toBe("old");
   const submit = fn.mock.calls.find(([u, init]) => init?.method === "POST" && String(u).endsWith("/sign-in/claude-2"));
   expect(JSON.parse(String(submit?.[1]?.body))).toEqual({ code: CODE });
   expect(pageText()).not.toContain(CODE);
@@ -338,7 +349,94 @@ test("a pending sign-in is picked up again, can be cancelled, and a refused star
   expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
 
   startStatus = 503;
-  fireEvent.click(claude.getByRole("button", { name: "Sign in again" }));
+  fireEvent.click(within(claude.getByRole("listitem", { name: "Claude Code old" })).getByRole("button", { name: "Sign in again" }));
   expect((await claude.findByRole("alert")).textContent).toBe("Not started: Claude sign-in is not configured.");
   expect(claudeStart).toBe(0);
+});
+
+test("another subscription is added under a new name, and a taken or malformed name is refused", async () => {
+  fakeApi("admin");
+  const { claude } = await openSubscriptions();
+  fireEvent.click(claude.getByRole("button", { name: "Add another subscription" }));
+  const name = claude.getByLabelText("Name of the new subscription");
+  fireEvent.change(name, { target: { value: "old" } });
+  expect((claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(name, { target: { value: "Team_B" } });
+  expect((claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(name, { target: { value: "team-b" } });
+  fireEvent.click(claude.getByRole("button", { name: "Sign in" }));
+  expect(await claude.findByText("Writes the credential team-b.", { exact: false })).toBeTruthy();
+  expect(flows["claude-1"].name).toBe("team-b");
+});
+
+test("a late answer about a cancelled sign-in does not replace the newer one", async () => {
+  const fn = fakeApi("admin");
+  const { claude } = await openSubscriptions();
+  const old = () => within(claude.getByRole("listitem", { name: "Claude Code old" }));
+  fireEvent.click(old().getByRole("button", { name: "Sign in again" }));
+  await claude.findByRole("link", { name: "Claude's sign-in page" });
+  let release: () => void = () => {};
+  hold = { method: "POST", until: new Promise<void>((r) => (release = r)) };
+  fireEvent.change(claude.getByLabelText("Code from Claude"), { target: { value: CODE } });
+  fireEvent.click(claude.getByRole("button", { name: "Submit code" }));
+  await waitFor(() =>
+    expect(fn.mock.calls.some(([u, init]) => init?.method === "POST" && String(u).endsWith("/sign-in/claude-1"))).toBe(true),
+  );
+  hold = null;
+  fireEvent.click(claude.getByRole("button", { name: "Cancel sign-in" }));
+  expect((await claude.findByRole("alert")).textContent).toBe("cancelled by op-admin");
+  fireEvent.click(old().getByRole("button", { name: "Sign in again" }));
+  expect(await claude.findByText("Writes the credential old.", { exact: false })).toBeTruthy();
+  await waitFor(() => expect(Object.keys(flows)).toEqual(["claude-1", "claude-2"]));
+  release();
+  // The submit's answer (about claude-1) arrives; the panel still follows claude-2.
+  await new Promise((r) => setTimeout(r, 50));
+  expect(claude.queryByRole("alert")).toBeNull();
+  expect(claude.getByRole("button", { name: "Cancel sign-in" })).toBeTruthy();
+  fireEvent.click(claude.getByRole("button", { name: "Cancel sign-in" }));
+  await waitFor(() => expect(flows["claude-2"].state).toBe("failed"));
+});
+
+test("a sign-in the API no longer has ends, and Sign in comes back", async () => {
+  flows["codex-9"] = {
+    flow_id: "codex-9",
+    provider: "codex",
+    name: "default",
+    state: "pending",
+    reason: null,
+    expires_at: "2026-12-03T12:15:00Z",
+    user_code: "WXYZ-9876",
+    verification_url: "https://auth.openai.com/codex/device",
+    interval_seconds: 5,
+    step: 0,
+  };
+  fakeApi("admin");
+  const { codex } = await openSubscriptions();
+  expect((await codex.findByLabelText("User code")).textContent).toBe("WXYZ-9876");
+  delete flows["codex-9"]; // deleted an hour after it ended: the next poll is a 404
+  expect((await codex.findByRole("alert")).textContent).toMatch(/no longer on record/);
+  expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
+});
+
+test("a removed credential leaves the page even when the next read fails, which can be retried", async () => {
+  const fn = fakeApi("admin");
+  const real = fn.getMockImplementation()!;
+  let failReads = false;
+  fn.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (failReads && url === `${WS}/subscriptions`)
+      return Response.json({ type: "about:blank", title: "Service Unavailable", status: 503, detail: "store down" }, { status: 503 });
+    return real(url, init);
+  });
+  const { claude } = await openSubscriptions();
+  const row = within(claude.getByRole("listitem", { name: "Claude Code old" }));
+  failReads = true;
+  fireEvent.click(row.getByRole("button", { name: "Remove" }));
+  fireEvent.click(row.getByRole("button", { name: "Remove old" }));
+  expect((await claude.findByRole("status")).textContent).toBe("Removed old.");
+  expect(claude.queryByRole("listitem", { name: "Claude Code old" })).toBeNull();
+  expect(await screen.findByText(/could not be read again: store down/)).toBeTruthy();
+  failReads = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText(/could not be read again/)).toBeNull());
+  expect(claude.queryByRole("listitem", { name: "Claude Code old" })).toBeNull();
 });
