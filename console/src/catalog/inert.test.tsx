@@ -284,6 +284,18 @@ describe("hostile values the console does not link", () => {
       r.unmount();
     }
   });
+  test("a param bound to a number or boolean is no link, as a literal one is not; a bound string links", () => {
+    const props = { label: "go", route: "/overview/{id}", params: [{ name: "id", value: { "@path": "/v" } }] };
+    for (const v of [123, true, null]) {
+      const r = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v })} />);
+      expect(r.container.querySelector("a, [href]"), JSON.stringify(v)).toBeNull();
+      expect(r.container.textContent).toContain("go");
+      r.unmount();
+    }
+    const ok = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v: "123" })} />);
+    expect(ok.container.querySelector("a")!.getAttribute("href")).toBe("#/overview/123");
+    ok.unmount();
+  });
 });
 
 test("a function call inside Link params leaves the label and every sibling, in every message shape", () => {

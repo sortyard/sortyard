@@ -617,7 +617,7 @@
    }
   },
   {
-   "valid": false,
+   "valid": true,
    "component": {
     "id": "b",
     "component": "Board",
@@ -631,6 +631,59 @@
        "i0"
       ],
       "extra": "x"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "sy-q",
+      "title": "Queued",
+      "milestone_id": null,
+      "risk_tier": "low",
+      "state": null,
+      "owner": null,
+      "limit": null,
+      "reason": null,
+      "entered_at": null,
+      "age_seconds": 7,
+      "blocked_by": [],
+      "ended_blockers": {}
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": null,
+      "title": "t",
+      "state": "s"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t"
      }
     ],
     "group_by": "state"

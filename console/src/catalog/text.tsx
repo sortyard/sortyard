@@ -53,7 +53,10 @@ export function routeHref(
   const byName = new Map<string, string>();
   for (const p of params) {
     if (typeof p?.name !== "string" || !used.has(p.name) || byName.has(p.name)) return null;
-    byName.set(p.name, literal(p.value));
+    // A value is a string as resolved: a bound number or boolean is not stringified into a link,
+    // as a literal one is not (the schema types a param value Text).
+    if (typeof p.value !== "string") return null;
+    byName.set(p.name, p.value);
   }
   let path = t;
   for (const name of used) {

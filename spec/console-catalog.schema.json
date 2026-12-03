@@ -326,13 +326,13 @@
     },
     "BoardItem": {
       "type": "object",
-      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds.",
+      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds; null is absent; other fields are not read.",
       "required": [
         "id",
         "title",
         "state"
       ],
-      "additionalProperties": false,
+      "additionalProperties": true,
       "properties": {
         "id": {
           "$ref": "#/$defs/TextValue"
@@ -341,13 +341,34 @@
           "$ref": "#/$defs/TextValue"
         },
         "owner": {
-          "$ref": "#/$defs/TextValue"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
-          "$ref": "#/$defs/TextValue"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state_kind": {
-          "$ref": "#/$defs/TextValue"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "age_seconds": {
           "oneOf": [
@@ -357,11 +378,21 @@
             },
             {
               "$ref": "#/$defs/PathBinding"
+            },
+            {
+              "type": "null"
             }
           ]
         },
         "reason": {
-          "$ref": "#/$defs/TextValue"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "blocked_by": {
           "oneOf": [
@@ -373,6 +404,9 @@
             },
             {
               "$ref": "#/$defs/PathBinding"
+            },
+            {
+              "type": "null"
             }
           ]
         }

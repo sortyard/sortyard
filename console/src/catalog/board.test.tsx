@@ -84,7 +84,17 @@ describe("Board", () => {
   });
 
   test("a route that is unknown, or whose placeholder is not the id_param, leaves cards unlinked", () => {
-    expect(board({ items, group_by: "state", route: "/nowhere" }).querySelector("a")).toBeNull();
+    // An unknown literal route leaves the cards, unlinked, as the same route from a binding does.
+    const literal = board({ items, group_by: "state", route: "/nowhere" });
+    expect(literal.querySelector("a")).toBeNull();
+    const text = literal.textContent ?? "";
+    for (const s of ["Alpha", "Reason: needs a credential", "Blocked by: sy-a, sy-z", "/nowhere"]) expect(text).toContain(s);
+    const shown = columnsOf(literal);
+    expect(shown.map((x) => x.cards.length)).toEqual([2, 1, 1]);
+    cleanup();
+    const bound = board({ items, group_by: "state", route: { "@path": "/r" } }, { r: "/nowhere" });
+    expect(bound.querySelector("a")).toBeNull();
+    expect(columnsOf(bound)).toEqual(shown);
     cleanup();
     const c = board({ items, group_by: "state", route: "/overview/{id}", id_param: "other" });
     expect(c.querySelector("a")).toBeNull();
@@ -126,5 +136,27 @@ describe("Board links from model text", () => {
   test("a supplied route that resolves to nothing leaves cards unlinked", () => {
     const c = board({ items, group_by: "state", route: { "@path": "/target" } });
     expect(c.querySelector("a")).toBeNull();
+  });
+});
+
+describe("Board items as the API lists them", () => {
+  // getProjectQueue: nullable fields, and fields a card does not show.
+  const queue = [
+    { id: "sy-q", title: "Queued", milestone_id: null, risk_tier: "low", state: null, owner: null, limit: null, reason: null, entered_at: null, age_seconds: 7, blocked_by: [], ended_blockers: {} },
+    { id: "sy-w", title: "Waiting", milestone_id: "m1", risk_tier: null, state: "waiting", owner: "worker-1", limit: "limit-text", reason: "needs a credential", entered_at: "2026-12-03T00:00:00+00:00", age_seconds: 90061, blocked_by: ["sy-q"], ended_blockers: { "sy-x": "withdrawn" } },
+  ];
+  const cardsOf = (c: HTMLElement) => columnsOf(c).map((x) => ({ title: x.title, cards: x.cards }));
+
+  test("render inline as they do through a binding", () => {
+    const inline = board({ items: queue, group_by: "state" });
+    const shown = cardsOf(inline);
+    expect(shown.map((x) => x.title)).toEqual(["(none)", "waiting"]);
+    const text = inline.textContent ?? "";
+    for (const s of ["Queued", "Waiting", "worker-1", "Reason: needs a credential", "Blocked by: sy-q", "1d 1h"]) expect(text).toContain(s);
+    for (const s of ["low", "m1", "withdrawn", "limit-text", "null"]) expect(text).not.toContain(s);
+    expect(inline.querySelectorAll("a").length).toBe(2);
+    cleanup();
+    const bound = board({ items: { "@path": "/items" }, group_by: "state" }, { items: queue });
+    expect(cardsOf(bound)).toEqual(shown);
   });
 });

@@ -32,18 +32,20 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+// An item as the API lists it (getProjectQueue): a field other than id and title may be null, and
+// the fields a card does not show (milestone_id, risk_tier, limit, ...) are allowed and not read.
 const BoardItem = z
   .object({
     id: Text,
     title: Text,
-    owner: Text.optional(),
-    state: Text,
-    state_kind: Text.optional(),
-    age_seconds: z.union([z.number().int().min(0), path]).optional(),
-    reason: Text.optional(),
-    blocked_by: z.union([z.array(Text), path]).optional(),
+    owner: Text.nullable().optional(),
+    state: Text.nullable(),
+    state_kind: Text.nullable().optional(),
+    age_seconds: z.union([z.number().int().min(0), path]).nullable().optional(),
+    reason: Text.nullable().optional(),
+    blocked_by: z.union([z.array(Text), path]).nullable().optional(),
   })
-  .strict();
+  .passthrough();
 
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
@@ -108,7 +110,7 @@ function define(
   name: string,
   bind: Shape,
   render: (p: Resolved, buildChild: Rendering["buildChild"], raw: Resolved) => ReactNode,
-  invalid: (p: Resolved) => ReactNode = () => null,
+  invalid: (p: Resolved, buildChild: Rendering["buildChild"], raw: Resolved) => ReactNode = () => null,
 ) {
   const keys = Object.keys(bind);
   const impl = createComponentImplementation(
@@ -122,7 +124,7 @@ function define(
       const raw: Resolved = { id: model.id, component: model.type };
       for (const k of keys) if (Object.hasOwn(model.properties as object, k)) raw[k] = (model.properties as Resolved)[k];
       const rawOk = isValidComponent(raw);
-      return rawOk ? render(declared, buildChild, raw) : invalid(declared);
+      return rawOk ? render(declared, buildChild, raw) : invalid(declared, buildChild, raw);
     }) as never,
   );
   return { ...impl, tagName: `sortyard-console-${name.toLowerCase()}`, element: class extends PlainHost {} };
@@ -363,17 +365,21 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   );
 }
 
-// What the library binds each literal item by: every string a Text, the rest left as sent.
-const BOUND_ITEM = z.object({
-  id: Text,
-  title: Text,
-  owner: Text.optional(),
-  state: Text,
-  state_kind: Text.optional(),
-  age_seconds: z.unknown(),
-  reason: Text.optional(),
-  blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
-});
+// What the library binds each literal item by: every string a Text, the rest left as sent. It never
+// rejects (a null, a missing field or an extra one is the schema's to judge, in isValidComponent):
+// a bind that failed would make the processor discard the whole surface.
+const BOUND_ITEM = z
+  .object({
+    id: Text.nullable().optional(),
+    title: Text.nullable().optional(),
+    owner: Text.nullable().optional(),
+    state: Text.nullable().optional(),
+    state_kind: Text.nullable().optional(),
+    age_seconds: z.unknown(),
+    reason: Text.nullable().optional(),
+    blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
+  })
+  .passthrough();
 
 export const Board = define(
   "Board",
@@ -384,70 +390,76 @@ export const Board = define(
     route: Text.optional(),
     id_param: z.string().optional(),
   },
-  (p, _build, raw) => {
-    const field = p.group_by === "state_kind" ? "state_kind" : "state";
-    const items = records(p.items);
-    const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
-    const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
-    for (const item of items) {
-      const key = literal(item[field]);
-      let col = columns.find((c) => c.key === key);
-      if (!col) {
-        col = { key, title: "", items: [] };
-        columns.push(col);
-      }
-      col.items.push(item);
-    }
-    // Defaults: the item route, and its one placeholder as the id param.
-    // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
-    const route = raw.route === undefined ? "/overview/{id}" : literal(p.route);
-    const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
-    // A static route (no placeholder) has nothing to bind: its cards link to it as is, whatever id_param says.
-    const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
-    // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
-    const hrefOf = (item: Resolved): string | null =>
-      idParam === undefined
-        ? routeHref(route, [])
-        : ITEM_ID.test(literal(item.id))
-          ? routeHref(route, [{ name: idParam, value: literal(item.id) }], { encodeAny: true })
-          : null;
-    // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
-    const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
-    const note = unlinked ? (
-      <p className="break-words text-xs text-slate-500">
-        Cards not linked: <InertText value={p.route} />
-      </p>
-    ) : null;
-    if (columns.length === 0) return (
-      <div className="flex flex-col gap-2">
-        <p className="text-sm text-slate-500">No items</p>
-        {note}
-      </div>
-    );
-    return (
-      <div className="flex flex-col gap-2">
-      {note}
-      <div className="flex flex-row items-start gap-3 overflow-x-auto">
-        {columns.map((c, i) => (
-          <section key={i} className="flex w-64 min-w-0 shrink-0 flex-col gap-2">
-            <h4 className="flex items-center justify-between text-sm font-semibold">
-              <span className="break-words">{c.title !== "" || c.key !== "" ? <InertText value={c.title !== "" ? c.title : c.key} /> : "(none)"}</span>
-              <span className="text-xs font-normal text-slate-500">{c.items.length}</span>
-            </h4>
-            {c.items.map((item, j) => (
-              <BoardCard key={j} item={item} href={hrefOf(item)} other={field === "state" ? "state_kind" : "state"} />
-            ))}
-          </section>
-        ))}
-      </div>
-      </div>
-    );
-  },
-  // A definition the schema rejects shows no board; a route it carried is shown as inert text.
-  (p) =>
-    literal(p.route) !== "" ? (
+  renderBoard,
+  // A definition the schema rejects shows no board, except for an unknown literal route: the cards
+  // are shown unlinked, with the route as inert text, as when a binding supplies that route.
+  (p, build, raw) => {
+    const { route, ...rest } = raw;
+    if (route !== undefined && isValidComponent(rest)) return renderBoard(p, build, raw);
+    return literal(p.route) !== "" ? (
       <p className="break-words text-xs text-slate-500">
         <InertText value={p.route} />
       </p>
-    ) : null,
+    ) : null;
+  },
 );
+
+function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved): ReactNode {
+  const field = p.group_by === "state_kind" ? "state_kind" : "state";
+  const items = records(p.items);
+  const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
+  const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
+  for (const item of items) {
+    const key = literal(item[field]);
+    let col = columns.find((c) => c.key === key);
+    if (!col) {
+      col = { key, title: "", items: [] };
+      columns.push(col);
+    }
+    col.items.push(item);
+  }
+  // Defaults: the item route, and its one placeholder as the id param.
+  // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
+  const route = raw.route === undefined ? "/overview/{id}" : literal(p.route);
+  const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
+  // A static route (no placeholder) has nothing to bind: its cards link to it as is, whatever id_param says.
+  const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
+  // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
+  const hrefOf = (item: Resolved): string | null =>
+    idParam === undefined
+      ? routeHref(route, [])
+      : ITEM_ID.test(literal(item.id))
+        ? routeHref(route, [{ name: idParam, value: literal(item.id) }], { encodeAny: true })
+        : null;
+  // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
+  const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
+  const note = unlinked ? (
+    <p className="break-words text-xs text-slate-500">
+      Cards not linked: <InertText value={p.route} />
+    </p>
+  ) : null;
+  if (columns.length === 0) return (
+    <div className="flex flex-col gap-2">
+      <p className="text-sm text-slate-500">No items</p>
+      {note}
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-2">
+    {note}
+    <div className="flex flex-row items-start gap-3 overflow-x-auto">
+      {columns.map((c, i) => (
+        <section key={i} className="flex w-64 min-w-0 shrink-0 flex-col gap-2">
+          <h4 className="flex items-center justify-between text-sm font-semibold">
+            <span className="break-words">{c.title !== "" || c.key !== "" ? <InertText value={c.title !== "" ? c.title : c.key} /> : "(none)"}</span>
+            <span className="text-xs font-normal text-slate-500">{c.items.length}</span>
+          </h4>
+          {c.items.map((item, j) => (
+            <BoardCard key={j} item={item} href={hrefOf(item)} other={field === "state" ? "state_kind" : "state"} />
+          ))}
+        </section>
+      ))}
+    </div>
+    </div>
+  );
+}
