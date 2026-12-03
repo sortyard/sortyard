@@ -35,7 +35,7 @@ from sortyard.services.claude_signin import CHANNEL, ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster, add_credential_secrets
-from tests.pg import fresh_database
+from tests.pg import migrated_database
 
 WS = "ws-a"
 OTHER_WS = "ws-b"
@@ -427,9 +427,7 @@ def running_api(
     Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
     sign-in image is configured.
     """
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
         with psycopg.connect(conninfo, autocommit=True) as conn:
             for table, doc in seed_rows():

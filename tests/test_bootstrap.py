@@ -30,7 +30,7 @@ from sortyard.kernel.item import start_item, workflow_id
 from sortyard.services import api as api_service
 from sortyard.services.api import provisional_installation
 from tests.api_harness import Api
-from tests.pg import fresh_database, requires_postgres
+from tests.pg import migrated_database, requires_postgres
 from tests.worker_harness import LANE
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -164,9 +164,7 @@ class Deployment:
 def deployment(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> Iterator[Deployment]:
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         for name, value in {
             "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
             "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),

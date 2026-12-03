@@ -7,6 +7,7 @@ available" into a failure instead of a skip.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -82,3 +83,40 @@ def fresh_database() -> Iterator[Database]:
         yield Database(name)
     finally:
         admin.run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def migrated_database() -> Iterator[Database]:
+    """A fresh database the migration Job's script has run on, holding no rows: a copy of a
+    template migrated once per set of migration files (CREATE DATABASE ... TEMPLATE), so a test
+    does not run every migration again. The migrations themselves are tested on an empty
+    database (tests/test_migrations.py)."""
+    admin = Database(os.environ.get("PGDATABASE", "postgres"))
+    template = _template()
+    name = f"sortyard_test_{uuid.uuid4().hex[:12]}"
+    admin.run(f'CREATE DATABASE "{name}" TEMPLATE "{template}"')
+    try:
+        yield Database(name)
+    finally:
+        admin.run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def _template() -> str:
+    """The migrated template for the current migration files, made when it is not there. Made
+    under another name and renamed when done, so a parallel worker never copies a half-migrated
+    one; when two make it at once, the second rename fails and that copy is dropped."""
+    digest = hashlib.sha256()
+    for path in sorted(MIGRATIONS.iterdir()):
+        if path.is_file():
+            digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    template = f"sortyard_template_{digest.hexdigest()[:16]}"
+    admin = Database(os.environ.get("PGDATABASE", "postgres"))
+    exists = f"SELECT count(*) FROM pg_database WHERE datname = '{template}'"
+    if admin.value(exists) == "1":
+        return template
+    making = f"sortyard_making_{uuid.uuid4().hex[:12]}"
+    admin.run(f'CREATE DATABASE "{making}"')
+    proc = Database(making).migrate()
+    assert proc.returncode == 0, proc.stderr
+    if admin.run(f'ALTER DATABASE "{making}" RENAME TO "{template}"', check=False).returncode:
+        admin.run(f'DROP DATABASE IF EXISTS "{making}" WITH (FORCE)')
+    return template

@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from sortyard import models
-from tests.pg import MIGRATIONS, Database, fresh_database, requires_postgres
+from tests.pg import MIGRATIONS, Database, fresh_database, migrated_database, requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec"
@@ -123,10 +123,7 @@ def empty_db() -> Iterator[Database]:
 @pytest.fixture
 def migrated_db() -> Iterator[Database]:
     """A fresh database of its own, migrated and holding no rows."""
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
-        yield database
+    yield from migrated_database()
 
 
 @pytest.fixture

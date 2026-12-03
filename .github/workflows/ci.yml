@@ -90,8 +90,9 @@ jobs:
       - name: Console build
         working-directory: console
         run: npm run build
+      # In parallel, one process per core (pytest-xdist; I103), with the slowest tests listed.
       - name: Test
-        run: pytest tests
+        run: pytest tests -n auto --durations=50
       # The seeded Phase 0 spec tests (spec/test_*.py).
       - name: Spec (Phase 0 schemas + OpenAPI)
         run: pytest spec

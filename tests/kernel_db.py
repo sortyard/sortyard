@@ -17,7 +17,7 @@ from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import shipped
 from tests.api_harness import INSTALLATION, OTHER_WS, WS, project
-from tests.pg import fresh_database
+from tests.pg import migrated_database
 
 Connect = Callable[[], "psycopg.Connection[Any]"]
 PROJECTS = {WS: "proj-a", OTHER_WS: "proj-theirs"}  # each tenant's one project
@@ -26,9 +26,7 @@ SPEC = {"outcome": "it works", "acceptance": [{"test": "tests/test_it.py", "name
 
 def database() -> Iterator[Connect]:
     """A fresh migrated database with two tenants; yields how to connect to it."""
-    for made in fresh_database():
-        proc = made.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for made in migrated_database():
         opener = functools.partial(
             psycopg.connect, psycopg.conninfo.make_conninfo(dbname=made.name)
         )
