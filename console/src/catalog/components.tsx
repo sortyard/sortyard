@@ -28,7 +28,7 @@ const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
 const Text = z.union([z.string(), path]);
 const Url = Text;
 const FIELD = new RegExp($defs.Table.properties.linkFields.items.properties.name.pattern);
-const KEY = z.string().min(1); // a row field is a direct property lookup: any JSON key
+const KEY = z.string().min(1).refine((k) => k !== "__proto__"); // any JSON key but the one the schema refuses
 export const KINDS: string[] = $defs.Table.properties.columns.items.properties.kind.enum;
 const ChildId = z.string().regex(ID);
 const Id = ChildId;
