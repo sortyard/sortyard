@@ -703,11 +703,10 @@ def test_the_server_waits_for_the_schema_record_and_gives_up_at_its_limit(
     tag = yaml.safe_load((CHART / "values.yaml").read_text())["engine"]["image"]["tag"]
 
     def wait(server_version: str) -> subprocess.CompletedProcess[str]:
-        # A limit of 0: one look, then the failure, with no real sleep in the test.
         env = {
             **engine_database.env,
             "SORTYARD_ENGINE_SERVER_VERSION": server_version,
-            "SORTYARD_ENGINE_WAIT_SECONDS": "0",
+            "SORTYARD_ENGINE_WAIT_SECONDS": "2",
         }
         return subprocess.run(
             ["sh", str(setup), "wait-schema"], env=env, capture_output=True, text=True, timeout=60
@@ -1481,9 +1480,8 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
     script = tmp_path / "wait-engine" / "kernel" / "wait_engine.py"
     assert script.read_text() == (CHART / "kernel" / "wait_engine.py").read_text()
 
-    def run(target: str, limit: str = "1") -> subprocess.CompletedProcess[str]:
+    def run(target: str) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, **started, "SORTYARD_ENGINE_TARGET": target}
-        env["SORTYARD_ENGINE_WAIT_SECONDS"] = limit
         return subprocess.run(
             [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120
         )
@@ -1495,9 +1493,7 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
     answered = asyncio.run(against_an_engine())
     assert answered.returncode == 0, answered.stderr
     began = time.monotonic()
-    # The discard port: nothing answers there. A limit of 0 gives up after one look, so the
-    # test does not sleep through the script's 2 s retry.
-    nothing = run("127.0.0.1:9", limit="0")
+    nothing = run("127.0.0.1:9")  # the discard port: nothing answers there
     assert nothing.returncode != 0 and "127.0.0.1:9" in nothing.stderr
     assert time.monotonic() - began < 60
 

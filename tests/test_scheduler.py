@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -464,6 +465,15 @@ def asking(item: str, replaces: str | None = None, blocked_by: tuple[str, ...] =
     )
 
 
+def waits_on_lock(connect: Connect, pid: int) -> bool:
+    """Whether a session is waiting on a lock the session `pid` holds."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", [pid]
+        ).fetchone()
+    return row is not None and row[0] > 0
+
+
 @requires_postgres
 def test_two_replacements_admitted_at_the_same_moment_cannot_close_a_cycle(
     connect: Connect,
@@ -490,8 +500,13 @@ def test_two_replacements_admitted_at_the_same_moment_cannot_close_a_cycle(
 
         racing = threading.Thread(target=second)
         racing.start()
-        racing.join(timeout=0.5)
-        assert racing.is_alive() and outcome == []  # it waits on the first's lock
+        # It waits on the first's lock: Postgres shows its session blocked by the first's.
+        deadline = time.monotonic() + 30
+        while not waits_on_lock(connect, first.info.backend_pid):
+            assert time.monotonic() < deadline, "the second admission never waited on the lock"
+            assert racing.is_alive() and outcome == [], outcome
+            time.sleep(0.02)
+        assert racing.is_alive() and outcome == []
         first.commit()
     finally:
         first.close()

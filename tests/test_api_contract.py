@@ -3,11 +3,10 @@
 - Static: every operation the API service routes is an operation of the spec with the same
   method, path, roles (``x-sortyard-roles``) and capability; the Phase 1 surface (tasks, lanes,
   policy read paths, decision-log read) is all routed.
-- Live: every routed operation is called by every role inside its ``x-sortyard-roles``, which
-  never gets 401/403 (its token scoped to the target), and by an operator account and an agent
-  outside them, which get 403. Every response's status is one the spec declares for the
-  operation and its body validates against the spec's response schema (the §3 JSON Schemas, by
-  ``$ref``).
+- Live: every routed operation is called by every role. A role outside the operation's
+  ``x-sortyard-roles`` gets 403; a role inside never gets 401/403 (its token scoped to the
+  target). Every response's status is one the spec declares for the operation and its body
+  validates against the spec's response schema (the §3 JSON Schemas, by ``$ref``).
 """
 
 from __future__ import annotations
@@ -314,22 +313,16 @@ BODIES: dict[str, Any] = {
 }
 
 
-OPERATOR_ROLES = ("admin", "operator", "viewer", "filer")
-
-
 @requires_postgres
 def test_roles_outside_the_matrix_are_forbidden(api: Api) -> None:
-    """Every operation refuses a role outside its x-sortyard-roles with the 403 the spec
-    declares: one operator account and one agent service account outside it per operation. The
-    refusal is one check against the operation's roles, which
-    test_every_routed_operation_is_the_spec_operation holds equal to the spec's."""
+    """Every operation refuses every role outside its x-sortyard-roles with the 403 the spec
+    declares."""
     for op_id in sorted(permissions.OPERATIONS):
         method, _, op = SPEC_OPS[op_id]
         path, body = target(op_id)
-        outside = [role for role in ROLES if role not in op["x-sortyard-roles"]]
-        operator = [role for role in outside if role in OPERATOR_ROLES][:1]
-        agent = [role for role in outside if role not in OPERATOR_ROLES][:1]
-        for role in operator + agent:
+        for role in ROLES:
+            if role in op["x-sortyard-roles"]:
+                continue
             r = api.call(method, path, role, body)
             assert r.status == 403, (op_id, role, r.status, r.body)
             check_response(op_id, r)

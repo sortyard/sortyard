@@ -7,9 +7,8 @@ import pytest
 from tests import pg
 
 
-def pytest_configure(config: pytest.Config) -> None:
-    """The migrated template database is made once, by the process that starts the run, before
-    any parallel worker starts: otherwise each worker's first database test migrates its own
-    copy at the same time as the others (I103)."""
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """The process that started the run drops the run's migrated template database, after its
+    parallel workers (if any) have ended (tests/pg.py)."""
     if pg.AVAILABLE and not hasattr(config, "workerinput"):
-        pg.template()
+        pg.drop_template()

@@ -241,9 +241,9 @@ def test_every_section_3_example_round_trips_through_postgres(migrated_db: Datab
                 f"SELECT doc FROM sortyard.{table(kind)} WHERE id = %s", [example["id"]]
             ).fetchone() or (None,)
             assert model.from_dict(stored).to_dict() == expected, kind
-        assert {k: v for k, v in expected.items() if k != "seq"} == {
-            k: v for k, v in example.items() if k != "seq"
-        }, kind
+            assert {k: v for k, v in expected.items() if k != "seq"} == {
+                k: v for k, v in example.items() if k != "seq"
+            }, kind
 
 
 @requires_postgres

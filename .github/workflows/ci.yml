@@ -59,7 +59,17 @@ jobs:
       # (I103); "Container image build" waits for it and fails the job on its failure.
       - name: Container image build (started)
         run: |
-          (docker build -t ghcr.io/sortyard/sortyard:ci . > /tmp/image-build.log 2>&1; echo $? > /tmp/image-build.status) &
+          # The status is written whether the build passes or fails (the step's shell is
+          # `bash -e`), and appears whole: written aside, then moved into place.
+          (
+            if docker build -t ghcr.io/sortyard/sortyard:ci . > /tmp/image-build.log 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            echo "$status" > /tmp/image-build.status.part
+            mv /tmp/image-build.status.part /tmp/image-build.status
+          ) > /dev/null 2>&1 &
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -107,8 +117,10 @@ jobs:
         run: helm template sortyard charts/sortyard > /dev/null
       - name: Container image build
         run: |
-          until [ -f /tmp/image-build.status ]; do sleep 1; done
+          # Bounded: ten minutes, far past the build's usual half minute.
+          for _ in $(seq 1 600); do [ -f /tmp/image-build.status ] && break; sleep 1; done
           cat /tmp/image-build.log
+          test -f /tmp/image-build.status
           test "$(cat /tmp/image-build.status)" = 0
       - name: Container image smoke
         run: |

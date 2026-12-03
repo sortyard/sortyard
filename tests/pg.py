@@ -7,12 +7,14 @@ available" into a failure instead of a skip.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 import uuid
 from collections.abc import Iterator, Mapping
 from typing import Any
@@ -100,23 +102,44 @@ def migrated_database() -> Iterator[Database]:
         admin.run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-def template() -> str:
-    """The migrated template for the current migration files, made when it is not there. Made
-    under another name and renamed when done, so a parallel worker never copies a half-migrated
-    one; when two make it at once, the second rename fails and that copy is dropped."""
+# The test run this process belongs to: set by the process that starts the run, before any
+# parallel worker starts, so its workers share one template and the starting process drops it.
+RUN = os.environ.setdefault("SORTYARD_TEST_RUN", uuid.uuid4().hex[:12])
+_LOCK = pathlib.Path(tempfile.gettempdir()) / f"sortyard-test-template-{RUN}.lock"
+
+
+def _template_name() -> str:
     digest = hashlib.sha256()
     for path in sorted(MIGRATIONS.iterdir()):
         if path.is_file():
             digest.update(path.name.encode() + b"\0" + path.read_bytes())
-    template = f"sortyard_template_{digest.hexdigest()[:16]}"
+    return f"sortyard_template_{RUN}_{digest.hexdigest()[:16]}"
+
+
+def template() -> str:
+    """This run's migrated template for the current migration files, made by the first test
+    that needs it. The other processes of the run wait on a lock file meanwhile, so the
+    migrations run once per run, not once per parallel worker."""
+    name = _template_name()
     admin = Database(os.environ.get("PGDATABASE", "postgres"))
-    exists = f"SELECT count(*) FROM pg_database WHERE datname = '{template}'"
-    if admin.value(exists) == "1":
-        return template
-    making = f"sortyard_making_{uuid.uuid4().hex[:12]}"
-    admin.run(f'CREATE DATABASE "{making}"')
-    proc = Database(making).migrate()
-    assert proc.returncode == 0, proc.stderr
-    if admin.run(f'ALTER DATABASE "{making}" RENAME TO "{template}"', check=False).returncode:
-        admin.run(f'DROP DATABASE IF EXISTS "{making}" WITH (FORCE)')
-    return template
+    with _LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if admin.value(f"SELECT count(*) FROM pg_database WHERE datname = '{name}'") == "1":
+            return name
+        making = f"sortyard_making_{uuid.uuid4().hex[:12]}"
+        admin.run(f'CREATE DATABASE "{making}"')
+        proc = Database(making).migrate()
+        if proc.returncode != 0:
+            admin.run(f'DROP DATABASE IF EXISTS "{making}" WITH (FORCE)', check=False)
+        assert proc.returncode == 0, proc.stderr
+        admin.run(f'ALTER DATABASE "{making}" RENAME TO "{name}"')
+    return name
+
+
+def drop_template() -> None:
+    """Drop this run's template, if a test made one: each run leaves no database behind."""
+    if not _LOCK.exists():
+        return
+    admin = Database(os.environ.get("PGDATABASE", "postgres"))
+    admin.run(f'DROP DATABASE IF EXISTS "{_template_name()}" WITH (FORCE)', check=False)
+    _LOCK.unlink(missing_ok=True)

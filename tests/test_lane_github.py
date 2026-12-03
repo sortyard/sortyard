@@ -1425,8 +1425,11 @@ def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
                 continue
             checks = detail["output"]["checks"]
             assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["finding"].count(",") == 513, width
             assert engine_bytes(detail["output"]) <= CAP
             assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks), width
             for e in checks:
                 assert e["check"] == detail["failed"][e["index"]]
 
