@@ -23,7 +23,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard.kernel.item import Payload
+from sortyard.kernel.item import REVIEW_KEY, Payload
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import Conn
 
@@ -264,15 +264,25 @@ def queue(
 
 
 def timeline(conn: Conn, tenant: str, item: str) -> list[dict[str, Any]] | None:
-    """One item's Events in ledger order, or None when the tenant has no such item."""
+    """One item's Events in ledger order, or None when the tenant has no such item.
+
+    The Event that opened a stay whose run keeps a full review's verdict (`review` of its
+    detail, worker output: `{verdict, checked, evidence}` or `{verdict, findings}`) gives it in
+    its facts as `review`: the verdict is known only as the stay closes, after its Event."""
     known = conn.execute(
         "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s", (tenant, item)
     ).fetchone()
     if known is None:
         return None
     rows = conn.execute(
-        "SELECT doc FROM sortyard.event"
-        " WHERE workspace_id = %s AND object_kind = 'item' AND object_id = %s ORDER BY seq",
-        (tenant, item),
+        "SELECT e.doc, r.detail -> %s FROM sortyard.event AS e"
+        " LEFT JOIN sortyard.item_run AS r ON (r.workspace_id, r.item_id, r.event_id)"
+        "   = (e.workspace_id, e.object_id, e.doc ->> 'id')"
+        " WHERE e.workspace_id = %s AND e.object_kind = 'item' AND e.object_id = %s"
+        " ORDER BY e.seq",
+        (REVIEW_KEY, tenant, item),
     ).fetchall()
-    return [row[0] for row in rows]
+    return [
+        doc if review is None else {**doc, "facts": {**doc["facts"], REVIEW_KEY: review}}
+        for doc, review in rows
+    ]

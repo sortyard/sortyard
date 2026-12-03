@@ -45,10 +45,13 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
+    REVIEW_ENTRIES,
+    REVIEW_TEXT,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    WORKER_OUTPUT,
     CredentialPool,
     Launcher,
     Provider,
@@ -61,6 +64,7 @@ from sortyard.lane.worker import (
     manifest,
     outcome_of,
     probes,
+    review_record,
 )
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
@@ -517,7 +521,10 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
         approved, found, keyless, cut = (call(f"ITEM-{n}", "reviewing", 6) for n in (1, 2, 3, 4))
         for made in (approved, found, keyless, cut):
             launcher.launch(made)
-        w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"))
+        w.cluster.finish(
+            job_name(TENANT, "ITEM-1", 6),
+            result("approved", checked=["no-secret-in-log"], evidence=["pytest: 12 passed"]),
+        )
         w.cluster.finish(
             job_name(TENANT, "ITEM-2", 6),
             result("findings", finding="missing-fix-txt", findings=findings),
@@ -529,7 +536,19 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             job_name(TENANT, "ITEM-4", 6), result("findings", finding="k", findings=long)
         )
         # Approved names the head that was reviewed: the merge adapter refuses a moved one.
-        assert launcher.observe(approved) == {"outcome": "approved", "detail": {"head": HEAD}}
+        # The verdict itself is kept too, marked as worker output (SY-REVIEW-VERDICT-RECORDED).
+        assert launcher.observe(approved) == {
+            "outcome": "approved",
+            "detail": {
+                "head": HEAD,
+                "review": {
+                    "data": WORKER_OUTPUT,
+                    "verdict": "approve",
+                    "checked": ["no-secret-in-log"],
+                    "evidence": ["pytest: 12 passed"],
+                },
+            },
+        }
         assert launcher.observe(found) == {
             "outcome": "findings",
             "detail": {
@@ -537,6 +556,7 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "finding": "missing-fix-txt",
                 "findings": findings,
                 "dropped": 0,
+                "review": {"data": WORKER_OUTPUT, "verdict": "findings", "findings": findings},
             },
         }
         assert launcher.observe(keyless) is None
@@ -550,6 +570,54 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
+
+
+def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach_the_reviewing_stays_outcome_detail_bounded() -> (  # noqa: E501
+    None
+):
+    """The review's verdict reaches the reviewing stay's outcome detail as `review`: for an
+    approve `{verdict, checked, evidence}`, for findings `{verdict, findings}`, each text cut
+    to 2 000 characters and each list to 50 entries, marked as worker output (`data`)."""
+    many = [f"{n}:" + "c" * 3000 for n in range(60)]
+    approved = outcome_of("reviewing", result("approved", checked=many, evidence=["ran"]), 0.0)
+    assert approved is not None
+    review = approved["detail"]["review"]
+    assert review["data"] == WORKER_OUTPUT and review["verdict"] == "approve"
+    assert len(review["checked"]) == REVIEW_ENTRIES == 50
+    assert [entry[:3] for entry in review["checked"]] == [many[n][:3] for n in range(50)]
+    assert {len(entry) for entry in review["checked"]} == {REVIEW_TEXT} == {2000}
+    assert review["evidence"] == ["ran"]
+    found = [{"key": f"k{n}", "text": "t" * 5000} for n in range(70)]
+    findings = outcome_of("reviewing", result("findings", finding="k0", findings=found), 0.0)
+    assert findings is not None
+    kept = findings["detail"]["review"]
+    assert set(kept) == {"data", "verdict", "findings"} and kept["verdict"] == "findings"
+    assert len(kept["findings"]) == 50
+    assert kept["findings"][0] == {"key": "k0", "text": "t" * 2000}
+    # Not a full review's verdict: no record (a build, a capacity wait, a moved head).
+    for other in ("moved", "capacity"):
+        observed = outcome_of("reviewing", result(other), 0.0)
+        assert observed is None or "review" not in observed["detail"]
+
+
+def test_a_review_record_holds_only_text_the_ledger_can_store_and_no_entry_cut_to_blank() -> None:
+    """The record drops NUL (PostgreSQL's jsonb refuses it) and replaces an unpaired surrogate
+    (UTF-8 cannot encode it), so the transition that keeps it is not refused; and an entry
+    loses its padding before it is cut, so it never ends up whitespace."""
+    approved = review_record(
+        {
+            "outcome": "approved",
+            "checked": [" " * REVIEW_TEXT + "no secret reaches the log", "\x00 "],
+            "evidence": ["pytest\x00: 12 passed \ud800"],
+        }
+    )
+    assert approved["checked"] == ["no secret reaches the log"]
+    assert approved["evidence"] == ["pytest: 12 passed \ufffd"]
+    found = review_record(
+        {"outcome": "findings", "findings": [{"key": "k\x00", "text": "\udc00" + " " * 3000}]}
+    )
+    assert found["findings"] == [{"key": "k", "text": "\ufffd"}]
+    json.dumps([approved, found]).encode()  # all of it is UTF-8
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
@@ -1094,7 +1162,7 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     assert outcome_of("reviewing", report, 0.0, full) is None
     assert outcome_of("reviewing", legacy, 0.0, full) == {
         "outcome": "approved",
-        "detail": {"head": HEAD},
+        "detail": {"head": HEAD, "review": review_record({"outcome": "approved"})},
     }
     assert outcome_of("reviewing", report, 0.0, {**verifying, "head": "b" * 40}) is None
     assert outcome_of("reviewing", legacy, 0.0, {"head": "b" * 40}) is not None  # version 3
@@ -1411,6 +1479,10 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
         )
         assert "sk-STORED-VALUE" not in held
         assert base64.b64encode(b"sk-STORED-VALUE").decode() not in held
+        # The agent's entry point is told which variables hold a secret (names, never values),
+        # so it can take their values out of the answer a reviewer gives.
+        hidden = json.loads(spec["env"]["SORTYARD_SECRETS"]["value"])
+        assert "ANTHROPIC_API_KEY" in hidden["env"] and hidden["files"] == []
 
 
 @requires_postgres
@@ -1434,6 +1506,8 @@ def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: 
         }
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         assert "LOGIN-VALUE" not in json.dumps(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        hidden = json.loads(spec["env"]["SORTYARD_SECRETS"]["value"])
+        assert hidden["files"] == ["/home/worker/.codex/auth.json"]
 
 
 def _slot_of(w: World, name: str) -> str:

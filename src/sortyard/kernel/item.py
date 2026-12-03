@@ -285,6 +285,10 @@ def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], An
 CHECKING, REVIEWING = "checking", "reviewing"
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
+# The key of a full review's verdict in its outcome's detail (`{verdict, checked, evidence}` or
+# `{verdict, findings}`, worker output): kept on the reviewing stay as it closes, and on the
+# Event of that move, not carried into the next stay.
+REVIEW_KEY = "review"
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
@@ -432,7 +436,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             return {**who, "state": state.name, "transitions": sequence}
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
-        here = {"from_state": state.name, "from_kind": state.kind}
+        here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
 
         if state.decision:
             question = {
@@ -601,11 +605,16 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
+            if state.name == REVIEWING and REVIEW_KEY in outcome[1]:
+                kept = dict(outcome[1])
+                here["left_detail"] = {REVIEW_KEY: kept.pop(REVIEW_KEY)}
+                outcome = (outcome[0], kept)
             if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
                 if recorded is None:  # the item's one full review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
                 else:  # what else it noticed is kept on the reviewing stay's run as it closes
-                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                    outcome, notes = _verified(recorded, outcome[1])
+                    here["left_detail"] = {**here.get("left_detail", {}), **notes}
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}

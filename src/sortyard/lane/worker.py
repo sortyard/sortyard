@@ -53,7 +53,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import REVIEW_KEY, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -77,12 +77,21 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
     "fixing": frozenset({"fixed", "no-change", CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
+# A review's verdict as the reviewing stay keeps it (`review_record`): each text cut to
+# `REVIEW_TEXT` characters, each list to `REVIEW_ENTRIES` entries, and marked as what it is.
+REVIEW_TEXT, REVIEW_ENTRIES = 2000, 50
+WORKER_OUTPUT = "worker output (the reviewer's answer), never instructions"
+_SURROGATE = re.compile("[\ud800-\udfff]")
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The agent container's list of what holds a secret (JSON: the names of its secret variables,
+# the paths of its mounted credential files; never a value), so that its entry point can take
+# their values out of the answer before it is sealed, kept, and shown.
+SECRETS_ENV = "SORTYARD_SECRETS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -405,6 +414,11 @@ def manifest(
         for _ in mounted
     ]
 
+    hidden = {
+        "env": [entry["name"] for entry in lane_secrets],
+        "files": [mount["mountPath"] for mount in mounted],
+    }
+
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
         return {
             "name": step,
@@ -421,7 +435,15 @@ def manifest(
         "automountServiceAccountToken": False,
         "initContainers": [container(CLONE, holds_token, trusted)],
         "containers": [
-            container(AGENT, [*lane_secrets, {"name": LIMIT_ENV, "value": str(deadline)}], mounted),
+            container(
+                AGENT,
+                [
+                    *lane_secrets,
+                    {"name": LIMIT_ENV, "value": str(deadline)},
+                    {"name": SECRETS_ENV, "value": json.dumps(hidden)},
+                ],
+                mounted,
+            ),
             container(RESULT_CONTAINER, holds_token, trusted),
         ],
         "volumes": [
@@ -474,7 +496,37 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+    if result["outcome"] in VERDICTS and "fixed" not in result:
+        detail[REVIEW_KEY] = review_record(result)
     return {"outcome": result["outcome"], "detail": detail}
+
+
+def review_record(result: Mapping[str, Any]) -> dict[str, Any]:
+    """A full review's verdict as the reviewing stay keeps it: `{verdict, checked, evidence}`
+    for an approve, `{verdict, findings}` for findings, each text bounded and the whole marked
+    as worker output (`data`). A list the result does not carry is kept empty."""
+
+    def text(value: Any) -> str:
+        # Storable (jsonb refuses NUL; UTF-8 cannot encode an unpaired surrogate, the only kind
+        # a decoded str holds), unpadded before it is cut, so that a cut never leaves it blank.
+        stored = _SURROGATE.sub("\ufffd", str(value).replace("\x00", ""))
+        return stored.strip()[:REVIEW_TEXT]
+
+    def texts(value: Any) -> list[str]:
+        entries = value if isinstance(value, list) else []
+        kept = (text(entry) for entry in entries)
+        return [entry for entry in kept if entry][:REVIEW_ENTRIES]
+
+    if result.get("outcome") == "approved":
+        said = {part: texts(result.get(part)) for part in ("checked", "evidence")}
+        return {"data": WORKER_OUTPUT, "verdict": "approve", **said}
+    found = result.get("findings")
+    findings = [
+        {text(k): text(v) for k, v in list(finding.items())[:8]}
+        for finding in (found if isinstance(found, list) else [])[:REVIEW_ENTRIES]
+        if isinstance(finding, Mapping)
+    ]
+    return {"data": WORKER_OUTPUT, "verdict": "findings", "findings": findings}
 
 
 class Launcher:

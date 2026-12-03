@@ -32,7 +32,8 @@ GitHub token:
   branch is at that head. For a review nothing is pushed: the agent's answer must end with
   one line holding a JSON object, `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
-  `approved`, or `findings` with the first finding's key as the one finding key. An answer
+  `approved` (with its `checked` and `evidence`, cut to fit the result), or `findings` with
+  the first finding's key as the one finding key. An answer
   that cannot be read that way is a failed result, never an approval; so is an approve that
   does not say what the reviewer checked (`checked`: the findings it looked for and ruled
   out) and what it ran to see it (`evidence`: commands and what they showed), each a list of
@@ -118,6 +119,14 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# What holds the agent container's secrets (JSON `{"env": [names], "files": [paths]}`): their
+# values are taken out of the answer before it is sealed, so a reviewer's verdict (kept on the
+# item and shown) never carries a lane or model credential. A value shorter than `SECRET_MIN`
+# is not a credential and is left: replacing it would cut ordinary words out of the answer.
+SECRETS_ENV, SECRET_MIN, HIDDEN = "SORTYARD_SECRETS", 8, "[secret]"
+# A run of this many characters of a secret is taken out of the answer wherever it stands, so
+# that a secret split across entries, or cut short, still leaves none of it.
+SECRET_FRAGMENT = 16
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -177,6 +186,153 @@ def scrub(text: str, token: str) -> str:
     return text
 
 
+def _secret_values() -> list[str]:
+    """The values of the agent container's secrets (`SECRETS_ENV`), longest first: each
+    variable's and mounted file's whole value, its lines, and, when it is JSON (a login file),
+    each text in it, so that a token copied out of a credential file is known by itself."""
+    try:
+        named = json.loads(os.environ.get(SECRETS_ENV) or "{}")
+    except ValueError:
+        named = {}
+    named = named if isinstance(named, Mapping) else {}
+    values = [os.environ.get(str(name), "") for name in named.get("env") or ()]
+    for path in named.get("files") or ():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            values.append(pathlib.Path(str(path)).read_text())
+    found: set[str] = set()
+    for value in values:
+        parts = [value, *value.splitlines()]
+        with contextlib.suppress(ValueError, RecursionError):
+            parts += _json_texts(json.loads(value))
+        found.update(part for whole in parts for part in (whole, whole.strip()) if part)
+    return sorted((v for v in found if len(v) >= SECRET_MIN), key=len, reverse=True)
+
+
+def _json_texts(value: Any) -> list[str]:
+    """Each text (string or number) in a decoded JSON document."""
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _json_texts(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _json_texts(item)]
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return [str(value)]
+    return []
+
+
+def _forms(value: str) -> list[str]:
+    """`value` as an answer may carry it: plain, as a JSON string holds it, base64 (standard
+    and URL-safe, padded or not) and hex encoded."""
+    raw = value.encode()
+    encoded = [base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()]
+    return list(
+        dict.fromkeys(
+            (
+                value,
+                json.dumps(value)[1:-1],
+                json.dumps(value, ensure_ascii=False)[1:-1],
+                *encoded,
+                *(form.rstrip("=") for form in encoded),
+                raw.hex(),
+                raw.hex().upper(),
+            )
+        )
+    )
+
+
+def redact(text: str, values: Sequence[str]) -> str:
+    """`text` without any of `values`, plain, as a JSON string carries it, or base64 or hex
+    encoded; and without any run of `SECRET_FRAGMENT` characters of one, so that a secret cut
+    into pieces (or cut short) leaves none of its pieces. A JSON document's runs are not
+    sought (they would be its keys and punctuation): its texts are values of their own."""
+    for value in values:
+        for form in _forms(value):
+            text = text.replace(form, HIDDEN)
+    width = SECRET_FRAGMENT
+    pieces = {
+        form[at : at + width]
+        for value in values
+        if not value.lstrip().startswith(("{", "["))
+        for form in {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+        for at in range(len(form) - width + 1)
+    }
+    if not pieces:
+        return text
+    hidden = [False] * len(text)
+    for at in range(len(text) - width + 1):
+        if text[at : at + width] in pieces:
+            hidden[at : at + width] = [True] * width
+    kept: list[str] = []
+    for at, char in enumerate(text):
+        if not hidden[at]:
+            kept.append(char)
+        elif at == 0 or not hidden[at - 1]:
+            kept.append(HIDDEN)
+    return "".join(kept)
+
+
+# The words of the verdict protocol (its fields, verdicts, kinds and the capacity line's): an
+# answer's text that is exactly one of them is never taken out, so that a secret's match can
+# change no verdict, field, finding's kind or recorded key (`redact_answer`).
+PROTOCOL = frozenset(
+    {
+        "verdict",
+        "approve",
+        "findings",
+        "verify",
+        "checked",
+        "evidence",
+        "key",
+        "text",
+        "kind",
+        "fixed",
+        "new",
+        "capacity",
+        "reset",
+        *BLOCKING,
+    }
+)
+
+
+def redact_answer(answer: str, values: Sequence[str], kept: Sequence[str] = ()) -> str:
+    """`answer` without `values` (`redact`), its verdict line read as JSON first: only the
+    texts in that document are redacted, each by itself, and one that is a protocol word or
+    one of `kept` (the recorded finding keys) is left, so that redaction never changes the
+    verdict's structure, a finding's kind, or which recorded finding is fixed. The lines
+    before it, and a last line that is not JSON, are redacted as text."""
+    if not values:
+        return answer
+    lines = answer.splitlines(keepends=True)
+    last = max((at for at, line in enumerate(lines) if line.strip()), default=None)
+    if last is None:
+        return redact(answer, values)
+    try:
+        said = json.loads(lines[last])
+    except (ValueError, RecursionError):
+        return redact(answer, values)
+    left = PROTOCOL | {key for key in kept if isinstance(key, str)}
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return value if value in left else redact(value, values)
+        if isinstance(value, Mapping):
+            return {clean(str(key)): clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            plain = json.dumps(value)
+            return value if redact(plain, values) == plain else HIDDEN
+        return value
+
+    try:
+        verdict = json.dumps(clean(said), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return redact(answer, values)
+    before = redact("".join(lines[:last]), values)
+    return before + verdict + "\n" + redact("".join(lines[last + 1 :]), values)
+
+
 def _without_token() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, TOKEN_FILE_ENV)}
 
@@ -222,8 +378,12 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         return _verified(verdict, head, recorded)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
-        _evidenced(verdict, APPROVAL_EVIDENCE)
-        return {"outcome": "approved", "head": head}
+        said = {part: _texts(verdict.get(part)) for part in APPROVAL_EVIDENCE}
+        _evidenced(said, APPROVAL_EVIDENCE)
+        return _fitted(
+            {"outcome": "approved", "head": head}
+            | {part: [entry[:TEXT_LIMIT] for entry in said[part]] for part in APPROVAL_EVIDENCE}
+        )
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
@@ -243,6 +403,47 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
     return result
+
+
+def _fitted(result: dict[str, Any]) -> dict[str, Any]:
+    """An approved result whose `checked` and `evidence` are cut to fit the result budget:
+    trailing entries are dropped (each list keeps one), then the longest entry is cut."""
+
+    def fits() -> bool:
+        return len(json.dumps(result).encode()) <= RESULT_BUDGET
+
+    while not fits():
+        longest = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part]))
+        if len(result[longest]) > 1:
+            result[longest].pop()
+            continue
+        part, at = max(
+            ((part, at) for part in APPROVAL_EVIDENCE for at in range(len(result[part]))),
+            key=lambda where: len(result[where[0]][where[1]]),
+        )
+        entry = result[part][at]
+        if len(entry) <= 1:
+            break
+        result[part][at] = entry[: len(entry) * 9 // 10]
+    return result
+
+
+# A surrogate code point: in a str (JSON decoding joins a valid pair) it is always unpaired.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def storable(text: str) -> str:
+    """`text` as the ledger can store it in a JSON document: without NUL, which PostgreSQL's
+    jsonb refuses, and with each unpaired surrogate, which UTF-8 cannot encode, replaced."""
+    return _SURROGATE.sub("\ufffd", text.replace("\x00", ""))
+
+
+def _texts(said: Any) -> Any:
+    """`said`, when it is a list, with each text entry made storable and stripped of its
+    padding, so that cutting it to a length never leaves only whitespace; else `said`."""
+    if not isinstance(said, list):
+        return said
+    return [storable(entry).strip() if isinstance(entry, str) else entry for entry in said]
 
 
 def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
@@ -588,6 +789,12 @@ def _run(argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str])
     return child.wait(), answer.decode(errors="replace")
 
 
+def _recorded(brief: Mapping[str, Any]) -> list[str]:
+    """The recorded finding keys a verify round's brief names, else none."""
+    recorded = brief.get("recorded")
+    return [str(key) for key in recorded] if isinstance(recorded, list) else []
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel."""
@@ -608,6 +815,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "")
         code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief))
+        answer = redact_answer(answer, _secret_values(), _recorded(brief))
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
