@@ -442,7 +442,10 @@ def serving(fake: FakeKernelApi) -> Iterator[str]:
     """Serve the fake over HTTP on a free local port; yields (and sets `fake.url` to) its URL."""
     handler = type("Handler", (_Handler,), {"fake": fake})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # A short poll: shutdown waits for the loop's next look, half a second by default.
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     fake.url = f"http://127.0.0.1:{server.server_address[1]}"
     try:

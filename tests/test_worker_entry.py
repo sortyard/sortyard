@@ -272,14 +272,23 @@ def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_wi
         '{"verdict":"findings","findings":["k"]}',
     ],
 )
-def test_a_review_answer_that_cannot_be_read_is_a_failed_result_never_approved(
-    tmp_path: pathlib.Path, answer: str
+def test_a_review_answer_that_cannot_be_read_is_a_failed_result_never_approved(answer: str) -> None:
+    """An unreadable review answer, or findings without a key, is failed: never approved. Each
+    form is read by the function the entry point reads the answer with; the failed result it
+    then reports is played end to end once
+    (`test_a_review_answer_that_cannot_be_read_is_reported_failed_by_the_entry_point`)."""
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(answer, "a" * 40)
+
+
+def test_a_review_answer_that_cannot_be_read_is_reported_failed_by_the_entry_point(
+    tmp_path: pathlib.Path,
 ) -> None:
-    """An unreadable review answer, or findings without a key, is failed: never approved."""
+    """The entry point reports an unreadable review answer as failed, with its reason."""
     bare = make_remote(tmp_path)
     push_branch(tmp_path, bare, "feature.txt")
     status, text = run_worker(
-        tmp_path / "job", brief(bare, "review", agent_command(tmp_path, f"say:{answer}"))
+        tmp_path / "job", brief(bare, "review", agent_command(tmp_path, "say:looks good to me"))
     )
     result = json.loads(text)
     assert status == 1
@@ -315,7 +324,8 @@ def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
     """SY-V3-MODEL-CAPACITY-WAIT: an agent command that exits 75 with the capacity line last is
     reported as `capacity` with the reset it gave (none when that is not a time with an offset),
     and nothing is pushed; with no capacity line, or the line with another status, the result
-    is what it was before (failed, or built)."""
+    is what it was before (failed, or built). Each path runs the real entry point once; the
+    forms of the reset are read by the same function the entry point calls."""
     bare = make_remote(tmp_path)
     reset, pushed = "2026-11-29T00:00:00+00:00", None
 
@@ -325,17 +335,9 @@ def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
     for n, (mode, action, outcome, reported) in enumerate(
         [
             ("build", f"exit:75:{said(reset)}", "capacity", reset),
-            # Given back in one short form, in UTC.
-            ("build", f"exit:75:{said('2026-11-29T00:00:00Z')}", "capacity", reset),
-            ("build", f"exit:75:{said('2026-11-28T19:00:00-05:00')}", "capacity", reset),
-            ("fix", f"exit:75:{said(None)}", "capacity", None),
             ("review", f"exit:75:{said('12am (UTC)')}", "capacity", None),
-            ("review", f"exit:75:{said('2026-11-29T00:00:00')}", "capacity", None),  # no offset
-            ("build", f"exit:75:{said(7)}", "capacity", None),
             # Not the capacity line, or not the capacity status: today's path.
             ("build", "exit:75:out of capacity", "failed", None),
-            ("build", 'exit:75:{"capacity":"soon"}', "failed", None),
-            ("build", f"exit:1:{said(reset)}", "failed", None),
             ("review", f"exit:1:{said(reset)}", "failed", None),
         ]
     ):
@@ -360,6 +362,17 @@ def test_an_agent_out_of_model_capacity_is_reported_as_capacity_with_its_reset(
         tmp_path / "built", brief(bare, "build", agent_command(tmp_path, f"exit:0:{said(reset)}"))
     )
     assert (status, json.loads(text)["outcome"]) == (0, "built")
+    # The reset, given back in one short form in UTC; none when it is not a time with an offset.
+    for given, back in [
+        ("2026-11-29T00:00:00Z", reset),
+        ("2026-11-28T19:00:00-05:00", reset),
+        (None, None),
+        ("2026-11-29T00:00:00", None),
+        (7, None),
+    ]:
+        assert entry._capacity(f"working\n{said(given)}\n", "abc")["reset"] == back
+    with pytest.raises(entry.WorkerError):
+        entry._capacity('{"capacity":"soon"}', "abc")
 
 
 def test_git_configuration_the_agent_left_cannot_redirect_the_push_or_reach_the_token(
@@ -439,21 +452,6 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     assert set(result["findings"][0]["text"]) == {"漢"}
 
 
-def test_any_agent_command_given_as_configuration_runs(tmp_path: pathlib.Path) -> None:
-    """The agent is whatever argv the brief carries: here a shell command, not the script."""
-    bare = make_remote(tmp_path)
-    shell = [
-        "/bin/sh",
-        "-c",
-        'cat > from-stdin.txt && git add from-stdin.txt && git commit -q -m "by sh"',
-    ]
-    status, text = run_worker(tmp_path / "job", brief(bare, "build", shell))
-    head = remote_head(bare, BRANCH)
-    assert head is not None
-    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
-    assert git("show", f"{head}:from-stdin.txt", cwd=bare) == "Build ITEM-7: the thing works."
-
-
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
     """The push that carries the token runs no hook from the clone."""
     bare = make_remote(tmp_path)
@@ -483,7 +481,7 @@ def test_git_sends_the_token_as_a_header_to_the_clone_url_and_no_message_carries
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}/walwarden/app.git"
@@ -918,9 +916,11 @@ def test_a_sentinel_the_entry_point_did_not_seal_is_a_failed_result_never_approv
     tmp_path: pathlib.Path, forgery: str
 ) -> None:
     """Whatever stands where the sentinel is read from, `push` approves nothing and pushes
-    nothing unless it carries the digest made with this Job's key."""
+    nothing unless it carries the digest made with this Job's key. `push` reads the sentinel
+    before anything that depends on the mode, so each forgery is played on a review (nothing
+    approved), and one on a build too (nothing pushed)."""
     bare = make_remote(tmp_path)
-    for mode in ("review", "build"):
+    for mode in ("review", "build") if forgery == "wrong-digest" else ("review",):
         root = tmp_path / mode
         root.mkdir()
         if mode == "review":

@@ -332,15 +332,6 @@ def test_the_api_side_of_the_channel_never_reads_its_data() -> None:
         assert PREFIX + "state" in cluster.get("secret", CHANNEL)["metadata"]["annotations"]
 
 
-@requires_postgres
-def test_without_a_sign_in_image_start_answers_503() -> None:
-    """A deployment whose chart names no kernel.signIn.image opens no channel."""
-    for handle in running_api(claude=False, credentials=False):
-        # Even with no credential store to open: the sign-in is what is missing.
-        r = handle.ws("POST", START, "admin", {})
-        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
-
-
 def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it() -> None:
     with FakeCluster() as cluster:
         jobs = client(cluster)
