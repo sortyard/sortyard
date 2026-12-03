@@ -114,8 +114,7 @@ def register(
         raise ValueError(f"no owner registered for {missing}")
 
     def owner_step(call: Payload) -> Payload | None:
-        owner = owners.get(call["owner"])
-        if owner is None:
+        if (owner := owners.get(call["owner"])) is None:
             raise LookupError(f"no owner {call['owner']!r} is registered on this worker")
         return owner(call)
 
@@ -243,8 +242,7 @@ def _apply_default(state: State, default: Default, retries_used: dict[str, int])
 
 def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timedelta | None:
     """The time the item may stay in `state`: none for a queue, a decision and an end."""
-    limit = state.limit
-    if limit is None or state.terminal or state.decision:
+    if (limit := state.limit) is None or state.terminal or state.decision:
         return None
     if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
         return limit.by_tier.get(tier) or min(limit.by_tier.values())
@@ -296,8 +294,7 @@ class _Inputs:
         arrived = [*self._kept, *self._ctx.drain_signals(INPUT_SIGNAL)]
         self._kept = []
         for received in arrived:
-            request = self._new_request(received)
-            if request is not None:
+            if (request := self._new_request(received)) is not None:
                 self.requests.append(request)
             elif resuming and _request(received) is None:
                 self._kept.append(received)
@@ -325,16 +322,17 @@ class _Inputs:
                 except TimeoutError:
                     return None
             if (
-                isinstance(received, Mapping)
-                and received.get("kind") == "outcome"
-                and received.get("state") == state.name
-                and received.get("dispatch") in (None, dispatch)
+                (
+                    isinstance(received, Mapping)
+                    and received.get("kind") == "outcome"
+                    and received.get("state") == state.name
+                    and received.get("dispatch") in (None, dispatch)
+                )
+                and (outcome := _outcome(received)) is not None
+                and outcome[0] in state.next
             ):
-                outcome = _outcome(received)
-                if outcome is not None and outcome[0] in state.next:
-                    return outcome
-            request = self._new_request(received)
-            if request is not None:
+                return outcome
+            if (request := self._new_request(received)) is not None:
                 return REQUESTED, request
 
 
@@ -458,6 +456,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             elif source == "policy":
                 rounds = 0  # a person's request was granted: the round budget starts again
             target = state.next[answer]
+            if answer == "wait":  # the need ends the stays' retries
+                retries_used.clear()
             move = {
                 **here,
                 "cause": "decision",
@@ -528,8 +528,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             except (LimitPassed, StepFailed) as error:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:
-                outcome = _outcome(reply)
-                if outcome is not None and outcome[0] not in state.next:
+                if (outcome := _outcome(reply)) is not None and outcome[0] not in state.next:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
@@ -561,6 +560,5 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
-            state = table.state(after)
-            if not state.decision:
+            if not (state := table.state(after)).decision:
                 last_decision = None

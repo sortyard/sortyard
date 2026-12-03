@@ -1279,3 +1279,90 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
             assert len(job_creates(w)) == 2 and w.repo.pull_of(branch_of("K")).merges == 1
 
     asyncio.run(scenario())
+
+
+def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_when_it_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acceptance (SY-DEP-OUTAGE-WAIT-CI-2): at a checking limit (the retry's dispatch, and the
+    final limit's decision) the provider's status is read. Not operational: the observation is
+    dependency-unavailable, the table routes it to waiting on dependency:github-actions, and the
+    wait polls the status and returns to checking when it is operational. Operational with no
+    check run for the head: red, with a finding the fix brief answers with a push. A status that
+    cannot be read is never operational. Nothing here writes to GitHub."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.states import shipped
+    from sortyard.lane.github import DEPENDENCY, NO_RUN
+    from sortyard.lane.runtime import build
+    from sortyard.lane.worker import Work, WorkerConfig, brief
+    from tests.test_lane_github import REPO as REPOSITORY
+    from tests.test_lane_github import call
+    from tests.test_lane_github import world as github_world
+
+    table = shipped()
+    assert table.state("checking").next["dependency-unavailable"] == "waiting"
+    assert table.state("waiting").next["operational"] == "checking"
+    status: list[bool | None] = [None]
+    declared = SimpleNamespace(workflow_files=False, checks=None)
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
+    spec = SimpleNamespace(
+        lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+    )
+    monkeypatch.setattr(
+        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+    )
+    with github_world() as w:
+        built = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            ci_outage=lambda: status[0],
+        )
+        retry, waiting, plain = (
+            call("checking", action="rerun-checks"),
+            call("waiting"),
+            call("checking"),
+        )
+        waiting["detail"] = {"need": DEPENDENCY}
+        pull = w.open()
+        look, wait = built.looks[retry["owner"]], built.looks[waiting["owner"]]
+        for unread in (None, True):  # not read, or an outage: nothing says it is up
+            status[0] = unread
+            assert wait(waiting) is None
+        status[0] = None  # unread at the limit: what main does (checking goes on, no outcome)
+        assert look(retry) is None
+        status[0] = True
+        down = look(retry)
+        assert down is not None and down["outcome"] == "dependency-unavailable"
+        assert down["detail"]["need"] == DEPENDENCY
+        status[0] = False  # operational and no check run for the head: red, to push
+        red = look(retry)
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"] == NO_RUN + pull.head
+        assert look(plain) is None  # only a limit's dispatch reads the status
+        config = WorkerConfig(agents={m: ["agent"] for m in ("build", "fix", "review")})
+        work = Work(lane, REPOSITORY, {}, "main")  # type: ignore[arg-type]
+        text = brief("fix", work, {**retry, "detail": red["detail"]}, config)["text"]
+        assert "starts CI" in text and "empty commit" in text and NO_RUN + pull.head in text
+        resumed = wait(waiting)  # operational: the wait ends and checking is read afresh
+        assert resumed == {"outcome": "operational", "detail": {}}
+        w.fake.check(w.repo, pull.head, "test", None)
+        assert look(retry) is None  # a head with a run is read the ordinary way
+        # The final limit is a decision: an outage answers wait on the need, else the policy.
+        question = {
+            "state": "checking",
+            "cause": "limit",
+            "outcome": None,
+            "action": "rerun-checks",
+        }
+        status[0] = True
+        answer = built.decide(question)
+        assert answer["answer"] == "wait" and answer["detail"] == {"need": DEPENDENCY}
+        status[0] = None
+        assert built.decide(question) is None  # the table's own answer (resume) stands
+        assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))

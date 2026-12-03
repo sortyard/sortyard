@@ -58,12 +58,14 @@ from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
     CI_OWNER,
+    DEPENDENCY,
     MERGE_OWNER,
     CiAdapter,
     GitHub,
     GitHubError,
     MergeAdapter,
     Observation,
+    Outage,
     RepositoryProbe,
     Target,
     branch_of,
@@ -134,9 +136,12 @@ def build(
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
+    ci_outage: Outage = lambda: None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports."""
+    replaces the repository, secret, service or worker-image probe of the two ports.
+    `ci_outage` is the CI provider's status read (`sortyard.services.ci_status`): true while it
+    is not operational, false when it is, none when it could not be read."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -166,11 +171,10 @@ def build(
         clock=clock,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
+    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
-        reply = launcher.observe(stay)
-        if reply is not None and reply["outcome"] in PUSHED:
+        if (reply := launcher.observe(stay)) is not None and reply["outcome"] in PUSHED:
             ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
         return reply
 
@@ -188,9 +192,14 @@ def build(
             why = str(error)
         return Observation(now.outcome or "red", {**now.detail, "finding": why}).reply()
 
+    def waiting(stay: Payload) -> Payload | None:
+        if (stay.get("detail") or {}).get("need") != DEPENDENCY:
+            return preflight.wait({**stay, "action": None})
+        return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
-        NEED_OWNER: lambda stay: preflight.wait({**stay, "action": None}),
+        NEED_OWNER: waiting,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
         CI_OWNER: lambda stay: reopened(ci, stay),
@@ -260,6 +269,13 @@ def build(
 
         return guarded
 
-    decide: Any = (policy or policies.shipped()).decide
+    answer: Any = (policy or policies.shipped()).decide
+
+    def decide(question: Mapping[str, Any]) -> Any:
+        """The final checking limit reads the provider too, as the retry's dispatch did."""
+        if (question["state"], question["cause"]) == ("checking", "limit") and ci_outage():
+            return {"answer": "wait", "reverse": "Close the need.", "detail": {"need": DEPENDENCY}}
+        return answer(question)
+
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

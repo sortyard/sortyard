@@ -86,6 +86,7 @@ from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.api import load_lanes
+from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -270,6 +271,7 @@ def assemble(settings: Settings) -> Runtime:
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
+        ci_outage=github_actions_outage,
     )
 
 

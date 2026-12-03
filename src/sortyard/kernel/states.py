@@ -40,11 +40,9 @@ class StateTableError(ValueError):
 
 def parse_duration(text: str) -> timedelta:
     """`"90s"`, `"10m"`, `"2h"`, `"7d"`: a positive whole number and one unit."""
-    match = _DURATION.match(text)
-    if not match or int(match.group(1)) == 0:
+    if not (match := _DURATION.match(text)) or int(match.group(1)) == 0:
         raise ValueError(f"not a duration: {text!r} (use a positive number and s, m, h or d)")
-    duration = timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})
-    if duration > LONGEST:
+    if (duration := timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})) > LONGEST:
         raise ValueError(f"not a duration: {text!r} is longer than ten years")
     return duration
 
@@ -125,6 +123,11 @@ def _fail(state: str, message: str) -> StateTableError:
     return StateTableError(f"state {state!r}: {message}")
 
 
+def _refuse(broken: Any, name: str, message: str) -> None:
+    if broken:
+        raise _fail(name, message)
+
+
 def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
@@ -166,11 +169,9 @@ def _default(name: str, raw: Any) -> Default:
         return Default("none", "none")
     if not isinstance(raw, Mapping) or not raw:
         raise _fail(name, 'default must be a table (to, retry/then, redispatch, answer) or "none"')
-    unknown = set(raw) - _DEFAULT_KEYS
-    if unknown:
+    if unknown := set(raw) - _DEFAULT_KEYS:
         raise _fail(name, f"default has unknown keys {sorted(unknown)}")
-    action = raw.get("action")
-    if action is not None and (not isinstance(action, str) or not action):
+    if (action := raw.get("action")) is not None and not (isinstance(action, str) and action):
         raise _fail(name, "default action must be a word")
     shape = frozenset(raw) - {"action"}
     suffix = f" ({action})" if action else ""
@@ -202,48 +203,38 @@ def _default(name: str, raw: Any) -> Default:
 def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     if name.strip().lower() in FORBIDDEN_NAMES:
         raise _fail(name, "there is no blocked state; an item waits on a named need or a decision")
-    if not isinstance(raw, Mapping):
-        raise _fail(name, "must be a table")
-    unknown = set(raw) - _STATE_KEYS
-    if unknown:
-        raise _fail(name, f"unknown keys {sorted(unknown)}")
-    reason = raw.get("reason")
-    if not isinstance(reason, str) or not reason:
-        raise _fail(name, "has no reason")
-    if reason not in reasons:
-        raise _fail(name, f"reason {reason!r} is not declared in [reasons]")
+    _refuse(not isinstance(raw, Mapping), name, "must be a table")
+    _refuse(unknown := set(raw) - _STATE_KEYS, name, f"unknown keys {sorted(unknown)}")
+    _refuse(not isinstance(reason := raw.get("reason"), str) or not reason, name, "has no reason")
+    _refuse(reason not in reasons, name, f"reason {reason!r} is not declared in [reasons]")
     flags = {key: raw.get(key, False) for key in ("initial", "queue", "decision", "terminal")}
-    for key, value in flags.items():
-        if not isinstance(value, bool):
-            raise _fail(name, f"{key} must be true or false")
+    if wrong := [key for key, value in flags.items() if not isinstance(value, bool)]:
+        raise _fail(name, f"{wrong[0]} must be true or false")
     next_raw = raw.get("next", {})
     if not isinstance(next_raw, Mapping) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in next_raw.items()
     ):
         raise _fail(name, "next must map outcomes to state names")
     transitions = dict(next_raw)
-    lifecycle = raw.get("lifecycle")
-    if lifecycle is not None and (not isinstance(lifecycle, str) or not lifecycle):
+    if (lifecycle := raw.get("lifecycle")) is not None and not (
+        isinstance(lifecycle, str) and lifecycle
+    ):
         raise _fail(name, "lifecycle names the lifecycle kind of entering the state")
 
     if flags["terminal"]:
-        extra = sorted(set(raw) & {"owner", "limit", "default", "next", "initial", "queue"})
-        if extra or flags["decision"]:
+        if (
+            extra := sorted(set(raw) & {"owner", "limit", "default", "next", "initial", "queue"})
+        ) or flags["decision"]:
             raise _fail(
                 name, f"a terminal state ends the item and declares no {extra or 'decision'}"
             )
         return State(name, reason, terminal=True, lifecycle=lifecycle)
 
-    for required in ("owner", "limit", "default"):
-        if required not in raw:
-            raise _fail(name, f"has no {required}")
-    owner = raw["owner"]
-    if not isinstance(owner, str) or not owner.strip():
-        raise _fail(name, "has no owner")
-    limit = _limit(name, raw["limit"])
-    default = _default(name, raw["default"])
-    if not transitions:
-        raise _fail(name, "has no exit: next is empty")
+    if missing := [key for key in ("owner", "limit", "default") if key not in raw]:
+        raise _fail(name, f"has no {missing[0]}")
+    _refuse(not isinstance(owner := raw["owner"], str) or not owner.strip(), name, "has no owner")
+    limit, default = _limit(name, raw["limit"]), _default(name, raw["default"])
+    _refuse(not transitions, name, "has no exit: next is empty")
 
     for holds, flag, why in (
         (limit.kind == "none", "queue", 'only a queue state (queue = true) has limit "none"'),
@@ -251,8 +242,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         (limit.kind == "same-pass", "decision", 'only a decision state has limit "same-pass"'),
         (default.kind == "answer", "decision", "only a decision state has a default answer"),
     ):
-        if holds != flags[flag]:
-            raise _fail(name, f"{why}, and it must")
+        _refuse(holds != flags[flag], name, f"{why}, and it must")
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
@@ -264,16 +254,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
-    return State(
-        name,
-        reason,
-        owner=owner,
-        limit=limit,
-        default=default,
-        next=transitions,
-        lifecycle=lifecycle,
-        **flags,  # terminal is False here
-    )
+    # flags holds terminal False here
+    return State(name, reason, owner, limit, default, transitions, lifecycle=lifecycle, **flags)
 
 
 def _targets(state: State) -> set[str]:
@@ -292,12 +274,10 @@ def load(text: str) -> StateTable:
     version = raw.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         raise StateTableError("the table has no version number")
-    reasons_raw = raw.get("reasons")
-    if not isinstance(reasons_raw, Mapping) or not reasons_raw:
+    if not isinstance(reasons_raw := raw.get("reasons"), Mapping) or not reasons_raw:
         raise StateTableError("the table declares no [reasons]")
     reasons = {str(key): str(value) for key, value in reasons_raw.items()}
-    states_raw = raw.get("states")
-    if not isinstance(states_raw, Mapping) or not states_raw:
+    if not isinstance(states_raw := raw.get("states"), Mapping) or not states_raw:
         raise StateTableError("the table declares no states")
     states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
 
@@ -340,8 +320,7 @@ def load(text: str) -> StateTable:
             seen |= more
             todo += more
         for name in states:
-            if name not in seen:
-                raise _fail(name, why)
+            _refuse(name not in seen, name, why)
     return StateTable(version, reasons, states, initial[0], text)
 
 

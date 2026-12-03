@@ -51,7 +51,7 @@ from typing import Any
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import Owner, Payload
 from sortyard.kernel.preflight import Probe, ProbeResult, capacity_wait
-from sortyard.lane.github import CHECKS_FAILED, branch_of, permissions_for
+from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
     DISPATCH_LABEL,
@@ -189,6 +189,11 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
                 "order, and read the output."
             )
+        if str(detail.get("finding", "")).startswith(NO_RUN):
+            lines.append(
+                f"No check ran: a pushed new commit starts CI. Rebase on {work.base}, or make an "
+                "empty commit when it is up to date; the worker pushes it."
+            )
     if mode == REVIEW:
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
             f"Review the change on {made['branch']} against {work.base} and the spec. Change "
@@ -295,8 +300,7 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     outcome = result.get("outcome") if isinstance(result, Mapping) else None
     if not isinstance(outcome, str) or outcome not in OUTCOMES.get(state, ()):
         return None
-    head = result.get("head")
-    if not isinstance(head, str) or not _HEAD.fullmatch(head):
+    if not isinstance(head := result.get("head"), str) or not _HEAD.fullmatch(head):
         return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:

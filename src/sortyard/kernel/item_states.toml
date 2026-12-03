@@ -101,6 +101,13 @@
 # dispatched again with no decision and no retry spent (sortyard.kernel.preflight
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
+# dependency:github-actions (checking): at each checking limit the lane reads the CI provider's
+# status. Not operational: checking's observation is dependency-unavailable, and the item waits
+# on that need (a decision at the final limit answers wait, the retries start over). Operational
+# and no check run for the head: red, and the fix pushes a new commit. A status that cannot be
+# read is never operational: the limit does what it did. The wait is polled and ends
+# `operational` with a fresh checking stay; no GitHub write restarts CI (SY-DEC-022).
+#
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
 # (checks on the head that never report, say) then goes to a decision instead of re-arming for
@@ -154,7 +161,7 @@ owner = "ci-adapter"
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing" }
+next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
 
 [states.reviewing]
 owner = "reviewer"
@@ -182,7 +189,7 @@ owner = "need"
 limit = { by = "need", otherwise = "24h" }
 default = { to = "decision" }
 reason = "waiting-on-need"
-next = { closed = "preflight" }
+next = { closed = "preflight", operational = "checking" }
 
 [states.decision]
 decision = true
