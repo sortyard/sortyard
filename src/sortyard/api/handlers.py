@@ -1319,6 +1319,15 @@ def get_session(req: Request) -> Reply:
     )
 
 
+@handles("renewSession")
+def renew_session(req: Request) -> Reply:
+    """A filer token for a fresh one of the same binding; the presented token stops working.
+    Answers the new token and its expiry, nothing else."""
+    issued = auth.renew_filer_token(req.conn, req.principal, req.token_ttl_seconds)
+    body = issued.body()
+    return Reply(201, {"token": body["token"], "expires_at": body["expires_at"]})
+
+
 # --- the provider configuration (owner intent I96) ------------------------------------------
 #
 # Which provider, model and effort each kind of work runs on. Stored and served here only:

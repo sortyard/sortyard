@@ -146,6 +146,7 @@ OPERATOR_BINDINGS = {
     "admin": role_binding("rb-admin", "operator", "op-admin", "admin"),
     "operator": role_binding("rb-operator", "operator", "op-operator", "operator"),
     "viewer": role_binding("rb-viewer", "operator", "op-viewer", "viewer"),
+    "filer": role_binding("rb-filer", "operator", "op-filer", "filer"),
 }
 AGENT_BINDINGS = {
     "conductor": role_binding("rb-conductor", "agent", "sa-conductor", "agent-service-account"),
@@ -170,7 +171,7 @@ def seed_rows() -> list[tuple[str, dict[str, Any]]]:
         ("project", project("proj-a")),
         ("project", project("proj-b")),
     ]
-    for name in ("admin", "operator", "viewer"):
+    for name in ("admin", "operator", "viewer", "filer"):
         rows.append(
             (
                 "operator",
@@ -376,7 +377,10 @@ class Api:
         except urllib.error.HTTPError as err:
             raw = err.read()
             status, headers = err.code, dict(err.headers)
-        return Response(status, json.loads(raw) if raw else None, headers)
+        answer = Response(status, json.loads(raw) if raw else None, headers)
+        if role and token is None and path == "/v1/session/renew" and status == 201:
+            self.tokens[role] = answer.body["token"]  # the renewed token replaces the revoked one
+        return answer
 
     def ws(self, method: str, rest: str, role: str | None = None, body: Any = None) -> Response:
         return self.call(method, f"/v1/workspaces/{WS}{rest}", role, body)
