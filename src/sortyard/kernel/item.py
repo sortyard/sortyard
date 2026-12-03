@@ -266,20 +266,21 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
     return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
 
 
-def _verified(recorded: list[Any], detail: Payload) -> tuple[str, dict[str, Any]]:
+def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], Any]:
     """A verify round's outcome, judged here (SY-DEC-024): approved only when `fixed` has a "1"
     for each recorded finding, in their order, and no `new` finding is security or data loss;
-    such a one blocks and joins `recorded`. Other new ones are kept as `noticed`, not blocking."""
+    such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
     fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
     blocking = [found for found in new if found.get("kind") in BLOCKING]
     keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
     fresh = [found for found in blocking if found["key"] not in keys]
     unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
     recorded += fresh  # a new one leads below, so the repeat-finding limit sees it first
-    kept = {"head": detail.get("head"), "noticed": [f for f in new if f not in blocking]}
+    kept = {"head": detail.get("head"), "dropped": detail.get("dropped", 0)}
+    notes = {**detail, "noticed": [found for found in new if found not in blocking]}
     if blocks := fresh + unfixed:
-        return "findings", {**kept, "finding": blocks[0]["key"], "findings": blocks}
-    return "approved", kept
+        return ("findings", {**kept, "finding": blocks[0]["key"], "findings": blocks}), notes
+    return ("approved", kept), notes
 
 
 REVIEWING, VERDICTS, BLOCKING = "reviewing", ("approved", "findings"), ("security", "data-loss")
@@ -400,6 +401,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
+        if table.version > 3 and state.name == REVIEWING:  # its review's record, on the stay
+            detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         await ctx.step(
             RECORD_STEP,
             {
@@ -537,9 +540,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "attempt": attempt[state.name],
                 "cause": move["cause"],
                 "action": move.get("action"),
-                "detail": {**detail, "recorded": recorded}
-                if recorded is not None and state.name == REVIEWING
-                else detail,
+                "detail": detail,
                 # What is left of the stay's limit: work the owner starts need not outlive it.
                 "limit_seconds": None if left is None else left.total_seconds(),
             }
@@ -579,8 +580,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
                 if recorded is None:  # the item's one full review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
-                else:
-                    outcome = _verified(recorded, outcome[1])
+                else:  # what else it noticed is kept on the reviewing stay's run as it closes
+                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                if outcome[1].get("dropped"):  # findings it could not carry: the record is not
+                    recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

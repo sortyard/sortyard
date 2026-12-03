@@ -116,7 +116,11 @@
 # lists the recorded findings and asks, for each, whether that commit fixes it, and for anything
 # else noticed, with its kind. The workflow decides: approved only when every recorded finding
 # is reported fixed; a new security or data-loss finding goes to fixing and joins the recorded
-# set; any other new finding is kept in the detail as noticed and does not block the merge.
+# set; any other new finding is kept, as noticed, on the reviewing stay's run as it closes, and
+# does not block the merge. A review whose findings did not all fit its result leaves the
+# record incomplete: the next reviewing stay is a full review again. A review reads the commit
+# checking found green; when the branch has moved past it by the time the review ends, the
+# outcome is moved, and the item goes back to checking for the new head (no verdict is used).
 # An item keeps the rules of the version it started on.
 version = 4
 
@@ -169,7 +173,7 @@ owner = "reviewer"
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking" }
 
 [states.fixing]
 owner = "executor"

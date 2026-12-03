@@ -41,7 +41,10 @@ GitHub token:
   names the recorded findings' keys in `recorded`: SY-DEC-024) must answer
   `{"verdict":"verify","fixed":{"<key>":true|false},"new":[{"key","text","kind"}],
   "evidence":[...]}`; its result (`_verified`) reports, per recorded key, fixed or not, and
-  the new findings, and the item workflow judges it.
+  the new findings, and the item workflow judges it. Finding keys are made unique (among the
+  answer's and against the recorded ones), so one answer never stands for two findings. A
+  review pinned to a head (the brief's `head`) whose branch has moved past it by the time the
+  agent ends reports `moved`, not its verdict: the verdict would be for a stale commit.
 
 What anything the agent command starts cannot do (SY-DEC-012 in DECISIONS.md): write the
 sentinel or the answer. It runs as the entry point's user and can write every file of the
@@ -223,7 +226,7 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept = [_finding(finding, TEXT_LIMIT) for finding in findings]
+    kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -266,6 +269,21 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     return kept
 
 
+def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
+    """`found` with each key made unique, among them and against `taken` (the recorded keys):
+    a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
+    then never stands for two findings, and a new finding never merges into a recorded one."""
+    seen = set(taken)
+    for finding in found:
+        key, n = finding["key"], 1
+        while key in seen:
+            n += 1
+            key = f"{finding['key'][: 80 - len(str(n)) - 1]}-{n}"
+        seen.add(key)
+        finding["key"] = key
+    return found
+
+
 def _clip(text: str, share: int) -> str:
     """The longest start of `text` that takes at most `share` bytes as a JSON string, quotes
     and escapes included (a character's escape is the same alone as within a string)."""
@@ -279,8 +297,10 @@ def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) ->
     """A verify round's result (SY-DEC-024), which fits the termination message by
     construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
     `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
-    of `NEW_SHARE` bytes (key and clipped text), the blocking ones first. Blocking ones that
-    find no slot are counted in the last one, which blocks too. The item workflow judges it."""
+    of `NEW_SHARE` bytes (a unique key and clipped text), the blocking ones first. Blocking ones
+    that find no slot are counted in `dropped` and in the last slot, which blocks too (the
+    item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
+    The item workflow judges it."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
@@ -289,16 +309,19 @@ def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) ->
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     found = sorted((_finding(f, TEXT_LIMIT) for f in new), key=lambda f: "kind" not in f)
-    for finding in found:
+    for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
     blocking = sum("kind" in finding for finding in found)
+    result: dict[str, Any] = {"head": head, "fixed": bits, "new": found[:slots]}
     if blocking > slots:
-        more = f"{blocking - slots + 1} more security or data-loss findings did not fit"
-        found[slots - 1 :] = [{"key": "more-blocking-findings", "text": more, "kind": "security"}]
+        result["dropped"] = blocking - slots + 1
+        more = f"{result['dropped']} more security or data-loss findings did not fit"
+        result["new"][-1] = {"key": "more-blocking-findings", "text": more, "kind": "security"}
+    ordinary = sum("kind" not in finding for finding in result["new"])
+    result["noticed_dropped"] = len(found) - blocking - ordinary
     every = len(bits) == len(recorded) and "0" not in bits
-    outcome = "approved" if every and not blocking else "findings"
-    return {"outcome": outcome, "head": head, "fixed": bits, "new": found[:slots]}
+    return {"outcome": "approved" if every and not blocking else "findings", **result}
 
 
 def _capacity(answer: str, head: str) -> dict[str, Any]:
@@ -630,6 +653,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         return _capacity(answer, before)
     if status != "0":
         raise WorkerError(f"the agent command exited {status[:40]}")
+    if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
+        tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
+        if tip != [before]:  # the verdict would be for a commit no longer the head: none
+            return {"outcome": "moved", "head": before}
     if mode == "review":
         return _verdict(answer, before, brief.get("recorded"))
     # The workspace is read as data: fetched by path from the bare clone, with no token.

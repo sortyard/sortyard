@@ -1212,22 +1212,30 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
             sleeper.wait()
 
 
-def test_a_review_reads_the_commit_checking_found_green_though_the_branch_moved_on(
+def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A review checks out the head the brief names, the one checking found green, and reports
-    for it, though the branch has moved on since, or been pushed over (SY-DEC-024)."""
+    """A review pinned to the head checking found green (the brief's `head`, version 4 only)
+    checks out that commit, though the branch has moved on since or been pushed over, and
+    reports `moved` instead of its verdict when the branch is no longer there as the agent
+    ends: a verdict for a stale commit is not given. Unpinned (version 3), it reads the tip and
+    gives its verdict as before (SY-DEC-024)."""
     bare = make_remote(tmp_path)
     green = push_branch(tmp_path, bare, "feature.txt")
-    push_branch(tmp_path, bare, "fix.txt")
     review = brief(bare, "review", agent_command(tmp_path, "review"), head=green)
+    status, text = run_worker(tmp_path / "job0", review)
+    assert (status, json.loads(text)["outcome"], json.loads(text)["head"]) == (0, "findings", green)
+    tip = push_branch(tmp_path, bare, "fix.txt")
     status, text = run_worker(tmp_path / "job", review)
-    assert (status, json.loads(text)["head"]) == (0, green)
+    assert (status, json.loads(text)) == (0, {"outcome": "moved", "head": green})
     assert seen(tmp_path)["head"] == green and "fix.txt" not in seen(tmp_path)["files"]
+    unpinned = brief(bare, "review", agent_command(tmp_path, "review"))
+    status, text = run_worker(tmp_path / "job-v3", unpinned)
+    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": tip})
     # Pushed over: the commit is on no branch of the remote, and is fetched by its id.
     git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
     status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)["head"]) == (0, green)
+    assert (status, json.loads(text)) == (0, {"outcome": "moved", "head": green})
     for wrong in ("--upload-pack=x", "main"):
         status, text = run_worker(tmp_path / f"job-{wrong[:3]}", {**review, "head": wrong})
         assert (status, json.loads(text)["outcome"]) == (1, "failed")
@@ -1254,6 +1262,7 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     assert result == {
         "outcome": "findings",
         "head": "a" * 40,
+        "noticed_dropped": 0,
         "fixed": "100",
         "new": [
             {"key": "leak", "text": "a token is logged", "kind": "security"},
@@ -1309,6 +1318,35 @@ def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
     more = [f for f in carried if f["key"] == "more-blocking-findings"]
     counted = int(more[0]["text"].split()[0]) if more else 0
     assert len(carried) - len(more) + counted == blocking
+    assert result.get("dropped", 0) == counted  # the workflow's sign that the record is not whole
+    ordinary = [found for found in result["new"] if "kind" not in found]
+    assert len(ordinary) + result["noticed_dropped"] == count - blocking
+    named = [found["key"] for found in result["new"]]
+    assert len(set(named)) == len(named) and not set(named) & set(keys)
+    assert all(len(key) <= 80 for key in named)
     assert result["outcome"] == (
         "approved" if not blocking and recorded <= entry.FIXED_LIMIT else "findings"
     )
+
+
+def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> None:
+    """Keys that are the same once made slugs get "-2", "-3"; a verify round's new finding
+    whose key is a recorded one's gets its own, and keeps its text (SY-DEC-024)."""
+    findings = [
+        {"key": "Missing check", "text": "a"},
+        {"key": "missing-check", "text": "b"},
+        {"key": "MISSING CHECK!", "text": "c"},
+        {"key": "x" * 90, "text": "d"},
+        {"key": "x" * 85, "text": "e"},
+    ]
+    full = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
+    assert [f["key"] for f in full["findings"]] == [
+        "missing-check",
+        "missing-check-2",
+        "missing-check-3",
+        "x" * 80,
+        "x" * 78 + "-2",
+    ]
+    leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
+    result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
+    assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"

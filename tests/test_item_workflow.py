@@ -1833,9 +1833,12 @@ def test_a_verify_round_lists_the_recorded_findings_and_approves_when_each_is_fi
     fakes, result = reviewed([review(first("k1"), first("k2")), verify("11", outcome="approved")])
     assert result["state"] == "merged"
     calls = fakes.calls_for("reviewing")
-    assert "recorded" not in calls[0]["detail"]
+    assert calls[0]["detail"]["recorded"] is None  # the full review
     assert calls[1]["detail"]["recorded"] == [first("k1"), first("k2")]
     assert fakes.states().count("fixing") == 1
+    # The stay's own run holds what it was given: the recorded set is on the reviewing run.
+    stays = [event for event in fakes.events if event["state"] == "reviewing"]
+    assert [stay["detail"]["recorded"] for stay in stays] == [None, [first("k1"), first("k2")]]
 
 
 def test_a_verify_round_approves_only_when_every_recorded_finding_is_reported_fixed() -> None:
@@ -1853,8 +1856,10 @@ def test_a_new_ordinary_finding_of_a_verify_round_is_kept_as_noticed_and_does_no
         [review(first("k1")), verify("1", first("edge"), first("style", "other"))]
     )
     assert result["state"] == "merged" and fakes.states().count("fixing") == 1
+    # Kept on the reviewing run as it closes (`left_detail`), not on the merging run.
     merging = next(event for event in fakes.events if event["state"] == "merging")
-    assert merging["detail"]["noticed"] == [first("edge"), first("style", "other")]
+    assert merging["left_detail"]["noticed"] == [first("edge"), first("style", "other")]
+    assert merging["left_detail"]["fixed"] == "1" and "noticed" not in merging["detail"]
 
 
 def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set() -> None:
@@ -1872,7 +1877,9 @@ def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set(
     assert result["state"] == "merged" and fakes.states().count("fixing") == 3
     fixes = [call["detail"] for call in fakes.calls_for("fixing")[1:]]
     assert [[f["key"] for f in fix["findings"]] for fix in fixes] == [["leak", "k1"], ["loss"]]
-    assert fixes[0]["finding"] == "leak" and fixes[0]["noticed"] == [first("edge")]
+    assert fixes[0]["finding"] == "leak" and "noticed" not in fixes[0]
+    into_fixing = [event for event in fakes.events if event["state"] == "fixing"][1]
+    assert into_fixing["left_detail"]["noticed"] == [first("edge")]
     recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")[1:]]
     assert [[f["key"] for f in r] for r in recorded] == [
         ["k1", "k2"],
@@ -1924,8 +1931,37 @@ def test_a_review_that_gave_no_verdict_leaves_the_next_stay_a_full_review() -> N
 
     assert asyncio.run(scenario())["state"] == "merged"
     calls = fakes.calls_for("reviewing")
-    assert ["recorded" in call["detail"] for call in calls] == [False, False, False, True]
-    assert calls[3]["detail"]["recorded"] == [first("k1")]
+    assert [call["detail"]["recorded"] for call in calls] == [None, None, None, [first("k1")]]
+
+
+def test_a_review_whose_findings_did_not_all_fit_is_not_a_complete_record() -> None:
+    """A full review that dropped findings, or a verify round whose security or data-loss
+    findings did not all fit (`dropped`), blocks; the record is not whole, so the next
+    reviewing stay is a full review again, and the marker of the overflow is never cleared by a
+    verify answer (SY-DEC-024)."""
+    more = first("more-blocking-findings", "security")
+    full = review(first("k0"))
+    full["detail"]["dropped"] = 3
+    overflow = verify("1", first("leak", "security"), more)
+    overflow["detail"]["dropped"] = 2
+    fakes, result = reviewed(
+        [full, review(first("k1")), overflow, review(first("k2")), verify("1")]
+    )
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 4
+    recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")]
+    assert recorded == [None, None, [first("k1")], None, [first("k2")]]
+
+
+def test_a_review_of_a_commit_the_branch_has_moved_past_goes_back_to_checking() -> None:
+    """`moved`: the branch moved past the commit checking found green while it was reviewed.
+    No verdict is acted on: the item goes back to checking for the new head, and the full
+    review is not spent (SY-DEC-024)."""
+    moved = {"outcome": "moved", "detail": {"head": "a" * 40}}
+    fakes, result = reviewed([moved, review(first("k1")), moved, verify("1")])
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 1
+    assert fakes.states()[4:7] == ["reviewing", "checking", "reviewing"]
+    recorded = [call["detail"]["recorded"] for call in fakes.calls_for("reviewing")]
+    assert recorded == [None, None, [first("k1")], [first("k1")]]
 
 
 def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:

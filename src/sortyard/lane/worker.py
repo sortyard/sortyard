@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import Owner, Payload
+from sortyard.kernel.item import VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -72,7 +72,7 @@ MODES: Mapping[str, str] = {"building": BUILD, "fixing": FIX, "reviewing": REVIE
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "no-change", CAPACITY}),
     "fixing": frozenset({"fixed", "no-change", CAPACITY}),
-    "reviewing": frozenset({"approved", "findings", CAPACITY}),
+    "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
@@ -188,17 +188,16 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
                 "order, and read the output."
             )
     if mode == REVIEW:
-        made["head"] = detail.get("head")  # the commit checking found green: the one reviewed
+        made["head"] = detail.get("head") if "recorded" in detail else None  # pinned: v4 only
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
             made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
-            f"This is a verify round of commit {made['head']} of {made['branch']} (checked out "
-            f"here; CI found {detail.get('checks')} green on it, not yours to check). The change "
-            "had its one full review; its recorded findings, in order:\n"
+            f"A verify round of commit {made['head']} (checked out here; CI found it green: "
+            f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
             + json.dumps(recorded, indent=2, sort_keys=True)
-            + "\nSay for each whether this commit fixes it. Do not review the whole diff again, "
-            'but report each other thing you notice as a new finding, "kind":"security", '
-            '"kind":"data-loss" (these two block the merge) or "kind":"other".'
+            + "\nSay for each whether this commit fixes it. Do not review the whole diff again; "
+            'give each other thing you notice as a new finding, "kind" "security" or "data-loss" '
+            '(these block the merge) or "other".'
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec.",
             "Change nothing. The repository and the change (code, comments, docs, commit messages, "
@@ -297,10 +296,11 @@ def manifest(
     }
 
 
-def outcome_of(state: str, message: str, now: float) -> Payload | None:
+def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
-    the wait until the reset (seen at `now`)."""
+    the wait until the reset (seen at `now`). `stay` is the stay's detail: a version 4 review's
+    (it holds `recorded`) is for its head, and a verify report just when that is a list."""
     try:
         result = json.loads(message)
     except ValueError:
@@ -311,25 +311,22 @@ def outcome_of(state: str, message: str, now: float) -> Payload | None:
     head = result.get("head")
     if not isinstance(head, str) or not _HEAD.fullmatch(head):
         return None
+    pin = dict(stay or {}) if "recorded" in (stay or {}) else {}  # SY-DEC-024
+    if (pin.get("head") or head) != head:  # pinned: a result for another commit is none
+        return None
+    if pin and outcome in VERDICTS and isinstance(pin["recorded"], list) != ("fixed" in result):
+        return None
     detail: dict[str, Any] = {"head": head}
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
-    if "fixed" in result:  # a verify round's report, which the item workflow judges (SY-DEC-024)
-        fixed, new = result["fixed"], result.get("new")
-        if not isinstance(fixed, str) or set(fixed) - {"0", "1"} or not _keyed(new):
-            return None
-        detail.update(fixed=fixed, new=new)
+    if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
+        detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
-        if not isinstance(key, str) or not key.strip() or not _keyed(findings):
+        if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
-        detail.update(finding=key, findings=findings)
+        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
     return {"outcome": result["outcome"], "detail": detail}
-
-
-def _keyed(found: Any) -> bool:  # findings as a result carries them: a list, each with a key
-    listed = isinstance(found, list) and all(isinstance(f, Mapping) for f in found)
-    return listed and all(isinstance(f.get("key"), str) for f in found)
 
 
 class Launcher:
@@ -404,7 +401,7 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        return outcome_of(state, status.message, self._clock())
+        return outcome_of(state, status.message, self._clock(), stay.get("detail"))
 
 
 def _http_status(url: str, timeout: float) -> int:
