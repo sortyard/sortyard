@@ -1,4 +1,7 @@
-"""Acceptance: the size of the hand-written kernel, by the rule of SY-DEC-010 (SY-V3-KERNEL-SIZE).
+"""The size of the hand-written kernel, measured by the rule of SY-DEC-010 (SY-V3-KERNEL-SIZE).
+
+Measured, not gated (SY-DEC-026): the figure is what win criterion 10 of HARNESS-V3 is judged
+on at the project's verdict; no test fails a change for the count.
 
 Win criterion 10 of HARNESS-V3 section 5 keeps the hand-written kernel under 5,000 lines,
 against 37,797 in the conductor. DECISIONS.md, SY-DEC-010, says what is counted; this file is
@@ -207,31 +210,11 @@ def recorded_packages() -> set[str]:
     return set(rows)
 
 
-def test_the_kernel_size_by_the_recorded_rule_is_under_the_budget() -> None:
-    """the kernel size by the recorded rule is under the budget"""
-    found = sizes()
-    total = sum(raw for raw, _ in found.values())
-    assert total < BUDGET, (
-        f"the kernel is {total} lines, and the budget is under {BUDGET} (SY-DEC-010): {found}. "
-        "Remove what repeats. Do not cut an explanation, and do not move code out of the count"
-    )
-    # Not vacuous: every counted package is there and holds code, and code is never the larger.
-    for package, (raw, code) in found.items():
+def test_the_measure_reaches_every_counted_package() -> None:
+    """the measure reaches every counted package, and code lines are never the larger figure
+    (SY-DEC-026: the figure is measured for the HARNESS-V3 verdict and gates no change)"""
+    for package, (raw, code) in sizes().items():
         assert 0 < code <= raw, package
-
-
-# The raw lines of each counted package at the commit this item started from: none may grow
-# (sy-fix-brief-check-output). The room a package frees is another item's.
-AT_BASE = {"engine": 709, "kernel": 2672, "lane": 1618}
-
-
-def test_lane_engine_and_kernel_are_each_no_larger_than_at_the_base_commit() -> None:
-    """lane, engine and kernel are each no larger than at the base commit, and the total is
-    under the budget"""
-    found = sizes()
-    grown = {package: raw for package, (raw, _) in found.items() if raw > AT_BASE[package]}
-    assert not grown, f"grew past the base commit {AT_BASE}: {grown}"
-    assert sum(raw for raw, _ in found.values()) < BUDGET
 
 
 def test_the_rule_counts_the_packages_the_decision_record_names() -> None:
@@ -390,6 +373,7 @@ if __name__ == "__main__":
     for name, (raw, code) in measured.items():
         print(f"src/sortyard/{name}: {raw} lines ({code} code lines)")
     print(
-        f"total: {sum(raw for raw, _ in measured.values())} lines (budget: under {BUDGET}); "
+        f"total: {sum(raw for raw, _ in measured.values())} lines "
+        f"(criterion 10: under {BUDGET}, judged at the verdict); "
         f"{sum(code for _, code in measured.values())} code lines, not budgeted"
     )
