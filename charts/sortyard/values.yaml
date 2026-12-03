@@ -189,7 +189,7 @@ kernel:
       review: []
     # Agent command templates by provider (claude, codex), each {argv: [...], secrets: [...],
     # effortFlag: "..."}. In argv `{model}` and `{effort}` are replaced by the dashboard's choice
-    # for the stage; an element exactly `{effort}` with no effort set is dropped, with
+    # for the stage, and `{stage}` by the stage (build, fix, review); an element exactly `{effort}` with no effort set is dropped, with
     # the flag before it when that flag is effortFlag. `secrets` are more names read as in
     # `secrets` below, given to the agent. A stage whose provider has no template runs `agents`.
     providers: {}
