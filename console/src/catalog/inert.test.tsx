@@ -4,7 +4,7 @@
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, test } from "vitest";
 import schema from "../../../spec/console-catalog.schema.json";
-import { CATALOG_ID, REGISTRY, type RegistryEntry } from "./registry";
+import { CATALOG_ID, REGISTRY, catalog, type RegistryEntry } from "./registry";
 import { Surfaces } from "./Surfaces";
 import { routeHref, safeHttpUrl } from "./text";
 
@@ -38,14 +38,24 @@ function surface(entry: RegistryEntry, props: Record<string, unknown>, data?: Re
 }
 
 const BENIGN_HREF = "#/p/x1";
-const ALLOWED_TAGS = new Set(["div", "span", "p", "h2", "h3", "h4"]);
+const ALLOWED_TAGS = new Set(["div", "span", "p", "h2", "h3", "h4", "a"]);
 
-function assertInert(container: HTMLElement, hostile: string, allowLink = false) {
+// Tags other than span/a (which may carry fallback text) must match the same surface rendered
+// with a benign value in place of the hostile one: the hostile string adds no element.
+function shape(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll("*"))
+    .map((el) => el.tagName.toLowerCase())
+    .filter((t) => t !== "span" && t !== "a");
+}
+
+function assertInert(container: HTMLElement, hostile: string, baseline: string[], allowLink = false) {
+  expect(shape(container), `elements for ${hostile}`).toEqual(baseline);
   for (const el of Array.from(container.querySelectorAll("*"))) {
     const tag = el.tagName.toLowerCase();
     if (tag.startsWith("a2ui-")) {
       // The library's host elements: only its own attributes, none carrying model text.
-    } else if (tag === "a" && allowLink) {
+    } else if (tag === "a") {
+      expect(allowLink, `unexpected link for ${hostile}`).toBe(true);
       // The Link's own benign base route, whose href holds none of the hostile text.
       expect(el.getAttribute("href")).toBe(BENIGN_HREF);
       expect(Array.from(el.attributes).map((a) => a.name)).toEqual(["href", "class"]);
@@ -53,33 +63,38 @@ function assertInert(container: HTMLElement, hostile: string, allowLink = false)
       expect(ALLOWED_TAGS.has(tag), `unexpected <${tag}> for ${hostile}`).toBe(true);
     }
     for (const attr of Array.from(el.attributes)) {
-      expect(attr.value.includes("alert(1)") || attr.value.includes("onerror"), `${attr.name} on <${tag}>`).toBe(false);
+      expect(attr.value.includes(hostile), `${attr.name} on <${tag}> holds ${hostile}`).toBe(false);
       expect(attr.name.startsWith("on")).toBe(false);
     }
   }
   expect(container.querySelector("img, script, b, strong, em, code, [src]")).toBeNull();
   if (!allowLink) expect(container.querySelector("a, [href]")).toBeNull();
+  // The hostile characters are present, verbatim, in a text node.
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let found = false;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if ((n.nodeValue ?? "").includes(hostile)) found = true;
+  expect(found, `${hostile} is not literal text`).toBe(true);
+}
+
+function baselineShape(entry: RegistryEntry, props: Record<string, unknown>, data: Record<string, unknown>): string[] {
+  const { container, unmount } = render(<Surfaces messages={surface(entry, props, data)} />);
+  const s = shape(container);
+  unmount();
+  return s;
 }
 
 describe.each(REGISTRY)("$name", (entry) => {
-  const text = entry.textProps.map((p) => ({ prop: p, via: "literal" as const }));
-  const bound = entry.textProps.map((p) => ({ prop: p, via: "path" as const }));
-  const urls = entry.urlProps.map((p) => ({ prop: p, via: "literal" as const }));
-  const urlsBound = entry.urlProps.map((p) => ({ prop: p, via: "path" as const }));
+  const props = [...entry.textProps, ...entry.urlProps];
+  const cases = props.flatMap((prop) => (["literal", "path"] as const).map((via) => ({ prop, via })));
 
-  for (const { prop, via } of [...text, ...bound, ...urls, ...urlsBound]) {
+  for (const { prop, via } of cases) {
     test.each(HOSTILE)(`${prop} (${via}) %s`, (h) => {
       const value = via === "literal" ? h : { "@path": "/h" };
-      const base = { ...entry.base };
-      // A hostile route with the benign params; a hostile Url alone.
-      const { container } = render(<Surfaces messages={surface(entry, { ...base, [prop]: value }, { h })} />);
-      assertInert(container, h, prop === "label");
-      if (prop !== "route" && !entry.urlProps.includes(prop)) {
-        expect(container.textContent).toContain(h);
-      } else if (prop === "url" || prop === "route") {
-        // Link falls back to its label; a hostile url shows as the label text.
-        expect(container.querySelector("a")).toBeNull();
-      }
+      const baseline = baselineShape(entry, { ...entry.base, [prop]: "ok" }, { h });
+      const { container } = render(<Surfaces messages={surface(entry, { ...entry.base, [prop]: value }, { h })} />);
+      // Only a hostile label keeps the Link's benign route as its link.
+      assertInert(container, h, baseline, entry.name === "Link" && prop === "label");
+      if (prop === "url" || prop === "route") expect(container.querySelector("a")).toBeNull();
     });
   }
 
@@ -87,11 +102,13 @@ describe.each(REGISTRY)("$name", (entry) => {
     for (const via of ["literal", "path"] as const) {
       test.each(HOSTILE)(`params.${prop} (${via}) %s`, (h) => {
         const value = via === "literal" ? h : { "@path": "/h" };
+        const baseline = baselineShape(entry, entry.base, { h });
         const { container } = render(
           <Surfaces messages={surface(entry, { ...entry.base, params: [{ name: "id", [prop]: value }] }, { h })} />,
         );
-        assertInert(container, h);
+        assertInert(container, h, baseline);
         expect(container.textContent).toContain(entry.base.label);
+        expect(container.querySelector("a")).toBeNull();
       });
     }
   }
@@ -143,6 +160,23 @@ describe("registry and schema", () => {
       expect(e.urlProps.slice().sort(), e.name).toEqual(of("#/$defs/UrlValue").sort());
     }
   });
+  test("the components passed to the Catalog are the schema's, by name and by props", () => {
+    const oneOf = (schema.oneOf as { $ref: string }[]).map((b) => b.$ref.replace("#/$defs/", ""));
+    expect([...catalog.components.keys()].sort()).toEqual(oneOf.slice().sort());
+    for (const [name, impl] of catalog.components) {
+      expect(impl.name).toBe(name);
+      const props = Object.keys(defs[name].properties!).filter((k) => k !== "id" && k !== "component");
+      expect(Object.keys((impl.schema as unknown as { shape: object }).shape).sort(), name).toEqual(props.sort());
+    }
+  });
+  test("a Link param name the schema's pattern rejects is rejected at run time", () => {
+    const entry = REGISTRY.find((e) => e.name === "Link")!;
+    expect(() =>
+      render(
+        <Surfaces messages={surface(entry, { label: "go", route: "/p/{id}", params: [{ name: "dash-name", value: "x1" }] })} />,
+      ),
+    ).toThrow(/params\.0\.name/);
+  });
   test("an unregistered component is refused, so the basic catalog's Text is unreachable", () => {
     const entry = REGISTRY[0];
     const { container } = render(
@@ -155,5 +189,15 @@ describe("registry and schema", () => {
     );
     void entry;
     expect(container.querySelector("button")).toBeNull();
+  });
+});
+
+describe("the shipped App", () => {
+  test("renders an A2UI surface from the catalog", async () => {
+    const { Overview } = await import("../shell/Overview");
+    const { container } = render(<Overview session={{ workspace_id: "<b>w</b>", role: "@here", project_id: null, expires_at: "" }} />);
+    expect(container.textContent).toContain("<b>w</b>");
+    expect(container.textContent).toContain("@here");
+    expect(container.querySelector("b")).toBeNull();
   });
 });

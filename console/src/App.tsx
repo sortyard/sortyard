@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Overview } from "./shell/Overview";
 import { Shell } from "./shell/Shell";
 import { SignIn } from "./shell/SignIn";
 import { Unavailable } from "./shell/Unavailable";
@@ -17,7 +18,7 @@ type Phase = "checking" | "unavailable" | "in" | "out";
 
 const EXPIRED = "Your session is no longer valid. Sign in again.";
 
-// The frame: sign-in (a fixed, hand-built screen), then the shell around an empty content area.
+// The frame: sign-in (a fixed, hand-built screen), then the shell around the Overview, an A2UI surface.
 // Session rules: the token is cleared only by a 401 to a request made with that same token
 // (session.ts apiGet) or by sign-out; a network error, timeout or 5xx keeps it and offers
 // Retry and Sign out; loading shows Sign out at once and Retry after 10 s.
@@ -93,5 +94,9 @@ export function App() {
   if (phase === "checking") return <Unavailable key={attempt} loading onRetry={retry} onSignOut={signOut} />;
   if (phase === "unavailable") return <Unavailable key={attempt} onRetry={retry} onSignOut={signOut} />;
   if (phase === "out" || !session) return <SignIn onSubmit={signIn} error={error} />;
-  return <Shell session={session} onSignOut={signOut} />;
+  return (
+    <Shell session={session} onSignOut={signOut}>
+      <Overview session={session} />
+    </Shell>
+  );
 }

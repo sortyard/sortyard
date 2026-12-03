@@ -10,6 +10,7 @@ import jsonschema  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "spec" / "console-catalog.schema.json"
+COMPONENTS = ROOT / "console" / "src" / "catalog" / "components.tsx"
 REGISTRY = ROOT / "console" / "src" / "catalog" / "registry.ts"
 SRC = ROOT / "console" / "src"
 
@@ -32,8 +33,24 @@ def _declared() -> set[str]:
 
 
 def _registered() -> set[str]:
-    entry = re.compile(r'^\s*\{?\s*name:\s*"([A-Za-z][A-Za-z0-9]*)"', re.M)
-    return set(entry.findall(REGISTRY.read_text()))
+    """Names on the implementations the Catalog is built from: registry.ts maps each entry's
+    `impl` to a constant, and components.tsx defines that constant under a name."""
+    entry = re.compile(r'name:\s*"([A-Za-z][A-Za-z0-9]*)"[^\n]*?impl:\s*([A-Za-z]\w*)', re.S)
+    defined = dict(
+        (const, name)
+        for const, name in re.findall(
+            r'export const (\w+)\s*=\s*define\(\s*"([A-Za-z][A-Za-z0-9]*)"',
+            COMPONENTS.read_text(),
+        )
+    )
+    names = set()
+    for label, impl in entry.findall(REGISTRY.read_text()):
+        assert defined.get(impl) == label, (
+            f"registry entry {label} passes {impl}={defined.get(impl)}"
+        )
+        names.add(defined[impl])
+    assert set(defined.values()) == names, "an implementation is defined but not registered"
+    return names
 
 
 def test_schema_is_valid_json_schema() -> None:
@@ -71,13 +88,20 @@ def test_the_basic_catalog_is_never_registered() -> None:
         assert "catalogs/basic" not in path.read_text(), path.name
 
 
+_SINKS = re.compile(
+    r"dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|document\s*\.\s*write"
+    r"|setHTMLUnsafe|parseHTMLUnsafe|createContextualFragment|DOMParser|\bsrcdoc\b"
+)
+
+
 def test_no_raw_html_sink_in_console_src() -> None:
-    sinks = re.compile(
-        r"dangerouslySetInnerHTML|\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write"
-    )
     hits = [
         str(p.relative_to(ROOT))
         for p in sorted(SRC.rglob("*"))
-        if p.is_file() and sinks.search(p.read_text(errors="replace"))
+        if p.is_file() and _SINKS.search(p.read_text(errors="replace"))
     ]
     assert hits == [], f"raw-HTML sink in {hits}"
+
+
+def test_the_sink_scan_sees_bracket_access() -> None:
+    assert _SINKS.search("el['innerHTML'] = x") and _SINKS.search("el.innerHTML = x")

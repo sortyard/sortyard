@@ -29,17 +29,6 @@ export function safeHttpUrl(value: unknown): string | null {
   return url.href;
 }
 
-export function UrlText({ value, children }: { value: unknown; children?: unknown }) {
-  const href = safeHttpUrl(value);
-  const shown = children === undefined ? literal(value) : literal(children);
-  if (href === null) return <span>{shown}</span>;
-  return (
-    <a href={href} target="_blank" rel="noopener noreferrer" className="text-sky-700 underline">
-      {shown}
-    </a>
-  );
-}
-
 const ROUTE = /^\/[A-Za-z0-9._~\-/{}]*$/;
 const PARAM = /^[A-Za-z0-9._~-]+$/;
 

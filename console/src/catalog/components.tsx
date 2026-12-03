@@ -1,16 +1,18 @@
 // The implementations of Sortyard's catalog components (spec/console-catalog.schema.json). Every
 // model-written string is a Text prop rendered through <InertText>; a URL is a Url prop rendered
-// through <UrlText>; neither passes through markdown or any raw-HTML sink (SY-DEC-023).
+// through safeHttpUrl; neither passes through markdown or any raw-HTML sink (SY-DEC-023).
 import { createComponentImplementation } from "@a2ui/react";
 import { CommonSchemas, spec } from "@a2ui/web_core/v1_0";
 import type { ReactNode } from "react";
 import { z } from "zod";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
-import { InertText, UrlText, literal, routeHref } from "./text";
+import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
-const Text = CommonSchemas.DynamicString; // the schema's TextValue
-const Url = CommonSchemas.DynamicString; // the schema's UrlValue
+// The schema's TextValue and UrlValue: a literal string or a data-model path, and nothing else
+// (no function call, which the library's DynamicString would also accept).
+const Text = z.union([z.string(), z.object({ "@path": z.string() }).strict()]);
+const Url = Text;
 
 // Props arrive resolved by the binder (Text and Url as plain strings); the zod schema is what the
 // message processor validates a payload against.
@@ -89,26 +91,72 @@ export const BadgeComponent = define("Badge", z.object({ text: Text, tone: z.enu
   },
 );
 
+// The schema's Link param name pattern (spec/console-catalog.schema.json).
+export const PARAM_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+// A value shown as its own literal text node, after the label, when no link could be made from it.
+function Shown({ value }: { value: unknown }) {
+  return literal(value) === "" ? null : (
+    <>
+      {" "}
+      <span>
+        <InertText value={value} />
+      </span>
+    </>
+  );
+}
+
 export const Link = define(
   "Link",
   z
-      .object({
-        label: Text,
-        route: Text.optional(),
-        params: z.array(z.object({ name: z.string(), value: Text }).strict()).optional(),
-        url: Url.optional(),
-      })
-      .strict(),
+    .object({
+      label: Text,
+      route: Text.optional(),
+      params: z.array(z.object({ name: z.string().regex(PARAM_NAME), value: Text }).strict()).optional(),
+      url: Url.optional(),
+    })
+    .strict(),
   ({ props }) => {
-    if (literal(props.url) !== "") return <UrlText value={props.url}>{literal(props.label)}</UrlText>;
-    const params = ((props.params ?? []) as { name: string; value: unknown }[]).map((p) => ({ name: p.name, value: p.value }));
-    const href = routeHref(props.route, params);
+    const params = ((props.params ?? []) as { name: string; value: unknown }[]).filter(
+      (p) => typeof p?.name === "string" && PARAM_NAME.test(p.name),
+    );
     const label = <InertText value={props.label} />;
-    if (href === null) return <span>{label}</span>;
-    return (
-      <a href={href} className="text-sky-700 underline">
+    const link =
+      literal(props.url) !== ""
+        ? safeHttpUrl(props.url)
+        : literal(props.route) !== ""
+          ? routeHref(props.route, params)
+          : null;
+    // No link: nothing the model wrote is dropped; the label and every supplied url, route and
+    // param value are shown as literal text.
+    if (link === null) {
+      return (
+        <span>
+          {label}
+          <Shown value={props.url} />
+          <Shown value={props.route} />
+          {params.map((p, i) => (
+            <Shown key={i} value={p.value} />
+          ))}
+        </span>
+      );
+    }
+    const external = literal(props.url) !== "";
+    const anchor = (
+      <a href={link} className="text-sky-700 underline" {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}>
         {label}
       </a>
+    );
+    // A url wins over a route; the route and params it leaves unused are shown, not dropped.
+    if (!external || (literal(props.route) === "" && params.length === 0)) return anchor;
+    return (
+      <span>
+        {anchor}
+        <Shown value={props.route} />
+        {params.map((p, i) => (
+          <Shown key={i} value={p.value} />
+        ))}
+      </span>
     );
   },
 );
