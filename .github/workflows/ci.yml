@@ -46,6 +46,9 @@ jobs:
     env:
       SORTYARD_REQUIRE_HELM: "1"
       SORTYARD_REQUIRE_POSTGRES: "1"
+      # The console bundle is built below, never committed (SY-DEC-030): its checks fail here
+      # rather than skip when it is missing.
+      SORTYARD_REQUIRE_CONSOLE: "1"
       PGHOST: localhost
       PGPORT: "5432"
       PGUSER: postgres
@@ -58,6 +61,10 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
+      # The Node the image's console stage uses (Dockerfile).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
       - name: Install
         run: |
           pip install -e '.[dev]'
@@ -70,6 +77,19 @@ jobs:
           ruff format --check .
       - name: Typecheck
         run: mypy
+      # The console (SY-DEC-030): its own checks, and the bundle the tests and the API serve.
+      - name: Console install
+        working-directory: console
+        run: npm ci --no-audit --no-fund
+      - name: Console typecheck
+        working-directory: console
+        run: npm run typecheck
+      - name: Console tests
+        working-directory: console
+        run: npx vitest run
+      - name: Console build
+        working-directory: console
+        run: npm run build
       - name: Test
         run: pytest tests
       # The seeded Phase 0 spec tests (spec/test_*.py).
@@ -89,3 +109,16 @@ jobs:
           docker run --rm ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-kernel; test $? -eq 2'
           docker run --rm -e SORTYARD_RESULT=/tmp/result ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-worker | grep -q usage'
           docker run --rm ghcr.io/sortyard/sortyard:ci git --version
+          # The console the image built (Dockerfile, console stage): built from the same sources
+          # as the checkout's (one source digest), and /console/ and the hashed asset its page
+          # names both answer exactly 200.
+          built=$(python -c 'import json; print(json.load(open("src/sortyard/console/static/MANIFEST.json"))["source_digest"])')
+          image=$(docker run --rm ghcr.io/sortyard/sortyard:ci python -c 'import json, sortyard.services.api as a; print(json.load(open(a.CONSOLE_ROOT / "MANIFEST.json"))["source_digest"])')
+          test "$built" = "$image"
+          docker run -d --name sortyard-console-smoke -p 127.0.0.1:18080:8080 ghcr.io/sortyard/sortyard:ci
+          trap 'docker rm -f sortyard-console-smoke >/dev/null' EXIT
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/healthz && break; sleep 1; done
+          test "$(curl -s -o /tmp/sortyard-console.html -w '%{http_code}' http://127.0.0.1:18080/console/)" = 200
+          asset=$(grep -o 'assets/[^"]*\.hash-[^"]*\.js' /tmp/sortyard-console.html | head -n 1)
+          test -n "$asset"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/console/$asset")" = 200

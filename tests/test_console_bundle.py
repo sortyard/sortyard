@@ -1,5 +1,7 @@
-"""The committed console bundle is the one MANIFEST.json names, built from the console/ tree
-as it is (SY-DEC-023). No node needed: this runs on every pytest run."""
+"""The built console bundle is the one MANIFEST.json names, built from the console/ tree as it
+is (SY-DEC-023, SY-DEC-030). The bundle is a build output, not in git: `npm ci && npm run build`
+in console/ writes it, as ci.yml's test job and the image build do. Where it is not built these
+checks skip, naming the build; with SORTYARD_REQUIRE_CONSOLE=1 (ci.yml) they fail instead."""
 
 import gzip
 import hashlib
@@ -8,10 +10,26 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 CONSOLE = ROOT / "console"
 STATIC = ROOT / "src" / "sortyard" / "console" / "static"
 BUDGET = 400 * 1024
+REQUIRE = "SORTYARD_REQUIRE_CONSOLE"
+
+
+def require_built() -> None:
+    """Skip (fail under SORTYARD_REQUIRE_CONSOLE=1) when the bundle has not been built."""
+    if (STATIC / "MANIFEST.json").is_file():
+        return
+    why = (
+        f"the console is not built ({STATIC} has no MANIFEST.json): "
+        "run `npm ci && npm run build` in console/"
+    )
+    if os.environ.get(REQUIRE) == "1":
+        pytest.fail(f"{why}; {REQUIRE}=1 requires it")
+    pytest.skip(why)
 
 
 def _sha(data: bytes) -> str:
@@ -44,6 +62,7 @@ def source_digest(console: Path = CONSOLE, files: list[str] | None = None) -> st
 
 
 def _manifest() -> dict[str, object]:
+    require_built()
     manifest: dict[str, object] = json.loads((STATIC / "MANIFEST.json").read_text())
     return manifest
 
@@ -71,7 +90,7 @@ def _built() -> set[str]:
     return _files_under(STATIC) - {"MANIFEST.json"}
 
 
-def test_committed_files_match_the_manifest() -> None:
+def test_built_files_match_the_manifest() -> None:
     files = _manifest()["files"]
     assert isinstance(files, dict)
     assert set(files) == _built()
@@ -80,6 +99,7 @@ def test_committed_files_match_the_manifest() -> None:
 
 
 def test_every_built_file_has_a_gz_sibling() -> None:
+    require_built()
     built = _built()
     for name in built:
         # A .gz file is itself a built file: with a .gz.gz sibling it is that sibling's
@@ -94,7 +114,7 @@ def test_every_built_file_has_a_gz_sibling() -> None:
 
 def test_source_digest_matches_console_tree() -> None:
     assert _manifest()["source_digest"] == source_digest(), (
-        "console/ changed without a rebuild: run `npm run build` in console/ and commit static/"
+        "console/ changed since the bundle was built: run `npm run build` in console/"
     )
 
 
@@ -150,6 +170,7 @@ def shipped_gzip_total(static: Path = STATIC) -> int:
 
 
 def test_shipped_total_is_within_the_gzip_budget() -> None:
+    require_built()
     total = shipped_gzip_total()
     assert total <= BUDGET, f"static/ ships {total} bytes gzipped; budget {BUDGET}"
 
@@ -180,7 +201,8 @@ def test_a_file_and_its_gz_are_not_both_counted(tmp_path: Path) -> None:
     assert shipped_gzip_total(tmp_path) == 300  # not 300 + 300, nor 1000 + 300
     (tmp_path / "app.js.gz.gz").write_bytes(b"c" * 100)  # compressed forms of one file
     assert shipped_gzip_total(tmp_path) == 300
-    # The committed bundle: every .gz there has its source, so the total is each source's .gz.
+    # The built bundle: every .gz there has its source, so the total is each source's .gz.
+    require_built()
     names = _files_under(STATIC) - {"MANIFEST.json"}
     sources = {n for n in names if not (n.endswith(".gz") and n[:-3] in names)}
     assert all(f"{n}.gz" in names for n in sources)
