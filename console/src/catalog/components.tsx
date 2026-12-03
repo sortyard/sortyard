@@ -320,7 +320,7 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   const blockers = strings(item.blocked_by);
   const body = (
     <Card className="flex flex-col gap-1 p-3">
-      <span className="text-xs text-slate-500">
+      <span className="break-all text-xs text-slate-500">
         <InertText value={item.id} />
       </span>
       <span className="break-words text-sm font-medium">
@@ -406,9 +406,11 @@ export const Board = define(
     const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
     // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
     const hrefOf = (item: Resolved): string | null =>
-      ITEM_ID.test(literal(item.id))
-        ? routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: literal(item.id) }], { encodeAny: true })
-        : null;
+      idParam === undefined
+        ? routeHref(route, [])
+        : ITEM_ID.test(literal(item.id))
+          ? routeHref(route, [{ name: idParam, value: literal(item.id) }], { encodeAny: true })
+          : null;
     // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
     const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
     const note = unlinked ? (
@@ -427,7 +429,7 @@ export const Board = define(
       {note}
       <div className="flex flex-row items-start gap-3 overflow-x-auto">
         {columns.map((c, i) => (
-          <section key={i} className="flex w-64 shrink-0 flex-col gap-2">
+          <section key={i} className="flex w-64 min-w-0 shrink-0 flex-col gap-2">
             <h4 className="flex items-center justify-between text-sm font-semibold">
               <span className="break-words">{c.title !== "" || c.key !== "" ? <InertText value={c.title !== "" ? c.title : c.key} /> : "(none)"}</span>
               <span className="text-xs font-normal text-slate-500">{c.items.length}</span>

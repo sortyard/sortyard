@@ -126,23 +126,19 @@ const SHAPES: Record<string, Shape> = {
 };
 
 /** The rendered DOM, every element with every attribute and value; text is a marker. */
-function dom(node: Node, ignoreHref = false): string {
+function dom(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return "#text";
   if (!(node instanceof Element)) return "";
-  // A Board card is a link only while its id is a plain one: the link wrapper is not compared there.
-  if (ignoreHref && node.tagName === "A") return Array.from(node.childNodes).map((c) => dom(c, ignoreHref)).join("");
   const attrs = Array.from(node.attributes)
-    // Only when the injected prop is a Board item's id: a card's link legitimately follows its id.
-    .filter((a) => !(ignoreHref && a.name === "href"))
     .map((a) => `${a.name}=${JSON.stringify(a.value)}`)
     .sort()
     .join(" ");
-  return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map((c) => dom(c, ignoreHref)).join("")}</>`;
+  return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map(dom).join("")}</>`;
 }
 
-function show(messages: unknown[], ignoreHref = false) {
+function show(messages: unknown[]) {
   const r = render(<Surfaces messages={messages} />);
-  const out = { html: dom(r.container, ignoreHref), container: r.container };
+  const out = { html: dom(r.container), container: r.container };
   return out;
 }
 
@@ -172,13 +168,11 @@ describe.each(REGISTRY)("$name", (entry) => {
           const value = (leaf: string) => (via === "literal" ? leaf : { "@path": "/h" });
           const render1 = (leaf: string) => {
             const props = build(defs[entry.name], path, value(leaf)) as Json;
-            return show(shape(component(entry, props), { h: leaf }), entry.name === "Board" && path[path.length - 1] === "id");
+            return show(shape(component(entry, props), { h: leaf }));
           };
           const baseline = render1("ok");
           cleanup();
           const hostile = render1(h);
-          if (entry.name === "Board" && path[path.length - 1] === "id" && !/^[A-Za-z0-9._~\/-]+$/.test(h))
-            expect(hostile.container.querySelectorAll("a").length, `${h} must not link`).toBe(0);
           expect(hostile.html, "the DOM differs from the benign one").toBe(baseline.html);
           expect(textNodes(hostile.container).some((t) => t.includes(h)), `${h} is not literal text`).toBe(true);
           for (const el of Array.from(hostile.container.querySelectorAll("*"))) {
