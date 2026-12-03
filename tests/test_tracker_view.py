@@ -388,6 +388,30 @@ def test_credential_shaped_text_is_masked_and_other_text_is_kept() -> None:
     assert handlers._masked(bearer) == f"Authorization: Bearer {handlers.MASK}"
 
 
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("token: Bearer abcdefgh12345678 x", "token: Bearer "),
+        ('password="Basic dXNlcjpwYXNz"', 'password="Basic '),
+        (
+            "secret: -----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+            "secret: ",
+        ),
+        ("api-key: abcd1234efgh", "api-key: "),
+        ("X-Api-Key=zzzz9999", "X-Api-Key="),
+        ("--password=hunter22", "--password="),
+    ],
+)
+def test_a_labelled_credential_is_masked_whole(text: str, kept: str) -> None:
+    """A label's match neither stops at a `Bearer ` word or a PEM key's BEGIN line, leaving the
+    credential after it unmasked, nor misses a label with hyphens in it."""
+    masked = handlers._masked(text)
+    assert masked.startswith(kept + handlers.MASK)
+    assert not any(
+        secret in masked for secret in ("abcdefgh", "dXNl", "MII", "abcd1234", "zzzz", "hunter")
+    )
+
+
 def test_a_check_name_is_withheld_wherever_the_name_is_recorded() -> None:
     """A check name is the repository's text, and lane/github.py records it in `failed`,
     `checks`, `finding` and the failed output's `check`: a credential in one need not have any
@@ -450,6 +474,9 @@ def test_a_pem_private_key_is_masked_whole(key: str) -> None:
         "://a:" * 8_000,
         "Bearer " * 6_000,
         "-----BEGIN RSA PRIVATE KEY-----" * 1_300,
+        "x-api-key" * 4_500,
+        "token: Bearer " * 3_000,
+        "secret: -----BEGIN " * 2_000,
     ],
 )
 def test_masking_a_long_string_takes_linear_time(text: str) -> None:

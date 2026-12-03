@@ -1303,7 +1303,9 @@ _ITEM_RUNS = (
 _OUTPUT_KEPT = ("index", "check", "conclusion")
 OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
 #: Text shaped like a credential, in any string of a detail: masked where it stands. What names
-#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays. Every repeat that a
+#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays; a label's group takes
+#: in a `Bearer ` after it, and steps aside for a PEM key, so neither is left unmasked behind the
+#: label's match. A label is a word with its hyphens (`x-api-key`). Every repeat that a
 #: failed match could give back is possessive and every open-ended run starts at a word's start,
 #: so a long string is scanned in linear time, never retried from each of its characters.
 _CREDENTIAL_TEXT = re.compile(
@@ -1315,8 +1317,9 @@ _CREDENTIAL_TEXT = re.compile(
     r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++"
     r"|(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
     r"|(?P<scheme>(?i:(?<![A-Za-z0-9_])(?:bearer|basic|token)[ \t]++))[A-Za-z0-9._~+/=-]{12,}+"
-    r"|(?P<named>(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]*?(?i:token|secret|password|passwd|credential"
-    r"|api[_-]?key))[A-Za-z0-9_]++[ \t]*+[:=][ \t]*+[\"']?)[^\s\"',;]{4,}+",
+    r"|(?P<named>(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd|credential"
+    r"|api[_-]?key))[A-Za-z0-9_-]++[ \t]*+[:=][ \t]*+[\"']?"
+    r"(?:(?i:bearer|basic|token)[ \t]++)?+)(?!-----BEGIN )[^\s\"',;]{4,}+",
     re.DOTALL,
 )
 #: What a check name becomes here. A check name is the repository's text (a workflow's job name,
