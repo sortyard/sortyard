@@ -44,6 +44,7 @@ kept. A request is applied once, however many times it is delivered.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -249,12 +250,10 @@ def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timed
     if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
         return limit.by_tier.get(tier) or min(limit.by_tier.values())
     if limit.kind == "by-need":
-        try:  # the need's end (`until`, with its offset: SY-DEC-017), else the duration it sets
-            if isinstance(until := detail.get("until"), str):
+        with suppress(TypeError, ValueError):  # the need's end (`until`, with its offset:
+            if isinstance(until := detail.get("until"), str):  # SY-DEC-017), else the duration
                 return max(datetime.fromisoformat(until) - now, timedelta(0))
-            return parse_duration(str(detail.get("limit")))
-        except (TypeError, ValueError):
-            return limit.duration
+            return parse_duration(str(detail.get("limit")))  # it sets; else the limit's own
     return limit.duration
 
 
@@ -342,6 +341,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
     item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
     who = {"item": item, "tenant": tenant}
+    item_default: Any = arg.get("decision_default")
 
     state = table.state(table.initial)
     origin: State | None = None
@@ -425,7 +425,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 reply = None
             candidates: list[tuple[str, Any]] = [
                 ("policy", reply),
-                ("item", arg.get("decision_default")),
+                ("item", item_default),
                 # The loader checked that the table's own default qualifies.
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]

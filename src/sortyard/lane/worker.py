@@ -213,10 +213,8 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         ]
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
-        again = detail.pop("output") != DROPPED
-        return brief(
-            mode, work, {**call, "detail": detail | ({"output": DROPPED} if again else {})}, config
-        )
+        marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
+        return brief(mode, work, {**call, "detail": detail | marker}, config)
     return made
 
 

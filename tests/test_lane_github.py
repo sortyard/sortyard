@@ -1271,22 +1271,86 @@ def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has
             assert w.calls("actions/download-job-logs-for-workflow-run") == logs
 
 
-def test_a_name_lookup_that_hangs_does_not_outlast_the_deadline(
+def test_a_name_lookup_runs_in_the_calling_thread_and_nothing_runs_after_the_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """a request is held to the deadline while its host name is resolved"""
+    """a request resolves its host in the calling thread: no thread outlives the call"""
     import socket
 
+    seen: list[threading.Thread] = []
+
     def slow(*args: Any, **more: Any) -> Any:
-        time.sleep(0.5)
+        seen.append(threading.current_thread())
         raise OSError("slow")
 
     monkeypatch.setattr(socket, "getaddrinfo", slow)
     client = CheckOutput("1", PEM, base_url="http://slow.invalid:1")
-    begun = time.monotonic()
+    before = threading.active_count()
     with pytest.raises(GitHubError):
-        client._get("/x", Token("t", "", {}), begun + 0.05, 1000)
-    assert time.monotonic() - begun < 0.2
+        client._get("/x", Token("t", "", {}), time.monotonic() + 5, 1000)
+    assert seen == [threading.current_thread()] and threading.active_count() == before
+
+
+def _listing_client(pages: list[Any]) -> CheckOutput:
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            page = pages.pop(0)
+            if isinstance(page, Exception):
+                raise page
+            return page if isinstance(page, bytes) else json.dumps(page).encode(), 0
+
+    return Listed("1", PEM, base_url="http://x")
+
+
+def test_runs_without_a_time_sort_as_the_verdict_sorts_them() -> None:
+    """a run with no time is older than any run with one, as in the verdict's own order"""
+    run = {"status": "completed", "conclusion": "failure", "name": "A"}
+    listing = [{**run, "id": 1, "started_at": "1"}, {**run, "id": 2}]
+    client = _listing_client([{"total_count": 2, "check_runs": listing}])
+    runs, _ = client._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() + 5)
+    assert runs["A"]["id"] == 1
+
+
+def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> None:
+    """a run read from a listing whose later page failed says its output may be older"""
+    one = {"status": "completed", "conclusion": "failure", "name": "A", "id": 1, "started_at": "1"}
+    client = _listing_client(
+        [{"total_count": 101, "check_runs": [one] * 100}, GitHubError(0, "GET", "", "lost")]
+    )
+    client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
+    client._log = lambda *a: "log"  # type: ignore[method-assign]
+    out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], None, time.monotonic())
+    (found,) = out["checks"]
+    assert found["title"].startswith("the listing was cut short") and found["log"] == "log"
+
+
+def test_the_listing_stops_at_the_deadline_and_a_deep_reply_is_unavailable() -> None:
+    """decoding a page is held to the deadline; a reply nested too deep is output unavailable"""
+    run = {"status": "completed", "conclusion": "failure", "name": "A", "id": 1}
+    client = _listing_client([{"total_count": 1, "check_runs": [run]}])
+    runs, lost = client._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() - 1)
+    assert runs == {} and lost.startswith("output unavailable: ")
+    deep = _listing_client([b"[" * 100_000 + b"]" * 100_000])
+    runs, lost = deep._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() + 5)
+    assert runs == {} and lost.startswith("output unavailable: ")
+
+
+def test_five_entries_fit_whatever_the_name_length_allows() -> None:
+    """with 514 distinct long names the observation is under 150,000 bytes and, where five
+    entries fit, it carries five: the share narrows, the entries do not vanish"""
+    for width in (67, 137, 145):
+        names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
+        with world() as w:
+            ci, _ = red_world(w, names)
+            red = ci(call("checking"))
+            assert red is not None
+            detail = red["detail"]
+            size = len(json.dumps(detail))
+            checks = detail["output"]["checks"]
+            assert detail["failed"] == sorted(names)
+            assert size < 150_000 or not checks, (width, size)
+            if width <= 137:
+                assert len(checks) == 5, (width, len(checks))
 
 
 def test_an_older_run_does_not_replace_a_newer_run_that_cannot_be_read() -> None:

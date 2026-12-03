@@ -441,8 +441,7 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        reply = {"outcome": self.outcome, "detail": dict(self.detail)}
-        return reply if self.outcome else None
+        return {"outcome": self.outcome, "detail": dict(self.detail)} if self.outcome else None
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -553,10 +552,12 @@ class MergeAdapter(_Adapter):
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
-            up = self._port.parents(token, repository, sha)
-            if len(up) != 2 or not self._port.on_branch(token, repository, pull.base, up[1]):
+            parents = self._port.parents(token, repository, sha)
+            if len(parents) != 2:
                 return False
-            sha = up[0]
+            if not self._port.on_branch(token, repository, pull.base, parents[1]):
+                return False
+            sha = parents[0]
         return bool(sha == reviewed)
 
     def _look(
