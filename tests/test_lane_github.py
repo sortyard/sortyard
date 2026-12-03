@@ -1189,3 +1189,55 @@ def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
         assert time.monotonic() - begun < 0.3
     finally:
         server.shutdown()
+
+
+def test_headers_that_drip_do_not_outlast_the_deadline() -> None:
+    """the deadline holds for the headers of a reply, not only its body"""
+
+    class Drip(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                for _ in range(200):
+                    self.wfile.write(b"X-A: b\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
+        begun = time.monotonic()
+        with pytest.raises(GitHubError):
+            client._get("/x", Token("t", "", {}), begun + 0.1, 1000)
+        assert time.monotonic() - begun < 0.3
+    finally:
+        server.shutdown()
+
+
+def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order() -> None:
+    """a null element is skipped, a newer unreadable run replaces the older one, and a rerun
+    takes the place it was listed at"""
+    run = {"status": "completed", "started_at": "1", "completed_at": "1"}
+    listing = [
+        {**run, "name": "Z", "id": 1, "conclusion": "success"},
+        None,
+        *({**run, "name": n, "id": i, "conclusion": "failure"} for i, n in enumerate("ABCDE", 2)),
+        {**run, "name": "Z", "id": 9, "conclusion": "failure", "completed_at": "2"},
+        {**run, "name": "A", "completed_at": "3", "conclusion": "failure"},  # no id
+    ]
+
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps({"total_count": len(listing), "check_runs": listing}).encode(), 0
+
+    runs, lost = Listed("1", PEM, base_url="http://x")._latest(
+        Token("t", "", {}), "o/r", "sha", time.monotonic() + 5
+    )
+    assert (list(runs), lost) == (list("BCDEZA"), "")
+    assert runs["A"]["id"] is None and runs["Z"]["id"] == 9

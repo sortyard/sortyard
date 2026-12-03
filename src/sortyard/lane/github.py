@@ -440,7 +440,8 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        return {"outcome": self.outcome, "detail": dict(self.detail)} if self.outcome else None
+        reply = {"outcome": self.outcome, "detail": dict(self.detail)}
+        return reply if self.outcome else None
 
 
 def _waiting(why: str, **more: Any) -> Observation:
