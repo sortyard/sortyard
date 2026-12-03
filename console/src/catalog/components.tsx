@@ -294,8 +294,8 @@ const own = (row: Row, key: string): unknown => (Object.hasOwn(row, key) ? row[k
 const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
 
 // An age is a number of seconds (or an ISO time); anything else is shown as it came.
-const seconds = (v: unknown): number | null => {
-  const t = typeof v === "string" && /^\d{4}-\d\d-\d\d/.test(v) ? (Date.now() - Date.parse(v)) / 1000 : v;
+const seconds = (v: unknown, now: number = Date.now()): number | null => {
+  const t = typeof v === "string" && /^\d{4}-\d\d-\d\d/.test(v) ? (now - Date.parse(v)) / 1000 : v;
   return typeof t === "number" && t >= 0 ? t : null;
 };
 const UNITS: [string, number][] = [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]];
@@ -304,12 +304,12 @@ function ageText(v: unknown): string {
   const u = UNITS.find(([, n]) => s! >= n) ?? UNITS[3];
   return s === null ? literal(v) : `${Math.floor(s / u[1])}${u[0]}`;
 }
-const num = (v: unknown, kind: string): number | null =>
-  kind === "age" ? seconds(v) : typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? (Number.isFinite(+v) ? +v : null) : null;
+const num = (v: unknown, kind: string, now: number): number | null =>
+  kind === "age" ? seconds(v, now) : typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? (Number.isFinite(+v) ? +v : null) : null;
 
-function compare(a: unknown, b: unknown, kind: string): number {
-  const x = num(a, kind);
-  const y = num(b, kind);
+function compare(a: unknown, b: unknown, kind: string, now: number): number {
+  const x = num(a, kind, now);
+  const y = num(b, kind, now);
   // Counts and ages: numbers in numeric order, then everything else in text order (one total order).
   if (kind === "count" || kind === "age") {
     if (x !== null && y !== null) return x - y;
@@ -332,9 +332,10 @@ function TableView({ p }: { p: Resolved }) {
   const shown = useMemo(() => {
     const col = sort ? cols[sort.col] : undefined;
     if (!sort || !col) return rows;
+    const now = Date.now();
     return rows
       .map((r, i) => [r, i] as const)
-      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind) || i - j)
+      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind, now) || i - j)
       .map(([r]) => r);
   }, [rows, sort, cols]);
   const params = (Array.isArray(p.linkFields) ? p.linkFields : []).filter(

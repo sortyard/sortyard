@@ -1,6 +1,6 @@
 // Table: rows from the data model, client-side sort, the empty state and row links by template.
 import { cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { CATALOG_ID } from "./registry";
 import { Surfaces } from "./Surfaces";
 
@@ -132,5 +132,18 @@ describe("Table", () => {
     fireEvent.click(container.querySelectorAll("th button")[1]);
     expect(col(container, 1)).toEqual(["9", "10"]);
     expect(Array.from(container.querySelectorAll("th")).map((h) => h.getAttribute("aria-sort"))).toEqual([null, "ascending"]);
+  });
+
+  test("age sort reads the clock once per sort", () => {
+    const base = Date.parse("2024-01-01T00:00:00Z");
+    let t = base;
+    vi.spyOn(Date, "now").mockImplementation(() => (t += 2));
+    const older = "2023-12-31T23:59:00.000Z";
+    const newer = "2023-12-31T23:59:00.001Z";
+    const { container } = table({ columns: [{ key: "at", header: "At", kind: "age" }, { key: "id", header: "Id", kind: "text" }] }, { rows: [{ at: newer, id: "newer" }, { at: older, id: "older" }] });
+    fireEvent.click(container.querySelector("th button") as HTMLElement);
+    vi.restoreAllMocks();
+    // Ascending age: the newer timestamp (smaller age) first.
+    expect(col(container, 1)).toEqual(["newer", "older"]);
   });
 });

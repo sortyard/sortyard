@@ -358,7 +358,10 @@
             "properties": {
               "key": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "not": {
+                  "const": "__proto__"
+                }
               },
               "header": {
                 "$ref": "#/$defs/TextValue"
@@ -402,7 +405,10 @@
               },
               "field": {
                 "type": "string",
-                "minLength": 1
+                "minLength": 1,
+                "not": {
+                  "const": "__proto__"
+                }
               }
             }
           }
