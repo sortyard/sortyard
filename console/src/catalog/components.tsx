@@ -23,7 +23,6 @@ const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
 const CHART_KINDS = $defs.Chart.properties.kind.enum;
-const CHART_FIELD = new RegExp($defs.FieldName.pattern);
 const LEVELS = $defs.Heading.properties.level.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
@@ -51,8 +50,8 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Chart: strict({
     kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
-    x: z.string().regex(CHART_FIELD),
-    y: z.string().regex(CHART_FIELD),
+    x: KEY,
+    y: KEY,
     label: Text.optional(),
     xLabel: Text.optional(),
   }),

@@ -113,3 +113,35 @@ test("a list within the cap has no such notice", async () => {
   await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
   expect(container.textContent).not.toContain("Showing the first");
 });
+
+test.each(["line", "area"])("a %s chart's end ticks read inward from the plot's edges", async (kind) => {
+  const days = [{ day: "Monday", n: 1 }, { day: "Tuesday", n: 2 }, { day: "Wednesday", n: 3 }];
+  const { container } = render(<Surfaces messages={surface(kind, days)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("Wednesday"));
+  const anchors = [...container.querySelectorAll(".recharts-xAxis-tick-labels text")].map((t) => [t.textContent, t.getAttribute("text-anchor")]);
+  expect(anchors).toEqual([["Monday", "start"], ["Tuesday", "middle"], ["Wednesday", "end"]]);
+});
+
+test("a bar chart's ticks stay centered on their bars", async () => {
+  const { container } = render(<Surfaces messages={surface("bar", rows)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("Wed"));
+  const anchors = [...container.querySelectorAll(".recharts-xAxis-tick-labels text")].map((t) => t.getAttribute("text-anchor"));
+  expect(anchors).toEqual(["middle", "middle", "middle"]);
+});
+
+test.each([["request-count"], ["réussites"]])("a field named %s is plotted", async (field) => {
+  const messages = [
+    { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+    {
+      version: V,
+      updateComponents: {
+        surfaceId: "s",
+        components: [{ id: "root", component: "Chart", kind: "bar", data: { "@path": "/rows" }, x: "day", y: field }],
+      },
+    },
+    { version: V, updateDataModel: { surfaceId: "s", path: "/", value: { rows: [{ day: "Mon", [field]: 3 }] } } },
+  ];
+  const { container } = render(<Surfaces messages={messages} />);
+  await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+  expect(container.textContent).not.toContain("No data");
+});

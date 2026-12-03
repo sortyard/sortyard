@@ -17,10 +17,38 @@ export interface Point {
 const COLOR = "#0369a1";
 const FILL = "var(--color-y)";
 
-/** An axis tick: the value as a text node inside the SVG <text> recharts positions. */
-function Tick({ x, y, payload, textAnchor, dy }: { x?: number; y?: number; payload?: { value?: unknown }; textAnchor?: "start" | "middle" | "end"; dy?: number }) {
+type Anchor = "start" | "middle" | "end";
+
+/** An axis tick: the value as a text node inside the SVG <text> recharts positions. With `edges`
+ * (line and area charts, whose first and last points sit on the plot's edges, not mid-band as in a
+ * bar chart) the first visible tick reads rightward from its point and the last leftward, so a
+ * centered label is not cut off by the SVG's edge. */
+function Tick({
+  x,
+  y,
+  payload,
+  textAnchor,
+  dy,
+  edges,
+  index,
+  visibleTicksCount,
+}: {
+  x?: number;
+  y?: number;
+  payload?: { value?: unknown };
+  textAnchor?: Anchor;
+  dy?: number;
+  edges?: boolean;
+  index?: number;
+  visibleTicksCount?: number;
+}) {
+  let anchor = textAnchor;
+  if (edges && visibleTicksCount !== undefined && visibleTicksCount > 1) {
+    if (index === 0) anchor = "start";
+    else if (index === visibleTicksCount - 1) anchor = "end";
+  }
   return (
-    <text x={x} y={y} dy={dy} textAnchor={textAnchor} fontSize={12} fill="#64748b">
+    <text x={x} y={y} dy={dy} textAnchor={anchor} fontSize={12} fill="#64748b">
       <InertText value={payload?.value} />
     </text>
   );
@@ -39,7 +67,7 @@ export default function ChartView({ kind, points, label }: { kind: "bar" | "line
   const axes = (
     <>
       <CartesianGrid strokeDasharray="3 3" vertical={false} />
-      <XAxis dataKey="x" interval={xInterval} tickLine={false} axisLine={false} tick={<Tick dy={12} textAnchor="middle" />} />
+      <XAxis dataKey="x" interval={xInterval} tickLine={false} axisLine={false} tick={<Tick dy={12} textAnchor="middle" edges={kind !== "bar"} />} />
       <YAxis interval={0} tickLine={false} axisLine={false} width={40} tick={<Tick dy={4} textAnchor="end" />} />
       <ChartTooltip content={<ChartTooltipContent labelFormatter={text} valueFormatter={text} />} />
     </>

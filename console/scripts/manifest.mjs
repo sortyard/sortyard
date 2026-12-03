@@ -60,7 +60,7 @@ function sourceDigest() {
   return h.digest("hex");
 }
 
-// Third-party notices: the license text of every runtime dependency the bundle ships, plus tailwindcss (MIT and
+// Third-party notices: the license text of every runtime dependency (and installed peer) the bundle ships, plus tailwindcss (MIT and
 // Apache-2.0 require it to travel with copies). Each package's own LICENSE file, as installed.
 function thirdPartyNotices() {
   const seen = new Map();
@@ -74,6 +74,12 @@ function thirdPartyNotices() {
       : `No license file ships with the package; declared license: ${pkg.license}.`;
     seen.set(name, { version: pkg.version, license: pkg.license, text });
     for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
+    // A peer dependency ships too when the package imports it (recharts bundles react-is into the
+    // chart chunk), so every required peer is followed. An optional one (recharts' @types/react) is
+    // not: it is only there when something else installs it, and it is not shipped code.
+    for (const dep of Object.keys(pkg.peerDependencies ?? {})) {
+      if (!pkg.peerDependenciesMeta?.[dep]?.optional) visit(dep);
+    }
   };
   const root = JSON.parse(readFileSync(join(consoleDir, "package.json"), "utf8"));
   // tailwindcss is a dev dependency, but its generated stylesheet ships in the bundle (MIT).
