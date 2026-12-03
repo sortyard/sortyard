@@ -192,6 +192,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "provider": "anthropic",
         "name": "contract",
     }
+    if op_id == "removeCredential" and role == "operator":
+        # An operator removes a subscription only (SY-DEC-033): aim it at one.
+        ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
     body: Any = BODIES.get(op_id)

@@ -4,7 +4,9 @@ Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`, `byok/openai`) holds a
 named credentials. `listCredentials` answers, for every kind, each credential's name, whether it
 is set, its keys, when and by whom it was last written, and its status (null until a keeper
 reports one): never a value. `setCredential` adds a name (201) or rotates one (200);
-`removeCredential` removes one name (204). The writes are admin's alone, as `createSecret` is.
+`removeCredential` removes one name (204). `setCredential` is admin's alone, as `createSecret`
+is; `removeCredential` is admin's, and an operator's for a subscription (byos) only (SY-DEC-033):
+an operator signs subscriptions in (subscriptions.py) and removes them, never an API key.
 
 A value goes from the request body straight to the CredentialStore (`sortyard.secrets`): no
 database row, audit entry, event, log line, problem body or response holds it. The audit entry
@@ -36,7 +38,7 @@ from sortyard.api.handlers import (
     object_body,
     workspace_wide,
 )
-from sortyard.api.store import ApiError, Doc, unprocessable
+from sortyard.api.store import ApiError, Doc, forbidden, unprocessable
 from sortyard.secrets import CredentialStore, CredentialStoreError
 from sortyard.secrets.capacity import marked
 from sortyard.secrets.slots import KINDS, keys_of, split
@@ -198,6 +200,14 @@ def set_credential(req: Request) -> Reply:
 def remove_credential(req: Request) -> Reply:
     access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
+    # An operator removes a subscription, never an API key: refused before the slot is looked
+    # at, so the answer says nothing of what is set (SY-DEC-033).
+    if req.principal.role != "admin" and req.params.get("source") != "byos":
+        raise forbidden(
+            f"role {req.principal.role!r} may remove a subscription (byos) credential only;"
+            " an API key (byok) is an admin's to remove",
+            "role",
+        )
     slot = _slot(req)
     kind, _ = split(slot)
     credentials = open_store(access)

@@ -24,8 +24,8 @@ import {
 } from "./subscriptions-api";
 
 // Settings › Subscriptions (owner intents I96, I98): the workspace's Claude Code and Codex
-// sign-ins, each credential's state, and, for a workspace-wide admin, signing in, cancelling
-// and removing. A hand-built screen (I96). The page never receives a token; the one value it
+// sign-ins, each credential's state, and, for a workspace-wide admin or operator, signing in,
+// cancelling and removing (SY-DEC-033). A hand-built screen (I96). The page never receives a token; the one value it
 // sends, Claude's code, is cleared from the field as it is submitted.
 
 const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex (ChatGPT)" };
@@ -38,6 +38,9 @@ const STATE: Record<string, { label: string; className: string }> = {
   missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800" },
 };
 const DEFAULT_NAME = "default";
+// The roles that sign a subscription in and remove one: startCodexSignIn's, startClaudeSignIn's
+// and removeCredential's x-sortyard-roles (an operator's removal reaches byos only).
+const SIGNS_IN: ReadonlySet<string> = new Set(["admin", "operator"]);
 // The API forgets a sign-in an hour after it ended: a 404 for it means it is over.
 const GONE = "This sign-in is over and no longer on record. Sign in again if the credential still needs it.";
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
@@ -447,8 +450,9 @@ function ProviderCard({
 
 export function Subscriptions({ session }: { session: Session }) {
   const workspaceId = session.workspace_id;
-  // Sign-ins and removals are a workspace-wide admin's alone (the API refuses anyone else).
-  const canEdit = session.role === "admin" && session.project_id === null;
+  // Sign-ins and removals are a workspace-wide admin's or operator's (SY-DEC-033); the API
+  // refuses anyone else.
+  const canEdit = SIGNS_IN.has(session.role) && session.project_id === null;
   const [data, setData] = useState<Listing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
@@ -495,7 +499,7 @@ export function Subscriptions({ session }: { session: Session }) {
         </Alert>
       )}
       {!canEdit && (
-        <p className="text-xs text-slate-500">Only a workspace admin can sign in or remove a subscription.</p>
+        <p className="text-xs text-slate-500">Only a workspace admin or operator can sign in or remove a subscription.</p>
       )}
       {data.items.map((s) => (
         <ProviderCard

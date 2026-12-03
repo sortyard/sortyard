@@ -5,10 +5,11 @@
 - device-code login off, an expired flow and a cancelled flow each answer with their reason.
 
 Also: one pending flow per credential name (409), a provider that does not answer keeps the
-flow pending, only a workspace-wide admin signs in, the sign-in is audited without a value, and
-listSubscriptions shows the signed-in credential's state (never a token, never a user code to
-anyone but an admin). The API runs against the strict Kubernetes fake (the credential store's
-Secrets) and the strict fake of the Codex issuer's three endpoints, both over real HTTP.
+flow pending, only a workspace-wide admin or operator signs in (SY-DEC-033), the sign-in is
+audited without a value, and listSubscriptions shows the signed-in credential's state (never a
+token, never a user code to anyone but an admin or operator). The API runs against the strict
+Kubernetes fake (the credential store's Secrets) and the strict fake of the Codex issuer's three
+endpoints, both over real HTTP.
 """
 
 from __future__ import annotations
@@ -66,8 +67,14 @@ def api() -> Iterator[Api]:
             "workspace_id": OTHER_WS,
         }
         handle.insert("role_binding", other)
+        confined = role_binding("rb-cs-operator", "operator", "op-cs-admin", "operator")
+        confined["scope"] = {"kind": "project", "ref": "proj-a"}
+        handle.insert("role_binding", confined)
         with handle.db() as conn:
             handle.tokens["project-admin"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["project-operator"] = auth.issue_operator_token(
+                conn, confined["id"]
+            ).token
             handle.tokens["other-admin"] = auth.issue_operator_token(conn, other["id"]).token
         yield handle
 
@@ -93,8 +100,8 @@ def start(api: Api, name: str, role: str = "admin") -> Any:
     return api.ws("POST", START, role, {"name": name})
 
 
-def poll(api: Api, flow: str) -> Any:
-    return api.ws("GET", f"{START}/{flow}", "admin")
+def poll(api: Api, flow: str, role: str = "admin") -> Any:
+    return api.ws("GET", f"{START}/{flow}", role)
 
 
 def polled(api: Api, flow: str) -> Any:
@@ -164,10 +171,11 @@ def test_one_pending_sign_in_per_name_and_a_cancel_ends_it_with_its_reason(api: 
     again = start(api, "spare")
     assert again.status == 409 and again.body["reason_code"] == "sign_in_pending", again.body
     assert first.body["flow_id"] in again.body["detail"]
-    # An admin sees the pending sign-in, to resume it; an operator does not.
-    listed = api.ws("GET", "/subscriptions", "admin").body
-    assert [f["flow_id"] for f in listed["pending_sign_ins"]] == [first.body["flow_id"]]
-    assert "pending_sign_ins" not in api.ws("GET", "/subscriptions", "operator").body
+    # An admin or operator sees the pending sign-in, to resume it; a viewer does not.
+    for role in ("admin", "operator"):
+        listed = api.ws("GET", "/subscriptions", role).body
+        assert [f["flow_id"] for f in listed["pending_sign_ins"]] == [first.body["flow_id"]]
+    assert "pending_sign_ins" not in api.ws("GET", "/subscriptions", "viewer").body
     cancelled = api.ws("DELETE", f"{START}/{first.body['flow_id']}", "admin")
     assert cancelled.status == 200, cancelled.body
     assert cancelled.body["state"] == "failed"
@@ -232,14 +240,44 @@ def test_a_provider_that_does_not_answer_keeps_the_flow_pending(api: Api) -> Non
     api.ws("DELETE", f"{START}/{started.body['flow_id']}", "admin")
 
 
-def test_only_a_workspace_wide_admin_signs_in(api: Api) -> None:
-    for role in ("operator", "viewer"):
-        assert start(api, "x", role).status == 403
-    confined = start(api, "x", "project-admin")
-    assert confined.status == 403 and confined.body["reason_code"] == "project_scope"
+def test_only_a_workspace_wide_admin_or_operator_signs_in(api: Api) -> None:
+    assert start(api, "x", "viewer").status == 403
+    for token in ("project-admin", "project-operator"):
+        confined = start(api, "x", token)
+        assert confined.status == 403 and confined.body["reason_code"] == "project_scope"
+    with api.db() as conn:
+        assert not conn.execute("SELECT 1 FROM sortyard.sign_in_flow WHERE name = 'x'").fetchall()
     assert api.ws("POST", START, "admin", {"name": "Not_Valid"}).status == 422
     assert api.ws("POST", START, "admin", {"name": "x", "extra": 1}).status == 422
     assert api.ws("GET", f"{START}/no-such-flow", "admin").status == 404
+
+
+def test_an_operator_signs_codex_in_and_removes_it(api: Api) -> None:
+    cluster, codex = fakes(api)
+    started = start(api, "op-codex", "operator")
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    # A viewer neither polls nor cancels it, nor sees it pending.
+    assert poll(api, flow, "viewer").status == 403
+    assert api.ws("DELETE", f"{START}/{flow}", "viewer").status == 403
+    assert "pending_sign_ins" not in api.ws("GET", "/subscriptions", "viewer").body
+    pending = poll(api, flow, "operator")
+    assert pending.status == 200 and pending.body["state"] == "pending", pending.body
+    codex.approve(started.body["user_code"])
+    done = poll(api, flow, "operator")
+    assert done.status == 200 and done.body["state"] == "complete", done.body
+    assert "op-codex.auth.json" in cluster.get("secret", CODEX_SECRET).get("data", {})
+    carries_no_token(api, started.body, pending.body, done.body)
+    # The operator removes the subscription it signed in.
+    removed = api.ws("DELETE", "/credentials/byos/codex/op-codex", "operator")
+    assert removed.status == 204, removed.body
+    assert "op-codex.auth.json" not in cluster.get("secret", CODEX_SECRET).get("data", {})
+    # And cancels a sign-in of its own.
+    again = start(api, "op-codex", "operator")
+    assert again.status == 201, again.body
+    cancelled = api.ws("DELETE", f"{START}/{again.body['flow_id']}", "operator")
+    assert cancelled.status == 200 and cancelled.body["state"] == "failed", cancelled.body
+    assert cancelled.body["reason"].startswith("cancelled by ")
 
 
 def test_a_credential_set_another_way_is_unknown_and_a_newer_write_retires_the_sign_in_status(
