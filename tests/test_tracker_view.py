@@ -27,6 +27,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import shipped
+from sortyard.services import check_output
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, running_api
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
 from tests.pg import requires_postgres
@@ -278,6 +279,111 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
     # An item not yet started has no stays.
     assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
+
+
+#: Credentials as a CI job might print them, in the forms `_CREDENTIAL_TEXT` knows.
+PRINTED = (
+    "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+    "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop",
+    "sk-ant-oat01-" + "abcdefghijklmnopqrstuvwxyz012345",
+    "AKIA" + "IOSFODNN7EXAMPLE",
+    "hunter2-but-longer",
+)
+
+
+@requires_postgres
+def test_an_items_runs_withhold_failed_check_output_and_mask_credential_shaped_text(
+    api: Api,
+) -> None:
+    """A failed check's title, summary and log tail are the repository's CI text, recorded
+    unredacted (services.check_output); a past stay's runs do not answer them to any reader, and
+    text shaped like a credential anywhere else in a detail is masked."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="F", project="proj-a", title="An item that went red")
+    now = datetime.now(UTC)
+    enter(ledger, "F", 1, "admitted", now - timedelta(hours=2))
+    log = "\n".join(
+        [
+            f"export GITHUB_TOKEN={PRINTED[0]}",
+            f"curl -H 'Authorization: Bearer {PRINTED[1]}' https://api.github.com",
+            f"key {PRINTED[2]} and {PRINTED[3]}",
+            f"DB_PASSWORD={PRINTED[4]}",
+            "FAILED tests/test_x.py::test_y",
+        ]
+    )
+    said = check_output.field(
+        [
+            check_output.entry("test", 0, {"conclusion": "failure", "output": {
+                "title": f"leaked {PRINTED[0]}", "summary": f"password: {PRINTED[4]}"}}, log),
+        ],
+        0,
+    )  # fmt: skip
+    building = shipped().state("building")
+    ledger.record(
+        {
+            "item": "F",
+            "tenant": WS,
+            "sequence": 2,
+            "state": "building",
+            "state_kind": building.kind,
+            "lifecycle": building.lifecycle,
+            "owner": building.owner,
+            "limit": building.limit.text if building.limit else None,
+            "reason": building.reason,
+            "entered_at": (now - timedelta(hours=1)).isoformat(),
+            "from_state": "admitted",
+            "from_kind": "queue",
+            "cause": "outcome",
+            "detail": {
+                "branch": "sortyard/f",
+                "finding": "checks failed: test",
+                "failed": ["test"],
+                "output": said,
+                "note": f"clone https://x-access-token:{PRINTED[0]}@github.com/o/r.git",
+            },
+        }
+    )
+    enter(ledger, "F", 3, "building", now)
+    with psycopg.connect(api.conninfo) as conn:
+        stored = conn.execute(
+            "SELECT detail FROM sortyard.item_run WHERE item_id = 'F' AND sequence = 2"
+        ).fetchone()
+    assert stored is not None and PRINTED[0] in str(stored[0])  # it is there as recorded
+
+    for role in ("viewer", "filer"):
+        reply = api.ws("GET", "/items/F/runs", role)
+        assert reply.status == 200, reply.body
+        answered = str(reply.body)
+        assert not [secret for secret in PRINTED if secret in answered], (role, answered)
+        red = reply.body["items"][1]["detail"]
+        assert red["output"] == {
+            "checks": [{"index": 0, "check": "test", "conclusion": "failure"}],
+            "withheld": handlers.OUTPUT_WITHHELD,
+        }
+        assert (red["branch"], red["finding"], red["failed"]) == (
+            "sortyard/f",
+            "checks failed: test",
+            ["test"],
+        )
+        assert red["note"] == "clone https://x-access-token:[masked]@github.com/o/r.git"
+
+
+def test_credential_shaped_text_is_masked_and_other_text_is_kept() -> None:
+    """The masking keeps ordinary text: names, URLs, SHAs, finding words."""
+    kept = [
+        "checks failed: test, lint",
+        "https://github.com/sortyard/sortyard/pull/7",
+        "0123456789abcdef0123456789abcdef01234567",
+        "sortyard/sy-api-item-runs-23",
+        "the token was not read",
+        "the token value expired before the password prompt",
+    ]
+    assert handlers._masked(kept) == kept
+    for secret in PRINTED[:4]:
+        assert handlers._masked({"a": [f"x {secret} y"]}) == {"a": [f"x {handlers.MASK} y"]}
+    assert handlers._masked("api_key = 'abcd1234efgh'") == f"api_key = '{handlers.MASK}'"
+    bearer = "Authorization: Bearer abc.def-123456"
+    assert handlers._masked(bearer) == f"Authorization: Bearer {handlers.MASK}"
 
 
 def item_state(api: Api) -> tuple[Any, ...]:

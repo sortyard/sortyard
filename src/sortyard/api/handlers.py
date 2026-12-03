@@ -1296,11 +1296,72 @@ _ITEM_RUNS = (
 )
 
 
+#: What a failed check's output entry keeps here: which check it was and how it ended. Its title,
+#: summary and log tail are the repository's CI text, copied unredacted (services.check_output);
+#: a credential a job printed stays in them, so a past stay does not serve them to every reader.
+_OUTPUT_KEPT = ("index", "check", "conclusion")
+OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
+#: Text shaped like a credential, in any string of a detail: masked where it stands. What names
+#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays.
+_CREDENTIAL_TEXT = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"
+    r"|\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}"
+    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+"
+    r"|(?P<user>://[^/\s:@]+:)[^/\s@]+(?=@)"
+    r"|(?P<scheme>(?i:\b(?:bearer|basic|token)[ \t]+))[A-Za-z0-9._~+/=-]{12,}"
+    r"|(?P<named>(?i:[a-z0-9_]*(?:token|secret|password|passwd|credential|api[_-]?key)[a-z0-9_]*"
+    r"[ \t]*[:=][ \t]*[\"']?))[^\s\"',;]{4,}",
+    re.DOTALL,
+)
+MASK = "[masked]"
+
+
+def _mask(found: re.Match[str]) -> str:
+    """A credential found in text, masked; what names it stays."""
+    return (found["user"] or found["scheme"] or found["named"] or "") + MASK
+
+
+def _masked(value: Any) -> Any:
+    """`value`, a JSON value, with credential-shaped text in its strings masked."""
+    if isinstance(value, str):
+        return _CREDENTIAL_TEXT.sub(_mask, value)
+    if isinstance(value, dict):
+        return {key: _masked(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_masked(inner) for inner in value]
+    return value
+
+
+def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
+    """A stay's detail as listItemRuns answers it: as stored, but for the failed checks' output
+    text (each check's place, name and conclusion are kept) and any credential-shaped text."""
+    detail = dict(detail or {})
+    if "output" in detail:
+        said = detail["output"]
+        if isinstance(said, dict):
+            checks = said.get("checks")
+            kept = [
+                {key: entry[key] for key in _OUTPUT_KEPT if key in entry}
+                for entry in (checks if isinstance(checks, list) else [])
+                if isinstance(entry, dict)
+            ]
+            detail["output"] = {"checks": kept, "withheld": OUTPUT_WITHHELD}
+        else:
+            detail["output"] = {"checks": [], "withheld": OUTPUT_WITHHELD}
+    masked: dict[str, Any] = _masked(detail)
+    return masked
+
+
 @handles("listItemRuns")
 def list_item_runs(req: Request) -> Reply:
     """Every stay of one item, in sequence order: the state, who owned it under what limit, how
     it was entered and left, the dispatch and attempt, and the detail the lane runtime recorded
-    for it, as stored."""
+    for it, as stored but for what `_run_detail` keeps back: the failed checks' output text,
+    which is the repository's CI text and may carry a credential a job printed, and any
+    credential-shaped text."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
@@ -1309,7 +1370,7 @@ def list_item_runs(req: Request) -> Reply:
         {
             **row,
             **{key: row[key].isoformat() if row[key] else None for key in stamps},
-            "detail": row["detail"] or {},
+            "detail": _run_detail(row["detail"]),
         }
         for row in rows
     ]

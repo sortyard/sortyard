@@ -16841,7 +16841,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Every stay of the item in a state, from the kernel's projection (HARNESS-V3 section 3.2): the state, its owner, limit and typed reason, the state it was entered from and why, when it was entered and left, and the stay as the owner was called with it: the dispatch number, the attempt, the action, the deadline and the detail. `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. The detail is returned as stored: what the lane runtime recorded for the stay (a pull request, branch, checks, verdict and findings, where it recorded them). The lane runtime records no credentials there.",
+        "description": "Every stay of the item in a state, from the kernel's projection (HARNESS-V3 section 3.2): the state, its owner, limit and typed reason, the state it was entered from and why, when it was entered and left, and the stay as the owner was called with it: the dispatch number, the attempt, the action, the deadline and the detail. `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. The detail is returned as stored: what the lane runtime recorded for the stay (a pull request, branch, checks, verdict and findings, where it recorded them), except for two things kept back. The failed checks' `output` keeps each check's index, name and conclusion and withholds its title, summary and log tail, which are the repository's CI text copied unredacted and may carry a credential a job printed. Text shaped like a credential anywhere else in the detail is answered as `[masked]`.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16961,7 +16961,7 @@
                             "format": "date-time"
                           },
                           "detail": {
-                            "description": "The detail as stored: what the item entered the stay with, and what was recorded as it left (pull_request, branch, checks, verdict and findings, where the lane runtime recorded them).",
+                            "description": "The detail as stored: what the item entered the stay with, and what was recorded as it left (pull_request, branch, checks, verdict and findings, where the lane runtime recorded them), but for the failed checks' output text (withheld) and credential-shaped text (`[masked]`).",
                             "type": "object"
                           }
                         }
