@@ -1,0 +1,30 @@
+import { useState } from "react";
+import type { Session } from "../shell/session";
+import { Providers } from "./Providers";
+
+// Settings: fixed, hand-built screens (I96), never agent-generated views. Later pages
+// (Subscriptions, API keys) are added to PAGES.
+const PAGES = [{ id: "providers", label: "Providers" }] as const;
+type PageId = (typeof PAGES)[number]["id"];
+
+export function Settings({ session }: { session: Session }) {
+  const [page, setPage] = useState<PageId>("providers");
+  return (
+    <div className="flex flex-col gap-4">
+      <h1 className="text-xl font-semibold">Settings</h1>
+      <nav aria-label="Settings" className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-700">
+        {PAGES.map((p) => (
+          <button
+            key={p.id}
+            onClick={() => setPage(p.id)}
+            aria-current={page === p.id ? "page" : undefined}
+            className="-mb-px border-b-2 border-transparent px-3 py-1.5 text-sm aria-[current=page]:border-slate-900 aria-[current=page]:font-medium dark:aria-[current=page]:border-slate-100"
+          >
+            {p.label}
+          </button>
+        ))}
+      </nav>
+      {page === "providers" && <Providers session={session} />}
+    </div>
+  );
+}
