@@ -612,12 +612,21 @@
    }
   },
   {
-   "valid": true,
+   "valid": false,
    "component": {
     "id": "k",
     "component": "Link",
     "label": "x",
     "route": "/overview/{id}"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/items/{id}"
    }
   },
   {
@@ -684,7 +693,7 @@
     "component": "Board",
     "items": [],
     "group_by": "state",
-    "route": "/overview/{id}",
+    "route": "/items/{id}",
     "id_param": "id"
    }
   },

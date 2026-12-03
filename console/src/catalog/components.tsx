@@ -530,8 +530,9 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
 }
 
 // What the library binds each literal item by: every string a Text, the rest left as sent. It never
-// rejects (a null, a missing field or an extra one is the schema's to judge, in isValidComponent):
-// a bind that failed would make the processor discard the whole surface.
+// rejects (a null or a missing field is the schema's to judge, in isValidComponent): a bind that
+// failed would make the processor discard the whole surface. An extra field is not bound: Surfaces
+// drops it before the processor sees the message, and the binder strips any that reach it.
 const BOUND_ITEM = z
   .object({
     id: Text.nullable().optional(),
@@ -543,7 +544,7 @@ const BOUND_ITEM = z
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
   })
-  .passthrough();
+  .strip();
 
 export const Board = define(
   "Board",
@@ -584,7 +585,7 @@ function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved
   }
   // Defaults: the item route, and its one placeholder as the id param.
   // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
-  const route = raw.route === undefined ? "/overview/{id}" : literal(p.route);
+  const route = raw.route === undefined ? "/items/{id}" : literal(p.route);
   const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
   // A static route (no placeholder) has nothing to bind: its cards link to it as is, whatever id_param says.
   const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;

@@ -309,10 +309,10 @@
       }
     },
     "Route": {
-      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and an item template a Board links to).",
+      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and the item destination `/items/{id}` a Board links to).",
       "enum": [
         "/overview",
-        "/overview/{id}",
+        "/items/{id}",
         "/settings"
       ]
     },
@@ -421,7 +421,7 @@
     },
     "BoardItem": {
       "type": "object",
-      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds; null is absent; other fields are not read.",
+      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds; null is absent; other fields are not read, and the console drops them before the message is processed.",
       "required": [
         "id",
         "title",
@@ -509,7 +509,7 @@
     },
     "Board": {
       "type": "object",
-      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/overview/{id}`; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
       "required": [
         "id",
         "component",

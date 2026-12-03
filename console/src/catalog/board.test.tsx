@@ -69,18 +69,20 @@ describe("Board", () => {
   });
 
   test("an id_param fills the route's placeholder, one href per item", () => {
-    const c = board({ items, group_by: "state", route: "/overview/{id}", id_param: "id" });
+    const c = board({ items, group_by: "state", route: "/items/{id}", id_param: "id" });
     expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href")).sort()).toEqual(
-      items.map((i) => `#/overview/${i.id}`).sort(),
+      items.map((i) => `#/items/${i.id}`).sort(),
     );
   });
 
   test("id_param defaults to the template's one placeholder; an id with a slash is one encoded segment", () => {
-    const c = board({ items: [{ ...items[0], id: "group/ITEM-1" }], group_by: "state", route: "/overview/{id}" });
-    expect(c.querySelector("a")?.getAttribute("href")).toBe("#/overview/group%2FITEM-1");
+    const c = board({ items: [{ ...items[0], id: "group/ITEM-1" }], group_by: "state", route: "/items/{id}" });
+    expect(c.querySelector("a")?.getAttribute("href")).toBe("#/items/group%2FITEM-1");
     cleanup();
     const d = board({ items, group_by: "state" });
     expect(d.querySelectorAll("a").length).toBe(4);
+    // The default route is the Shell's item destination, not the Overview (where Table rows link).
+    expect(Array.from(d.querySelectorAll("a")).map((x) => x.getAttribute("href")).sort()).toEqual(items.map((i) => `#/items/${i.id}`).sort());
   });
 
   test("a route that is unknown, or whose placeholder is not the id_param, leaves cards unlinked", () => {
@@ -96,7 +98,7 @@ describe("Board", () => {
     expect(bound.querySelector("a")).toBeNull();
     expect(columnsOf(bound)).toEqual(shown);
     cleanup();
-    const c = board({ items, group_by: "state", route: "/overview/{id}", id_param: "other" });
+    const c = board({ items, group_by: "state", route: "/items/{id}", id_param: "other" });
     expect(c.querySelector("a")).toBeNull();
     expect(c.textContent).toContain("Alpha");
   });
@@ -158,5 +160,29 @@ describe("Board items as the API lists them", () => {
     cleanup();
     const bound = board({ items: { "@path": "/items" }, group_by: "state" }, { items: queue });
     expect(cardsOf(bound)).toEqual(shown);
+  });
+});
+
+describe("Board extra item fields", () => {
+  test("an extra field holding a reserved key is dropped, not a reason to discard the surface", () => {
+    const extra = [{ ...items[0], meta: { "@note": "x" }, other: { "@path": "/p" } }, items[1]];
+    const messages = [
+      { version: "1.0", createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+      {
+        version: "1.0",
+        updateComponents: {
+          surfaceId: "s",
+          components: [
+            { id: "root", component: "Column", children: ["b", "t"] },
+            { id: "b", component: "Board", items: extra, group_by: "state" },
+            { id: "t", component: "Text", text: "sibling" },
+          ],
+        },
+      },
+    ];
+    const c = render(<Surfaces messages={messages} />).container;
+    const text = c.textContent ?? "";
+    for (const s of ["Alpha", "Beta", "sibling", "Reason: needs a credential"]) expect(text).toContain(s);
+    expect(text).not.toContain("@note");
   });
 });

@@ -259,5 +259,5 @@ def test_link_routes_are_the_routes_the_shell_resolves() -> None:
     defs: dict[str, dict[str, list[str]]] = _schema()["$defs"]  # type: ignore[assignment]
     # One route per view, plus the item-specific template a Board card links to.
     expected = [f"/{v}" for v in views]
-    expected.insert(expected.index("/overview") + 1, "/overview/{id}")
+    expected.insert(expected.index("/overview") + 1, "/items/{id}")
     assert defs["Route"]["enum"] == expected

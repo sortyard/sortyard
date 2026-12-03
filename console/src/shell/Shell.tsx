@@ -18,12 +18,15 @@ function initialTheme(): "light" | "dark" {
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
 // A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
-// recognised prefix (`#/overview/%`) does not open a view.
+// recognised prefix (`#/overview/%`) does not open a view. `#/items/<id>` (the schema's `/items/{id}`,
+// what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
+// Table row link there keeps showing the Overview.
+const ITEM_ROUTE = "items";
 interface Route {
   segments: string[];
   path: string;
   bad: boolean;
-  /** The id in `overview/<id>` (one encoded segment), else undefined. */
+  /** The id in `items/<id>` (one encoded segment), else undefined. */
   item?: string;
 }
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
@@ -31,13 +34,15 @@ export function routeFromHash(): Route {
   const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
   try {
     const segments = raw.split("/").map(decodeURIComponent);
-    const item = segments.length === 2 && segments[0] === "overview" && segments[1] !== "" ? segments[1] : undefined;
+    const item = segments.length === 2 && segments[0] === ITEM_ROUTE && segments[1] !== "" ? segments[1] : undefined;
     return { segments, path: segments.join("/"), bad: false, item };
   } catch {
     return { segments: raw.split("/"), path: raw, bad: true };
   }
 }
-const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
+// An item destination belongs to the Overview in the navigation.
+const viewOf = (r: Route) =>
+  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
 
 export function Shell({
   session,
