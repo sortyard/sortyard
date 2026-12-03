@@ -1,12 +1,24 @@
 // The Chart component's body: rows from the bound list, the series label as Text, an empty state,
 // and the chart library loaded as its own lazy chunk (ChartView).
-import { Suspense, lazy } from "react";
+import { Component, Suspense, lazy, type ReactNode } from "react";
 import { InertText, literal } from "./text";
 import type { Point } from "./ChartView";
 
 const ChartView = lazy(() => import("./ChartView"));
 
 const MAX_POINTS = 500;
+
+/** A chart chunk that fails to load (a network error, a redeploy) shows a notice in the chart's
+ * place; without this the rejected import would unmount the whole surface, siblings included. */
+class ChartLoadBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? <p className="text-sm text-slate-500">Chart unavailable</p> : this.props.children;
+  }
+}
 
 /** The plottable points of a resolved list: x a string or number, y a finite number; others dropped. */
 export function toPoints(data: unknown, x: unknown, y: unknown): Point[] {
@@ -28,7 +40,9 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
   const points = toPoints(data, x, y);
   const k = kind === "line" || kind === "area" ? kind : "bar";
   return (
-    <figure className="flex flex-col gap-1">
+    // w-full with a floor: in a Row the figure has no intrinsic width of its own (the chart sizes to
+    // its container), so without these it could shrink to nothing and recharts would draw no plot.
+    <figure className="flex w-full min-w-64 flex-col gap-1">
       {literal(label) !== "" ? (
         <figcaption className="break-words text-xs text-slate-600">
           <InertText value={label} />
@@ -37,9 +51,11 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
       {points.length === 0 ? (
         <p className="text-sm text-slate-500">No data</p>
       ) : (
-        <Suspense fallback={<div className="h-60" />}>
-          <ChartView kind={k} points={points} />
-        </Suspense>
+        <ChartLoadBoundary>
+          <Suspense fallback={<div className="h-60" />}>
+            <ChartView kind={k} points={points} label={label} field={y} />
+          </Suspense>
+        </ChartLoadBoundary>
       )}
       {literal(xLabel) !== "" ? (
         <span className="break-words text-center text-xs text-slate-500">

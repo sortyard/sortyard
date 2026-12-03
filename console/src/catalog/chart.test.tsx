@@ -37,3 +37,37 @@ test.each([[[]], [undefined], ["text"], [[{ day: "Mon", n: "x" }]]])("an unusabl
   await waitFor(() => expect(container.textContent).toContain("No data"));
   expect(container.querySelector(".recharts-wrapper")).toBeNull();
 });
+
+test("the categories on the axis are text nodes, drawn as written", async () => {
+  const hostile = [
+    { day: "<img src=x onerror=alert(1)>", n: 3 },
+    { day: "**bold**", n: 1 },
+  ];
+  const { container } = render(<Surfaces messages={surface("bar", hostile)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+  await waitFor(() => expect(container.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("<img src=x onerror=alert(1)>"));
+  expect(container.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("**bold**");
+  expect(container.querySelector("img")).toBeNull();
+});
+
+test("a chart in a Row keeps a width of its own", async () => {
+  const messages = [
+    { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+    {
+      version: V,
+      updateComponents: {
+        surfaceId: "s",
+        components: [
+          { id: "root", component: "Row", children: ["c"] },
+          { id: "c", component: "Chart", kind: "bar", data: { "@path": "/rows" }, x: "day", y: "n" },
+        ],
+      },
+    },
+    { version: V, updateDataModel: { surfaceId: "s", path: "/", value: { rows } } },
+  ];
+  const { container } = render(<Surfaces messages={messages} />);
+  await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
+  const figure = container.querySelector("figure");
+  expect(figure?.className).toMatch(/\bw-full\b/);
+  expect(figure?.className).toMatch(/\bmin-w-/);
+});
