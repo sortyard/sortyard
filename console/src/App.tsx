@@ -1,22 +1,97 @@
-import { Badge } from "./components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "./components/ui/card";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Shell } from "./shell/Shell";
+import { SignIn } from "./shell/SignIn";
+import { Unavailable } from "./shell/Unavailable";
+import {
+  Unauthorized,
+  clearSession,
+  fetchSession,
+  getEpoch,
+  getToken,
+  onSessionRejected,
+  setToken,
+  type Session,
+} from "./shell/session";
 
-// A placeholder frame: no API route feeds it yet (DESIGN.md section 6, MILESTONES.md Phase 2).
+type Phase = "checking" | "unavailable" | "in" | "out";
+
+const EXPIRED = "Your session is no longer valid. Sign in again.";
+
+// The frame: sign-in (a fixed, hand-built screen), then the shell around an empty content area.
+// Session rules: the token is cleared only by a 401 to a request made with that same token
+// (session.ts apiGet) or by sign-out; a network error, timeout or 5xx keeps it and offers
+// Retry and Sign out; loading shows Sign out at once and Retry after 10 s.
 export function App() {
-  return (
-    <div className="min-h-screen bg-slate-50">
-      <header className="border-b border-slate-200 bg-white px-6 py-3 text-lg font-semibold">
-        Sortyard
-      </header>
-      <main className="mx-auto max-w-3xl p-6">
-        <Card>
-          <CardHeader>
-            <CardTitle>Console</CardTitle>
-            <Badge>read-only glass</Badge>
-          </CardHeader>
-          <CardContent>Views arrive with the API routes that feed them.</CardContent>
-        </Card>
-      </main>
-    </div>
-  );
+  const [session, setSession] = useState<Session | null>(null);
+  const [phase, setPhase] = useState<Phase>(() => (getToken() !== null ? "checking" : "out"));
+  const [attempt, setAttempt] = useState(0);
+  // True while the stored token is a fresh sign-in that GET /v1/session has not yet accepted.
+  const fresh = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const signOut = useCallback(() => {
+    clearSession();
+    fresh.current = false;
+    setSession(null);
+    setError(null);
+    setPhase("out");
+  }, []);
+  // Called only when apiGet cleared the current token after a 401 for it.
+  const rejected = useCallback(() => {
+    setSession(null);
+    setError(fresh.current ? "That token was not accepted." : EXPIRED);
+    fresh.current = false;
+    setPhase("out");
+  }, []);
+
+  useEffect(() => onSessionRejected(rejected), [rejected]);
+
+  // The startup check; a retry runs it again. A response counts only while this attempt is
+  // live and the token it was sent with is still the stored one.
+  useEffect(() => {
+    if (phase !== "checking") return;
+    const token = getToken();
+    if (!token) {
+      setPhase("out");
+      return;
+    }
+    let live = true;
+    const epoch = getEpoch();
+    const current = () => live && getEpoch() === epoch && getToken() === token;
+    fetchSession(token).then(
+      (s) => {
+        if (!current()) return;
+        fresh.current = false;
+        setSession(s);
+        setPhase("in");
+      },
+      (e) => {
+        // A 401 for the current token already cleared it and signed out (rejected); a stale
+        // 401 changes nothing.
+        if (!current() || e instanceof Unauthorized) return;
+        setPhase("unavailable");
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [phase, attempt]);
+
+  const retry = () => {
+    setAttempt((n) => n + 1);
+    setPhase("checking");
+  };
+
+  async function signIn(token: string) {
+    setError(null);
+    fresh.current = true;
+    setToken(token); // kept in sessionStorage at once, so a reload during an outage keeps it
+    setAttempt((n) => n + 1);
+    setPhase("checking");
+  }
+
+  if (phase === "checking") return <Unavailable key={attempt} loading onRetry={retry} onSignOut={signOut} />;
+  if (phase === "unavailable") return <Unavailable key={attempt} onRetry={retry} onSignOut={signOut} />;
+  if (phase === "out" || !session) return <SignIn onSubmit={signIn} error={error} />;
+  return <Shell session={session} onSignOut={signOut} />;
 }
