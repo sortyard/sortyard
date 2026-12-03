@@ -15,6 +15,8 @@ export interface ItemProject {
   counts: Record<string, number>;
 }
 
+export const REQUEST_TIMEOUT_MS = 30_000;
+
 export class Unauthorized extends Error {}
 
 // Screens share apiGet; a 401 on any call reaches the app through these listeners.
@@ -43,9 +45,18 @@ export function clearSession(): void {
 /** GET an API path with the bearer token; a 401 clears the session and throws Unauthorized. */
 export async function apiGet<T>(path: string, token: string | null = getToken()): Promise<T> {
   const epoch = sessionEpoch;
-  const res = await fetch(path, {
-    headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
-  });
+  // A request that never answers ends as a network error (unavailable), not a hang.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
+      signal: ctl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (res.status === 401) {
     // Only clear if no sign-in or sign-out happened since the request was issued: a late
     // 401 from a previous session must not erase a newer one, even with the same token.

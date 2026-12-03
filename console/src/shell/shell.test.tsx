@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 
@@ -97,4 +97,81 @@ test("a late 401 from a previous session does not sign out a new one with the sa
   release(new Response("{}", { status: 401 }));
   await late;
   expect(getToken()).toBe("sy_secret");
+});
+
+const slow = () => vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
+
+test("a 503 on reload keeps the token and offers Retry and Sign out", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  mockApi(503);
+  render(<App />);
+  await screen.findByText("Sortyard is unavailable");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+  mockApi();
+  fireEvent.click(screen.getByText("Retry"));
+  await screen.findByText("operator");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+});
+
+test("a network error keeps the token; Sign out clears it", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("network"); }));
+  render(<App />);
+  await screen.findByText("Sortyard is unavailable");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+  fireEvent.click(screen.getByText("Sign out"));
+  await screen.findByText("Sign in to Sortyard");
+  expect(sessionStorage.getItem("sortyard.token")).toBeNull();
+});
+
+test("a 401 for the current token signs out", async () => {
+  sessionStorage.setItem("sortyard.token", "other");
+  mockApi();
+  render(<App />);
+  await screen.findByText("Sign in to Sortyard");
+  expect(sessionStorage.getItem("sortyard.token")).toBeNull();
+});
+
+test("a stale 401 does not sign out", async () => {
+  const { apiGet, setToken, getToken } = await import("./session");
+  setToken("old");
+  let release: (r: Response) => void = () => {};
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (release = r))));
+  const late = apiGet("/x").catch(() => {});
+  setToken("new");
+  release(new Response("{}", { status: 401 }));
+  await late;
+  expect(getToken()).toBe("new");
+});
+
+test("a stale 401 on startup leaves the newer session", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  let release: (r: Response) => void = () => {};
+  vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (release = r))));
+  render(<App />);
+  const { setToken } = await import("./session");
+  setToken("newer");
+  release(new Response("{}", { status: 401 }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(sessionStorage.getItem("sortyard.token")).toBe("newer");
+});
+
+test("a stalled session check: Sign out at once, Retry after 10 s", async () => {
+  vi.useFakeTimers();
+  try {
+    sessionStorage.setItem("sortyard.token", "sy_secret");
+    slow();
+    render(<App />);
+    expect(screen.getByText("Sign out")).toBeTruthy();
+    expect(screen.queryByText("Retry")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(9_000));
+    expect(screen.queryByText("Retry")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    expect(screen.getByText("Retry")).toBeTruthy();
+    fireEvent.click(screen.getByText("Sign out"));
+    expect(sessionStorage.getItem("sortyard.token")).toBeNull();
+    expect(screen.getByText("Sign in to Sortyard")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });

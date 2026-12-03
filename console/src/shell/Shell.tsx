@@ -17,12 +17,10 @@ function initialTheme(): "light" | "dark" {
 export function Shell({
   session,
   onSignOut,
-  onUnauthorized,
   children,
 }: {
   session: Session;
   onSignOut: () => void;
-  onUnauthorized: () => void;
   children?: ReactNode;
 }) {
   const [theme, setTheme] = useState(initialTheme);
@@ -49,14 +47,14 @@ export function Shell({
       },
       (e) => {
         if (!live) return;
-        if (e instanceof Unauthorized) onUnauthorized();
-        else setProjectsFailed(true);
+        // A 401 for the current token already signed out (apiGet); a stale one changes nothing.
+        if (!(e instanceof Unauthorized)) setProjectsFailed(true);
       },
     );
     return () => {
       live = false;
     };
-  }, [session.workspace_id, onUnauthorized]);
+  }, [session.workspace_id]);
 
   function pick(id: string) {
     setProject(id);
