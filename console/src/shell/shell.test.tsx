@@ -154,6 +154,8 @@ test("a stale 401 on startup leaves the newer session", async () => {
   release(new Response("{}", { status: 401 }));
   await new Promise((r) => setTimeout(r, 20));
   expect(sessionStorage.getItem("sortyard.token")).toBe("newer");
+  expect(screen.queryByText("Sign in to Sortyard")).toBeNull();
+  expect(screen.getByText("Sign out")).toBeTruthy();
 });
 
 test("a stalled session check: Sign out at once, Retry after 10 s", async () => {
@@ -241,4 +243,28 @@ test("a failed project list shows unavailable with Retry, keeping the token", as
   fireEvent.click(screen.getByText("Retry"));
   await waitFor(() => expect(screen.queryByText("Sortyard is unavailable.")).toBeNull());
   expect(screen.getByText("p1")).toBeTruthy();
+});
+
+test("a fresh token survives a reload after a 503", async () => {
+  mockApi(503);
+  render(<App />);
+  await signIn();
+  await screen.findByText("Sortyard is unavailable");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+});
+
+test("Retry after a stall waits its own 10 s", async () => {
+  vi.useFakeTimers();
+  try {
+    sessionStorage.setItem("sortyard.token", "sy_secret");
+    slow();
+    render(<App />);
+    await act(() => vi.advanceTimersByTimeAsync(10_100));
+    fireEvent.click(screen.getByText("Retry"));
+    expect(screen.queryByText("Retry")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(10_100));
+    expect(screen.getByText("Retry")).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });
