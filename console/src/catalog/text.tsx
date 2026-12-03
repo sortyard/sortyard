@@ -61,9 +61,12 @@ export function routeHref(
   for (const name of used) {
     const v = byName.get(name);
     // A row template takes any nonempty value, percent-encoded; a Link param stays a plain segment.
-    if (v === undefined || v === "" || (rowTemplate && /^\.{1,2}$/.test(v)) || (!rowTemplate && !SEGMENT.test(v))) return null;
+    if (v === undefined || v === "" || (!rowTemplate && !SEGMENT.test(v))) return null;
     try {
-      path = path.split(`{${name}}`).join(encodeURIComponent(v));
+      // encodeURIComponent leaves `.` and `..` as they are, which a URL resolves as dot segments:
+      // encoded as %2E they stay one segment, which Shell decodes after splitting the path.
+      const encoded = /^\.{1,2}$/.test(v) ? v.replace(/\./g, "%2E") : encodeURIComponent(v);
+      path = path.split(`{${name}}`).join(encoded);
     } catch {
       return null;
     }
