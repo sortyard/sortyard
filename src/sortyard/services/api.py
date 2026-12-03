@@ -395,11 +395,16 @@ def make_server(
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
     """Print a bearer token for an operator RoleBinding (the interim operator credential)."""
+    lifetime = min(ttl_seconds, config.token_ttl_seconds)
+    if lifetime <= 0:
+        print(
+            f"sortyard-api: token lifetime must be positive (got {lifetime} seconds)",
+            file=sys.stderr,
+        )
+        return 1
     try:
         with psycopg.connect(config.conninfo()) as conn:
-            issued = auth.issue_operator_token(
-                conn, role_binding_id, min(ttl_seconds, config.token_ttl_seconds)
-            )
+            issued = auth.issue_operator_token(conn, role_binding_id, lifetime)
     except (ValueError, psycopg.Error) as exc:
         print(f"sortyard-api: {exc}", file=sys.stderr)
         return 1

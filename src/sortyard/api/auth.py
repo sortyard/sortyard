@@ -220,13 +220,18 @@ def renew_filer_token(
         or operator_disabled(conn, binding["workspace_id"], binding["principal"])
     ):
         raise refused
-    # The token row is locked after the binding, and revocation and expiry are judged only on
-    # the row as read under that lock (a plain UPDATE predicate is not rechecked for expiry
-    # when it resumes after a lock wait): a token that expired or was revoked while we waited
-    # is not exchanged.
+    # The token row is locked after the binding. Revocation and expiry are judged by a separate
+    # statement run after the lock is held: one SELECT ... FOR UPDATE may evaluate its
+    # predicates before the lock is acquired, so a token that expired or was revoked while we
+    # waited could still be exchanged.
+    locked = conn.execute(
+        "SELECT 1 FROM sortyard.api_token WHERE id = %s FOR UPDATE", [principal.token_id]
+    ).fetchone()
+    if locked is None:
+        raise refused
     token = conn.execute(
         "SELECT revoked_at IS NULL AND expires_at > clock_timestamp()"
-        " FROM sortyard.api_token WHERE id = %s FOR UPDATE",
+        " FROM sortyard.api_token WHERE id = %s",
         [principal.token_id],
     ).fetchone()
     if token is None or not token[0]:
