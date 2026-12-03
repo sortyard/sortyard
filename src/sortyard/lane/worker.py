@@ -215,7 +215,9 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
     if mode == FIX and len(json.dumps(made, ensure_ascii=False).encode()) > 1_000_000:  # ConfigMap
         # Too big for a ConfigMap (1 MiB): leave out the output, then the names, one at a time.
         why = "left out: the brief would pass the ConfigMap limit"
-        left = {**call["detail"], "output": why} if isinstance(detail.get("output"), list) else {}
+        left = {**detail, "output": why} if isinstance(detail.get("output"), list) else {}
+        if "output" in detail and not left:  # the marker does not fit either: as without output
+            left = {k: v for k, v in detail.items() if k != "output"}
         if not left and detail.get("failed"):
             left = {"finding": CHECKS_FAILED + f"{len(detail['failed'])} checks", "output": why}
         if left:

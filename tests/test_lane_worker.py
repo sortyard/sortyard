@@ -1026,3 +1026,13 @@ def test_names_that_fit_are_all_kept_and_the_output_instruction_is_in_the_brief(
         w.launcher().launch(call("ITEM-1", "fixing", 5, detail=detail))
         data = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
         assert json.loads(data)["finding"]["failed"] == names
+
+
+def test_a_one_check_fix_brief_that_fit_without_output_is_not_refused_for_its_marker() -> None:
+    with world() as w:
+        pad = {"filler": "x" * 1_040_000}
+        base = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD, **pad}
+        out = [{"check": "test", "log": "y" * 50_000}]
+        w.launcher().launch(call("ITEM-1", "fixing", 5, detail={**base, "output": out}))
+        data = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
+        assert len(data.encode()) < 1_048_576

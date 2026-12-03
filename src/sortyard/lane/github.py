@@ -161,9 +161,7 @@ class GitHub(Protocol):
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
-    def failed_output(
-        self, token: Token, repository: str, sha: str, names: list[str], stop: float | None = None
-    ) -> Any: ...
+    def failed_output(self, *args: Any, **kwargs: Any) -> Any: ...  # token, repository, sha, ...
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -319,8 +317,7 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        owner = repository.split("/", 1)[0]
-        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
+        query = {"head": f"{repository.split('/')[0]}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -460,7 +457,8 @@ class _Adapter:
 
     def observe(self, call: Payload) -> Observation:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
-        stop = time.monotonic() + min(STEP_TIMEOUT.seconds - 10, call.get("limit_seconds") or 1e9)
+        left = 1e9 if (limit := call.get("limit_seconds")) is None else limit  # zero: none left
+        stop = time.monotonic() + min(STEP_TIMEOUT.seconds - 10, left)
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
@@ -523,8 +521,8 @@ class CiAdapter(_Adapter):
         if state == "red":
             out = self._port.failed_output(token, target.repository, pull.head, names, call["stop"])
             names = [entry["check"] for entry in out]  # as bounded: no NUL, within the budget
-            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            return Observation("red", {**seen, **found, "output": out})
+            finding = CHECKS_FAILED + ", ".join(names)
+            return Observation("red", {**seen, "finding": finding, "failed": names, "output": out})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})

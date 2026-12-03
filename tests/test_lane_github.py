@@ -1323,3 +1323,56 @@ def test_a_field_never_passes_its_character_limit() -> None:
         token = w.port.token(REPO, {"checks": "read"})
         (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
         assert len(a["summary"]) <= 4000 and len(a["log"].split("): ", 1)[1]) <= 20_000
+
+
+def test_600_failed_checks_and_65_character_names_stay_under_the_cap_through_the_adapter() -> None:
+    with world() as w:
+        pull = w.open()
+        names = sorted(f"{n:03}" + "y" * 62 for n in range(600))
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "s" * 4000})
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None and len(json.dumps(red["detail"])) < 150_000
+        assert len(red["detail"]["failed"]) == 600 and len(red["detail"]["output"]) == 600
+
+
+def test_a_retained_log_keeps_its_final_lines_when_the_budget_cuts_it() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        for n in range(5):
+            log = ("€" * 90 + "\n") * 195 + "FINAL ERROR\n"
+            w.fake.check(w.repo, pull.head, f"c{n}", "failure", log=log.encode())
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None
+        assert all(e["log"].endswith("FINAL ERROR") for e in red["detail"]["output"])
+
+
+def test_a_second_listing_page_that_fails_still_gives_the_first_pages_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with world() as w:
+        pull = w.open()
+        for n in range(150):
+            w.fake.check(w.repo, pull.head, f"c{n:03}", "failure", output={"summary": f"s{n}"})
+        real = CheckOutput._read
+
+        def second_fails(self: Any, shape: Any, method: str, path: str, *a: Any, **k: Any) -> Any:
+            if k.get("query", {}).get("page") == 2:
+                raise GitHubError(500, method, path, "boom")
+            return real(self, shape, method, path, *a, **k)
+
+        monkeypatch.setattr(CheckOutput, "_read", second_fails)
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["output"][0]["summary"] == "s0"
+
+
+def test_514_names_of_65_characters_reach_the_finding_whole() -> None:
+    with world() as w:
+        pull = w.open()
+        names = sorted(f"{n:03}" + "y" * 62 for n in range(514))
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "s" * 4000})
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None and red["detail"]["failed"] == names
