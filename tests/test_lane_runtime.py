@@ -27,7 +27,9 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1281,38 +1283,68 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
     asyncio.run(scenario())
 
 
-def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in_outage() -> None:
+def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Acceptance (SY-DEP-OUTAGE-WAIT-CI): a checking stay that reached its limit (the retry,
-    action rerun-checks) on a head with no check run, or while the provider reports an outage,
-    is observed as dependency-unavailable on the need dependency:github-actions, which the
-    state table routes to waiting; operational again, the branch is updated and checking
-    resumes. Before the limit, or with a run on the head and the provider up, it only waits."""
+    action rerun-checks) on a head with no check run, or while the provider reports an outage
+    (read before any check run, so a red or unreadable check cannot hide it), is observed as
+    dependency-unavailable on the need dependency:github-actions, polled by the need and never
+    a decision; the table routes it to waiting. Provider operational, and only then (an unread
+    status page is not that), the branch is updated and checking resumes; a head GitHub will
+    not update (the base already in it) keeps waiting."""
     from sortyard.kernel.states import shipped
-    from sortyard.lane.github import DEPENDENCY_NEED, CiAdapter
+    from sortyard.lane.github import DEPENDENCY_WAIT
+    from sortyard.lane.runtime import build
+    from tests.test_lane_github import REPO as REPOSITORY
     from tests.test_lane_github import call
     from tests.test_lane_github import world as github_world
 
     table = shipped()
     assert table.state("checking").next["dependency-unavailable"] == "waiting"
     assert table.state("waiting").next["operational"] == "checking"
-    down = [False]
+    assert DEPENDENCY_WAIT["at_limit"] in table.state("waiting").next
+    status: list[bool | None] = [None]
+    declared = SimpleNamespace(workflow_files=False, checks=None)
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
+    spec = SimpleNamespace(lane="l", repository=REPOSITORY, base="main", needs=(), spec={})
+    monkeypatch.setattr(
+        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+    )
     with github_world() as w:
-        ci = CiAdapter(w.port, w.target_of, lambda: down[0])
-        retry = call("checking", action="rerun-checks")
+        looks = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            ci_outage=lambda: status[0],
+        ).looks
+        retry, waiting = call("checking", action="rerun-checks"), call("waiting")
+        waiting["detail"] = {"need": DEPENDENCY_WAIT["need"]}
         pull = w.open()
-        assert ci(call("checking")) is None  # not at its limit: it only waits
-        seen = ci(retry)
+        status[0] = False  # the provider is up, and no check ran on the head
+        bare = looks[retry["owner"]](retry)
+        assert bare is not None and bare["outcome"] == "dependency-unavailable"
+        w.fake.check(w.repo, pull.head, "test", "failure")
+        status[0] = True  # an outage, with a red check on the head
+        seen = looks[retry["owner"]](retry)
         assert seen is not None and seen["outcome"] == "dependency-unavailable"
-        assert seen["detail"]["need"] == DEPENDENCY_NEED == "dependency:github-actions"
-        w.fake.check(w.repo, pull.head, "test", None)
-        assert ci(retry) is None  # a run on the head, the provider up: pending, not an outage
-        down[0] = True
-        outage = ci(retry)
-        assert outage is not None and outage["outcome"] == "dependency-unavailable"
-        w.fake.check(w.repo, pull.head, "test")
-        assert ci(retry) is not None  # an outage is an outage for a pending head only
-        w.fake.protect(w.repo, "main", ["lint"])  # `lint` has not reported: pending again
-        assert ci(retry) is not None
-        before = w.calls("pulls/update-branch")
-        ci.observe(call("checking", action="retrigger"))
-        assert w.calls("pulls/update-branch") == before + 1
+        assert seen["detail"]["need"] == "dependency:github-actions"
+        assert seen["detail"]["limit"] and seen["detail"]["at_limit"] == "operational"
+        status[0] = False
+        red = looks[retry["owner"]](retry)
+        assert red is not None and red["outcome"] == "red"  # operational: a red is a red
+        updates = w.calls("pulls/update-branch")
+        for unread in (None, True):  # an unread status page is not recovery; nor is an outage
+            status[0] = unread
+            assert looks[waiting["owner"]](waiting) is None
+        assert w.calls("pulls/update-branch") == updates
+        status[0] = False  # operational, but the base is already in the branch: GitHub refuses
+        assert looks[waiting["owner"]](waiting) is None
+        assert w.calls("pulls/update-branch") == updates + 1
+        w.fake.push(w.repo, "main")  # the base moves on: the update is taken, checking resumes
+        resumed = looks[waiting["owner"]](waiting)
+        assert resumed is not None and resumed["outcome"] == "operational"
+        assert w.calls("pulls/update-branch") == updates + 2

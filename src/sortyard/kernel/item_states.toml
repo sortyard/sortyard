@@ -104,6 +104,8 @@
 # dependency:github-actions (checking): at its limit, a head with no check run, or a CI provider
 # that reports an outage, is observed as dependency-unavailable and waits on that need; the
 # provider operational again, the branch is updated from its base and the item is checking.
+# Its wait is set by the need (detail `limit` 30m, `at_limit` operational): it is polled, and
+# passing its limit resumes checking, which looks again; it never reaches a decision.
 #
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours

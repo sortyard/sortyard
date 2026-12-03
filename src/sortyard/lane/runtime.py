@@ -58,9 +58,10 @@ from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
     CI_OWNER,
-    DEPENDENCY_NEED,
+    DEPENDENCY_WAIT,
     MERGE_OWNER,
-    RETRIGGER_ACTION,
+    RERUN_ACTION,
+    UPDATE_BRANCH_ACTION,
     CiAdapter,
     GitHub,
     GitHubError,
@@ -136,7 +137,7 @@ def build(
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
-    ci_outage: Callable[[], bool] = lambda: False,
+    ci_outage: Callable[[], bool | None] = lambda: None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports."""
@@ -169,7 +170,7 @@ def build(
         clock=clock,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
+    ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
@@ -192,19 +193,25 @@ def build(
         return Observation(now.outcome or "red", {**now.detail, "finding": why}).reply()
 
     def needed(stay: Payload) -> Payload | None:
-        if (stay.get("detail") or {}).get("need") != DEPENDENCY_NEED:
+        if (stay.get("detail") or {}).get("need") != DEPENDENCY_WAIT["need"]:
             return preflight.wait({**stay, "action": None})
-        if ci_outage():
-            return None
-        ci.observe({**stay, "action": RETRIGGER_ACTION})  # operational: its checks run again
-        return {"outcome": "operational", "detail": {"need": DEPENDENCY_NEED}}
+        # Operational (unknown is not) and the branch updated: its checks run again.
+        update = {**stay, "action": UPDATE_BRANCH_ACTION}
+        if ci_outage() is False and ci.observe(update).detail["updated"]:
+            return {"outcome": "operational", "detail": {"need": DEPENDENCY_WAIT["need"]}}
+        return None  # a refused update leaves the head as it is: it keeps waiting
+
+    def checked(stay: Payload) -> Payload | None:  # the provider's outage is read before checks
+        if stay.get("action") == RERUN_ACTION and ci_outage() is True:
+            return Observation("dependency-unavailable", DEPENDENCY_WAIT).reply()
+        return reopened(ci, stay)
 
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: needed,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
-        CI_OWNER: lambda stay: reopened(ci, stay),
+        CI_OWNER: checked,
         MERGE_OWNER: lambda stay: reopened(merge, stay),
     }
     owners: dict[str, Owner] = {

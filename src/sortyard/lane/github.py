@@ -64,8 +64,8 @@ CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
 RERUN_ACTION = "rerun-checks"  # what checking's limit passing hands its next look
-RETRIGGER_ACTION = "retrigger"  # the look of a wait on the provider, once it is operational
-DEPENDENCY_NEED = "dependency:github-actions"  # the need a head with no check run waits on
+# Its wait is polled every half hour and, unanswered, resumes checking: never a decision.
+DEPENDENCY_WAIT = {"need": "dependency:github-actions", "limit": "30m", "at_limit": "operational"}
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -77,6 +77,7 @@ WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "che
 # How many merges of the base on top of the reviewed commit are followed before giving up.
 BASE_MERGES = 10
 _Read = TypeVar("_Read")
+_Map = Mapping[str, Any] | None
 
 
 def permissions_for(wanted: Mapping[str, str], workflow_files: bool) -> dict[str, str]:
@@ -246,12 +247,7 @@ class HttpGitHub:
         return f"{signed}.{_b64(signature)}"
 
     def _call(
-        self,
-        method: str,
-        path: str,
-        bearer: str,
-        body: Mapping[str, Any] | None = None,
-        query: Mapping[str, Any] | None = None,
+        self, method: str, path: str, bearer: str, body: _Map = None, query: _Map = None
     ) -> Any:
         path = urllib.parse.quote(path, safe="/")
         url = self._base + path + ("?" + urllib.parse.urlencode(query) if query else "")
@@ -392,10 +388,10 @@ class HttpGitHub:
         return status in ("identical", "behind")
 
     def refs(self, token: Token, repository: str, prefix: str) -> tuple[Ref, ...]:
-        def shape(reply: Any) -> tuple[Ref, ...]:
-            return tuple(Ref(str(each["ref"]), str(each["object"]["sha"])) for each in reply)
-
-        return self._read(shape, "GET", f"/repos/{repository}/git/matching-refs/{prefix}", token)
+        path = f"/repos/{repository}/git/matching-refs/{prefix}"
+        return self._read(
+            lambda r: tuple(Ref(e["ref"], e["object"]["sha"]) for e in r), "GET", path, token
+        )
 
     def create_ref(self, token: Token, repository: str, ref: str, sha: str) -> None:
         self._call("POST", f"/repos/{repository}/git/refs", token.value, {"ref": ref, "sha": sha})
@@ -440,9 +436,9 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        if self.outcome is None:
-            return None
-        return {"outcome": self.outcome, "detail": dict(self.detail)}
+        return (
+            None if self.outcome is None else {"outcome": self.outcome, "detail": dict(self.detail)}
+        )
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -518,30 +514,20 @@ class CiAdapter(_Adapter):
 
     PERMISSIONS = WRITES
 
-    def __init__(
-        self, port: GitHub, target_of: TargetLookup, outage: Callable[[], bool] = lambda: False
-    ) -> None:
-        super().__init__(port, target_of)
-        self._outage = outage  # whether the CI provider reports an outage (a port in services)
-
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
+        if call.get("action") == UPDATE_BRANCH_ACTION:  # a new head for the provider to check
+            return _waiting("branch update", updated=self._updated(token, target.repository, pull))
         state, names = self._checks(token, target, pull)
-        if call.get("action") == RETRIGGER_ACTION:  # a new head for the provider to check
-            return _waiting(
-                "branch update tried", updated=self._updated(token, target.repository, pull)
-            )
-        # Checking reached its limit (it is the retry): a head no check ran on, or a provider in
-        # outage, is a dependency to wait on, not a finding to escalate.
-        if (
-            state == "pending"
-            and call.get("action") == RERUN_ACTION
-            and (not self._port.checks(token, target.repository, pull.head) or self._outage())
+        # Checking reached its limit (it is the retry): a head no check ran on is a dependency
+        # to wait on, not a finding to escalate.
+        if call.get("action") == RERUN_ACTION and not self._port.checks(
+            token, target.repository, pull.head
         ):
-            return Observation("dependency-unavailable", {**seen, "need": DEPENDENCY_NEED})
+            return Observation("dependency-unavailable", {**seen, **DEPENDENCY_WAIT})
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
