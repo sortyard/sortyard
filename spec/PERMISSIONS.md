@@ -46,6 +46,10 @@ claim tasks (§7).
 | `listItemProjects` | GET | `/v1/workspaces/{workspace_id}/item-projects` | `list_item_projects` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | `get_provider_config` | ✓ | ✓ | ✓ | ✓ |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` |  | ✓ |  |  |  |  |  |  |
+| `listSubscriptions` | GET | `/v1/workspaces/{workspace_id}/subscriptions` |  | ✓ | ✓ | ✓ |  |  |  |  |
+| `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` |  | ✓ |  |  |  |  |  |  |
+| `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |
+| `cancelCodexSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |
 | `getProjectQueue` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/queue` | `get_project_queue` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `listItems` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/items` | `list_items` | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | `admit_item` | ✓ | ✓ |  |  |  |  | ✓ |

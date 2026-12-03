@@ -32,8 +32,8 @@ FIRST = ["installation", "workspace"]
 # Tables that hold no §3 object: the API's tokens, the workflow kernel's projection (items,
 # runs and links, typed columns written by the item workflow; migration 0003), and what the
 # lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004),
-# the backlog of entries not yet admitted (migration 0006), and the provider configuration per
-# stage (migration 0009).
+# the backlog of entries not yet admitted (migration 0006), the provider configuration per
+# stage (migration 0009), and subscription sign-in flows and credential status (migration 0012).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -46,6 +46,8 @@ INFRASTRUCTURE = {
     "probe_result",
     "backlog_entry",
     "provider_config",
+    "sign_in_flow",
+    "credential_status",
 }
 
 

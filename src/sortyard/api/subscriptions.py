@@ -1,0 +1,396 @@
+"""Subscription sign-in and status (owner intents I96, I98, I106): what Settings > Subscriptions
+calls.
+
+Codex signs in by device code (`startCodexSignIn`, `pollCodexSignIn`, `cancelCodexSignIn`): the
+API asks the issuer for a user code, the person enters it at the verification URL, and a poll
+that finds the grant approved exchanges it for the Codex CLI's tokens and writes them, as the
+CLI's `auth.json`, to the named credential `byos/codex/<name>` in the credential store. A flow
+lives in `sortyard.sign_in_flow` so any API replica can poll it; a poll holds the flow's row
+lock, so two polls never exchange one grant twice. No answer, problem, audit entry or log line
+carries a token: the flow answers pending, complete, failed or expired, with a reason.
+
+`listSubscriptions` answers each subscription credential's state from the store's metadata
+and `sortyard.credential_status` (what the sign-in learned, and what a keeper reports): valid,
+expiring, refresh-failed, expired, or unknown (set some other way, so nothing is known of it).
+A provider with no credential is missing, by having none listed.
+
+Workspace-level credentials only (I98): every sign-in is the workspace's, and only a
+workspace-wide admin starts, polls or cancels one.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from sortyard.api import store
+from sortyard.api.handlers import Reply, Request, closed, handles, workspace_wide
+from sortyard.api.store import ApiError, Doc, conflict, not_found, unprocessable
+from sortyard.api.subscription_ports import CodexError, Credentials, DeviceCodeOff
+from sortyard.secrets import CredentialStoreError, slots
+
+FLOW_MINUTES = 15
+#: A Codex access token this close to its expiry, not refreshed for as long, is expiring (the
+#: legacy keeper's rule: refresh under 5 days left; warn under 3 days and not refreshed).
+CODEX_EXPIRING = timedelta(days=3)
+#: A Claude long-lived token this close to its expiry is expiring.
+CLAUDE_EXPIRING = timedelta(days=30)
+PROVIDERS = {"claude": "byos/claude", "codex": "byos/codex"}
+
+_FLOW = (
+    "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
+    " interval_seconds, expires_at, expires_at <= clock_timestamp() AS lapsed"
+    " FROM sortyard.sign_in_flow WHERE workspace_id = %s"
+)
+
+
+def _credentials(req: Request) -> Credentials:
+    if req.credentials is None:
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "no credential store is configured for this deployment (kernel.credentialStore)",
+            "credential_store",
+        )
+    return req.credentials
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z") if value else None
+
+
+def _view(row: Doc, issuer_url: str) -> Doc:
+    """A flow as the API answers it: the user code and where to enter it only while pending."""
+    view: Doc = {
+        "flow_id": row["flow_id"],
+        "provider": row["provider"],
+        "name": row["name"],
+        "state": row["state"],
+        "reason": row["reason"],
+        "expires_at": _iso(row["expires_at"]),
+    }
+    if row["state"] == "pending":
+        view["user_code"] = row["user_code"]
+        view["verification_url"] = issuer_url
+        view["interval_seconds"] = row["interval_seconds"]
+    return view
+
+
+def _end(req: Request, flow_id: str, state: str, reason: str) -> Doc:
+    """End a flow: its state and reason are kept for a later poll; the grant's ids are not."""
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            "UPDATE sortyard.sign_in_flow SET state = %s, reason = %s, device_auth_id = NULL,"
+            " user_code = NULL, ended_at = clock_timestamp()"
+            " WHERE workspace_id = %s AND flow_id = %s",
+            (state, reason, req.workspace_id, flow_id),
+        )
+        row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
+    assert row is not None
+    return row
+
+
+def _expire_lapsed(req: Request) -> None:
+    req.conn.execute(
+        "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s, device_auth_id = NULL,"
+        " user_code = NULL, ended_at = clock_timestamp()"
+        " WHERE workspace_id = %s AND state = 'pending' AND expires_at <= clock_timestamp()",
+        (_EXPIRED, req.workspace_id),
+    )
+
+
+_EXPIRED = f"the {FLOW_MINUTES}-minute approval window passed without approval"
+
+
+def _locked_flow(req: Request, provider: str) -> Doc:
+    flow_id = req.params["flow_id"]
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        row = cursor.execute(
+            _FLOW + " AND flow_id = %s AND provider = %s FOR UPDATE",
+            (req.workspace_id, flow_id, provider),
+        ).fetchone()
+    if row is None:
+        raise not_found("sign-in flow", flow_id)
+    return row
+
+
+# --- Codex by device code ---------------------------------------------------------------------
+
+
+@handles("startCodexSignIn")
+def start_codex_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    creds = _credentials(req)
+    body = req.body if req.body is not None else {}
+    if not isinstance(body, dict):
+        raise unprocessable("the body must be a JSON object")
+    closed(body, {"name"})
+    name = body.get("name", slots.DEFAULT)
+    if not isinstance(name, str) or not slots.NAME.fullmatch(name):
+        raise unprocessable("name must be 1-40 lower-case letters, digits or inner dashes")
+    # One live flow per credential name: concurrent starts queue on this lock.
+    req.conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"sign_in:{req.workspace_id}:codex:{name}",),
+    )
+    _expire_lapsed(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        live = cursor.execute(
+            _FLOW + " AND provider = 'codex' AND name = %s AND state = 'pending'",
+            (req.workspace_id, name),
+        ).fetchone()
+    if live is not None:
+        raise conflict(
+            f"a Codex sign-in for credential {name!r} is pending (flow {live['flow_id']}): "
+            "finish or cancel it first",
+            "sign_in_pending",
+        )
+    try:
+        code = creds.codex.user_code()
+    except DeviceCodeOff:
+        raise unprocessable(
+            "device-code login is not enabled for this ChatGPT account: turn on ChatGPT, "
+            'Settings, Security, "Allow device code login", then start again',
+            "device_code_off",
+        ) from None
+    except CodexError as error:
+        raise ApiError(503, "Service Unavailable", str(error), "provider") from None
+    flow_id = "codex-" + secrets.token_hex(12)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " device_auth_id, user_code, interval_seconds, expires_at, created_by)"
+            " VALUES (%s, %s, 'codex', %s, 'pending', %s, %s, %s,"
+            " clock_timestamp() + make_interval(mins => %s), %s)",
+            (
+                req.workspace_id,
+                flow_id,
+                name,
+                code.device_auth_id,
+                code.user_code,
+                code.interval_seconds,
+                FLOW_MINUTES,
+                Jsonb(req.actor),
+            ),
+        )
+        row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
+    assert row is not None
+    return Reply(201, _view(row, creds.codex.verification_url))
+
+
+@handles("pollCodexSignIn")
+def poll_codex_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    creds = _credentials(req)
+    row = _locked_flow(req, "codex")
+    url = creds.codex.verification_url
+    if row["state"] != "pending":
+        return Reply(200, _view(row, url))
+    if row["lapsed"]:
+        return Reply(200, _view(_end(req, row["flow_id"], "expired", _EXPIRED), url))
+    try:
+        grant = creds.codex.poll(row["device_auth_id"], row["user_code"])
+        tokens = creds.codex.exchange(grant) if grant is not None else None
+    except CodexError as error:
+        if error.transient:
+            return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
+        return Reply(200, _view(_end(req, row["flow_id"], "failed", str(error)), url))
+    if tokens is None:
+        return Reply(200, _view(row, url))
+    slot = f"byos/codex/{row['name']}"
+    document, claims = codex_auth_json(tokens)
+    try:
+        creds.store.put(slot, {"auth.json": document})
+    except (CredentialStoreError, ValueError) as error:
+        reason = f"signed in, but the credential store refused the write: {error}"
+        return Reply(200, _view(_end(req, row["flow_id"], "failed", reason), url))
+    who = claims.get("email") or claims.get("account_id")
+    record_status(req, slot, signed_in_as=who, access_expires_at=claims.get("exp"))
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "credential",
+        slot,
+        action="update",
+        transition="sign_in",
+        before=None,
+        after={"slot": slot, "keys": ["auth.json"], "by": "codex device-code sign-in"},
+    )
+    reason = f"signed in as {who}" if who else "signed in"
+    return Reply(200, _view(_end(req, row["flow_id"], "complete", reason), url))
+
+
+@handles("cancelCodexSignIn")
+def cancel_codex_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    creds = _credentials(req)
+    row = _locked_flow(req, "codex")
+    if row["state"] == "pending":
+        who = req.actor.get("id") or "an admin"
+        row = _end(req, row["flow_id"], "failed", f"cancelled by {who}")
+    return Reply(200, _view(row, creds.codex.verification_url))
+
+
+def codex_auth_json(tokens: Doc) -> tuple[bytes, Doc]:
+    """The Codex CLI's auth.json for these tokens, and what the API may keep of them: the
+    signed-in e-mail, the ChatGPT account id and the access token's expiry (never a token)."""
+    id_claims = _jwt_claims(tokens.get("id_token"))
+    access_claims = _jwt_claims(tokens.get("access_token"))
+    namespace = id_claims.get("https://api.openai.com/auth")
+    account_id = namespace.get("chatgpt_account_id") if isinstance(namespace, dict) else None
+    document = {
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": tokens.get("id_token"),
+            "access_token": tokens.get("access_token"),
+            "refresh_token": tokens.get("refresh_token"),
+            "account_id": account_id,
+        },
+        "last_refresh": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    exp = access_claims.get("exp")
+    claims: Doc = {
+        "email": id_claims.get("email") if isinstance(id_claims.get("email"), str) else None,
+        "account_id": account_id if isinstance(account_id, str) else None,
+        "exp": (
+            datetime.fromtimestamp(exp, UTC)
+            if isinstance(exp, int | float) and not isinstance(exp, bool) and 0 < exp < 2**33
+            else None
+        ),
+    }
+    return json.dumps(document, indent=2).encode(), claims
+
+
+def _jwt_claims(token: Any) -> Doc:
+    """A JWT's payload, unverified (the API only reads an expiry and an e-mail from it)."""
+    if not isinstance(token, str) or token.count(".") != 2:
+        return {}
+    payload = token.split(".")[1]
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def record_status(
+    req: Request,
+    slot: str,
+    *,
+    signed_in_as: str | None,
+    access_expires_at: datetime | None,
+) -> None:
+    """A sign-in wrote `slot`: what is known of it now (a keeper later records its refreshes)."""
+    req.conn.execute(
+        "INSERT INTO sortyard.credential_status (workspace_id, slot, signed_in_as, outcome,"
+        " reason, last_success, access_expires_at, updated_by)"
+        " VALUES (%s, %s, %s, 'ok', NULL, clock_timestamp(), %s, %s)"
+        " ON CONFLICT (workspace_id, slot) DO UPDATE SET signed_in_as = excluded.signed_in_as,"
+        "  outcome = 'ok', reason = NULL, last_success = excluded.last_success,"
+        "  access_expires_at = excluded.access_expires_at, updated_by = excluded.updated_by,"
+        "  updated_at = clock_timestamp()",
+        (req.workspace_id, slot, signed_in_as, access_expires_at, Jsonb(req.actor)),
+    )
+
+
+# --- status -----------------------------------------------------------------------------------
+
+
+@handles("listSubscriptions")
+def list_subscriptions(req: Request) -> Reply:
+    creds = _credentials(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = {
+            r["slot"]: r
+            for r in cursor.execute(
+                "SELECT slot, signed_in_as, outcome, reason, last_success, access_expires_at,"
+                " updated_at FROM sortyard.credential_status WHERE workspace_id = %s",
+                (req.workspace_id,),
+            )
+        }
+        clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
+    assert clock is not None
+    now: datetime = clock["now"]
+    items = []
+    for provider, kind in PROVIDERS.items():
+        try:
+            listed = creds.store.list(kind)
+        except CredentialStoreError as error:
+            raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+        credentials = [
+            _subscription(kind, found, rows.get(f"{kind}/{found['name']}"), now) for found in listed
+        ]
+        items.append({"provider": provider, "kind": kind, "credentials": credentials})
+    body: Doc = {"items": items}
+    # A pending sign-in can be resumed by whoever may finish it: its user code signs the
+    # workspace in, so only a workspace-wide admin sees it.
+    if req.principal.role == "admin" and req.principal.project_id is None:
+        _expire_lapsed(req)
+        with req.conn.cursor(row_factory=dict_row) as cursor:
+            pending = cursor.execute(
+                _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
+            ).fetchall()
+        body["pending_sign_ins"] = [_view(r, creds.codex.verification_url) for r in pending]
+    return Reply(200, body)
+
+
+def _subscription(kind: str, found: Doc, status: Doc | None, now: datetime) -> Doc:
+    updated = _parse(found.get("updated_at"))
+    # A status older than the credential's last write describes an earlier credential (the
+    # store's stamp has whole seconds; the status is written just after the store).
+    if status is not None and updated is not None and updated > status["updated_at"] + _SLACK:
+        status = None
+    state, reason = credential_state(kind, status, now)
+    return {
+        "name": found["name"],
+        "updated_at": found.get("updated_at"),
+        "state": state,
+        "reason": reason,
+        "signed_in_as": status["signed_in_as"] if status else None,
+        "last_success": _iso(status["last_success"]) if status else None,
+        "access_expires_at": _iso(status["access_expires_at"]) if status else None,
+    }
+
+
+_SLACK = timedelta(seconds=2)
+
+
+def _parse(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def credential_state(kind: str, status: Doc | None, now: datetime) -> tuple[str, str | None]:
+    """valid, expiring, refresh-failed, expired or unknown, with a reason when not valid."""
+    if status is None:
+        return "unknown", "set without a sign-in here: nothing is known of its expiry"
+    if status["outcome"] == "failed":
+        return "refresh-failed", status["reason"] or "the last refresh failed"
+    expires = status["access_expires_at"]
+    if expires is None:
+        return "valid", None
+    if kind == "byos/codex":
+        # Codex refreshes its access token with the refresh token it holds: only a token near
+        # its end that nothing has refreshed lately is a warning.
+        last = status["last_success"]
+        if expires - now < CODEX_EXPIRING and (last is None or now - last > CODEX_EXPIRING):
+            days = max(0, (expires - now).days)
+            return "expiring", f"the access token expires in {days} days and was not refreshed"
+        return "valid", None
+    if expires <= now:
+        return "expired", "the token has expired: sign in again"
+    if expires - now < CLAUDE_EXPIRING:
+        return "expiring", f"the token expires in {(expires - now).days} days: sign in again"
+    return "valid", None

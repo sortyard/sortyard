@@ -106,6 +106,14 @@ With the kubernetes store, the workers in the release's cluster and the kernel o
 on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
 uninstall leaves them in place.
 
+The first thing the API writes there is a Codex (ChatGPT) sign-in by device code
+(`startCodexSignIn`, then `pollCodexSignIn` until it is complete): it stores the Codex CLI's
+`auth.json` as the named credential `byos/codex/<name>`. The API calls the issuer at
+`https://auth.openai.com` (`SORTYARD_CODEX_ISSUER` overrides it), so its pod needs egress there,
+and the ChatGPT account needs "Allow device code login" turned on (ChatGPT, Settings,
+Security). Worker Jobs do not read the store yet; the console's Settings > Subscriptions page
+will start and show these sign-ins.
+
 ## Lanes and their checks
 
 A lane is a capability file (format: `src/sortyard/kernel/lane_example.toml`) given as a value,

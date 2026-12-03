@@ -49,11 +49,13 @@ import psycopg.conninfo
 
 from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
+from sortyard.api.subscription_ports import Credentials
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
 from sortyard.services import SERVICES
+from sortyard.services.codex_auth import HttpCodexIssuer
 from sortyard.services.conductor import provisional_installation
 
 log = logging.getLogger("sortyard.api")
@@ -233,8 +235,10 @@ class Server(ThreadingHTTPServer):
         connect: Connect | None = None,
         signal_item: handlers.SignalItem | None = None,
         kernel: handlers.Kernel | None = None,
+        credentials: Credentials | None = None,
     ) -> None:
         self.config = config
+        self.credentials = credentials
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
         self.kernel = kernel
@@ -363,6 +367,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.config.token_ttl_seconds,
             self.server.signal_item,
             self.server.kernel,
+            self.server.credentials,
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -389,8 +394,20 @@ def make_server(
     connect: Connect | None = None,
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
+    credentials: Credentials | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel)
+    return Server(config, connect, signal_item, kernel, credentials)
+
+
+def open_credentials(environ: Mapping[str, str] = os.environ) -> Credentials | None:
+    """The credential store and the sign-in issuers, or None (the subscription operations then
+    answer 503) when the store cannot be opened here, e.g. outside a cluster."""
+    try:
+        store = secrets.open_store(environ)
+    except (secrets.CredentialStoreError, KeyError, OSError) as error:
+        log.warning("no credential store: %s", type(error).__name__)
+        return None
+    return Credentials(store, HttpCodexIssuer.from_env(environ))
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
@@ -474,7 +491,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except secrets.CredentialStoreError as error:
         print(f"sortyard-api: {error}", file=sys.stderr)
         return 2
-    server = make_server(Config.from_env())
+    server = make_server(Config.from_env(), credentials=open_credentials())
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)

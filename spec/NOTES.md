@@ -198,3 +198,4 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `provider` (`updateProviderConfig`): which agent CLI a stage runs on, `claude` (Claude Code) or `codex` (Codex CLI). Stored in `sortyard.provider_config`; worker Jobs do not use it yet, so reads report `applied: false`.
 - `model` (`updateProviderConfig`): the model the provider is asked for, a token of letters, digits and `. _ : / -` (at most 128 characters, no whitespace).
 - `effort` (`updateProviderConfig`): the reasoning effort, `low`, `medium` or `high`, or null to leave it to the provider.
+- `name` (`startCodexSignIn`): the named credential a sign-in writes, `byos/codex/<name>` in the credential store (owner intent I106: a kind holds any number of named credentials); 1-40 lower-case letters, digits or inner dashes, default `default`. Credentials live in the credential store, not in a §3 object.

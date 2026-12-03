@@ -27,6 +27,7 @@ from sortyard import models
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
+from sortyard.api.subscription_ports import Credentials
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
@@ -66,6 +67,9 @@ class Request:
     signal_item: SignalItem | None = None
     #: None when the service runs without an engine or without lane capability files.
     kernel: Kernel | None = None
+    #: The credential store and the sign-in issuers (subscriptions.py); None when the service
+    #: runs without a credential store.
+    credentials: Credentials | None = None
 
     @property
     def actor(self) -> Doc:
