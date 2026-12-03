@@ -77,7 +77,7 @@ test("absent values show as not recorded, never as a failure", () => {
   expect(text).not.toMatch(/error|failed/i);
 });
 
-test("a field url links only when it is an http/https url; a Text value never links", () => {
+test("a field value or url links only when it is an http/https url; anything else is inert text", () => {
   const { container } = show([
     {
       title: "t",
@@ -85,15 +85,32 @@ test("a field url links only when it is an http/https url; a Text value never li
       fields: [
         { label: "PR", url: "https://example.com/1" },
         { label: "bad", url: "javascript:alert(1)" },
-        { label: "address", value: "https://example.com/text" },
+        { label: "run", value: "https://example.com/run/2" },
+        { label: "worse", value: "javascript:alert(2)" },
+        { label: "note", value: "plain words" },
       ],
     },
   ]);
-  const links = container.querySelectorAll("a");
-  expect(links).toHaveLength(1);
-  expect(links[0].getAttribute("href")).toBe("https://example.com/1");
+  const links = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+  expect(links).toEqual(["https://example.com/1", "https://example.com/run/2"]);
   expect(container.textContent).toContain("javascript:alert(1)");
-  expect(container.textContent).toContain("https://example.com/text");
+  expect(container.textContent).toContain("javascript:alert(2)");
+  expect(container.textContent).toContain("plain words");
+});
+
+test("a long unbroken field value can wrap instead of overflowing", () => {
+  const { container } = show([{ title: "t", status: "done", fields: [{ label: "run", value: "x".repeat(300) }] }]);
+  const dd = container.querySelector("dd")!;
+  expect(dd.className).toContain("min-w-0");
+  expect(dd.className).toContain("[overflow-wrap:anywhere]");
+  expect(dd.parentElement!.className).toContain("min-w-0");
+});
+
+test("the duration is not faded and a pending line is not dimmed", () => {
+  const { container } = show([{ title: "p", status: "pending", started_at: "2026-01-01T00:00:00Z", ended_at: "2026-01-01T00:01:00Z" }]);
+  const d = container.querySelector("[data-slot=trace-description]")!;
+  expect(d.className).not.toMatch(/\/\d+|opacity/);
+  expect(container.querySelector("[data-slot=trace-line]")!.className).not.toContain("opacity");
 });
 
 test("a null value is not recorded and does not hide the timeline", () => {

@@ -54,7 +54,7 @@ const Entry = z
     status: z.enum(STATUSES as [string, ...string[]]),
     started_at: Absent(Text),
     ended_at: Absent(Text),
-    fields: z.array(z.object({ label: Text, value: Absent(Text), url: Absent(Url) }).strict()).optional(),
+    fields: z.array(z.object({ label: Text, value: Absent(z.union([Text, Url])), url: Absent(Url) }).strict()).optional(),
     body: Absent(Text),
   })
   .strict();
@@ -390,11 +390,12 @@ function bodyText(v: unknown): string {
 }
 
 function TimelineField({ field }: { field: Resolved }) {
-  // `value` is Text: always inert text, an address included. `url` is a Url: it links only when it
-  // is an http/https address, else inert text. A recorded url is shown in place of the value.
+  // `value` is Text or Url: an http/https address is the Url form and links; anything else is Text,
+  // inert. `url` is a Url and is shown in place of the value when recorded. Either way the shown
+  // string is a text node, and a link's href is only ever an http/https URL (safeHttpUrl).
   const isUrl = literal(field.url) !== "";
   const shown = isUrl ? field.url : field.value;
-  const href = isUrl ? safeHttpUrl(field.url) : null;
+  const href = safeHttpUrl(shown);
   let value: ReactNode;
   if (literal(shown) === "") value = NOT_RECORDED;
   else if (href !== null) {
@@ -405,11 +406,11 @@ function TimelineField({ field }: { field: Resolved }) {
     );
   } else value = <InertText value={shown} />;
   return (
-    <div className="flex gap-2 text-xs">
-      <dt className="text-slate-500 dark:text-slate-400">
+    <div className="flex min-w-0 gap-2 text-xs">
+      <dt className="shrink-0 text-slate-500 dark:text-slate-400">
         <InertText value={field.label} />
       </dt>
-      <dd className="break-words">{value}</dd>
+      <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
     </div>
   );
 }
@@ -431,7 +432,7 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
       <TraceTitle className="font-semibold text-slate-900 dark:text-slate-100">
         <InertText value={entry.title} />
       </TraceTitle>
-      {took !== null ? <TraceDescription>{took}</TraceDescription> : null}
+      {took !== null ? <TraceDescription className="text-slate-600 dark:text-slate-300">{took}</TraceDescription> : null}
     </TraceLine>
   );
   // Times and fields are always visible; only the body is behind the expansion.
@@ -483,7 +484,7 @@ const ENTRY_BIND = z.object({
   status: z.unknown(),
   started_at: Absent(Text),
   ended_at: Absent(Text),
-  fields: z.array(z.object({ label: Text.optional(), value: Absent(Text), url: Absent(Url) }).passthrough()).optional(),
+  fields: z.array(z.object({ label: Text.optional(), value: Absent(z.union([Text, Url])), url: Absent(Url) }).passthrough()).optional(),
   body: Absent(Text),
 });
 
