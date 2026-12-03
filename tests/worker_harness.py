@@ -83,6 +83,16 @@ def commit(name):
 
 if action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+elif action.startswith("fix-or-stuck:"):
+    # A fixer that ends the loop on evidence (SY-DEC-033): once a fix of its own was followed by
+    # the finding it is given now, it answers stuck; until then it commits a repair.
+    brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
+    now = brief["finding"].get("finding")
+    rounds = brief.get("history") or []
+    if any(r.get("state") == "fixing" and r.get("finding") == now for r in rounds):
+        print(json.dumps({"outcome": "stuck", "reason": "the same finding came back after a fix"}))
+    else:
+        commit(action.split(":", 1)[1])
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")

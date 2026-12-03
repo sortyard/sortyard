@@ -563,8 +563,8 @@ class MergeAdapter(_Adapter):
 
     Nothing waits here on something that cannot clear by itself: a head with new commits
     answers `moved` (back to checking and review), and what only a change to the pull request
-    can clear answers `conflict` with a finding that is the same on every look, so the
-    repeat-finding limit of `fixing` bounds it.
+    can clear answers `conflict` with a finding that is the same on every look, so the fix
+    sees it come back in its history (SY-DEC-033; the repeat-finding limit, to version 6).
     """
 
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:

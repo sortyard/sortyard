@@ -34,7 +34,8 @@ from sortyard.kernel.item import (
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
-from tests import item_v1, item_v2, item_v2_capacity, item_v3
+from tests import item_v1, item_v2, item_v2_capacity, item_v3, item_v6
+from tests.old_tables import old_table
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -54,7 +55,9 @@ HAPPY: dict[str, Reply] = {
 SILENT: Reply = None  # the owner took the work; its outcome will arrive as an input
 # The table before SY-DEC-024, on which every reviewing stay is a full review: the rules of
 # review churn (repeat-finding, round budget) are shown on it with a new finding per review.
-V3_TABLE = load((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
+V3_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
+# The table before SY-DEC-033, whose fixing still counts rounds (repeat-finding, round budget).
+V6_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v6.toml").read_text())
 
 
 @dataclass
@@ -1124,8 +1127,9 @@ def test_a_fix_that_changes_nothing_goes_back_to_checking_and_an_operator_rechec
     """SY-V3-RED-FIXED-ON-BASE: a fix that finds nothing in the change to fix answers no-change
     and the item goes back to checking, where its checks (run again on its base) pass and it
     merges with no hand step. A red that is still red after a no-change fix comes back to
-    fixing with the same finding and goes to a decision. An operator's request to recheck takes
-    an item waiting on a need back to checking."""
+    fixing with the same finding, and is fixed: a no-change round is not a stop (SY-DEC-033),
+    the next fix sees it in its history. An operator's request to recheck takes an item
+    waiting on a need back to checking."""
     red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
     no_change = {"outcome": "no-change", "detail": {"head": "abc"}}
     fakes = Ruled(
@@ -1149,13 +1153,13 @@ def test_a_fix_that_changes_nothing_goes_back_to_checking_and_an_operator_rechec
             assert not [q for q in fakes.questions if q["item"] == "GONE"]
 
             # Still red after a fix that changed nothing: the same finding enters fixing again,
-            # which the repeat-finding limit takes to a decision at once.
+            # with no decision, and the round that changed nothing is in the fix's history.
             still = await k.start("STILL")
             assert (await k.result(still))["state"] == "merged"  # the next fix fixes it
-            asked = [q for q in fakes.questions if q["item"] == "STILL"]
-            assert [(q["state"], q["cause"], q["action"]) for q in asked] == [
-                ("fixing", "limit", "narrow-or-split")
-            ]
+            assert not [q for q in fakes.questions if q["item"] == "STILL"]
+            fixes = [c for c in fakes.calls_for("fixing") if c["item"] == "STILL"]
+            assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "no-change"]
+            assert fixes[1]["history"][-1]["finding"] == "checks failed: pr-tests"
 
             # Waiting on a need: an operator's recheck request goes to checking, and on.
             stuck = await k.start("STUCK")
@@ -1273,7 +1277,7 @@ def test_past_the_round_budget_the_item_goes_to_a_decision_a_person_answers() ->
     without a person deciding. Seven different findings: six fixes, and the seventh goes to a
     decision with the action narrow-or-split, which the table does not answer; policy may. A
     person's request starts the budget again."""
-    budget = shipped().state("fixing").limit
+    budget = V3_TABLE.state("fixing").limit
     assert budget is not None and budget.rounds == 6
     reviews = [finding(f"F-{n}") for n in range(1, 8)]
     fakes = Fakes(
@@ -1416,7 +1420,7 @@ def test_a_request_the_table_answers_does_not_restart_the_round_budget() -> None
 
 # The version 1 table, with its wait on a need cut to a few seconds: these histories are made
 # on the engine's development server, whose clock is the wall clock.
-V1_TABLE = load(
+V1_TABLE = old_table(
     (pathlib.Path(__file__).parent / "item_states_v1.toml")
     .read_text()
     .replace('otherwise = "24h"', 'otherwise = "3s"')
@@ -1582,7 +1586,7 @@ def test_a_reviewer_that_never_answers_is_escalated_after_two_bounded_rounds() -
 
 
 # The shipped (version 2) table as it was before the capacity outcome (SORTYARD-258).
-V2_TABLE = load((pathlib.Path(__file__).parent / "item_states_v2.toml").read_text())
+V2_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v2.toml").read_text())
 
 
 @pytest.mark.parametrize(
@@ -1716,7 +1720,7 @@ def test_a_persons_answer_sends_an_escalated_item_through_the_scheduler_again() 
 def short_waits(name: str) -> StateTable:
     """A frozen state table with its wait on a need cut to a few seconds."""
     text = (pathlib.Path(__file__).parent / name).read_text()
-    return load(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
+    return old_table(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
 
 
 @pytest.mark.parametrize(
@@ -1921,14 +1925,14 @@ def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set(
 
 
 def test_a_recorded_finding_a_verify_round_never_sees_fixed_is_escalated_as_churn() -> None:
-    """On version 4 the repeat-finding limit still bounds the rounds: a recorded finding that
-    each verify round reports not fixed comes back to fixing, and is escalated on the second
-    resume as before."""
+    """On versions 4 to 6 the repeat-finding limit still bounds the rounds: a recorded finding
+    that each verify round reports not fixed comes back to fixing, and is escalated on the
+    second resume as before."""
     fakes = Fakes(script={"reviewing": [review(first("k1")), *[verify("0")] * 3]})
 
     async def scenario() -> None:
-        async with kernel(fakes) as k:
-            await k.idle_in(await k.start(), "escalated")
+        async with kernel(fakes, V6_TABLE) as k:
+            await k.idle_in(await k.start(table=V6_TABLE), "escalated")
 
     asyncio.run(scenario())
     assert decided(fakes) == [
@@ -2040,3 +2044,104 @@ def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:
     assert (ended.status, ended.defect) == ("completed", None)
     assert all("recorded" not in call["detail"] for call in fakes.calls_for("reviewing"))
     assert fakes.states().count("fixing") == 2
+
+
+def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_does_not() -> None:
+    """SY-DEC-033: the fixer ends the loop. stuck with a reason goes to the decision with that
+    reason in the question's detail; the table never answers it itself, so a person is asked
+    (escalated). A no-change round goes back to checking and on, with no decision."""
+    why = "the fix needs a spec change"
+    stuck = {"outcome": "stuck", "detail": {"head": "a" * 40, "reason": why}}
+    red = {"outcome": "red", "detail": {"finding": "F-1"}}
+    fakes = Fakes(
+        script={
+            "ITEM-1/checking": [red],
+            "ITEM-1/fixing": [stuck],
+            "ITEM-2/checking": [red, red],
+            "ITEM-2/fixing": [{"outcome": "no-change", "detail": {"head": "b" * 40}}],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            await k.idle_in(await k.start(), "escalated")
+            return await k.result(await k.start("ITEM-2"))
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    (asked,) = fakes.questions
+    assert (asked["item"], asked["state"], asked["cause"], asked["outcome"]) == (
+        "ITEM-1",
+        "fixing",
+        "outcome",
+        "stuck",
+    )
+    assert asked["detail"]["reason"] == why
+    assert decided(fakes) == [("fixing", "outcome", "escalate", "escalation")]
+    assert decided(fakes, "ITEM-2") == []
+    escalation = [e for e in fakes.events if e["item"] == "ITEM-1"][-1]
+    assert escalation["detail"]["question"]["detail"]["reason"] == why  # what a person reads
+
+
+def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_each() -> None:
+    """SY-DEC-033: a fix's call lists each earlier build and fix round (its outcome and head)
+    with the finding after it and the failing check's output, or a review's findings."""
+    red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 3000}}
+    fakes = Fakes(
+        script={
+            "building": [{"outcome": "built", "detail": {"head": "a" * 40}}],
+            "checking": [red],
+            "fixing": [{"outcome": "fixed", "detail": {"head": "b" * 40}}],
+            "reviewing": [review(first("k1")), verify("1")],
+        }
+    )
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    first_fix, second_fix = fakes.calls_for("fixing")
+    built = {"state": "building", "outcome": "built", "head": "a" * 40}
+    after = {"finding": "checks failed: test", "output": "E" * 1000}  # bounded
+    assert first_fix["history"] == [{**built, **after}]
+    assert second_fix["history"][0] == {**built, **after}
+    fixed = second_fix["history"][1]
+    assert (fixed["state"], fixed["outcome"], fixed["head"]) == ("fixing", "fixed", "b" * 40)
+    assert fixed["finding"] == "k1" and "k1 is wrong" in fixed["output"]
+
+
+def test_a_workflow_on_the_version_6_table_replays_without_change_and_a_new_one_has_no_cap() -> (
+    None
+):
+    """An item that started on version 6 and waits in a fix, on the code before SY-DEC-033,
+    replays under the current code and keeps its rules: the same finding entering fixing again
+    is its repeat-finding limit (a decision), and its fix calls carry no history. An item
+    started now runs version 7: the same rounds go on with no decision, each fix seeing them."""
+    red = {"outcome": "red", "detail": {"finding": "F-1"}}
+    fakes = Fakes(
+        script={"OLD/checking": [red, red], "OLD/fixing": [SILENT], "NEW/checking": [red, red]}
+    )
+    assert V6_TABLE.version == 6
+
+    async def scenario() -> list[Recorded]:
+        async with local_engine() as local:
+            engine = local.engine
+            async with serving(engine, fakes, item_v6):
+                old = await start_item(engine, "OLD", tenant="acme", table=V6_TABLE)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("fixing")),
+                    lambda calls: len(calls) == 1,
+                    "the first fix dispatched",
+                )
+            async with serving(engine, fakes, current_item):
+                await send_outcome(engine, old, state="fixing", outcome="fixed")
+                new = await start_item(engine, "NEW", tenant="acme")
+                return [await replayed_to_the_end(engine, w) for w in (old, new)]
+
+    ends = asyncio.run(scenario())
+    assert [(r.status, r.defect) for r in ends] == [("completed", None), ("completed", None)]
+    assert decided(fakes, "OLD") == [("fixing", "limit", "resume", "table")]
+    assert all("history" not in c for c in fakes.calls_for("fixing") if c["item"] == "OLD")
+    assert decided(fakes, "NEW") == []
+    new_fixes = [c for c in fakes.calls_for("fixing") if c["item"] == "NEW"]
+    assert [len(c["history"]) for c in new_fixes] == [1, 2]

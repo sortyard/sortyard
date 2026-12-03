@@ -27,8 +27,10 @@ an item from spinning between rounds with no timer, or churning between rounds f
   named need: "a different answer". That is a stop on evidence of repetition, not on a count.
 - The table's own answer is given to a question (state, cause, outcome, action) once in the
   item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
-  counted since a person last decided) or one from the wait on a different answer: those get
-  the `on-repeat` answer too, which in the shipped table is a person's (SY-V3-CHURN-BOUNDED).
+  counted since a person last decided, up to table version 6), to a fixer's `stuck` (from
+  version 7, where nothing counts rounds: SY-DEC-033) or to one from the wait on a different
+  answer: those get the `on-repeat` answer too, which in the shipped table is a person's
+  (SY-V3-CHURN-BOUNDED).
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
   record step does), so an answer that sends the item back to work goes to the queue first and
   on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
@@ -287,6 +289,9 @@ LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking 
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+# The rounds a fix's call remembers (SY-DEC-033): the outcomes of building and fixing that end a
+# round, how many rounds are kept, and the characters kept of the finding and output after one.
+ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
@@ -368,7 +373,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     detail: dict[str, Any] = {}
     retries_used: dict[str, int] = {}
     findings: list[str] = []
-    rounds = 0  # stays entered with a finding since a person last decided
+    rounds = 0  # stays entered with a finding since a person last decided (to version 6)
+    history: list[dict[str, Any]] = []  # each build and fix round, and the finding after it
     recorded: list[Any] | None = None  # the full review's findings, once it gave a verdict (v4)
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
@@ -459,7 +465,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
-            again = again or question["cause"] == "rounds"
+            again = again or question["cause"] == "rounds" or question["outcome"] == "stuck"
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
@@ -513,8 +519,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = deciders[0]
             continue
 
-        # Evidence of repetition: the item enters with a finding it entered with before; or
-        # it enters with a finding once more than its round budget allows.
+        # Evidence of repetition (a repeat-finding limit, to table version 6): the item enters
+        # with a finding it entered with before, or once more than its round budget allows.
         repeated, cause, unknown = False, "limit", None
         if (
             not resumed
@@ -538,6 +544,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "cause": move["cause"],
             "action": move.get("action"),
             "detail": detail,
+            # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
+            **({"history": history} if table.version > 6 and state.name == "fixing" else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
@@ -613,6 +621,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
+            if outcome[0] in ROUNDS:  # a build or fix round ended: its head, and a stuck's reason
+                kept = {k: str(detail[k]) for k in ("head", "reason") if k in detail}
+                history = [*history, {"state": state.name, "outcome": outcome[0], **kept}][-KEPT:]
+            elif history and "finding" in detail and "finding" not in history[-1]:
+                # What failed after the round: a check's output, or a review's findings.
+                said = str(detail.get("output") or detail.get("findings") or "")[:SAID]
+                history[-1] |= {"finding": str(detail["finding"])[:SAID], "output": said}
             state = table.state(after)
             if not state.decision:
                 last_decision = None
