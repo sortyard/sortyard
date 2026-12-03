@@ -25,6 +25,26 @@ __all__ = [
     "ConductorConfig",
     "ConductorConfigAdmission",
     "ConductorConfigStallThresholds",
+    "ConsoleCatalog",
+    "ConsoleCatalogBadge",
+    "ConsoleCatalogBadgeText1",
+    "ConsoleCatalogCard",
+    "ConsoleCatalogColumn",
+    "ConsoleCatalogHeading",
+    "ConsoleCatalogHeadingText1",
+    "ConsoleCatalogLink",
+    "ConsoleCatalogLinkLabel1",
+    "ConsoleCatalogLinkParamsItem",
+    "ConsoleCatalogLinkParamsItemValue1",
+    "ConsoleCatalogLinkRoute1",
+    "ConsoleCatalogLinkUrl1",
+    "ConsoleCatalogRow",
+    "ConsoleCatalogStat",
+    "ConsoleCatalogStatDelta1",
+    "ConsoleCatalogStatLabel1",
+    "ConsoleCatalogStatValue1",
+    "ConsoleCatalogText",
+    "ConsoleCatalogTextText1",
     "ContextRecipe",
     "ContextRecipeItemsItem",
     "CredentialCustody",
@@ -362,6 +382,22 @@ class ConductorConfigAdmission(Model):
     #: Rush is admitted first but never preempts a running job.
     reserved_rush_slot: bool | None = None
     per_project_heavy_caps: dict[str, int] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalog(Model):
+    """Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-
+    DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts.
+    Every model-written string is the Text type and is rendered only as a React text node
+    (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for
+    http/https, anything else is shown as text. The A2UI basic catalog is never registered
+    because its Text renders markdown.
+    """
+
+    SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/console-catalog.schema.json"
+    STORE: ClassVar[str | None] = "config"
+    OPEN: ClassVar[bool] = True
+    additional_properties: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1760,6 +1796,144 @@ class DefinitionBase(Model):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogColumn(Model):
+    """Lays its children out vertically."""
+
+    id: str
+    component: Literal["Column"]
+    children: list[str]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogRow(Model):
+    """Lays its children out horizontally, wrapping when narrow."""
+
+    id: str
+    component: Literal["Row"]
+    children: list[str]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogCard(Model):
+    """A bordered panel around one child."""
+
+    id: str
+    component: Literal["Card"]
+    child: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogHeading(Model):
+    """A section heading."""
+
+    id: str
+    component: Literal["Heading"]
+    text: str | ConsoleCatalogHeadingText1
+    level: Literal[1, 2, 3] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogHeadingText1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogText(Model):
+    """A paragraph of literal text."""
+
+    id: str
+    component: Literal["Text"]
+    text: str | ConsoleCatalogTextText1
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogTextText1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogStat(Model):
+    """A labelled figure with an optional change."""
+
+    id: str
+    component: Literal["Stat"]
+    label: str | ConsoleCatalogStatLabel1
+    value: str | ConsoleCatalogStatValue1
+    delta: str | ConsoleCatalogStatDelta1 | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogStatLabel1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogStatValue1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogStatDelta1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogBadge(Model):
+    """A small state label."""
+
+    id: str
+    component: Literal["Badge"]
+    text: str | ConsoleCatalogBadgeText1
+    tone: Literal["neutral", "info", "success", "warning", "danger"] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogBadgeText1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLink(Model):
+    """A link to a console route (a route template such as /projects/{project} with params, each
+    value a Text) or, with url, to an http/https address. A route or param that is not plain
+    route characters is shown as text, not linked.
+    """
+
+    id: str
+    component: Literal["Link"]
+    label: str | ConsoleCatalogLinkLabel1
+    route: str | ConsoleCatalogLinkRoute1 | None = None
+    params: list[ConsoleCatalogLinkParamsItem] | None = None
+    url: str | ConsoleCatalogLinkUrl1 | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLinkLabel1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLinkRoute1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLinkParamsItem(Model):
+    name: str
+    value: str | ConsoleCatalogLinkParamsItemValue1
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLinkParamsItemValue1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ConsoleCatalogLinkUrl1(Model):
+    _path: str = field(metadata={"json": "@path"})
+
+
+@dataclass(frozen=True, kw_only=True)
 class PolicyMergeGate(Model):
     """Red never merges; absent checks are a coverage gap (record + file ticket + merge on
     review/local proof); no force-merge ever. Review count is scoped by regime.
@@ -1904,6 +2078,7 @@ MODELS: Final[dict[str, type[Model]]] = {
     "audit-log": AuditLogEntry,
     "chain": Chain,
     "conductor-config": ConductorConfig,
+    "console-catalog": ConsoleCatalog,
     "context-recipe": ContextRecipe,
     "credential-custody": CredentialCustody,
     "decision": Decision,

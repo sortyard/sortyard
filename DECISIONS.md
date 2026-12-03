@@ -1009,4 +1009,10 @@ provenance; where they conflict, the amendment wins.
   limit that keeps `test` near its ~10 minute budget. The shipped gzipped total, counted as the test does (each file at its .gz sibling's size), is 199,524 bytes, about 195 KiB.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
+- **Catalog (sy-console-catalog-core):** `spec/console-catalog.schema.json` declares the only catalog
+  (Column, Row, Card, Heading, Text, Stat, Badge, Link; TextValue and UrlValue types);
+  `console/src/catalog/registry.ts` registers it; model strings render only through
+  `catalog/text.tsx` as React text nodes, and a Url is a link only for http/https.
+  `inert.test.tsx` iterates the registry with hostile strings; `tests/test_console_catalog.py`
+  checks schema and registry both ways and that no console source has a raw-HTML sink.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.

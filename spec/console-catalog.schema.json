@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sortyard.ai/spec/console-catalog.schema.json",
+  "title": "ConsoleCatalog",
+  "description": "Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts. Every model-written string is the Text type and is rendered only as a React text node (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for http/https, anything else is shown as text. The A2UI basic catalog is never registered because its Text renders markdown.",
+  "x-sortyard-design-ref": "§6",
+  "x-sortyard-store": "config",
+  "oneOf": [
+    { "$ref": "#/$defs/Column" },
+    { "$ref": "#/$defs/Row" },
+    { "$ref": "#/$defs/Card" },
+    { "$ref": "#/$defs/Heading" },
+    { "$ref": "#/$defs/Text" },
+    { "$ref": "#/$defs/Stat" },
+    { "$ref": "#/$defs/Badge" },
+    { "$ref": "#/$defs/Link" }
+  ],
+  "$defs": {
+    "TextValue": {
+      "description": "The Text type: a literal string or a data-model path. Rendered literally; never interpreted as markdown or HTML.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["@path"],
+          "additionalProperties": false,
+          "properties": { "@path": { "type": "string" } }
+        }
+      ]
+    },
+    "UrlValue": {
+      "description": "The Url type: a literal string or a data-model path. Becomes a link only when it parses as an http or https URL; any other value is rendered as inert text.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["@path"],
+          "additionalProperties": false,
+          "properties": { "@path": { "type": "string" } }
+        }
+      ]
+    },
+    "ComponentId": { "type": "string", "minLength": 1 },
+    "Tone": {
+      "description": "A state tone for a Badge.",
+      "enum": ["neutral", "info", "success", "warning", "danger"]
+    },
+    "Column": {
+      "type": "object",
+      "description": "Lays its children out vertically.",
+      "required": ["id", "component", "children"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Column" },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/ComponentId" } }
+      }
+    },
+    "Row": {
+      "type": "object",
+      "description": "Lays its children out horizontally, wrapping when narrow.",
+      "required": ["id", "component", "children"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Row" },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/ComponentId" } }
+      }
+    },
+    "Card": {
+      "type": "object",
+      "description": "A bordered panel around one child.",
+      "required": ["id", "component", "child"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Card" },
+        "child": { "$ref": "#/$defs/ComponentId" }
+      }
+    },
+    "Heading": {
+      "type": "object",
+      "description": "A section heading.",
+      "required": ["id", "component", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Heading" },
+        "text": { "$ref": "#/$defs/TextValue" },
+        "level": { "enum": [1, 2, 3] }
+      }
+    },
+    "Text": {
+      "type": "object",
+      "description": "A paragraph of literal text.",
+      "required": ["id", "component", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Text" },
+        "text": { "$ref": "#/$defs/TextValue" }
+      }
+    },
+    "Stat": {
+      "type": "object",
+      "description": "A labelled figure with an optional change.",
+      "required": ["id", "component", "label", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Stat" },
+        "label": { "$ref": "#/$defs/TextValue" },
+        "value": { "$ref": "#/$defs/TextValue" },
+        "delta": { "$ref": "#/$defs/TextValue" }
+      }
+    },
+    "Badge": {
+      "type": "object",
+      "description": "A small state label.",
+      "required": ["id", "component", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Badge" },
+        "text": { "$ref": "#/$defs/TextValue" },
+        "tone": { "$ref": "#/$defs/Tone" }
+      }
+    },
+    "Link": {
+      "type": "object",
+      "description": "A link to a console route (a route template such as /projects/{project} with params, each value a Text) or, with url, to an http/https address. A route or param that is not plain route characters is shown as text, not linked.",
+      "required": ["id", "component", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ComponentId" },
+        "component": { "const": "Link" },
+        "label": { "$ref": "#/$defs/TextValue" },
+        "route": { "$ref": "#/$defs/TextValue" },
+        "params": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "value"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$" },
+              "value": { "$ref": "#/$defs/TextValue" }
+            }
+          }
+        },
+        "url": { "$ref": "#/$defs/UrlValue" }
+      }
+    }
+  },
+  "examples": [
+    {
+      "id": "root",
+      "component": "Column",
+      "children": ["title", "open"]
+    }
+  ]
+}
