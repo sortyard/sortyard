@@ -1,25 +1,25 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from "react";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Input } from "../components/ui/input";
 import { Select } from "../components/ui/select";
-import { ApiError, Unauthorized, apiGet, apiSend, type Session } from "../shell/session";
+import type { Session } from "../shell/session";
+import {
+  loadProviders,
+  providerState,
+  rereadStage,
+  saveStage,
+  subscribe,
+  who,
+  type Notice,
+  type ProviderEntry,
+} from "./provider-store";
 
 // Settings › Providers: which provider, model and effort each stage runs on (getProviderConfig,
 // updateProviderConfig; owner intent I96). The API lets only a workspace-wide admin change it.
-
-export interface ProviderEntry {
-  stage: string;
-  provider: string;
-  model: string;
-  effort: string | null;
-  source: "stored" | "default";
-  applied: boolean;
-  updated_by: { kind?: string; id?: string } | null;
-  updated_at: string | null;
-}
+// Saves and their outcomes live in provider-store.ts, outside this screen.
 
 const PROVIDERS = ["claude", "codex"];
 const EFFORTS = ["low", "medium", "high"];
@@ -31,76 +31,62 @@ const STAGE_TEXT: Record<string, string> = {
   review: "Review",
   view: "View",
 };
-
-const base = (workspaceId: string) => `/v1/workspaces/${encodeURIComponent(workspaceId)}/provider-config`;
 const when = (iso: string) => new Date(iso).toLocaleString();
-const who = (actor: ProviderEntry["updated_by"]) =>
-  actor ? [actor.kind, actor.id].filter(Boolean).join(" ") || "unknown" : "unknown";
-const describe = (e: Pick<ProviderEntry, "provider" | "model" | "effort">) =>
-  `${e.provider} · ${e.model} · effort ${e.effort ?? "provider default"}`;
 
-function failure(e: unknown): string {
-  if (e instanceof ApiError) {
-    if (e.status === 403) return `Refused: ${e.detail ?? "this token may not change the provider configuration"}.`;
-    return `Not saved (${e.status})${e.detail ? `: ${e.detail}` : "."}`;
-  }
-  return "Not saved: Sortyard is unavailable. Try again.";
+function NoticeLine({ notice }: { notice: Notice }) {
+  if (notice.kind === "saved")
+    return (
+      <Alert role="status">
+        <AlertDescription>{notice.text}</AlertDescription>
+      </Alert>
+    );
+  return (
+    <Alert variant="destructive">
+      <AlertDescription>{notice.text}</AlertDescription>
+    </Alert>
+  );
 }
 
 function StageCard({
   workspaceId,
   entry,
   canEdit,
-  onSaved,
+  pending,
+  notice,
 }: {
   workspaceId: string;
   entry: ProviderEntry;
   canEdit: boolean;
-  onSaved: (e: ProviderEntry) => void;
+  pending: boolean;
+  notice: Notice | undefined;
 }) {
   const ids = useId();
+  // The draft starts from the entry, and starts again from it whenever the entry changes (a
+  // save settled or the stage was read again); the fields are locked while that can happen.
   const [provider, setProvider] = useState(entry.provider);
   const [model, setModel] = useState(entry.model);
   const [effort, setEffort] = useState(entry.effort ?? "");
-  const [busy, setBusy] = useState(false);
-  const [audit, setAudit] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    setProvider(entry.provider);
+    setModel(entry.model);
+    setEffort(entry.effort ?? "");
+  }, [entry]);
 
   const modelOk = MODEL.test(model);
   const dirty = provider !== entry.provider || model !== entry.model || (effort || null) !== entry.effort;
+  // After an unknown outcome whose reread failed, nothing is offered until a reread succeeds.
+  const unread = notice?.kind === "unread";
+  const locked = !canEdit || pending || unread;
   const title = STAGE_TEXT[entry.stage] ?? entry.stage;
 
-  async function save(ev: FormEvent) {
+  function save(ev: FormEvent) {
     ev.preventDefault();
-    if (!canEdit || !dirty || !modelOk || busy) return;
-    setBusy(true);
-    setError(null);
-    setAudit(null);
-    try {
-      const after = await apiSend<ProviderEntry>("PUT", `${base(workspaceId)}/${encodeURIComponent(entry.stage)}`, {
-        provider,
-        model,
-        effort: effort || null,
-      });
-      onSaved(after);
-      setProvider(after.provider);
-      setModel(after.model);
-      setEffort(after.effort ?? "");
-      // The audit entry the API recorded: who, when, what it replaced and with what.
-      setAudit(
-        `Saved by ${who(after.updated_by)}${after.updated_at ? ` at ${when(after.updated_at)}` : ""}: ` +
-          `${describe(entry)} → ${describe(after)}`,
-      );
-    } catch (e) {
-      // A 401 for the current token already signed out (apiSend).
-      if (!(e instanceof Unauthorized)) setError(failure(e));
-    } finally {
-      setBusy(false);
-    }
+    if (locked || !dirty || !modelOk) return;
+    void saveStage(workspaceId, entry.stage, { provider, model, effort: effort || null });
   }
 
   return (
-    <Card role="region" aria-labelledby={`${ids}-title`}>
+    <Card role="region" aria-labelledby={`${ids}-title`} aria-busy={pending || undefined}>
       <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
         <CardTitle id={`${ids}-title`}>{title}</CardTitle>
         {entry.source === "default" ? <Badge>Policy default</Badge> : <Badge variant="outline">Set for this workspace</Badge>}
@@ -112,12 +98,7 @@ function StageCard({
               <label htmlFor={`${ids}-provider`} className="font-medium text-slate-700">
                 Provider
               </label>
-              <Select
-                id={`${ids}-provider`}
-                value={provider}
-                disabled={!canEdit}
-                onChange={(e) => setProvider(e.target.value)}
-              >
+              <Select id={`${ids}-provider`} value={provider} disabled={locked} onChange={(e) => setProvider(e.target.value)}>
                 {PROVIDERS.map((p) => (
                   <option key={p} value={p}>
                     {p}
@@ -132,8 +113,8 @@ function StageCard({
               <Input
                 id={`${ids}-model`}
                 value={model}
-                readOnly={!canEdit}
-                disabled={!canEdit}
+                readOnly={locked}
+                disabled={locked}
                 autoComplete="off"
                 spellCheck={false}
                 aria-invalid={!modelOk || undefined}
@@ -144,7 +125,7 @@ function StageCard({
               <label htmlFor={`${ids}-effort`} className="font-medium text-slate-700">
                 Effort
               </label>
-              <Select id={`${ids}-effort`} value={effort} disabled={!canEdit} onChange={(e) => setEffort(e.target.value)}>
+              <Select id={`${ids}-effort`} value={effort} disabled={locked} onChange={(e) => setEffort(e.target.value)}>
                 <option value="">provider default</option>
                 {EFFORTS.map((x) => (
                   <option key={x} value={x}>
@@ -161,22 +142,18 @@ function StageCard({
             </p>
           )}
           {canEdit && (
-            <div>
-              <Button type="submit" size="sm" disabled={!dirty || !modelOk || busy}>
-                {busy ? "Saving…" : `Save ${title.toLowerCase()}`}
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" size="sm" disabled={locked || !dirty || !modelOk}>
+                {pending ? "Saving…" : `Save ${title.toLowerCase()}`}
               </Button>
+              {unread && (
+                <Button variant="outline" size="sm" onClick={() => void rereadStage(workspaceId, entry.stage)}>
+                  Reload {title.toLowerCase()}
+                </Button>
+              )}
             </div>
           )}
-          {audit && (
-            <Alert role="status">
-              <AlertDescription>{audit}</AlertDescription>
-            </Alert>
-          )}
-          {error && (
-            <Alert variant="destructive">
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          )}
+          {notice && <NoticeLine notice={notice} />}
         </form>
       </CardContent>
     </Card>
@@ -184,31 +161,21 @@ function StageCard({
 }
 
 export function Providers({ session }: { session: Session }) {
-  const [entries, setEntries] = useState<ProviderEntry[] | null>(null);
-  const [failed, setFailed] = useState(false);
+  const state = useSyncExternalStore(subscribe, providerState);
   const [attempt, setAttempt] = useState(0);
   // The API refuses a project-confined token (the configuration is workspace-wide) and every
   // role but admin; the page offers no edit it would refuse.
   const canEdit = session.role === "admin" && session.project_id === null;
 
+  // Read on every opening, so the screen shows what Sortyard holds now; a save still pending
+  // or settled since keeps its own result (provider-store.ts).
   useEffect(() => {
-    let live = true;
-    setFailed(false);
-    apiGet<{ items: ProviderEntry[] }>(base(session.workspace_id)).then(
-      (body) => {
-        if (live) setEntries(body.items);
-      },
-      (e) => {
-        if (live && !(e instanceof Unauthorized)) setFailed(true);
-      },
-    );
-    return () => {
-      live = false;
-    };
+    void loadProviders(session.workspace_id);
   }, [session.workspace_id, attempt]);
 
-  const saved = (after: ProviderEntry) =>
-    setEntries((cur) => cur?.map((e) => (e.stage === after.stage ? after : e)) ?? cur);
+  const ours = state.workspaceId === session.workspace_id;
+  const entries = ours ? state.entries : null;
+  const failed = ours && state.loadFailed;
 
   return (
     <div className="flex flex-col gap-4">
@@ -246,7 +213,8 @@ export function Providers({ session }: { session: Session }) {
               workspaceId={session.workspace_id}
               entry={e}
               canEdit={canEdit}
-              onSaved={saved}
+              pending={state.pending.has(e.stage)}
+              notice={state.notices[e.stage]}
             />
           ))}
         </div>

@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { resetProviders } from "./provider-store";
 
 // A contract-level fake of the three calls this screen makes (GET /v1/session, GET and PUT
 // provider-config, as spec/openapi.json describes them), holding the configuration in memory.
@@ -28,7 +29,12 @@ function defaults() {
 
 let config = defaults();
 
-function fakeApi(role: string, projectId: string | null = null, putStatus = 200) {
+// How the fake answers a PUT: at once, only when the test releases it, or by committing the
+// write and then losing the answer (the browser sees a network error).
+type PutMode = "answer" | "hold" | "lost";
+let releasePut: () => void = () => {};
+
+function fakeApi(role: string, projectId: string | null = null, putStatus = 200, putMode: PutMode = "answer") {
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
     if (auth !== "Bearer sy_secret") return new Response("{}", { status: 401 });
@@ -51,16 +57,27 @@ function fakeApi(role: string, projectId: string | null = null, putStatus = 200)
         );
       const body = JSON.parse(String(init?.body));
       expect(Object.keys(body).sort()).toEqual(["effort", "model", "provider"]);
-      const after = {
-        stage: m[1],
-        ...body,
-        source: "stored",
-        applied: false,
-        updated_by: ACTOR,
-        updated_at: "2026-12-03T12:00:00Z",
+      const commit = () => {
+        const after = {
+          stage: m[1],
+          ...body,
+          source: "stored",
+          applied: false,
+          updated_by: ACTOR,
+          updated_at: "2026-12-03T12:00:00Z",
+        };
+        config = config.map((e) => (e.stage === m[1] ? after : e));
+        return after;
       };
-      config = config.map((e) => (e.stage === m[1] ? after : e));
-      return Response.json(after);
+      if (putMode === "lost") {
+        commit();
+        throw new TypeError("network error");
+      }
+      if (putMode === "hold")
+        return new Promise<Response>((resolve) => {
+          releasePut = () => resolve(Response.json(commit()));
+        });
+      return Response.json(commit());
     }
     return new Response("{}", { status: 404 });
   });
@@ -73,6 +90,7 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.setItem("sortyard.token", "sy_secret");
   config = defaults();
+  resetProviders();
 });
 afterEach(() => {
   cleanup();
@@ -101,8 +119,10 @@ test("an admin changes review's model and effort and saves; a viewer sees the sa
   fireEvent.click(save);
 
   const audit = await r.findByRole("status");
+  // Only what the API answered: who, when and the saved values (never the page's earlier read).
   expect(audit.textContent).toContain("Saved by operator op-admin");
-  expect(audit.textContent).toContain("codex · gpt-6.2-sol · effort high → codex · gpt-6.3 · effort medium");
+  expect(audit.textContent).toContain(": codex · gpt-6.3 · effort medium");
+  expect(audit.textContent).not.toContain("gpt-6.2-sol");
   expect(r.getByText("Set for this workspace")).toBeTruthy();
   const put = fn.mock.calls.find(([, init]) => init?.method === "PUT");
   expect(put?.[0]).toBe(`${BASE}/review`);
@@ -147,7 +167,7 @@ test("a refused save shows the API's reason and keeps the edit; an invalid model
   fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-x" } });
   fireEvent.click(r.getByRole("button", { name: "Save review" }));
   const alert = await r.findByRole("alert");
-  expect(alert.textContent).toContain("Not saved (422): model must be a non-empty token");
+  expect(alert.textContent).toContain("Not saved: model must be a non-empty token.");
   expect((r.getByLabelText("Model") as HTMLInputElement).value).toBe("gpt-x");
   expect(r.getByText("Policy default")).toBeTruthy();
 });
@@ -167,4 +187,97 @@ test("a failed load offers Retry", async () => {
   up = true;
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   await screen.findByRole("region", { name: "Review" });
+});
+
+test("while a save is pending the stage's fields and Save are disabled", async () => {
+  fakeApi("admin", null, 200, "hold");
+  const r = within(await openProviders());
+  fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
+  fireEvent.click(r.getByRole("button", { name: "Save review" }));
+  await waitFor(() => expect((r.getByLabelText("Model") as HTMLInputElement).disabled).toBe(true));
+  expect((r.getByLabelText("Provider") as HTMLSelectElement).disabled).toBe(true);
+  expect((r.getByLabelText("Effort") as HTMLSelectElement).disabled).toBe(true);
+  expect((r.getByRole("button", { name: "Saving…" }) as HTMLButtonElement).disabled).toBe(true);
+  // Another stage stays editable.
+  const build = within(screen.getByRole("region", { name: "Build" }));
+  expect((build.getByLabelText("Model") as HTMLInputElement).disabled).toBe(false);
+  act(() => releasePut());
+  await r.findByRole("status");
+  expect((r.getByLabelText("Model") as HTMLInputElement).disabled).toBe(false);
+  expect((r.getByLabelText("Model") as HTMLInputElement).value).toBe("gpt-6.3");
+});
+
+test("a save that settles after leaving Settings shows its values and confirmation on return", async () => {
+  fakeApi("admin", null, 200, "hold");
+  const errors = vi.spyOn(console, "error");
+  const r = within(await openProviders());
+  fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
+  fireEvent.click(r.getByRole("button", { name: "Save review" }));
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  expect(screen.queryByRole("region", { name: "Review" })).toBeNull();
+  // Back before the save settles: the reread still holds the old value, shown locked.
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const back = within(await screen.findByRole("region", { name: "Review" }));
+  await waitFor(() => expect((back.getByLabelText("Model") as HTMLInputElement).disabled).toBe(true));
+  // Away again, and the save settles while Settings is not shown.
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  act(() => releasePut());
+  await new Promise((done) => setTimeout(done, 10));
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const after = within(await screen.findByRole("region", { name: "Review" }));
+  expect((await after.findByRole("status")).textContent).toContain("codex · gpt-6.3 · effort high");
+  await waitFor(() => expect((after.getByLabelText("Model") as HTMLInputElement).value).toBe("gpt-6.3"));
+  expect(after.getByText("Set for this workspace")).toBeTruthy();
+  expect((after.getByLabelText("Model") as HTMLInputElement).disabled).toBe(false);
+  expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
+});
+
+test("a save whose answer is lost is reported unconfirmed and the stage is read again", async () => {
+  const fn = fakeApi("admin", null, 200, "lost");
+  const r = within(await openProviders());
+  fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
+  fireEvent.click(r.getByRole("button", { name: "Save review" }));
+  const alert = await r.findByRole("alert");
+  expect(alert.textContent).toContain("The save could not be confirmed. Sortyard now holds codex · gpt-6.3 · effort high.");
+  expect(alert.textContent).not.toContain("Not saved");
+  // The card shows what the reread found, and offers Save again only for a new change.
+  await waitFor(() => expect(r.getByText("Set for this workspace")).toBeTruthy());
+  expect((r.getByLabelText("Model") as HTMLInputElement).value).toBe("gpt-6.3");
+  expect((r.getByRole("button", { name: "Save review" }) as HTMLButtonElement).disabled).toBe(true);
+  const reads = fn.mock.calls.filter(([url, init]) => url === BASE && (init?.method ?? "GET") === "GET");
+  expect(reads.length).toBe(2);
+  expect(fn.mock.calls.filter(([, init]) => init?.method === "PUT").length).toBe(1);
+});
+
+test("a lost answer whose reread fails offers Reload, not Save", async () => {
+  fakeApi("admin", null, 200, "lost");
+  const r = within(await openProviders());
+  const inner = fetch as unknown as (u: string, i?: RequestInit) => Promise<Response>;
+  let down = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) =>
+      down && url === BASE && (init?.method ?? "GET") === "GET" ? new Response("{}", { status: 503 }) : inner(url, init),
+    ),
+  );
+  fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
+  fireEvent.click(r.getByRole("button", { name: "Save review" }));
+  expect((await r.findByRole("alert")).textContent).toContain("could not be read. Reload before saving again.");
+  expect((r.getByRole("button", { name: "Save review" }) as HTMLButtonElement).disabled).toBe(true);
+  down = false;
+  fireEvent.click(r.getByRole("button", { name: "Reload review" }));
+  await waitFor(() => expect(r.getByRole("alert").textContent).toContain("Sortyard now holds codex · gpt-6.3"));
+  expect(r.queryByRole("button", { name: "Reload review" })).toBeNull();
+});
+
+test("reading a stage again after a lost answer leaves a draft on another stage alone", async () => {
+  fakeApi("admin", null, 200, "lost");
+  const r = within(await openProviders());
+  const build = within(screen.getByRole("region", { name: "Build" }));
+  fireEvent.change(build.getByLabelText("Model"), { target: { value: "sonnet" } });
+  fireEvent.change(r.getByLabelText("Model"), { target: { value: "gpt-6.3" } });
+  fireEvent.click(r.getByRole("button", { name: "Save review" }));
+  await r.findByRole("alert");
+  expect((build.getByLabelText("Model") as HTMLInputElement).value).toBe("sonnet");
 });
