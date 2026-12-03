@@ -484,8 +484,8 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                # Launched, not only recorded: R's refused delete below must be its withdrawal's.
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 merged, kept = w.repo.pull_of(branch_of("M")), w.repo.pull_of(branch_of("R"))
                 assert merged.open and kept.open
 
