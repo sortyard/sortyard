@@ -1307,7 +1307,7 @@ OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is C
 #: failed match could give back is possessive and every open-ended run starts at a word's start,
 #: so a long string is scanned in linear time, never retried from each of its characters.
 _CREDENTIAL_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*+PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"-----BEGIN [A-Z ]*?PRIVATE KEY-----.*?(?:-----END [A-Z ]*?PRIVATE KEY-----|\Z)"
     r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
     r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
     r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
@@ -1319,15 +1319,12 @@ _CREDENTIAL_TEXT = re.compile(
     r"|api[_-]?key))[A-Za-z0-9_]++[ \t]*+[:=][ \t]*+[\"']?)[^\s\"',;]{4,}+",
     re.DOTALL,
 )
-#: A word of a check name that is shaped like a key, whatever its format: a run of 16 or more
-#: letters and digits (base64 too), unbroken by a separator, with a letter and a digit in it.
-#: A check name is the repository's text (a workflow's job name, or any app's check run) and
-#: lane/github.py records it in `failed`, `checks`, `finding` and the output's `check`, so a
-#: key put in one is masked even where `_CREDENTIAL_TEXT` has no pattern for its format.
-_KEY_WORD = re.compile(
-    r"(?<![A-Za-z0-9+/=])(?=[A-Za-z+/=]*+[0-9])(?=[0-9+/=]*+[A-Za-z])"
-    r"[A-Za-z0-9+/=]{16,}+"
-)
+#: What a check name becomes here. A check name is the repository's text (a workflow's job name,
+#: or any app's check run), and lane/github.py records it in `failed`, `checks`, `finding` and the
+#: output's `check`: a credential put in one has no shape a pattern can be sure to find, so a
+#: past stay keeps how many checks there were and where each stands, never their names.
+NAME_WITHHELD = "[check name withheld]"
+NAMES_WITHHELD = "check names withheld from the stays of an item: they are the repository's text"
 MASK = "[masked]"
 
 
@@ -1348,13 +1345,14 @@ def _masked(value: Any) -> Any:
 
 
 def _check_name(name: Any) -> Any:
-    """A check name, or a text of check names, with any key-shaped word in it masked."""
-    return _KEY_WORD.sub(MASK, name) if isinstance(name, str) else name
+    """A check name as a past stay answers it: withheld."""
+    return NAME_WITHHELD if isinstance(name, str) else name
 
 
 def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
     """A stay's detail as listItemRuns answers it: as stored, but for the failed checks' output
-    text (each check's place, name and conclusion are kept) and any credential-shaped text."""
+    text (each check's place and conclusion are kept), the checks' names and any
+    credential-shaped text."""
     detail = dict(detail or {})
     if "output" in detail:
         said = detail["output"]
@@ -1373,7 +1371,7 @@ def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(detail.get(key), list):
             detail[key] = [_check_name(name) for name in detail[key]]
     if isinstance(detail.get("finding"), str) and detail["finding"].startswith(CHECKS_FAILED):
-        detail["finding"] = CHECKS_FAILED + _check_name(detail["finding"][len(CHECKS_FAILED) :])
+        detail["finding"] = CHECKS_FAILED + NAMES_WITHHELD
     if isinstance(detail.get("output"), dict):
         for entry in detail["output"]["checks"]:
             if "check" in entry:
@@ -1386,8 +1384,8 @@ def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
 def list_item_runs(req: Request) -> Reply:
     """Every stay of one item, in sequence order: the state, who owned it under what limit, how
     it was entered and left, the dispatch and attempt, and the detail the lane runtime recorded
-    for it, as stored but for what `_run_detail` keeps back: the failed checks' output text,
-    which is the repository's CI text and may carry a credential a job printed, and any
+    for it, as stored but for what `_run_detail` keeps back: the failed checks' output text and
+    the checks' names, which are the repository's text and may carry a credential, and any
     credential-shaped text."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:

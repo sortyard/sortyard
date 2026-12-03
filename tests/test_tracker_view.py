@@ -357,14 +357,15 @@ def test_an_items_runs_withhold_failed_check_output_and_mask_credential_shaped_t
         answered = str(reply.body)
         assert not [secret for secret in PRINTED if secret in answered], (role, answered)
         red = reply.body["items"][1]["detail"]
+        withheld = handlers.NAME_WITHHELD
         assert red["output"] == {
-            "checks": [{"index": 0, "check": "test", "conclusion": "failure"}],
+            "checks": [{"index": 0, "check": withheld, "conclusion": "failure"}],
             "withheld": handlers.OUTPUT_WITHHELD,
         }
         assert (red["branch"], red["finding"], red["failed"]) == (
             "sortyard/f",
-            "checks failed: test",
-            ["test"],
+            "checks failed: " + handlers.NAMES_WITHHELD,
+            [withheld],
         )
         assert red["note"] == "clone https://x-access-token:[masked]@github.com/o/r.git"
 
@@ -387,26 +388,53 @@ def test_credential_shaped_text_is_masked_and_other_text_is_kept() -> None:
     assert handlers._masked(bearer) == f"Authorization: Bearer {handlers.MASK}"
 
 
-def test_a_key_in_a_check_name_is_masked_wherever_the_name_is_recorded() -> None:
+def test_a_check_name_is_withheld_wherever_the_name_is_recorded() -> None:
     """A check name is the repository's text, and lane/github.py records it in `failed`,
-    `checks`, `finding` and the failed output's `check`: a key-shaped word in one is masked
-    there even when it has no known token format, and an ordinary check name is kept."""
-    key = "wJalrXUtnFEMI2K7MDENGbPxRfiCYEXAMPLEKEY"
-    named = f"deploy ({key})"
-    plain = ["test", "build (ubuntu-latest, 3.12)", "py311-postgres16", "lint / ruff"]
+    `checks`, `finding` and the failed output's `check`: a credential in one need not have any
+    shape a pattern finds, so every name is withheld there and the count and places are kept."""
+    names = [
+        "deploy (wJalrXUtnFEMI2K7MDENGbPxRfiCYEXAMPLEKEY)",
+        "deploy (hunter2-correct-horse)",
+        "test",
+        "build (ubuntu-latest, 3.12)",
+    ]
     detail = handlers._run_detail(
         {
-            "finding": "checks failed: " + ", ".join([named, *plain]),
-            "failed": [named, *plain],
-            "checks": [named, *plain],
-            "output": {"checks": [{"index": 0, "check": named, "conclusion": "failure"}]},
+            "finding": "checks failed: " + ", ".join(names),
+            "failed": names,
+            "checks": names,
+            "output": {"checks": [{"index": 1, "check": names[1], "conclusion": "failure"}]},
+            "branch": "sortyard/f",
         }
     )
-    assert key not in str(detail), detail
-    masked = f"deploy ({handlers.MASK})"
-    assert detail["failed"] == detail["checks"] == [masked, *plain]
-    assert detail["finding"] == "checks failed: " + ", ".join([masked, *plain])
-    assert detail["output"]["checks"] == [{"index": 0, "check": masked, "conclusion": "failure"}]
+    for name in names:
+        assert name not in str(detail), detail
+    assert "hunter2" not in str(detail), detail
+    withheld = [handlers.NAME_WITHHELD] * len(names)
+    assert detail["failed"] == detail["checks"] == withheld
+    assert detail["finding"] == "checks failed: " + handlers.NAMES_WITHHELD
+    assert detail["output"]["checks"] == [
+        {"index": 1, "check": handlers.NAME_WITHHELD, "conclusion": "failure"}
+    ]
+    assert detail["branch"] == "sortyard/f"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFHDBOBgkqhkiG",
+    ],
+)
+def test_a_pem_private_key_is_masked_whole(key: str) -> None:
+    """A PEM private key, with or without its end line, is masked from its BEGIN line on."""
+    assert handlers._masked(f"key: {key} done") in (
+        f"key: {handlers.MASK} done",
+        f"key: {handlers.MASK}",
+    )
+    assert "MII" not in handlers._masked(key) and "b3Bl" not in handlers._masked(key)
 
 
 @pytest.mark.parametrize(
