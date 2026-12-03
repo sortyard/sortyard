@@ -1302,25 +1302,36 @@ _ITEM_RUNS = (
 #: a credential a job printed stays in them, so a past stay does not serve them to every reader.
 _OUTPUT_KEPT = ("index", "check", "conclusion")
 OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
-#: Text shaped like a credential, in any string of a detail: masked where it stands. What names
-#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays; a label's group takes
-#: in a `Bearer ` after it, and steps aside for a PEM key, so neither is left unmasked behind the
-#: label's match. A label is a word with its hyphens (`x-api-key`). Every repeat that a
-#: failed match could give back is possessive and every open-ended run starts at a word's start,
-#: so a long string is scanned in linear time, never retried from each of its characters.
-_CREDENTIAL_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*?PRIVATE KEY-----.*?(?:-----END [A-Z ]*?PRIVATE KEY-----|\Z)"
-    r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
-    r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
-    r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
-    r"|(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}+"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++"
-    r"|(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
-    r"|(?P<scheme>(?i:(?<![A-Za-z0-9_])(?:bearer|basic|token)[ \t]++))[A-Za-z0-9._~+/=-]{12,}+"
-    r"|(?P<named>(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd|credential"
-    r"|api[_-]?key))[A-Za-z0-9_-]++[ \t]*+[:=][ \t]*+[\"']?"
-    r"(?:(?i:bearer|basic|token)[ \t]++)?+)(?!-----BEGIN )[^\s\"',;]{4,}+",
-    re.DOTALL,
+#: Text shaped like a credential, in any string of a detail: masked where it stands, in passes,
+#: so that no pattern's match can stand over the start of another's and leave it unmasked. First
+#: a PEM private key, from its BEGIN line on; then a credential with a shape of its own (a
+#: GitHub, Anthropic, AWS or Slack token, a JWT, a `Bearer ` scheme's value), wherever it stands,
+#: a URL's user and a label's value included; last what a name tells: a URL's password and a
+#: label's value. What names a credential (`Bearer `, `password=`, a URL's user, once a token in
+#: it is masked) is a named group, and stays. A label is a word with its hyphens (`x-api-key`),
+#: and its group takes in a `Bearer ` after it. Every repeat that a failed match could give back
+#: is possessive and every open-ended run starts at a word's start, so a long string is scanned
+#: in linear time, never retried from each of its characters.
+_CREDENTIAL_PASSES = (
+    re.compile(
+        r"-----BEGIN [A-Z ]*?PRIVATE KEY-----.*?(?:-----END [A-Z ]*?PRIVATE KEY-----|\Z)",
+        re.DOTALL,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
+        r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
+        r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+        r"|(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}+"
+        r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++"
+        r"|(?P<scheme>(?i:(?<![A-Za-z0-9_])(?:bearer|basic|token)[ \t]++))"
+        r"[A-Za-z0-9._~+/=-]{12,}+"
+    ),
+    re.compile(
+        r"(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
+        r"|(?P<named>(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd"
+        r"|credential|api[_-]?key))[A-Za-z0-9_-]++[ \t]*+[:=][ \t]*+[\"']?"
+        r"(?:(?i:bearer|basic|token)[ \t]++)?+)[^\s\"',;]{4,}+"
+    ),
 )
 #: What a check name becomes here. A check name is the repository's text (a workflow's job name,
 #: or any app's check run), and lane/github.py records it in `failed`, `checks`, `finding` and the
@@ -1333,13 +1344,15 @@ MASK = "[masked]"
 
 def _mask(found: re.Match[str]) -> str:
     """A credential found in text, masked; what names it stays."""
-    return (found["user"] or found["scheme"] or found["named"] or "") + MASK
+    return "".join(kept or "" for kept in found.groupdict().values()) + MASK
 
 
 def _masked(value: Any) -> Any:
     """`value`, a JSON value, with credential-shaped text in its strings masked."""
     if isinstance(value, str):
-        return _CREDENTIAL_TEXT.sub(_mask, value)
+        for credential in _CREDENTIAL_PASSES:
+            value = credential.sub(_mask, value)
+        return value
     if isinstance(value, dict):
         return {key: _masked(inner) for key, inner in value.items()}
     if isinstance(value, list):

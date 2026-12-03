@@ -282,7 +282,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
 
 
-#: Credentials as a CI job might print them, in the forms `_CREDENTIAL_TEXT` knows.
+#: Credentials as a CI job might print them, in the forms `_CREDENTIAL_PASSES` know.
 PRINTED = (
     "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
     "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop",
@@ -410,6 +410,42 @@ def test_a_labelled_credential_is_masked_whole(text: str, kept: str) -> None:
     assert not any(
         secret in masked for secret in ("abcdefgh", "dXNl", "MII", "abcd1234", "zzzz", "hunter")
     )
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets"),
+    [
+        (f"https://{PRINTED[0]}:x-oauth-basic@github.com/o/r", (PRINTED[0], "x-oauth-basic")),
+        (f"https://{PRINTED[1]}@github.com/o/r", (PRINTED[1],)),
+        (f"git://{PRINTED[2]}:pw12@host/r", (PRINTED[2], "pw12")),
+    ],
+)
+def test_a_token_in_a_urls_user_is_masked(text: str, secrets: tuple[str, ...]) -> None:
+    """A URL's user stays where it names a password, but a token shaped as one is masked in it."""
+    masked = handlers._masked(text)
+    assert not [secret for secret in secrets if secret in masked], masked
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets"),
+    [
+        (
+            "password=abc-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+            ("MIIabc",),
+        ),
+        ("password=x-----BEGIN PRIVATE KEY-----\nMIIEvQ", ("MIIEvQ",)),
+        ("token=x;Bearer abcdefgh12345678", ("abcdefgh12345678",)),
+        (f"secret_key=a{PRINTED[0]}", (PRINTED[0][4:],)),
+        ("api_key: 'Bearer' Bearer abcdefgh12345678", ("abcdefgh12345678",)),
+    ],
+)
+def test_a_labels_match_does_not_shadow_another_credential(
+    text: str, secrets: tuple[str, ...]
+) -> None:
+    """A label's match that starts before a PEM key or a `Bearer ` value does not leave the rest
+    of it unmasked by taking in its BEGIN line or scheme word."""
+    masked = handlers._masked(text)
+    assert not [secret for secret in secrets if secret in masked], masked
 
 
 def test_a_check_name_is_withheld_wherever_the_name_is_recorded() -> None:
