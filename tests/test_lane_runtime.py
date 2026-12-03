@@ -37,11 +37,12 @@ from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
-from sortyard.lane.github import GitHubError, HttpGitHub, branch_of
+from sortyard.lane.github import GitHubError, branch_of
 from sortyard.lane.jobs import ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
+from sortyard.services.check_output import CheckOutput
 from tests.api_harness import ITEM, WS
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
@@ -989,7 +990,7 @@ def test_the_pull_request_is_opened_with_a_token_github_lets_open_it() -> None:
         repo = fake.repo(REPO)
         fake.push(repo, branch_of("P"))
         spec = ItemSpec(WS, "P", "A pull request", "lane", REPO, "main", (), {"outcome": "x"})
-        ensure_pull(HttpGitHub(APP_ID, PEM, base_url=url), spec)
+        ensure_pull(CheckOutput(APP_ID, PEM, base_url=url), spec)
     (pull,) = repo.pulls
     assert (pull.title, pull.base, pull.branch) == ("A pull request", "main", "sortyard/P")
     assert [status for name, status, _ in fake.replies if name == "pulls/create"] == [201]
@@ -1009,7 +1010,7 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
         async with world(tmp_path) as w:
             assert w.admit("P", title="A pull request").status == 201
             w.fake.push(w.repo, branch_of("P"))
-            port = HttpGitHub(APP_ID, PEM, base_url=w.fake.url)
+            port = CheckOutput(APP_ID, PEM, base_url=w.fake.url)
             spec = Items(w.connect).spec(WS, "P")
             ensure = functools.partial(ensure_pull, port, spec)
             with ThreadPoolExecutor(6) as pool:

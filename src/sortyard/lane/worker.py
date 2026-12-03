@@ -83,6 +83,7 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 
+CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -223,6 +224,9 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
+    if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
+        marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
+        return brief(mode, work, {**call, "detail": detail | marker}, config)
     return made
 
 

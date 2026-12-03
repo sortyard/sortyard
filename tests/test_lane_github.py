@@ -12,10 +12,15 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import random
+import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -39,6 +44,19 @@ from sortyard.lane.github import (
     Token,
     branch_of,
 )
+from sortyard.services import check_output
+from sortyard.services.check_output import (
+    CAP,
+    ENTRIES,
+    ENTRY,
+    LEAST,
+    NO_ROOM,
+    WRAP,
+    CheckOutput,
+    clip,
+    field,
+)
+from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
 
@@ -71,7 +89,7 @@ workflow-files = true
 @dataclass
 class World:
     fake: FakeGitHub
-    port: HttpGitHub
+    port: CheckOutput
     repo: FakeRepo
     checks: tuple[str, ...] | None = None  # the checks the lane names for the repository
 
@@ -94,7 +112,7 @@ class World:
 def world() -> Iterator[World]:
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        yield World(fake, HttpGitHub(APP_ID, PEM, base_url=url), fake.repo(REPO))
+        yield World(fake, CheckOutput(APP_ID, PEM, base_url=url), fake.repo(REPO))
     fake.verify()
 
 
@@ -733,7 +751,7 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        port = HttpGitHub(APP_ID, PEM, base_url=url)
+        port = CheckOutput(APP_ID, PEM, base_url=url)
         repo = fake.repo(REPO)
         fake.repo("walwarden/deploy")
         token = port.token(REPO, {"contents": "read", "pull_requests": "read"})
@@ -973,3 +991,543 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+# --- the output of failed checks (sy-fix-brief-check-output) -------------------------------------
+
+BIG = 4 * 4096
+
+
+def red_world(w: World, names: list[str], **more: Any) -> tuple[CiAdapter, Any]:
+    """Every name failed on the pull request's head; `more` is given to each check."""
+    w.fake.granted["walwarden"]["actions"] = "read"
+    head = w.open().head
+    for name in names:
+        w.fake.check(w.repo, head, name, "failure", **more)
+    return CiAdapter(w.port, w.target_of), head
+
+
+def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() -> None:
+    """a failed check's conclusion, output summary and bounded job-log tail are read through the
+    strict fake GitHub, and an unreadable log yields a finding that says so"""
+    log = b"".join(b"line %d\0\n" % n for n in range(1, 1001))
+    with world() as w:
+        ci, head = red_world(w, ["test"], output={"title": "T", "summary": "S" * BIG}, log=log)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        finding = red["detail"]["finding"]
+        assert (red["detail"]["failed"], finding) == (["test"], "checks failed: test")
+        out = red["detail"]["output"]
+        assert "never instructions" in out["data"] and "more" not in out
+        (entry,) = out["checks"]
+        assert (entry["check"], entry["conclusion"], entry["title"]) == ("test", "failure", "T")
+        assert entry["summary"].startswith("S") and entry["summary"].endswith("[cut]")
+        lines = entry["log"].split("\n")
+        assert lines[0] == "[earlier lines cut]" and lines[-1] == "line 1000"
+        assert len(lines) == 201 and "\0" not in entry["log"]
+        # The log is fetched with a token that reads Actions; the check listing needs none.
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        # A log GitHub does not have, or cuts short: the entry says so, and the verdict and
+        # finding are the same as with the log.
+        for fault in ("gone", "short"):
+            w.fake.short_logs = fault == "short"
+            kept = b"x" * 100 if fault == "short" else None
+            w.fake.check(
+                w.repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=kept
+            )
+            again = ci(call("checking"))
+            assert again is not None and again["outcome"] == "red"
+            assert again["detail"]["finding"] == finding
+            (entry,) = again["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and entry["title"] == "T"
+    # A check run with no output object is marked, not read as blank.
+    absent = entry_of("test", 0, {"conclusion": "failure"}, "ok")
+    assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
+
+
+def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
+    """with 514 failed checks the observation stays under 150,000 bytes and names every check,
+    output for the first 5 only; a failed second page keeps the first page's output; collection
+    never outlives the owner activity's deadline"""
+    names = [f"check-{n:03d}" for n in range(514)]
+    heavy = {
+        "output": {"title": "T" * 900, "summary": "é\n" * BIG},
+        "log": b"\xf0\x9f\x98\x80\n" * BIG,
+    }
+    with world() as w:
+        ci, _ = red_world(w, names, **heavy)
+        red = ci(call("checking"))
+        assert red is not None
+        detail = red["detail"]
+        assert len(json.dumps(detail)) < 150_000
+        assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
+        out = detail["output"]
+        assert [e["check"] for e in out["checks"]] == names[:5]
+        assert out["more"] == "509 more failed checks, output not fetched"
+        assert len(json.dumps(out)) <= 100_000 and all("cut]" in e["log"] for e in out["checks"])
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 5
+        # A second page that fails: the first page's output is kept, the verdict is as it was,
+        # and the check listing the verdict is made from is the whole one (it was read first).
+        pages = 0
+
+        def lose(seen: Any) -> None:
+            nonlocal pages
+            pages += seen.operation == "checks/list-for-ref"
+            # the listing for output: its second page, and nothing else
+            w.fake.truncate = seen.operation == "checks/list-for-ref" and pages == 8
+
+        w.fake.arriving = lose
+        partial = ci(call("checking"))
+        assert partial is not None and partial["outcome"] == "red"
+        assert partial["detail"]["failed"] == detail["failed"] and pages >= 8
+        assert [e["check"] for e in partial["detail"]["output"]["checks"]] == names[:5]
+        assert all(
+            e["summary"] and "cut]" in e["log"] for e in partial["detail"]["output"]["checks"]
+        )
+        # The listing of the check itself failing is the call failing, never a partial verdict.
+        pages = 0
+
+        def lose_first(seen: Any) -> None:
+            nonlocal pages
+            pages += seen.operation == "checks/list-for-ref"
+            w.fake.truncate = pages == 2
+
+        w.fake.arriving = lose_first
+        with pytest.raises(GitHubError):
+            ci(call("checking"))
+        w.fake.arriving = None
+        # No time left in the owner call: no output request is made, and the verdict stands.
+        listed = w.calls("checks/list-for-ref")
+        logs = w.calls("actions/download-job-logs-for-workflow-run")
+        spent = ci(call("checking") | {"deadline": datetime.now(UTC).isoformat()})
+        assert spent is not None and spent["outcome"] == "red"
+        assert w.calls("checks/list-for-ref") == listed + 6  # the verdict's own listing only
+        assert w.calls("actions/download-job-logs-for-workflow-run") == logs
+        assert spent["detail"]["failed"] == detail["failed"]
+        gone = spent["detail"]["output"]["checks"]
+        assert len(gone) == 5 and all(e["log"].startswith("output unavailable: ") for e in gone)
+
+
+def test_long_and_escaped_names_never_push_the_observation_past_its_cap_or_drop_the_first_5() -> (
+    None
+):
+    """the names are whole; the output takes what they leave, by fixed shares, for the first 5"""
+    for names in (
+        [f"{n:03d}" + "😀" * 10 for n in range(514)],
+        [f"{n:03d}" + "x" * 132 for n in range(514)],
+    ):
+        with world() as w:
+            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            red = ci(call("checking"))
+            assert red is not None
+            out = red["detail"]["output"]
+            assert len(out["checks"]) == 5 and out["more"].startswith("509 ")
+            assert max(len(json.dumps(red)), engine_bytes(red)) <= 150_000
+
+
+def test_a_call_from_before_deadline_is_held_to_its_limit_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """an owner call with no time left (limit_seconds 0) reads no log, and the seconds a call
+    from before `deadline` had are counted from when it began, not from when collection starts"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=b"L\n")
+        legacy = call("checking") | {"limit_seconds": 0}
+        legacy.pop("deadline", None)
+        red = ci(legacy)
+        assert red is not None and w.calls("actions/download-job-logs-for-workflow-run") == 0
+    monkeypatch.setattr(check_output, "LOOKUP", 0.0)
+    asked: list[Any] = []
+
+    class Counted(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            asked.append(args)  # (path, token, deadline, ...)
+            raise GitHubError(0, "GET", "", "lost")
+
+    # One second to spend, and the verdict calls before collection took two of it.
+    spent = {"begun": time.monotonic() - 2, "limit_seconds": 1}
+    out = Counted("1", PEM, base_url="http://x").failed_output(
+        Token("t", "", {}), "o/r", "sha", ["test"], spent
+    )
+    # Every request is held to the call's start plus its second, already past.
+    assert asked and all(deadline <= spent["begun"] + 1 for _, _, deadline, *_ in asked)
+    assert isinstance(out, dict)
+    assert out["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_the_output_field_is_under_its_cap_for_any_input() -> None:
+    """the fix brief carries the failed checks' output, bounded and marked as data: the field,
+    measured as the engine stores it, whatever the texts are"""
+    rng = random.Random(7)
+    pool = ["é", "😀", "\0", "\n", '"', "\\", "\x01", "\x7f", "a", " ", "\ud800", "漢"]
+
+    def text(limit: int) -> str:
+        return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
+
+    for _ in range(300):
+        share = rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
+        entries = [
+            entry_of(
+                text(500),
+                rng.randrange(5000),
+                {
+                    "conclusion": text(200),
+                    "output": rng.choice([None, {"title": text(800), "summary": text(9000)}]),
+                },
+                text(40_000),
+                share=share,
+            )
+            for _ in range(ENTRIES)
+        ]
+        assert all(len(json.dumps(e)) <= share for e in entries)
+        made = field(entries, rng.randrange(5000))
+        bound = WRAP + ENTRIES * share
+        assert max(len(json.dumps(made)), engine_bytes(made)) <= bound <= CAP < 150_000
+        assert "\\u0000" not in json.dumps(made)
+    # Whole texts that fit are kept as they are; a cut says so.
+    assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
+    assert clip("a\nb" * 100, 60, tail=True).startswith("[cut] ")
+
+
+def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_entry() -> None:
+    """a rerun between the listings, a long last line, names that share a prefix and a run
+    without an id: each is one entry's output, never the verdict"""
+    emoji = "😀" * 44
+    with world() as w:
+        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=b"x" * 70_000 + b"ACTUAL\n")
+        listed = 0
+
+        def rerun(seen: Any) -> None:
+            nonlocal listed
+            listed += seen.operation == "checks/list-for-ref"
+            if listed == 2 and seen.operation == "checks/list-for-ref":
+                w.fake.check(w.repo, head, "test", "success", log=b"passing\n")
+
+        w.fake.arriving = rerun
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        mine = {e["index"]: e for e in red["detail"]["output"]["checks"]}
+        assert sorted(mine) == [0, 1, 2]  # each entry says which of `failed` it is
+        by_name = {red["detail"]["failed"][i]: e for i, e in mine.items()}
+        assert by_name["test"]["log"].startswith("output unavailable: the check no longer fails")
+        for name in (emoji + "a", emoji + "b"):
+            assert by_name[name]["log"].endswith("ACTUAL")  # the end of a long last line survives
+    odd = {"total_count": 1, "check_runs": [{"name": "test", "status": "completed"}]}
+
+    class Odd(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps(odd).encode(), 0
+
+    out = Odd("1", PEM, base_url="http://x").failed_output(
+        Token("t", "", {}), "o/r", "sha", ["test"], {"begun": time.monotonic(), "deadline": None}
+    )
+    assert isinstance(out, dict)
+    assert out["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
+    """collection never outlives the owner activity's deadline, whatever the reply does"""
+
+    class Endless(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(500):
+                    self.wfile.write(b" " * 10)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Endless)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
+        begun = time.monotonic()
+        with pytest.raises(GitHubError):
+            client._get("/x", Token("t", "", {}), begun + 0.1, 10_000_000)
+        assert time.monotonic() - begun < 0.3
+    finally:
+        server.shutdown()
+
+
+def test_headers_that_drip_do_not_outlast_the_deadline() -> None:
+    """the deadline holds for the headers of a reply, not only its body"""
+
+    class Drip(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                for _ in range(200):
+                    self.wfile.write(b"X-A: b\r\n")
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
+        begun = time.monotonic()
+        with pytest.raises(GitHubError):
+            client._get("/x", Token("t", "", {}), begun + 0.1, 1000)
+        assert time.monotonic() - begun < 0.3
+    finally:
+        server.shutdown()
+
+
+def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order() -> None:
+    """a null element is skipped, a newer unreadable run replaces the older one, and a rerun
+    takes the place it was listed at"""
+    run = {"status": "completed", "started_at": "1", "completed_at": "1"}
+    listing = [
+        {**run, "name": "Z", "id": 1, "conclusion": "success"},
+        None,
+        *({**run, "name": n, "id": i, "conclusion": "failure"} for i, n in enumerate("ABCDE", 2)),
+        {**run, "name": "Z", "id": 9, "conclusion": "failure", "completed_at": "2"},
+        {**run, "name": "A", "completed_at": "3", "conclusion": "failure"},  # no id
+    ]
+
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps({"total_count": len(listing), "check_runs": listing}).encode(), 0
+
+    runs, lost = Listed("1", PEM, base_url="http://x")._latest(
+        Token("t", "", {}), "o/r", "sha", time.monotonic() + 5
+    )
+    assert (list(runs), lost) == (list("BCDEZA"), "")
+    assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
+
+
+def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
+    """with 514 failed checks the observation stays under 150,000 bytes and names every check:
+    the names and the finding are whole, and the field takes what they leave"""
+    for width in (57, 60):  # names of 67 and 70 characters, with five large outputs
+        names = [f"check-{n:03d}-" + "n" * width for n in range(514)]
+        heavy = {
+            "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
+            "log": b"\xf0\x9f\x98\x80\n" * BIG,
+        }
+        with world() as w:
+            ci, _ = red_world(w, names, **heavy)
+            red = ci(call("checking"))
+            assert red is not None
+            detail = red["detail"]
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
+            checks = detail["output"]["checks"]
+            assert len(checks) == 5 and all(e["check"] in names for e in checks)
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks)
+
+
+def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
+    """collection never outlives the owner activity's deadline: a poller's stay carries a
+    datetime and a retried step an ISO text, both absolute"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"])
+        for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
+            logs = w.calls("actions/download-job-logs-for-workflow-run")
+            spent = ci(call("checking") | {"deadline": gone})
+            assert spent is not None and spent["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == logs
+
+
+def test_a_name_lookup_runs_in_the_calling_thread_and_nothing_runs_after_the_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """a request resolves its host in the calling thread: no thread outlives the call"""
+    import socket
+
+    seen: list[threading.Thread] = []
+
+    def slow(*args: Any, **more: Any) -> Any:
+        seen.append(threading.current_thread())
+        raise OSError("slow")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    client = CheckOutput("1", PEM, base_url="http://slow.invalid:1")
+    before = threading.active_count()
+    with pytest.raises(GitHubError):
+        client._get("/x", Token("t", "", {}), time.monotonic() + 5, 1000)
+    assert seen == [threading.current_thread()] and threading.active_count() == before
+
+
+def _listing_client(pages: list[Any]) -> CheckOutput:
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            page = pages.pop(0)
+            if isinstance(page, Exception):
+                raise page
+            return page if isinstance(page, bytes) else json.dumps(page).encode(), 0
+
+    return Listed("1", PEM, base_url="http://x")
+
+
+def test_runs_without_a_time_sort_as_the_verdict_sorts_them() -> None:
+    """a run with no time is older than any run with one, as in the verdict's own order"""
+    run = {"status": "completed", "conclusion": "failure", "name": "A"}
+    listing = [{**run, "id": 1, "started_at": "1"}, {**run, "id": 2}]
+    client = _listing_client([{"total_count": 2, "check_runs": listing}])
+    runs, _ = client._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() + 5)
+    assert runs["A"]["id"] == 1
+
+
+def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> None:
+    """a run read from a listing whose later page failed says its output may be older"""
+    one = {"status": "completed", "conclusion": "failure", "name": "A", "id": 1, "started_at": "1"}
+    client = _listing_client(
+        [{"total_count": 101, "check_runs": [one] * 100}, GitHubError(0, "GET", "", "lost")]
+    )
+    client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
+    client._log = lambda *a: "log"  # type: ignore[method-assign]
+    unbounded = {"begun": time.monotonic(), "deadline": None}
+    out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
+    assert isinstance(out, dict)
+    (found,) = out["checks"]
+    assert found["title"].startswith("the listing was cut short") and found["log"] == "log"
+
+
+def test_the_listing_stops_at_the_deadline_and_a_deep_reply_is_unavailable() -> None:
+    """decoding a page is held to the deadline; a reply nested too deep is output unavailable"""
+    run = {"status": "completed", "conclusion": "failure", "name": "A", "id": 1}
+    client = _listing_client([{"total_count": 1, "check_runs": [run]}])
+    runs, lost = client._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() - 1)
+    assert runs == {} and lost.startswith("output unavailable: ")
+    deep = _listing_client([b"[" * 100_000 + b"]" * 100_000])
+    runs, lost = deep._latest(Token("t", "", {}), "o/r", "sha", time.monotonic() + 5)
+    assert runs == {} and lost.startswith("output unavailable: ")
+
+
+def engine_bytes(value: Any) -> int:
+    """Bytes of `value` as the engine's payload converter stores it: the engine's default JSON
+    converter (temporalio.converter.JSONPlainPayloadConverter.to_payload) writes exactly this.
+    Only src/sortyard/engine may import the SDK (tests/test_engine_boundary.py)."""
+    return len(json.dumps(value, separators=(",", ":"), sort_keys=True).encode())
+
+
+def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
+    """with 514 distinct long names the field has its fixed shares: five entries, each name
+    whole or left to its index, the literal conclusion never cut, measured as the engine
+    stores it"""
+    for width in (67, 120, 137, 142, 1_200):
+        names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
+        with world() as w:
+            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            red = ci(call("checking"))
+            assert red is not None
+            detail = red["detail"]
+            assert detail["failed"] == sorted(names), width
+            if width >= 137:  # the whole names leave less than one entry's least: one line
+                assert detail["output"] == NO_ROOM, width
+                assert width > 142 or engine_bytes(red) <= 150_000
+                continue
+            checks = detail["output"]["checks"]
+            assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
+            assert engine_bytes(detail["output"]) <= CAP
+            assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            for e in checks:
+                assert e["check"] == detail["failed"][e["index"]]
+
+
+def test_a_client_without_the_output_call_still_answers_red() -> None:
+    """the lane's own client (HttpGitHub) gives a red verdict with no output, never an error"""
+    with world() as w:
+        red_world(w, ["test"])
+        plain = CiAdapter(HttpGitHub(APP_ID, PEM, base_url=w.port._base), w.target_of)
+        red = plain(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"] == "checks failed: test"
+        assert red["detail"]["output"] == "output unavailable: not read"
+
+
+def test_an_older_run_does_not_replace_a_newer_run_that_cannot_be_read() -> None:
+    """a newer run without an id still stands for the name, whatever is listed after it"""
+    run = {"status": "completed", "started_at": "1", "completed_at": "1", "name": "A"}
+    listing = [
+        {**run, "completed_at": "3", "conclusion": "failure"},  # no id
+        {**run, "id": 5, "conclusion": "failure"},  # older
+    ]
+
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps({"total_count": 2, "check_runs": listing}).encode(), 0
+
+    runs, _ = Listed("1", PEM, base_url="http://x")._latest(
+        Token("t", "", {}), "o/r", "sha", time.monotonic() + 5
+    )
+    assert runs["A"]["id"] is None
+
+
+def test_a_redirect_that_ends_early_is_not_readable_output() -> None:
+    """a truncated redirect is an unreadable log, not a readable one"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"], log=b"one\ntwo\n")
+
+        def cut(seen: Any) -> None:
+            w.fake.truncate = seen.operation == "actions/download-job-logs-for-workflow-run"
+
+        w.fake.arriving = cut
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["output"]["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_a_slow_name_lookup_never_outlasts_the_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    """collection never outlives the owner activity's deadline, a name lookup included: with
+    little time left none starts, and the one that starts has `LOOKUP` held back for it"""
+    import socket
+
+    looked: list[float] = []
+
+    def slow(*args: Any, **more: Any) -> Any:
+        looked.append(time.monotonic())
+        time.sleep(0.3)
+        raise socket.gaierror("slow")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    client = CheckOutput("1", PEM, base_url="http://slow.invalid:1")
+    for lookup, left in ((check_output.LOOKUP, 0.05), (0.5, 0.6)):
+        monkeypatch.setattr(check_output, "LOOKUP", lookup)
+        looked.clear()
+        begun = time.monotonic()
+        by = datetime.fromtimestamp(time.time() + left, UTC).isoformat()
+        out = client.failed_output(
+            Token("t", "", {}), "o/r", "sha", ["test"], {"begun": begun, "deadline": by}
+        )
+        assert time.monotonic() - begun < left + 0.1, (lookup, left)
+        assert len(looked) == (lookup < 1), (lookup, left)
+        assert isinstance(out, dict)
+        assert out["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_an_unreadable_first_page_of_the_output_listing_marks_each_check() -> None:
+    """a failed output listing marks the checks it would have read 'output unavailable', with
+    why; the verdict and the names are as without it"""
+    with world() as w:
+        ci, _ = red_world(w, ["lint", "test"], log=b"L\n")
+        listed = 0
+
+        def lose(seen: Any) -> None:
+            nonlocal listed
+            listed += seen.operation == "checks/list-for-ref"
+            # the verdict's listing is the first; the output's own is the second
+            w.fake.truncate = seen.operation == "checks/list-for-ref" and listed == 2
+
+        w.fake.arriving = lose
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red" and listed == 2
+        assert red["detail"]["failed"] == ["lint", "test"]
+        out = red["detail"]["output"]
+        assert "more" not in out and [e["index"] for e in out["checks"]] == [0, 1]
+        for e in out["checks"]:
+            assert e["title"].startswith("output unavailable: ") and e["log"] == e["title"]
+            assert e["log"] != "output unavailable: not listed"  # why the listing failed
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 0

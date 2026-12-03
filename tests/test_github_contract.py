@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
 from sortyard.release.github import ANNOTATION, HttpReleaseGitHub
+from sortyard.services.check_output import CheckOutput
 from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 
@@ -50,7 +51,7 @@ def refused(call: Callable[[], Any]) -> int:
     return caught.value.status
 
 
-def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
+def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
     """Drive every port call, and every refusal the adapters handle, through the fake."""
     repo = fake.repo(REPO)
     fake.protect(repo, "main", ["test"], strict=True)
@@ -61,10 +62,17 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     found = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert found is not None and (found.number, found.head) == (opened.number, head)
     assert port.required_checks(token, REPO, "main") == ("test",)
-    fake.check(repo, head, "test")
+    fake.check(
+        repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=b"one\0\ntwo\n"
+    )
     assert [(c.name, c.status, c.conclusion) for c in port.checks(token, REPO, head)] == [
-        ("test", "completed", "success")
+        ("test", "completed", "failure")
     ]
+    fake.granted["walwarden"]["actions"] = "read"
+    out = port.failed_output(token, REPO, head, ["test"], {"begun": time.monotonic()})
+    assert isinstance(out, dict)
+    (said,) = out["checks"]
+    assert (said["title"], said["summary"]) == ("T", "S") and said["log"].endswith("one\ntwo")
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.
     assert (
@@ -258,8 +266,16 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
             f"/app/installations/{installation}/access_tokens",
             None,
             {"repositories": ["app"], "permissions": ALL},
-        )
+        ),
+        (
+            "POST",
+            f"/app/installations/{installation}/access_tokens",
+            None,
+            {"repositories": ["app"], "permissions": {"actions": "read"}},
+        ),
     ]
+    job = sent("actions/download-job-logs-for-workflow-run")[0]
+    assert job[:2] == ("GET", f"/repos/{REPO}/actions/jobs/{job[1].split('/')[-2]}/logs")
     listing = {"head": "walwarden:sortyard/ITEM-1", "state": "all", "per_page": "100"}
     assert sent("pulls/list")[0] == ("GET", f"/repos/{REPO}/pulls", listing, None)
     assert sent("pulls/get")[0] == ("GET", f"/repos/{REPO}/pulls/{pull.number}", None, None)
@@ -299,7 +315,7 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
         if seen.operation.startswith("apps/"):
             assert credential.count(".") == 2 and credential != token.value
         else:
-            assert credential == token.value
+            assert credential == token.value or "logs" in seen.operation  # the Actions token
 
 
 def test_the_checks_of_a_commit_are_read_across_pages() -> None:

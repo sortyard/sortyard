@@ -89,8 +89,9 @@ import psycopg
 
 from sortyard.api import auth
 from sortyard.kernel.capabilities import Lane
-from sortyard.lane.github import GitHubError, HttpGitHub, Token
+from sortyard.lane.github import GitHubError, Token
 from sortyard.services import api as api_service
+from sortyard.services.check_output import CheckOutput
 from sortyard.services.github_apps import Apps, apps_from
 
 log = logging.getLogger("sortyard.red_main")
@@ -142,7 +143,7 @@ def _when(text: str) -> datetime:
     return moment.astimezone(UTC)
 
 
-class ActionsGitHub(HttpGitHub):
+class ActionsGitHub(CheckOutput):
     """The reads this service makes, over the kernel's GitHub client (same App, same rules:
     a token never printed, an error that carries no reply body)."""
 
