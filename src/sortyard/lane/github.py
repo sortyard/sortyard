@@ -460,7 +460,7 @@ class _Adapter:
 
     def observe(self, call: Payload) -> Observation:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
-        stop = time.monotonic() + STEP_TIMEOUT.total_seconds() - 10  # the owner step's deadline
+        stop = time.monotonic() + min(STEP_TIMEOUT.seconds - 10, call.get("limit_seconds") or 1e9)
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)

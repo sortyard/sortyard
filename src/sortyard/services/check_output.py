@@ -21,6 +21,7 @@ sees only the port.
 from __future__ import annotations
 
 import copy
+import hashlib
 import http.client
 import json
 import math
@@ -44,6 +45,7 @@ from sortyard.lane.github import (
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
 ROOM, SECONDS = 120_000, 15  # all summaries and logs together; one deadline for the reads
 FETCHED, BYTES = 5, 149_000  # checks whose output is read; bytes of names and output as JSON
+NAME, WHY = 66, 80  # bytes (as JSON) of a check's name, and of why a read failed
 NOT_FETCHED = f"output not fetched (more than {FETCHED} failed checks)"
 CAP = 16_000_000  # bytes of any one reply
 UNREAD = "unavailable: "
@@ -65,9 +67,27 @@ def _clean(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 6] + " [cut]"
 
 
+def _bytes(text: str, size: int) -> str:
+    """The start of `text` that is at most `size` bytes as JSON (escapes count)."""
+    while len(json.dumps(text)) > size:
+        text = text[: max(len(text) * size // len(json.dumps(text)) - 1, 0)]
+    return text
+
+
+def _name(name: str) -> str:
+    """A check's name as the lane carries it: bounded, no NUL, and the same on every look. A name
+    cut ends in a hash of the whole, so names that share a prefix stay distinct."""
+    text = _clean(name, TITLE)
+    if len(json.dumps(text)) <= NAME and text == name:
+        return text
+    return (
+        _bytes(text, NAME - 8) + "~" + hashlib.sha256(name.encode(errors="replace")).hexdigest()[:6]
+    )
+
+
 def _why(error: Exception) -> str:
     """Why a read failed, as text that is safe in the finding (no NUL, bounded)."""
-    return _clean(getattr(error, "said", None) or type(error).__name__, 300)
+    return _bytes(_clean(getattr(error, "said", None) or type(error).__name__, 300), WHY)
 
 
 def _done(run: dict[str, Any]) -> bool:
@@ -94,31 +114,30 @@ def _share(entries: list[dict[str, str]]) -> None:
 
 def _fit(entries: list[dict[str, str]]) -> list[dict[str, str]]:
     """The entries as the engine stores them (JSON), with the check names the lane carries twice
-    more (the finding and `failed`), in at most `BYTES` bytes. The names are cut (all to the same
-    length) until every entry could be a marker and fit; then the largest entries that hold text
-    are replaced, each by a marker that names its check, until the whole fits. The markers of
-    the checks not fetched stay."""
+    more (the finding and `failed`), in at most `BYTES` bytes. The names are bounded one by one
+    (`NAME`), the same on every look. When the whole is over: the reasons repeated for checks
+    with no output are shortened, then the summaries and logs are cut together, ever shorter,
+    and what still does not fit is replaced by a marker that names its check."""
+    names = [entry["check"] for entry in entries]
+    fixed = len(json.dumps(CHECKS_FAILED + ", ".join(names))) + len(json.dumps(names))
 
-    def names() -> int:
-        names = [entry["check"] for entry in entries]
-        return len(json.dumps(CHECKS_FAILED + ", ".join(names))) + len(json.dumps(names))
+    def over() -> bool:
+        return len(json.dumps(entries)) + fixed > BYTES
 
-    def marker(entry: dict[str, str]) -> dict[str, str]:
-        return {"check": entry["check"], "output": "truncated: over budget"}
-
-    for limit in (TITLE, 64, 32, 16, 8, 4, 2, 1):
-        for entry in entries:
-            entry["check"] = entry["check"][:limit]
-        marked = [marker(e) if "summary" in e else e for e in entries]
-        if len(json.dumps(marked)) + names() <= BYTES:
-            break
-    for big in sorted(
-        (n for n, e in enumerate(entries) if "summary" in e),
-        key=lambda n: -len(json.dumps(entries[n])),
-    ):
-        if len(json.dumps(entries)) + names() <= BYTES:
-            break
-        entries[big] = marker(entries[big])
+    for entry in reversed(entries):
+        if over() and len(entry.get("output", "")) > 48:
+            entry["output"] = "unavailable: reason cut (output budget)"
+    texts = [e for e in entries if "summary" in e]
+    for limit in (2000, 1000, 500, 250, 100, 40):
+        for entry in texts if over() else ():
+            entry["summary"] = _clean(entry["summary"], limit)
+            if len(entry.get("log", "")) > limit + 100:
+                entry["log"] = _clean(entry["log"], limit + 100)
+    for entry in sorted(texts, key=lambda e: -len(json.dumps(e))):
+        if over():
+            name = entry["check"]
+            entry.clear()
+            entry.update(check=name, output="truncated: over budget")
     return entries
 
 
@@ -236,7 +255,7 @@ class CheckOutput(HttpGitHub):
         for name in names:  # every entry first, so a slow log costs no other check its output
             run = runs.get(name)
             if run is not None and name not in first:
-                entries.append({"check": _clean(name, TITLE), "output": NOT_FETCHED})
+                entries.append({"check": _name(name), "output": NOT_FETCHED})
                 continue
             if run is None or str(run.get("conclusion")) in PASSED or not _done(run):
                 now = (
@@ -244,11 +263,11 @@ class CheckOutput(HttpGitHub):
                     if run is None
                     else "not read: its latest run has since passed or is running again"
                 )
-                entries.append({"check": _clean(name, TITLE), "output": now})
+                entries.append({"check": _name(name), "output": now})
                 continue
             out = run.get("output") if isinstance(run.get("output"), dict) else None
             entry = {
-                "check": _clean(name, TITLE),
+                "check": _name(name),
                 "conclusion": _clean(run.get("conclusion"), TITLE),
                 "title": (
                     _clean(out.get("title"), TITLE) or "(none given)"
@@ -285,6 +304,8 @@ class CheckOutput(HttpGitHub):
         client = self._within(stop)
         for entry, run in reads:
             try:
+                if time.monotonic() >= stop:  # before a token: the caller has gone on
+                    raise GitHubError(0, "GET", "", "not read: time is spent")
                 if logs is None:  # one token for every log; a refusal is the same for each
                     try:
                         logs = client.token(repository, READ)
@@ -292,7 +313,7 @@ class CheckOutput(HttpGitHub):
                         logs = error
                 if isinstance(logs, Exception):
                     raise logs
-                if time.monotonic() >= stop:  # after the token: the caller may have gone on
+                if time.monotonic() >= stop:  # after the token as well
                     raise GitHubError(0, "GET", "", "not read: time is spent")
                 entry["tail"] = client._log(logs, repository, int(run["id"]), LOG, stop)
                 entry.pop("log")
