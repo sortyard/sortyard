@@ -45,9 +45,11 @@ function defang(v: unknown, depth: number, inComponent = false): unknown {
   if (within && isBinding(o)) return o;
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
-    // Inside a component only a data binding may use a reserved key; any other reserved key would make
-    // the processor discard the whole surface, so it is renamed and the prop is simply malformed.
-    else own(out, within && risky(k) ? fresh(out, rename(k)) : k, DATA_KEYS.has(k) && !within ? x : defang(x, depth + 1, within));
+    // Inside a component's props only a data binding may use a reserved key; any other reserved key
+    // would make the processor discard the whole surface, so it is renamed and the prop is simply
+    // malformed. The component's own keys are left as sent: `@catalogId` routes it to a catalog, and
+    // a component asking for an unregistered catalog must still be rejected, not rendered by ours.
+    else own(out, inComponent && risky(k) ? fresh(out, rename(k)) : k, DATA_KEYS.has(k) && !within ? x : defang(x, depth + 1, within));
   }
   return out;
 }

@@ -316,3 +316,14 @@ test("a malformed fragment behind a recognised view prefix still shows the no-vi
   expect((await screen.findByRole("status")).textContent).toContain("No view at");
   window.location.hash = "";
 });
+
+test("row-link segment boundaries survive: an escaped slash is not a separator", async () => {
+  const { routeFromHash } = await import("./Shell");
+  window.location.hash = "#/overview/a%2Fb/c";
+  const one = routeFromHash();
+  window.location.hash = "#/overview/a/b%2Fc";
+  const two = routeFromHash();
+  expect(one.segments).toEqual(["overview", "a/b", "c"]);
+  expect(two.segments).toEqual(["overview", "a", "b/c"]);
+  window.location.hash = "";
+});

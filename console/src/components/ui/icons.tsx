@@ -1,5 +1,6 @@
-// The lucide icon the copied-in Trace uses, inline (lucide-react is not a
-// dependency: it and its licence notice would cost bundle bytes the cap does not have).
+// The lucide icon the copied-in Trace uses, inline (lucide-react is not a dependency: it would cost
+// bundle bytes the cap does not have). Lucide is ISC, its icons derived in part from Feather (MIT);
+// both notices ship in THIRD-PARTY-NOTICES.txt (console/scripts/manifest.mjs).
 import type { ComponentProps } from "react";
 
 const icon = (d: string) =>

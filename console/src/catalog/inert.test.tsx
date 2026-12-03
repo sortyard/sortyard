@@ -533,3 +533,39 @@ test("a binding to /constructor renders nothing from it and keeps every sibling,
     r.unmount();
   }
 });
+
+// Table cells: hostile row values in every column kind (text, link, state, count, age) are text,
+// checked per kind, and each cell's DOM structure equals that of a benign value's.
+describe("Table cells", () => {
+  const entry = REGISTRY.find((e) => e.name === "Table")!;
+  const KINDS = ["text", "link", "state", "count", "age"];
+  // Tags and attribute names of an element tree, with every text node dropped.
+  const skeleton = (el: Element): string =>
+    `<${el.tagName.toLowerCase()} ${el.getAttributeNames().sort().join(",")}>${Array.from(el.children).map(skeleton).join("")}</>`;
+  const cellOf = (shape: (typeof SHAPES)[string], kind: string, value: string) => {
+    const props = {
+      columns: [{ key: "v", header: "head", kind }],
+      rows: { "@path": "/rows" },
+      route: "/overview/{id}",
+      linkFields: [{ name: "id", field: "v" }],
+    };
+    const r = show(shape(component(entry, props), { rows: [{ v: value }] }));
+    const td = r.container.querySelector("tbody td")!;
+    return { r, td };
+  };
+  for (const kind of KINDS)
+    test.each(HOSTILE)(`${kind}: %s`, (h) => {
+      for (const [shapeName, shape] of Object.entries(SHAPES)) {
+        const base = cellOf(shape, kind, "benign");
+        const baseSkeleton = skeleton(base.td);
+        cleanup();
+        const { td } = cellOf(shape, kind, h);
+        expect(td.textContent, `${shapeName} ${kind} text`).toBe(h);
+        expect(textNodes(td).filter((t) => t === h), shapeName).toHaveLength(1);
+        expect(skeleton(td), `${shapeName} ${kind} structure`).toBe(baseSkeleton);
+        for (const el of Array.from(td.querySelectorAll("*")))
+          for (const a of Array.from(el.attributes)) expect(a.name === "href" ? a.value.startsWith("#/overview/") : !a.value.includes(h), shapeName).toBe(true);
+        cleanup();
+      }
+    });
+});

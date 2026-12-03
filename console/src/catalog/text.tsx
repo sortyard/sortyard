@@ -33,6 +33,9 @@ export function safeHttpUrl(value: unknown): string | null {
 /** The routes Shell resolves today: the schema's list, the one source (SY-DEC-023). */
 export const ROUTES: readonly string[] = $defs.Route.enum;
 
+const ROW_ROUTE = new RegExp($defs.RowRoute.pattern);
+/** Whether a string is a Table row-link route template (the schema's RowRoute). */
+export const isRowRoute = (t: string): boolean => ROW_ROUTE.test(t);
 const PLACEHOLDER = /\{([A-Za-z][A-Za-z0-9_]*)\}/g;
 const SEGMENT = /^[A-Za-z0-9._~-]+$/;
 
@@ -41,9 +44,13 @@ const SEGMENT = /^[A-Za-z0-9._~-]+$/;
  * a route Shell does not resolve, a param the template does not use or one it lacks, a repeated
  * param name, or a value that is not one plain segment or cannot be encoded. Never throws.
  */
-export function routeHref(template: unknown, params: readonly { name: unknown; value: unknown }[]): string | null {
+export function routeHref(
+  template: unknown,
+  params: readonly { name: unknown; value: unknown }[],
+  rowTemplate = false,
+): string | null {
   const t = literal(template);
-  if (!ROUTES.includes(t)) return null;
+  if (!ROUTES.includes(t) && !(rowTemplate && ROW_ROUTE.test(t))) return null;
   const used = new Set(Array.from(t.matchAll(PLACEHOLDER), (m) => m[1]));
   const byName = new Map<string, string>();
   for (const p of params) {
@@ -53,9 +60,13 @@ export function routeHref(template: unknown, params: readonly { name: unknown; v
   let path = t;
   for (const name of used) {
     const v = byName.get(name);
-    if (v === undefined || !SEGMENT.test(v) || v === "." || v === "..") return null;
+    // A row template takes any nonempty value, percent-encoded; a Link param stays a plain segment.
+    if (v === undefined || v === "" || (!rowTemplate && !SEGMENT.test(v))) return null;
     try {
-      path = path.split(`{${name}}`).join(encodeURIComponent(v));
+      // encodeURIComponent leaves `.` and `..` as they are, which a URL resolves as dot segments:
+      // encoded as %2E they stay one segment, which Shell decodes after splitting the path.
+      const encoded = /^\.{1,2}$/.test(v) ? v.replace(/\./g, "%2E") : encodeURIComponent(v);
+      path = path.split(`{${name}}`).join(encoded);
     } catch {
       return null;
     }

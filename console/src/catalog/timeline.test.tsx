@@ -112,3 +112,34 @@ test("a malformed field value does not discard the surface or its siblings", () 
     cleanup();
   }
 });
+
+test("a collapsed JSON body is held as recorded and only re-indented on expansion; deep nesting stays small", () => {
+  const deep = "[".repeat(2000) + "1" + "]".repeat(2000);
+  const { container } = show([{ title: "deep", status: "done", body: deep }]);
+  const [e] = entriesOf(container);
+  const part = () => e.querySelector("[data-slot=trace-collapsible-content]")!.textContent!;
+  expect(part()).toBe(deep);
+  open(e);
+  // Indentation is capped, so the output grows linearly with depth.
+  expect(part().length).toBeLessThan(deep.length * 40);
+  expect(part().replace(/\s/g, "")).toBe(deep);
+});
+
+test("a component asking for another catalog keeps its @catalogId and is not rendered by Sortyard's", () => {
+  const V = "1.0";
+  const { container } = render(
+    <Surfaces
+      messages={[
+        { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+        {
+          version: V,
+          updateComponents: {
+            surfaceId: "s",
+            components: [{ id: "root", component: "Timeline", "@catalogId": "https://example.com/other", entries: [{ title: "foreign", status: "done" }] }],
+          },
+        },
+      ]}
+    />,
+  );
+  expect(container.textContent).not.toContain("foreign");
+});

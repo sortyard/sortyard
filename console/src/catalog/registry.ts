@@ -5,7 +5,7 @@
 // new entry is covered by the hostile-string test without editing it.
 import type { ReactComponentImplementation } from "@a2ui/react";
 import { Catalog } from "@a2ui/web_core";
-import { BadgeComponent, CardComponent, Column, Heading, Link, Row, Stat, TextComponent, Timeline } from "./components";
+import { BadgeComponent, CardComponent, Column, Heading, Link, Row, Stat, Table, TextComponent, Timeline } from "./components";
 
 export const CATALOG_ID = "https://sortyard.ai/spec/console-catalog.schema.json";
 
@@ -26,6 +26,11 @@ export const REGISTRY: RegistryEntry[] = [
   { name: "Text", base: { text: "Text" }, impl: TextComponent as never },
   { name: "Stat", base: { label: "Label", value: "1" }, impl: Stat as never },
   { name: "Badge", base: { text: "Badge", tone: "neutral" }, impl: BadgeComponent as never },
+  {
+    name: "Table",
+    base: { columns: [{ key: "name", header: "Name", kind: "text" }], rows: { "@path": "/rows" } },
+    impl: Table as never,
+  },
   { name: "Link", base: { label: "Link", route: "/overview" }, impl: Link as never },
   { name: "Timeline", base: { entries: [] }, impl: Timeline as never },
 ];
