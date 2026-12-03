@@ -15,7 +15,7 @@ expiring, refresh-failed, expired, or unknown (set some other way, so nothing is
 A provider with no credential is missing, by having none listed.
 
 Workspace-level credentials only (I98): every sign-in is the workspace's, and only a
-workspace-wide admin starts, polls or cancels one.
+workspace-wide admin or operator starts, polls, submits or cancels one (SY-DEC-033).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from typing import Any, NamedTuple
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard.api import credentials, store
+from sortyard.api import credentials, permissions, store
 from sortyard.api.handlers import Reply, Request, closed, handles, workspace_wide
 from sortyard.api.store import ApiError, Doc, conflict, not_found, unprocessable
 from sortyard.api.subscription_ports import (
@@ -49,6 +49,8 @@ CODEX_EXPIRING = timedelta(days=3)
 #: A Claude long-lived token this close to its expiry is expiring.
 CLAUDE_EXPIRING = timedelta(days=30)
 PROVIDERS = {"claude": "byos/claude", "codex": "byos/codex"}
+#: The roles that sign a subscription in, and so may see a pending sign-in (SY-DEC-033).
+SIGNS_IN = permissions.OPERATIONS["startCodexSignIn"].roles
 
 _FLOW = (
     "SELECT flow_id, provider, name, state, reason, device_auth_id, user_code,"
@@ -295,7 +297,7 @@ def cancel_codex_sign_in(req: Request) -> Reply:
     creds = _credentials(req)
     row = _locked_flow(req, "codex")
     if row["state"] == "pending":
-        who = req.actor.get("id") or "an admin"
+        who = req.actor.get("id") or "an admin or operator"
         row = _end(req, row["flow_id"], "failed", f"cancelled by {who}")
     return Reply(200, _view(row, creds.codex.verification_url))
 
@@ -518,7 +520,7 @@ def cancel_claude_sign_in(req: Request) -> Reply:
                 "too late to cancel: the sign-in is storing the credential; poll it to its end",
                 "sign_in_storing",
             )
-        who = req.actor.get("id") or "an admin"
+        who = req.actor.get("id") or "an admin or operator"
         row = _end(req, row["flow_id"], "failed", f"cancelled by {who}")
     return Reply(200, _claude_view(row))
 
@@ -624,8 +626,8 @@ def list_subscriptions(req: Request) -> Reply:
         items.append({"provider": provider, "kind": kind, "credentials": named})
     body: Doc = {"items": items}
     # A pending sign-in can be resumed by whoever may finish it: its user code signs the
-    # workspace in, so only a workspace-wide admin sees it.
-    if req.principal.role == "admin" and req.principal.project_id is None:
+    # workspace in, so only a workspace-wide admin or operator sees it (SY-DEC-033).
+    if req.principal.role in SIGNS_IN and req.principal.project_id is None:
         _expire_lapsed(req)
         with req.conn.cursor(row_factory=dict_row) as cursor:
             pending = cursor.execute(
