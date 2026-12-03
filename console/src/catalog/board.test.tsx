@@ -75,6 +75,14 @@ describe("Board", () => {
     );
   });
 
+  test("id_param defaults to the template's one placeholder; an id with a slash is one encoded segment", () => {
+    const c = board({ items: [{ ...items[0], id: "group/ITEM-1" }], group_by: "state", route: "/overview/{id}" });
+    expect(c.querySelector("a")?.getAttribute("href")).toBe("#/overview/group%2FITEM-1");
+    cleanup();
+    const d = board({ items, group_by: "state" });
+    expect(d.querySelectorAll("a").length).toBe(4);
+  });
+
   test("a route that is unknown, or lacks the id_param's placeholder, leaves cards unlinked", () => {
     expect(board({ items, group_by: "state", route: "/nowhere" }).querySelector("a")).toBeNull();
     cleanup();

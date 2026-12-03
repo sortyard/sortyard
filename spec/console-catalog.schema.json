@@ -380,7 +380,7 @@
     },
     "Board": {
       "type": "object",
-      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (with `id_param`, when given, set to the item's id). No drag: a Board never writes.",
+      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/overview/{id}`; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
       "required": [
         "id",
         "component",

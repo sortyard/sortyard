@@ -397,14 +397,14 @@ export const Board = define(
       }
       col.items.push(item);
     }
-    const hrefOf = (item: Resolved): string | null => {
-      if (literal(p.route) === "") return null;
-      const param = typeof p.id_param === "string" ? [{ name: p.id_param, value: literal(item.id) }] : [];
-      return routeHref(p.route, param);
-    };
+    // Defaults: the item route, and its one placeholder as the id param.
+    const route = literal(p.route) === "" ? "/overview/{id}" : literal(p.route);
+    const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
+    const idParam = typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
+    const hrefOf = (item: Resolved): string | null =>
+      routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: literal(item.id) }], { encodeAny: true });
     // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
-    const probe = typeof p.id_param === "string" ? [{ name: p.id_param, value: "x" }] : [];
-    const unlinked = literal(p.route) !== "" && routeHref(p.route, probe) === null;
+    const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
     const note = unlinked ? (
       <p className="break-words text-xs text-slate-500">
         Cards not linked: <InertText value={p.route} />

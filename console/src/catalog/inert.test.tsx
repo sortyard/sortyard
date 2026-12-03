@@ -130,7 +130,9 @@ function dom(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return "#text";
   if (!(node instanceof Element)) return "";
   const attrs = Array.from(node.attributes)
-    .map((a) => `${a.name}=${JSON.stringify(a.value)}`)
+    // A Board card's href carries its item's id, percent-encoded as one segment: the one value that
+    // belongs in the URL. Its path stays in the comparison; the id does not.
+    .map((a) => `${a.name}=${JSON.stringify(a.name === "href" ? a.value.replace(/^(#\/overview\/).*$/, "$1<id>") : a.value)}`)
     .sort()
     .join(" ");
   return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map(dom).join("")}</>`;

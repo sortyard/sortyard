@@ -21,6 +21,8 @@ function initialTheme(): "light" | "dark" {
 interface Route {
   path: string;
   bad: boolean;
+  /** The id in `overview/<id>` (one encoded segment), else undefined. */
+  item?: string;
 }
 function routeFromHash(): Route {
   const raw = window.location.hash.replace(/^#/, "");
@@ -31,7 +33,10 @@ function routeFromHash(): Route {
   } catch {
     bad = true;
   }
-  return { path: decoded.replace(/^\/+/, ""), bad };
+  let item: string | undefined;
+  const segs = raw.replace(/^\/+/, "").split("/");
+  if (!bad && segs[0] === "overview" && segs.length === 2 && segs[1] !== "") item = decodeURIComponent(segs[1]);
+  return { path: decoded.replace(/^\/+/, ""), bad, item };
 }
 const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.path.split("/")[0]));
 
@@ -100,6 +105,7 @@ export function Shell({
   }
 
   const noView = route.path !== "" && !viewOf(route);
+  const itemId = noView ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -177,7 +183,20 @@ export function Shell({
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
+            {noView ? null : active === "settings" ? (
+              <Settings session={session} />
+            ) : itemId !== undefined ? (
+              <div className="flex flex-col gap-2">
+                <h1 className="text-xl font-semibold">
+                  Item <span className="break-all">{itemId}</span>
+                </h1>
+                <a href="#/overview" className="text-sm underline">
+                  Back to Overview
+                </a>
+              </div>
+            ) : (
+              children
+            )}
           </section>
         </main>
       </div>

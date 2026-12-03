@@ -41,7 +41,12 @@ const SEGMENT = /^[A-Za-z0-9._~-]+$/;
  * a route Shell does not resolve, a param the template does not use or one it lacks, a repeated
  * param name, or a value that is not one plain segment or cannot be encoded. Never throws.
  */
-export function routeHref(template: unknown, params: readonly { name: unknown; value: unknown }[]): string | null {
+export function routeHref(
+  template: unknown,
+  params: readonly { name: unknown; value: unknown }[],
+  // An item id may hold `/`: encoded it is still one segment, and Shell reads the hash segment-wise.
+  opts: { encodeAny?: boolean } = {},
+): string | null {
   const t = literal(template);
   if (!ROUTES.includes(t)) return null;
   const used = new Set(Array.from(t.matchAll(PLACEHOLDER), (m) => m[1]));
@@ -53,9 +58,12 @@ export function routeHref(template: unknown, params: readonly { name: unknown; v
   let path = t;
   for (const name of used) {
     const v = byName.get(name);
-    if (v === undefined || !SEGMENT.test(v) || v === "." || v === "..") return null;
+    if (v === undefined || v === "" || v === "." || v === "..") return null;
+    if (!opts.encodeAny && !SEGMENT.test(v)) return null;
     try {
-      path = path.split(`{${name}}`).join(encodeURIComponent(v));
+      path = path
+        .split(`{${name}}`)
+        .join(encodeURIComponent(v).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`));
     } catch {
       return null;
     }
