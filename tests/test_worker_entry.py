@@ -434,7 +434,7 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     findings = [{"key": "k", "text": "漢" * 600}, {"key": "second", "text": "x"}]
     result = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
-    assert result["finding"] == "k" and result["dropped"] == 1
+    assert result["finding"] == "k" and "dropped" not in result  # both kept, the text shortened
     assert 100 < len(result["findings"][0]["text"]) < 600
     assert set(result["findings"][0]["text"]) == {"漢"}
 
@@ -1230,3 +1230,17 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
         finally:
             sleeper.kill()
             sleeper.wait()
+
+
+def test_a_cut_never_drops_a_security_or_data_loss_finding() -> None:
+    """Eight data-loss findings of full length all reach the result: their texts are shortened
+    before anything is dropped, and only ordinary findings are dropped after that."""
+    risky = [{"key": f"loss{n}", "text": "y" * 600, "kind": "data-loss"} for n in range(8)]
+    ordinary = [{"key": f"o{n}", "text": "x" * 600} for n in range(30)]
+    result = entry._verdict(
+        json.dumps({"verdict": "findings", "findings": [*ordinary, *risky]}), "a" * 40
+    )
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    assert [f["key"] for f in result["findings"] if "kind" in f] == [f["key"] for f in risky]
+    alone = entry._verdict(json.dumps({"verdict": "findings", "findings": risky}), "a" * 40)
+    assert len(alone["findings"]) == 8 and "dropped" not in alone

@@ -40,7 +40,9 @@ optional credentials.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
   SORTYARD_API_URL                            the Sortyard API, where a verify round files the
-  SORTYARD_API_TOKEN_FILE                     findings it was not asked for as backlog entries
+  SORTYARD_API_TOKEN_FILE                     findings it was not asked for as backlog entries;
+                                              a token is of one workspace, so "{workspace}" in
+                                              the path is each workspace's id (a file per one)
                                               (SY-DEC-024); both, or none: with none they are
                                               logged and not filed, and the merge is not held
 
@@ -293,7 +295,7 @@ def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str
     repeated step files it once and no id is an item's own."""
     github = github_apps(settings)
 
-    def file(call: Mapping[str, Any]) -> None:
+    def file_one(call: Mapping[str, Any]) -> None:
         tenant, item, found = str(call["tenant"]), str(call["item"]), call["finding"]
         if settings.api_url is None or settings.api_token_file is None:
             log.warning("review finding %s of %s not filed: no API configured", found["key"], item)
@@ -311,7 +313,9 @@ def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str
             spec.repository,
             branch_of(item),
         )
-        token_file = pathlib.Path(settings.api_token_file)
+        if "/" in tenant or tenant.startswith("."):
+            raise LookupError(f"workspace {tenant!r} cannot name a token file")
+        token_file = pathlib.Path(settings.api_token_file.replace("{workspace}", tenant))
         digest = hashlib.sha256(f"{item}\n{found['key']}".encode()).hexdigest()[:16]
         api = KernelApi(settings.api_url, tenant, lambda: token_file.read_text().strip())
         api.create_entry(
@@ -329,6 +333,13 @@ def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str
                 "lane": spec.lane,
             }
         )
+
+    def file(call: Mapping[str, Any]) -> None:
+        try:
+            file_one(call)
+        except Exception:  # the item is never held for it: say so here, then let the step fail
+            log.exception("review finding of %s not filed", call["item"])
+            raise
 
     return file
 

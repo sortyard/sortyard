@@ -291,9 +291,11 @@ spec:
         - name: api-token
           secret:
             secretName: {{ $apiSecret }}
+            {{- if not (contains "{workspace}" $k.api.tokenSecretKey) }}
             items:
               - key: {{ $k.api.tokenSecretKey }}
                 path: {{ $k.api.tokenSecretKey }}
+            {{- end }}
         {{- with $k.github.apps }}
         {{- include "sortyard.github.appVolumes" $ | nindent 8 }}
         {{- end }}

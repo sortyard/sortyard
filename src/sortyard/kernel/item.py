@@ -132,20 +132,15 @@ def register(
     registry.workflow(ITEM_WORKFLOW)(item_workflow)
 
 
-async def _verified(
-    ctx: Context, who: Payload, recorded: list[dict[str, Any]], answer: str, detail: Payload
-) -> tuple[str, dict[str, Any]]:
-    """A verify round (SY-DEC-024): a repeated or security or data-loss finding blocks and joins
-    `recorded`; other findings are filed when it approved (it noticed them), else they block."""
+async def _verified(ctx: Context, who: Payload, recorded: list[Any], detail: Payload) -> Any:
+    """A verify round (SY-DEC-024): a repeated or new security or data-loss finding blocks, the
+    new one joins `recorded`; any other finding is filed in the backlog and blocks nothing."""
     listed = detail.get("findings") or []
     seen = {f["key"] for f in recorded}
     fresh = [f for f in listed if f["key"] not in seen and f.get("kind") in BLOCKING]
     blocking = fresh + [f for f in listed if f["key"] in seen]  # a new one leads: not cut short
-    other = [f for f in listed if f not in blocking]
     recorded += fresh
-    if answer == "findings" and not blocking:
-        blocking, other = other, []
-    for found in other:
+    for found in (f for f in listed if f not in blocking):
         with contextlib.suppress(StepFailed, LimitPassed):  # never held for a filing
             await ctx.step(FILE_STEP, {**who, "finding": found, "head": detail.get("head")})
     if blocking:
@@ -377,7 +372,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     retries_used: dict[str, int] = {}
     findings: list[str] = []
     rounds = 0  # stays entered with a finding since a person last decided
-    recorded: list[dict[str, Any]] | None = None  # the review findings, once reviewed (v4)
+    recorded: list[dict[str, Any]] = []  # the review findings (v4)
+    full = 0  # the dispatch of the item's one full review (v4); 0: not yet
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -548,11 +544,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "cause": move["cause"],
                 "action": move.get("action"),
                 "detail": detail | {"recorded": recorded}
-                if state.name == REVIEWING and recorded is not None
+                if state.name == REVIEWING and full
                 else detail,
                 # What is left of the stay's limit: work the owner starts need not outlive it.
                 "limit_seconds": None if left is None else left.total_seconds(),
             }
+            if table.version > 3 and state.name == REVIEWING and not full:
+                full = dispatch  # this stay is the full review, whatever it ends in
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
             except (LimitPassed, StepFailed) as error:
@@ -587,10 +585,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         else:
             retries_used.pop(state.name, None)
             if table.version > 3 and state.name == REVIEWING and outcome[0] in ANSWERED:
-                if recorded is None:  # the item's first review: its findings are the record
-                    recorded = list(outcome[1].get("findings") or [])
+                if dispatch == full:  # the item's one full review: its findings are the record
+                    recorded += outcome[1].get("findings") or []
                 elif outcome[1].get("findings"):
-                    outcome = await _verified(ctx, who, recorded, *outcome)
+                    outcome = await _verified(ctx, who, recorded, outcome[1])
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

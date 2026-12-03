@@ -234,11 +234,20 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
-    while not fits() and len(kept) > 1:
+    cut = TEXT_LIMIT
+
+    def shrink(floor: int) -> None:
+        nonlocal cut
+        while not fits() and cut > floor:
+            cut = cut * 9 // 10
+            for found in kept:
+                found["text"] = found["text"][:cut]
+
+    shrink(200)  # every finding, shortened, before any is dropped
+    while not fits() and len(kept) > 1 and "kind" not in kept[-1]:  # then ordinary ones, last first
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
-    while not fits() and len(kept[0]["text"]) > 1:
-        kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
+    shrink(1)
     return result
 
 

@@ -1846,11 +1846,34 @@ def test_a_new_finding_of_a_verify_round_is_filed_and_does_not_block() -> None:
     ]
 
 
-def test_a_verify_round_that_answers_findings_never_approves_on_new_ones_alone() -> None:
-    """Only an approval says the recorded findings are fixed and CI is green."""
-    fakes, result = reviewed([review(first("k1")), review(first("edge")), {"outcome": "approved"}])
-    assert result["state"] == "merged" and fakes.states().count("fixing") == 2
-    assert fakes.filed == []
+def test_a_verify_round_that_answers_findings_with_only_new_ones_files_them_and_approves() -> None:
+    """A verify round names a recorded finding that is not fixed as a finding: new ordinary
+    ones alone leave every recorded one fixed. They are filed and block nothing."""
+    fakes, result = reviewed([review(first("k1")), review(first("edge"))])
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 1
+    assert [f["finding"] for f in fakes.filed] == [first("edge")]
+
+
+def test_a_review_that_ended_in_capacity_is_still_the_items_full_review() -> None:
+    """The item's first reviewing stay is its one full review, whatever it ended in: the next
+    stay is a verify round (SY-DEC-024)."""
+    wait = timedelta(seconds=7200 + CAPACITY_MARGIN)
+    fakes = Fakes(script={"reviewing": [None, {"outcome": "approved"}]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            now = (await k.clock.now()).timestamp()
+            reset = datetime.fromtimestamp(now + 7200, UTC).isoformat()
+            capacity = {"outcome": "capacity", "detail": {"head": "h", **capacity_wait(reset, now)}}
+            fakes.script["reviewing"][0] = capacity
+            identifier = await k.start()
+            await k.idle_in(identifier, "waiting")
+            await k.clock.advance(wait)
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    first_call, second_call = fakes.calls_for("reviewing")
+    assert "recorded" not in first_call["detail"] and second_call["detail"]["recorded"] == []
 
 
 def test_a_new_security_finding_is_fixed_though_a_repeated_one_comes_first() -> None:

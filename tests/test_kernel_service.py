@@ -20,6 +20,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any
 
+import psycopg
 import pytest
 from cryptography.hazmat.primitives import serialization
 
@@ -482,3 +483,64 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
     asyncio.run(scenario())
     (warned,) = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert warned.args is not None and "X" in warned.args
+
+
+def test_a_finding_is_filed_with_the_token_of_the_items_workspace(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token belongs to one workspace, so `{workspace}` in the token file's path is the item's
+    workspace; a workspace that cannot name a file is not filed for (SY-DEC-024)."""
+    for workspace in ("acme", "other"):
+        (tmp_path / workspace).write_text(f"token-of-{workspace}\n")
+    env = {
+        **environment(tmp_path),
+        "SORTYARD_API_URL": "http://api.test",
+        "SORTYARD_API_TOKEN_FILE": str(tmp_path / "{workspace}"),
+    }
+    settings = kernel.Settings.from_env(env)
+    used: list[tuple[str, str]] = []
+
+    class Api:
+        def __init__(self, url: str, workspace: str, token: Any) -> None:
+            self.workspace, self.token = workspace, token
+
+        def create_entry(self, body: Mapping[str, Any]) -> None:
+            used.append((self.workspace, self.token()))
+
+    class Rows:
+        def execute(self, *_: Any) -> Any:
+            return type("Row", (), {"fetchone": lambda self: ("project-1",)})()
+
+        def __enter__(self) -> Rows:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+    runtime = type(
+        "Rt",
+        (),
+        {"items": type("It", (), {"spec": lambda self, tenant, item: Spec()})()},
+    )()
+    monkeypatch.setattr(kernel, "KernelApi", Api)
+    monkeypatch.setattr(kernel, "github_apps", lambda _: Github())
+    monkeypatch.setattr(psycopg, "connect", lambda *_: Rows())
+    file = kernel.backlog_filer(settings, runtime)
+    found = {"key": "edge", "text": "an edge"}
+    for tenant in ("acme", "other"):
+        file({"tenant": tenant, "item": "ITEM-1", "finding": found, "head": "a" * 40})
+    assert used == [("acme", "token-of-acme"), ("other", "token-of-other")]
+    with pytest.raises(LookupError):
+        file({"tenant": "../x", "item": "ITEM-1", "finding": found, "head": "a" * 40})
+
+
+class Spec:
+    repository, base, lane = "acme/repo", "main", "walwarden"
+
+
+class Github:
+    def token(self, repository: str, permissions: Mapping[str, str]) -> str:
+        return "t"
+
+    def find_pull(self, token: str, repository: str, branch: str) -> Any:
+        return None
