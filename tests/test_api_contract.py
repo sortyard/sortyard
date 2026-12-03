@@ -177,6 +177,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "item_id": "item-1",
         "backlog_entry_id": "bl-contract",
         "stage": "build",
+        "source": "byok",
+        "provider": "anthropic",
+        "name": "contract",
     }
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
@@ -214,6 +217,7 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
     "rankBacklogEntry": {"to": "top"},
     "dropBacklogEntry": {"reason": "the contract test drops it"},
@@ -322,6 +326,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listItemProjects", "grooming-agent", 200),
     ("getProviderConfig", "conductor", 200),
     ("updateProviderConfig", "admin", 200),
+    ("setCredential", "admin", 201),
+    ("listCredentials", "viewer", 200),
+    ("removeCredential", "admin", 204),
     ("getProjectQueue", "grooming-agent", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),

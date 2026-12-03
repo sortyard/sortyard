@@ -32,6 +32,7 @@ from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.models import schema
+from sortyard.secrets import CredentialStore
 
 SignalItem = Callable[[str, str, Any], None]
 
@@ -66,6 +67,8 @@ class Request:
     signal_item: SignalItem | None = None
     #: None when the service runs without an engine or without lane capability files.
     kernel: Kernel | None = None
+    #: Opens the credential store (sortyard.secrets); None when the service runs without one.
+    credentials: Callable[[], CredentialStore] | None = None
 
     @property
     def actor(self) -> Doc:

@@ -28,7 +28,10 @@ from sortyard.engine import WorkflowNotFound
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.ledger import Ledger
+from sortyard.lane.jobs import KubeJobs
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
+from tests.fake_jobs import FakeCluster, add_credential_secrets
 from tests.pg import fresh_database
 
 WS = "ws-a"
@@ -341,6 +344,8 @@ class Api:
     base: str
     conninfo: str
     tokens: dict[str, str]
+    #: The Kubernetes fake the service's credential store writes to.
+    cluster: FakeCluster | None = None
 
     def call(
         self,
@@ -421,9 +426,22 @@ def running_api(
         signals = signal_item or FakeSignals({workflow_id(WS, ITEM)})
         config = api.Config(host="127.0.0.1", port=0, database_name=database.name)
         door = example_kernel() if kernel is True else (kernel or None)
-        server = api.make_server(config, connect=connect, signal_item=signals, kernel=door)
+        # The credential store: the default Kubernetes store, on the contract-verified fake with
+        # the four Secrets the chart makes.
+        cluster = FakeCluster().__enter__()
+        add_credential_secrets(cluster)
+        client = KubeJobs(
+            cluster.url, cluster.namespace, token=functools.partial(str, cluster.token)
+        )
+        server = api.make_server(
+            config,
+            connect=connect,
+            signal_item=signals,
+            kernel=door,
+            credentials=KubernetesCredentialStore(client),
+        )
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        handle = Api(f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens)
+        handle = Api(f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster)
         try:
             for role, scope in AGENT_SCOPE.items():
                 issued = handle.issue(role, **scope)
@@ -433,3 +451,4 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
+            cluster.__exit__(None, None, None)

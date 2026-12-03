@@ -13,8 +13,8 @@ import pytest
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets import CredentialStoreError, open_store, resolve
 from sortyard.secrets.kubernetes import LABEL, STAMP, KubernetesCredentialStore
-from sortyard.secrets.slots import KINDS, default_name, secret_name, secret_names, split
-from tests.fake_jobs import FakeCluster
+from sortyard.secrets.slots import KINDS, default_name, secret_name, split
+from tests.fake_jobs import FakeCluster, add_credential_secrets
 
 
 class Mine:
@@ -27,13 +27,7 @@ CLAUDE_SECRET = "sortyard-credential-byos-claude"
 
 
 def chart_secrets(cluster: FakeCluster, annotations: dict[str, str] | None = None) -> None:
-    """The four Secrets as the chart makes them: empty, Opaque, labelled."""
-    for name in secret_names():
-        cluster.add_secret(name, {})
-        made = cluster.objects[("secret", name)]["metadata"]
-        made["labels"] = {LABEL: "true"}
-        if annotations:
-            made["annotations"] = dict(annotations)
+    add_credential_secrets(cluster, annotations)
 
 
 @pytest.fixture

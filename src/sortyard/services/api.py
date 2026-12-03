@@ -49,6 +49,7 @@ import psycopg.conninfo
 
 from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
+from sortyard.api.store import ApiError
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
@@ -233,8 +234,13 @@ class Server(ThreadingHTTPServer):
         connect: Connect | None = None,
         signal_item: handlers.SignalItem | None = None,
         kernel: handlers.Kernel | None = None,
+        credentials: secrets.CredentialStore | None = None,
     ) -> None:
         self.config = config
+        # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
+        # cannot be opened answers the credential operations 503 and nothing else.
+        self._credentials = credentials
+        self._credentials_lock = threading.Lock()
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
         self.kernel = kernel
@@ -265,6 +271,12 @@ class Server(ThreadingHTTPServer):
                     },
                 )
         super().__init__((config.host, config.port), Handler)
+
+    def credential_store(self) -> secrets.CredentialStore:
+        with self._credentials_lock:
+            if self._credentials is None:
+                self._credentials = secrets.open_store()
+            return self._credentials
 
     def server_close(self) -> None:
         super().server_close()
@@ -353,6 +365,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _operation(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
+        limit = routing.body_limit(method, self.path)
+        if limit is not None and length > limit:
+            # Refused unread: the connection is closed rather than drained.
+            self.close_connection = True
+            problem = routing.problem(
+                ApiError(413, "Content Too Large", f"the body may be at most {limit} bytes", "size")
+            )
+            self._json(HTTPStatus(problem.status), problem.body, problem.content_type)
+            return
         raw = self.rfile.read(length) if length > 0 else b""
         answer = routing.dispatch(
             method,
@@ -363,6 +384,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.config.token_ttl_seconds,
             self.server.signal_item,
             self.server.kernel,
+            self.server.credential_store,
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -389,8 +411,9 @@ def make_server(
     connect: Connect | None = None,
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
+    credentials: secrets.CredentialStore | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel)
+    return Server(config, connect, signal_item, kernel, credentials)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
