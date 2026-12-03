@@ -65,6 +65,9 @@ def api() -> Iterator[Api]:
         other = role_binding("rb-other-admin", "operator", "op-other-admin", "admin")
         other["workspace_id"] = OTHER_WS
         handle.insert("role_binding", other)
+        other_op = role_binding("rb-other-operator", "operator", "op-other-admin", "operator")
+        other_op["workspace_id"] = OTHER_WS
+        handle.insert("role_binding", other_op)
         confined = role_binding("rb-cred-operator", "operator", "op-cred-admin", "operator")
         confined["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", confined)
@@ -74,6 +77,7 @@ def api() -> Iterator[Api]:
                 conn, confined["id"]
             ).token
             handle.tokens["other-admin"] = auth.issue_operator_token(conn, other["id"]).token
+            handle.tokens["other-operator"] = auth.issue_operator_token(conn, other_op["id"]).token
         yield handle
 
 
@@ -285,6 +289,12 @@ def test_another_workspace_has_no_credentials_here(api: Api) -> None:
         r = api.call(method, base + rest, token=token, body=sent)
         assert r.status == 404, (method, r.body)
         assert SECRET not in json.dumps(r.body)
+    # Another workspace's operator: an API key is refused by role before the workspace is
+    # looked at (SY-DEC-033); a subscription is 404 there, as for its admin.
+    other_op = api.tokens["other-operator"]
+    refused = api.call("DELETE", base + "/byok/openai/mine", token=other_op)
+    assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
+    assert api.call("DELETE", base + "/byos/codex/mine", token=other_op).status == 404
     assert "mine" in names(api, "byok/openai")
     assert api.ws("DELETE", "/credentials/byok/openai/mine", "admin").status == 204
 
@@ -378,6 +388,11 @@ def test_without_a_credential_workspace_every_operation_answers_503() -> None:
             r = handle.ws(method, rest, "admin", body)
             assert r.status == 503, (method, r.body)
             assert r.body["reason_code"] == "credential_workspace"
+        # An operator's API-key removal is refused by role first (SY-DEC-033); its
+        # subscription removal answers 503 like the rest.
+        refused = handle.ws("DELETE", "/credentials/byok/openai/x", "operator")
+        assert refused.status == 403 and refused.body["reason_code"] == "role", refused.body
+        assert handle.ws("DELETE", "/credentials/byos/codex/x", "operator").status == 503
         assert handle.cluster is not None and not [
             e for e in handle.cluster.exchanges if e.method == "PATCH"
         ]

@@ -147,8 +147,11 @@ egress to claude.ai and console.anthropic.com. The chart then makes the channel 
 patch that Secret and patch `sortyard-credential-byos-claude`, nothing else; the API gets the
 channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
 
-A workspace-wide admin or operator starts, polls, submits and cancels either sign-in, and
-sees the pending ones in `listSubscriptions`; a project-confined token is refused (403).
+A workspace-wide admin or operator starts, polls and cancels either sign-in (Codex completes
+when a poll finds the code approved at the issuer; Claude also takes `submitClaudeSignIn` with
+the code Claude shows), sees the pending ones in `listSubscriptions`, and removes a subscription.
+A project-confined token is refused (403) by the sign-in operations; its `listSubscriptions`
+answers each subscription's state without the pending sign-ins.
 
 Worker Jobs do not read the store yet; the console's Settings > Subscriptions page will start and
 show these sign-ins.

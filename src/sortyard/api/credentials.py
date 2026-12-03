@@ -198,16 +198,17 @@ def set_credential(req: Request) -> Reply:
 
 @handles("removeCredential")
 def remove_credential(req: Request) -> Reply:
-    access = credential_access(req)
-    workspace_wide(req.principal, "the workspace's credentials")
-    # An operator removes a subscription, never an API key: refused before the slot is looked
-    # at, so the answer says nothing of what is set (SY-DEC-033).
+    # An operator removes a subscription, never an API key: refused before anything else is
+    # looked at (the credential workspace, the slot), as a role outside the matrix is, so the
+    # answer says nothing of what is set or where (SY-DEC-033).
     if req.principal.role != "admin" and req.params.get("source") != "byos":
         raise forbidden(
             f"role {req.principal.role!r} may remove a subscription (byos) credential only;"
             " an API key (byok) is an admin's to remove",
             "role",
         )
+    access = credential_access(req)
+    workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
     kind, _ = split(slot)
     credentials = open_store(access)
