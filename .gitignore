@@ -13,3 +13,6 @@ build/
 .ruff_cache/
 node_modules/
 .DS_Store
+
+# The console bundle is a build output (SY-DEC-030): npm run build in console/ writes it.
+src/sortyard/console/static/

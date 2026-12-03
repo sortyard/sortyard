@@ -996,7 +996,7 @@ provenance; where they conflict, the amendment wins.
   (index.html and hashed assets, each with a `.gz` sibling) and `MANIFEST.json`: the sha256 of
   every built file and `source_digest`, the sha256 over the console/ sources and
   package-lock.json. pyproject package-data ships `static/`.
-- **Checks (no workflow change):** `tests/test_console_bundle.py` (every run, seconds) holds the
+- **Checks (no workflow change; superseded by SY-DEC-030, which builds the bundle in CI and the image instead of committing it):** `tests/test_console_bundle.py` (every run, seconds) holds the
   committed files to MANIFEST.json, `source_digest` to the current console/ tree, and the
   gzipped total of everything shipped to 400 KiB. `tests/test_console_build.py` runs `scripts/console-ci.sh`,
   which, only when console/ or static/ differ from the base (merge-base with origin/main, HEAD^
@@ -1773,3 +1773,29 @@ this record does not settle it.
    list-price-equivalent money as separate lines, never one number; otherwise none.**
    Acceptance test: console tests (`console/`) for the labels, the two lines and a spent
    budget's held-items list. Open points: charts, export, a per-item usage panel.
+
+## SY-DEC-030 — The console bundle is a build output, built in the image and in CI (2026-12-03)
+
+- **Decision:** `src/sortyard/console/static/` (index.html, hashed assets, their `.gz`,
+  MANIFEST.json, THIRD-PARTY-NOTICES.txt) leaves git and is gitignored. The Dockerfile's first
+  stage (`console`, Node 24.22.3 pinned by digest) runs `npm ci` and `npm run build` in
+  `console/`, and the Python stage installs the result as package data, so every image,
+  publish.yml's included, carries the bundle. ci.yml's one `test` job sets up the same Node and
+  runs `npm ci`, `npm run typecheck`, `npx vitest run` and `npm run build` before `pytest tests`;
+  the console's own tests gate for the first time. Its image smoke asks the built image for
+  `/console/` and the hashed asset that page names (both 200).
+- **Why:** every console change committed the regenerated bundle, so any two console pull
+  requests conflicted, and a conflicting pull request gets no CI run. Items on state tables
+  older than v5 then escalated (sortyard #134, #137 and #140 on 2026-12-03).
+- **Checks (amends SY-DEC-023's):** `tests/test_console_bundle.py` checks the built output: the
+  manifest against the built files, a `.gz` for each, the source digest against `console/`, the
+  gzip budget counted once (SY-DEC-023 as amended). Unbuilt, it skips and names the build;
+  `SORTYARD_REQUIRE_CONSOLE=1` (ci.yml) makes that a failure. `tests/test_console_build.py` and
+  `scripts/console-ci.sh`, which compared a rebuild with the committed bundle, are removed:
+  nothing is committed to compare with. Without git (the image build), `manifest.mjs` digests
+  every console file but `node_modules` and dotfiles; only the checkout's digest is compared.
+- **Installs without the bundle:** `pip install` from git (estate-gitops CI, for its parsers)
+  carries no console. `sortyard-api` starts and serves everything else, and `/console/` answers
+  503 `console_not_built` with how to build it (`tests/test_console_static.py`).
+- **To reverse:** commit `static/` again (drop it from .gitignore and .dockerignore) and bring
+  back the rebuild comparison.

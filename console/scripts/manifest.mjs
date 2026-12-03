@@ -33,15 +33,26 @@ const EXTERNAL = ["../spec/console-catalog.schema.json"];
 
 // Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
 // node_modules are not sources), package-lock.json included.
+// Without git (the image build copies no .git), every file but node_modules and dotfiles: the
+// image's digest is never compared, the checkout's always is (tests/test_console_bundle.py).
+function sourceFiles() {
+  try {
+    return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      cwd: consoleDir,
+      maxBuffer: 1 << 28,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+      .toString("utf8")
+      .split("\0");
+  } catch {
+    const skip = (path) => /(^|[\\/])(node_modules|\.[^\\/]*)$/.test(path);
+    return walk(consoleDir, skip).map((path) => rel(consoleDir, path));
+  }
+}
+
 function sourceDigest() {
   const h = createHash("sha256");
-  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-    cwd: consoleDir,
-    maxBuffer: 1 << 28,
-  })
-    .toString("utf8")
-    .split("\0")
-    .filter((f) => f && existsSync(join(consoleDir, f)));
+  const listed = sourceFiles().filter((f) => f && existsSync(join(consoleDir, f)));
   const files = [...new Set(listed)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
   // Inputs outside console/ the renderer imports (twin of EXTERNAL in tests/test_console_bundle.py).
   for (const f of [...files, ...EXTERNAL]) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);

@@ -333,7 +333,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _console_not_built(self) -> None:
+        payload = json.dumps(
+            {
+                "error": "console_not_built",
+                "detail": "this install has no console: it is built from console/ "
+                "(npm ci && npm run build), as the image build does",
+            }
+        ).encode()
+        self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+        self.send_header("Content-Type", "application/json")
+        for key, value in CONSOLE_HEADERS.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _console(self, sub: str) -> None:
+        # The bundle is a build output (SY-DEC-030): an install from source without it serves
+        # everything else and says so here.
+        if not (CONSOLE_ROOT / "index.html").is_file():
+            self._console_not_built()
+            return
         found = console_file(sub)
         if found is None:
             self._console_missing()
