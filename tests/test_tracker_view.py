@@ -13,6 +13,7 @@ import asyncio
 import functools
 import pathlib
 import re
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -384,6 +385,51 @@ def test_credential_shaped_text_is_masked_and_other_text_is_kept() -> None:
     assert handlers._masked("api_key = 'abcd1234efgh'") == f"api_key = '{handlers.MASK}'"
     bearer = "Authorization: Bearer abc.def-123456"
     assert handlers._masked(bearer) == f"Authorization: Bearer {handlers.MASK}"
+
+
+def test_a_key_in_a_check_name_is_masked_wherever_the_name_is_recorded() -> None:
+    """A check name is the repository's text, and lane/github.py records it in `failed`,
+    `checks`, `finding` and the failed output's `check`: a key-shaped word in one is masked
+    there even when it has no known token format, and an ordinary check name is kept."""
+    key = "wJalrXUtnFEMI2K7MDENGbPxRfiCYEXAMPLEKEY"
+    named = f"deploy ({key})"
+    plain = ["test", "build (ubuntu-latest, 3.12)", "py311-postgres16", "lint / ruff"]
+    detail = handlers._run_detail(
+        {
+            "finding": "checks failed: " + ", ".join([named, *plain]),
+            "failed": [named, *plain],
+            "checks": [named, *plain],
+            "output": {"checks": [{"index": 0, "check": named, "conclusion": "failure"}]},
+        }
+    )
+    assert key not in str(detail), detail
+    masked = f"deploy ({handlers.MASK})"
+    assert detail["failed"] == detail["checks"] == [masked, *plain]
+    assert detail["finding"] == "checks failed: " + ", ".join([masked, *plain])
+    assert detail["output"]["checks"] == [{"index": 0, "check": masked, "conclusion": "failure"}]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 40_000,
+        "a1" * 20_000,
+        "token" * 8_000,
+        "token_" * 7_000,
+        "a:" * 20_000,
+        "eyJ-" * 10_000,
+        "sk-" * 13_000,
+        "://a:" * 8_000,
+        "Bearer " * 6_000,
+        "-----BEGIN RSA PRIVATE KEY-----" * 1_300,
+    ],
+)
+def test_masking_a_long_string_takes_linear_time(text: str) -> None:
+    """No pattern is retried from each character of a long string: a 40,000-character value is
+    masked in well under a second, where a quadratic scan of it takes minutes."""
+    started = time.monotonic()
+    handlers._run_detail({"note": text, "failed": [text], "finding": "checks failed: " + text})
+    assert time.monotonic() - started < 0.5
 
 
 def item_state(api: Api) -> tuple[Any, ...]:

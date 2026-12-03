@@ -33,6 +33,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.lane.github import CHECKS_FAILED
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1302,19 +1303,30 @@ _ITEM_RUNS = (
 _OUTPUT_KEPT = ("index", "check", "conclusion")
 OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
 #: Text shaped like a credential, in any string of a detail: masked where it stands. What names
-#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays.
+#: it (`password=`, `Bearer `, a URL's user) is a named group, and stays. Every repeat that a
+#: failed match could give back is possessive and every open-ended run starts at a word's start,
+#: so a long string is scanned in linear time, never retried from each of its characters.
 _CREDENTIAL_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
-    r"|\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"
-    r"|\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}"
-    r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+"
-    r"|(?P<user>://[^/\s:@]+:)[^/\s@]+(?=@)"
-    r"|(?P<scheme>(?i:\b(?:bearer|basic|token)[ \t]+))[A-Za-z0-9._~+/=-]{12,}"
-    r"|(?P<named>(?i:[a-z0-9_]*(?:token|secret|password|passwd|credential|api[_-]?key)[a-z0-9_]*"
-    r"[ \t]*[:=][ \t]*[\"']?))[^\s\"',;]{4,}",
+    r"-----BEGIN [A-Z ]*+PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
+    r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
+    r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+    r"|(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}+"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++"
+    r"|(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
+    r"|(?P<scheme>(?i:(?<![A-Za-z0-9_])(?:bearer|basic|token)[ \t]++))[A-Za-z0-9._~+/=-]{12,}+"
+    r"|(?P<named>(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]*?(?i:token|secret|password|passwd|credential"
+    r"|api[_-]?key))[A-Za-z0-9_]++[ \t]*+[:=][ \t]*+[\"']?)[^\s\"',;]{4,}+",
     re.DOTALL,
+)
+#: A word of a check name that is shaped like a key, whatever its format: a run of 16 or more
+#: letters and digits (base64 too), unbroken by a separator, with a letter and a digit in it.
+#: A check name is the repository's text (a workflow's job name, or any app's check run) and
+#: lane/github.py records it in `failed`, `checks`, `finding` and the output's `check`, so a
+#: key put in one is masked even where `_CREDENTIAL_TEXT` has no pattern for its format.
+_KEY_WORD = re.compile(
+    r"(?<![A-Za-z0-9+/=])(?=[A-Za-z+/=]*+[0-9])(?=[0-9+/=]*+[A-Za-z])"
+    r"[A-Za-z0-9+/=]{16,}+"
 )
 MASK = "[masked]"
 
@@ -1335,6 +1347,11 @@ def _masked(value: Any) -> Any:
     return value
 
 
+def _check_name(name: Any) -> Any:
+    """A check name, or a text of check names, with any key-shaped word in it masked."""
+    return _KEY_WORD.sub(MASK, name) if isinstance(name, str) else name
+
+
 def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
     """A stay's detail as listItemRuns answers it: as stored, but for the failed checks' output
     text (each check's place, name and conclusion are kept) and any credential-shaped text."""
@@ -1351,6 +1368,16 @@ def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
             detail["output"] = {"checks": kept, "withheld": OUTPUT_WITHHELD}
         else:
             detail["output"] = {"checks": [], "withheld": OUTPUT_WITHHELD}
+    # The names of the checks, where lane/github.py records them.
+    for key in ("failed", "checks"):
+        if isinstance(detail.get(key), list):
+            detail[key] = [_check_name(name) for name in detail[key]]
+    if isinstance(detail.get("finding"), str) and detail["finding"].startswith(CHECKS_FAILED):
+        detail["finding"] = CHECKS_FAILED + _check_name(detail["finding"][len(CHECKS_FAILED) :])
+    if isinstance(detail.get("output"), dict):
+        for entry in detail["output"]["checks"]:
+            if "check" in entry:
+                entry["check"] = _check_name(entry["check"])
     masked: dict[str, Any] = _masked(detail)
     return masked
 
