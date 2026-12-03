@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import timedelta
 from importlib import resources
 from typing import Any
@@ -26,9 +26,12 @@ FORBIDDEN_NAMES = frozenset({"blocked"})
 _DURATION = re.compile(r"^(\d{1,9})([smhd])$")
 LONGEST = timedelta(days=3650)
 _UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
+_FLAGS = ("initial", "queue", "decision", "terminal")
 # The fields of a `State` that a record carries as they are.
-_PLAIN = ("reason", "owner", "initial", "queue", "decision", "terminal")
-_STATE_KEYS = frozenset({*_PLAIN, "limit", "default", "next", "lifecycle"})
+_PLAIN = ("reason", "owner", *_FLAGS)
+# Every field of a `State` but its name: the keys of a state in the table and in a record.
+_FIELDS = (*_PLAIN, "lifecycle", "next", "limit", "default")
+_STATE_KEYS = frozenset(_FIELDS)
 _DEFAULT_KEYS = frozenset(
     {"to", "retry", "then", "redispatch", "answer", "reverse", "on-repeat", "action"}
 )
@@ -125,6 +128,16 @@ def _fail(state: str, message: str) -> StateTableError:
     return StateTableError(f"state {state!r}: {message}")
 
 
+def _check(ok: object, state: str | None, message: str) -> None:
+    """Refuse the table unless `ok`, naming the rule it breaks and the state, if one does."""
+    if not ok:
+        raise StateTableError(message) if state is None else _fail(state, message)
+
+
+def _word(value: Any) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
 def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
@@ -151,8 +164,7 @@ def _limit(name: str, raw: Any) -> Limit:
             '{ by = "repeat-finding", <tier> = <duration>, ... } '
             'or { by = "need", otherwise = <duration> }',
         )
-    if not isinstance(raw, str) or not raw:
-        raise _fail(name, "limit must be a duration, a keyword or a table")
+    _check(_word(raw), name, "limit must be a duration, a keyword or a table")
     if raw in ("none", "same-pass"):
         return Limit(raw, raw)
     try:
@@ -167,11 +179,9 @@ def _default(name: str, raw: Any) -> Default:
     if not isinstance(raw, Mapping) or not raw:
         raise _fail(name, 'default must be a table (to, retry/then, redispatch, answer) or "none"')
     unknown = set(raw) - _DEFAULT_KEYS
-    if unknown:
-        raise _fail(name, f"default has unknown keys {sorted(unknown)}")
+    _check(not unknown, name, f"default has unknown keys {sorted(unknown)}")
     action = raw.get("action")
-    if action is not None and (not isinstance(action, str) or not action):
-        raise _fail(name, "default action must be a word")
+    _check(action is None or _word(action), name, "default action must be a word")
     shape = frozenset(raw) - {"action"}
     suffix = f" ({action})" if action else ""
     if shape == {"to"} and isinstance(raw["to"], str):
@@ -202,28 +212,22 @@ def _default(name: str, raw: Any) -> Default:
 def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     if name.strip().lower() in FORBIDDEN_NAMES:
         raise _fail(name, "there is no blocked state; an item waits on a named need or a decision")
-    if not isinstance(raw, Mapping):
-        raise _fail(name, "must be a table")
+    _check(isinstance(raw, Mapping), name, "must be a table")
     unknown = set(raw) - _STATE_KEYS
-    if unknown:
-        raise _fail(name, f"unknown keys {sorted(unknown)}")
+    _check(not unknown, name, f"unknown keys {sorted(unknown)}")
     reason = raw.get("reason")
-    if not isinstance(reason, str) or not reason:
-        raise _fail(name, "has no reason")
-    if reason not in reasons:
-        raise _fail(name, f"reason {reason!r} is not declared in [reasons]")
-    flags = {key: raw.get(key, False) for key in ("initial", "queue", "decision", "terminal")}
+    _check(_word(reason), name, "has no reason")
+    _check(reason in reasons, name, f"reason {reason!r} is not declared in [reasons]")
+    flags = {key: raw.get(key, False) for key in _FLAGS}
     for key, value in flags.items():
-        if not isinstance(value, bool):
-            raise _fail(name, f"{key} must be true or false")
-    next_raw = raw.get("next", {})
-    if not isinstance(next_raw, Mapping) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in next_raw.items()
+        _check(isinstance(value, bool), name, f"{key} must be true or false")
+    transitions = raw.get("next", {})
+    if not isinstance(transitions, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in transitions.items()
     ):
         raise _fail(name, "next must map outcomes to state names")
-    transitions = dict(next_raw)
     lifecycle = raw.get("lifecycle")
-    if lifecycle is not None and (not isinstance(lifecycle, str) or not lifecycle):
+    if lifecycle is not None and not _word(lifecycle):
         raise _fail(name, "lifecycle names the lifecycle kind of entering the state")
 
     if flags["terminal"]:
@@ -235,15 +239,12 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         return State(name, reason, terminal=True, lifecycle=lifecycle)
 
     for required in ("owner", "limit", "default"):
-        if required not in raw:
-            raise _fail(name, f"has no {required}")
+        _check(required in raw, name, f"has no {required}")
     owner = raw["owner"]
-    if not isinstance(owner, str) or not owner.strip():
-        raise _fail(name, "has no owner")
+    _check(isinstance(owner, str) and owner.strip(), name, "has no owner")
     limit = _limit(name, raw["limit"])
     default = _default(name, raw["default"])
-    if not transitions:
-        raise _fail(name, "has no exit: next is empty")
+    _check(transitions, name, "has no exit: next is empty")
 
     for holds, flag, why in (
         (limit.kind == "none", "queue", 'only a queue state (queue = true) has limit "none"'),
@@ -251,8 +252,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         (limit.kind == "same-pass", "decision", 'only a decision state has limit "same-pass"'),
         (default.kind == "answer", "decision", "only a decision state has a default answer"),
     ):
-        if holds != flags[flag]:
-            raise _fail(name, f"{why}, and it must")
+        _check(holds == flags[flag], name, f"{why}, and it must")
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
@@ -264,15 +264,9 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
+    # terminal is False here
     return State(
-        name,
-        reason,
-        owner=owner,
-        limit=limit,
-        default=default,
-        next=transitions,
-        lifecycle=lifecycle,
-        **flags,  # terminal is False here
+        name, reason, owner, limit, default, dict(transitions), lifecycle=lifecycle, **flags
     )
 
 
@@ -302,10 +296,8 @@ def load(text: str) -> StateTable:
     states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
 
     initial = [state.name for state in states.values() if state.initial]
-    if len(initial) != 1:
-        raise StateTableError(f"exactly one state must be initial; found {initial}")
-    if not any(state.terminal for state in states.values()):
-        raise StateTableError("the table has no terminal state")
+    _check(len(initial) == 1, None, f"exactly one state must be initial; found {initial}")
+    _check(any(s.terminal for s in states.values()), None, "the table has no terminal state")
     for state in states.values():
         for target in sorted(_targets(state)):
             if target != ORIGIN and target not in states:
@@ -345,8 +337,13 @@ def load(text: str) -> StateTable:
     return StateTable(version, reasons, states, initial[0], text)
 
 
-def _seconds(value: timedelta | None) -> float | None:
-    return None if value is None else value.total_seconds()
+def _plain(value: Any) -> Any:
+    """`value` as JSON values: a dataclass as a table of its fields, a duration in seconds."""
+    if is_dataclass(value):
+        return {each.name: _plain(getattr(value, each.name)) for each in fields(value)}
+    if isinstance(value, Mapping):
+        return {key: _plain(each) for key, each in value.items()}
+    return value.total_seconds() if isinstance(value, timedelta) else value
 
 
 def _duration(value: float | None) -> timedelta | None:
@@ -360,20 +357,9 @@ def to_record(table: StateTable) -> dict[str, Any]:
     with `from_record`, which checks nothing. So an item is never refused, mid-flight, by rules
     the loader gained after the item started.
     """
-    states: dict[str, Any] = {}
-    for state in table.states.values():
-        limit, default = state.limit, state.default
-        states[state.name] = {
-            **{key: getattr(state, key) for key in (*_PLAIN, "lifecycle")},
-            "next": dict(state.next),
-            "limit": limit
-            and {
-                **asdict(limit),  # its durations as seconds:
-                "duration": _seconds(limit.duration),
-                "by_tier": {tier: _seconds(value) for tier, value in limit.by_tier.items()},
-            },
-            "default": default and asdict(default),  # read back as `Default(**default)`
-        }
+    states = {
+        s.name: {key: _plain(getattr(s, key)) for key in _FIELDS} for s in table.states.values()
+    }
     reasons, initial = dict(table.reasons), table.initial
     return {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
 

@@ -185,11 +185,8 @@ def _image(raw: Mapping[str, Any], key: str, lane: str) -> Image:
     reference = _text(raw, key, lane, "images.")
     match = _DIGEST.fullmatch(reference)
     if not match:
-        raise _fail(
-            "image-by-digest",
-            lane,
-            f"images.{key} is {reference!r}; an image is pinned as name@sha256:<64 hex digits>",
-        )
+        why = "an image is pinned as name@sha256:<64 hex digits>"
+        raise _fail("image-by-digest", lane, f"images.{key} is {reference!r}; {why}")
     return Image(reference, match.group(1))
 
 

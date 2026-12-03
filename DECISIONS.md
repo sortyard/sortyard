@@ -1062,3 +1062,34 @@ provenance; where they conflict, the amendment wins.
   lane's image is rebuilt from this change before its items reach a verify round.
 - **To reverse:** set the table's version back to 3 for new items; items already on version 4
   keep the rules they started on.
+
+## SY-DEC-025 — The kernel budget stays; room comes from reworking what repeats (2026-12-03)
+
+- **Context:** main at `ce19318` counts 4,999 raw lines by the rule of SY-DEC-010 (engine 709,
+  kernel 2,672, lane 1,618), and changes waiting to land need more. Trimming is exhausted:
+  sy-kernel-budget-room-kernel-3 (#106) freed 48 lines; sy-kernel-budget-room-lane-engine
+  (2026-12-01) found 0 of 150 in `lane` and `engine`; on 2026-12-02 a read of item.py,
+  states.py, capabilities.py, preflight.py, admission.py, ledger.py, store.py and scheduler.py
+  found no repeated block worth more than 1 to 5 lines and committed nothing.
+- **Choice:**
+  1. The budget stays as it is, number and counting rule: under 5,000 raw lines of the `.py`
+     files of `engine`, `kernel` and `lane` (`tests/test_kernel_size.py`). It is a win
+     criterion the owner agreed to, and SY-DEC-010 already declines to loosen it by changing
+     how it is measured.
+  2. Once trimming is exhausted, room comes from reworking code that repeats a pattern, with no
+     change of behaviour and no explanation cut: sy-kernel-states-record-refactor reworks the
+     per-field checks of the state-table loader (`sortyard.kernel.states`: one refusal helper,
+     `_check`, for the two-line test-and-raise it repeated; the record built from the fields of
+     `State` by one function, `_plain`, instead of field by field) and one refusal of the lane
+     loader.
+  3. An integration with an outside service goes behind a port in `src/sortyard/services/`, as
+     SY-DEC-022 did for the GitHub App router, so only the call and its wiring land in the
+     counted packages.
+- **What the rework gave:** 17 raw lines (kernel 2,672 to 2,655; engine and lane unchanged;
+  total 4,999 to 4,982), against the 100 it was asked for. The per-field code of the two
+  loaders was already two lines a field; a row of a field table costs as much as the check it
+  replaces, and a one-line refusal fits the 100-column limit only for a short message. The same
+  table and lane file still load to the same values and are refused with the same reason, in
+  the same order (checked against the loaders of `ce19318` on 20,000 mutated tables and lane
+  files), and the record handed to a workflow is the same JSON, key order included.
+- **To reverse:** revert the change; the rule of SY-DEC-010 is untouched by it.
