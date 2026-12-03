@@ -11,7 +11,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONSOLE = ROOT / "console"
 STATIC = ROOT / "src" / "sortyard" / "console" / "static"
-BUDGET = 400 * 1024
+# The A2UI runtime (@a2ui/web_core MessageProcessor, zod, @a2ui/react) is ~110 KiB gzipped and is
+# not tree-shakeable below that; 400 KiB held before the catalog renderer shipped (SY-DEC-023).
+BUDGET = 432 * 1024
 
 
 def _sha(data: bytes) -> str:
