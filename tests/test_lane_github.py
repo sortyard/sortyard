@@ -103,6 +103,7 @@ def call(
 ) -> dict[str, Any]:
     owner = shipped().state(state).owner
     return {
+        "reason": shipped().state(state).reason,
         "item": item,
         "tenant": TENANT,
         "state": state,

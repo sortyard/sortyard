@@ -102,16 +102,15 @@
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
 # dependency:github-actions (checking, final-check): at each checking limit the lane reads the CI
-# provider's status first; the final limit goes to final-check, a stay that reads it once more
-# before the decision. It has checking's limit and reads the status in every look, a decision's
-# resume included, so with the status unread the item is escalated after 40 minutes, as on main.
-# Not operational: the observation is dependency-unavailable, and the item waits on that need.
-# Operational and no check run for the head: red (in final-check only, so a table before version
-# 4 never has it), and the fix pushes a new commit. A status that cannot be read is never
-# operational: the limit does what it did. The
-# wait is polled and ends `operational` with a fresh checking stay; no GitHub write restarts CI
-# (SY-DEC-022). An item keeps the table it started on: one from before version 4 has no such
-# outcome, so its limits go as they did (an observation it lacks waits out the limit).
+# provider's status first; the final limit goes to final-check, a one-second stay whose look reads
+# it once more before the decision, so the decision comes when it did on main, from the state
+# `checking` with the action rerun-checks (a policy that matches those still applies). Not
+# operational: the observation is dependency-unavailable, and the item waits on that need.
+# Operational and no check run for the head: red, and the fix pushes a new commit. A status that
+# cannot be read is never operational: the limit does what it did. The wait is polled and ends
+# `operational` with a fresh checking stay; no GitHub write restarts CI (SY-DEC-022). An item
+# keeps the table it started on: only a version 4 one has the reason `checks-watched`, which is
+# what the lane reads the status for, so one from before has its limits as they were.
 
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
@@ -130,6 +129,7 @@ queued = "Admitted with a complete spec and its links done; waiting for a lane s
 checking-capabilities = "The lane's declared needs are being exercised before any build is dispatched."
 build-in-progress = "An executor is building the change."
 checks-running = "The change's checks are running."
+checks-watched = "The change's checks are running; at a limit the CI provider's status is read."
 review-in-progress = "A reviewer that did not write the change is reading it."
 fix-in-progress = "An executor is fixing a finding or a failing check."
 merge-in-progress = "The merge adapter is landing the change."
@@ -166,14 +166,14 @@ next = { built = "checking", no-change = "decision", capacity = "waiting" }
 owner = "ci-adapter"
 limit = "10m"
 default = { retry = 1, then = "final-check", action = "rerun-checks" }
-reason = "checks-running"
+reason = "checks-watched"
 next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
 
 [states.final-check]
 owner = "ci-adapter"
-limit = "10m"
-default = { to = "decision" }
-reason = "checks-running"
+limit = "1s"
+default = { to = "decision", action = "rerun-checks" }
+reason = "checks-watched"
 next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
 
 [states.reviewing]

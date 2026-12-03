@@ -1340,15 +1340,20 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         down = look(retry)
         assert down is not None and down["outcome"] == "dependency-unavailable"
         assert down["detail"]["need"] == DEPENDENCY
-        status[0] = False  # operational: the retry's read waits on; no check run is red at the end
-        assert look(retry) is None
+        status[0] = False  # operational, no check run for the head: red at the first limit too
+        first = look(retry)
+        assert first is not None and first["outcome"] == "red"
         final = call("final-check")
         red = look(final)
         assert red is not None and red["outcome"] == "red"
         assert red["detail"]["finding"] == NO_RUN + pull.head
+        assert first["detail"]["finding"] == red["detail"]["finding"]
         assert look(plain) is None  # only a limit's dispatch reads the status
-        status[0] = None  # unread in the final-check: no outcome, and no red for a runless head
-        assert look(final) is None
+        status[0] = None  # unread: no outcome, and no red for a runless head
+        assert look(final) is None and look(retry) is None
+        old = {**retry, "reason": "checks-running"}  # a table before version 4: no outcome added
+        status[0] = True
+        assert look(old) is None
         config = WorkerConfig(agents={m: ["agent"] for m in ("build", "fix", "review")})
         work = Work(lane, REPOSITORY, {}, "main")
         text = brief("fix", work, {**retry, "detail": red["detail"]}, config)["text"]
@@ -1358,9 +1363,13 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         assert resumed == {"outcome": "operational", "detail": {}}
         w.fake.check(w.repo, pull.head, "test", None)
         assert look(final) is None  # a head with a run is read the ordinary way
-        # The final limit is a stay of its own, read like the retry: never a decision first.
+        # The final limit is a stay of its own, read like the retry: never a decision first, and
+        # a short one, so that with the status unread the decision is where main has it.
         retries, last = table.state("checking").default, table.state("final-check").default
         assert retries and retries.to == "final-check" and last and last.to == "decision"
+        assert last.action == retries.action == "rerun-checks"
+        final_limit = table.state("final-check").limit
+        assert final_limit and final_limit.duration and final_limit.duration.total_seconds() <= 1
         assert table.state("final-check").next == table.state("checking").next
         status[0] = True
         with (

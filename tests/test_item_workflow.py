@@ -286,8 +286,8 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
             await k.clock.advance(ten_minutes)
             # The final limit is final-check's stay, which reads the provider once more.
-            one_timer(await k.idle_in(identifier, "final-check"), ten_minutes)
-            await k.clock.advance(ten_minutes)
+            one_timer(await k.idle_in(identifier, "final-check"), timedelta(seconds=1))
+            await k.clock.advance(timedelta(seconds=1))
             # The decision (table default: resume) sends it back to final-check, which is green.
             return await k.result(identifier)
 
@@ -320,7 +320,7 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             "retry 1, then final-check (rerun-checks)",
             "rerun-checks",
         ),
-        ("final-check", "decision", "limit", "to decision", None),
+        ("final-check", "decision", "limit", "to decision (rerun-checks)", "rerun-checks"),
     ]
     # The owner dispatched after a default is told the attempt and the default's action.
     assert [call["attempt"] for call in fakes.calls_for("reviewing")] == [1, 2, 3]

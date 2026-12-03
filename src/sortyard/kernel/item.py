@@ -268,6 +268,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+ASKED_AS = {"final-check": "checking"}  # its decision is asked as checking's
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
@@ -415,7 +416,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if state.decision:
             question = {
                 **who,
-                "state": origin.name if origin else None,
+                "state": origin and ASKED_AS.get(origin.name, origin.name),
                 "cause": move["cause"],
                 **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
                 "detail": detail,
@@ -515,6 +516,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 **who,
                 "state": state.name,
                 "owner": state.owner,
+                "reason": state.reason,
                 "dispatch": dispatch,
                 "attempt": attempt[state.name],
                 "cause": move["cause"],

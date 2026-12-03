@@ -67,7 +67,7 @@ class Items:
         with self._connect() as conn, conn.cursor(row_factory=dict_row) as cursor:
             return cursor.execute(
                 "SELECT i.workspace_id AS tenant, i.id AS item, i.state, i.owner, r.dispatch,"
-                "       r.attempt, r.action, r.detail, r.cause, i.entered_at, r.deadline"
+                "       r.attempt, r.action, r.detail, r.cause, r.reason, i.entered_at, r.deadline"
                 " FROM sortyard.item AS i JOIN sortyard.item_run AS r"
                 "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
                 " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",

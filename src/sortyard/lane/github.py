@@ -72,7 +72,8 @@ CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
 DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Actions is down
 RERUN = "rerun-checks"  # the action of the retry's dispatch: the provider is read then
-FINAL = "final-check"  # the stay of the final limit: the provider is read in every one of its looks
+FINAL = "final-check"  # the stay of the final limit: the provider is read in every look
+WATCHED = "checks-watched"  # the reason of the table that routes dependency-unavailable
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # How many merges of the base on top of the reviewed commit are followed before giving up.
@@ -523,13 +524,14 @@ class CiAdapter(_Adapter):
     PERMISSIONS = WRITES
 
     def observe(self, call: Payload) -> Observation:
-        # At a checking limit the provider's status is read before any GitHub call, whatever
-        # they would say; a status that was not read is never operational. No write restarts CI.
-        final = call.get("state") == FINAL
-        down = self._outage() if final or call.get("action") == RERUN else None
+        # At a checking limit of a table that has the reason `checks-watched` the provider's
+        # status is read before any GitHub call; one that was not read is never operational.
+        # No write restarts CI.
+        limit = call.get("state") == FINAL or call.get("action") == RERUN
+        down = self._outage() if limit and call.get("reason") == WATCHED else None
         if down:
             return Observation("dependency-unavailable", {"need": DEPENDENCY})
-        return super().observe({**call, "runless": down is False and final})
+        return super().observe({**call, "runless": down is False})
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
