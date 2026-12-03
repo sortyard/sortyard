@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
@@ -477,3 +479,24 @@ def test_an_ended_flow_is_kept_an_hour_then_deleted(api: Api) -> None:
         )
     assert api.ws("GET", "/subscriptions", "admin").status == 200
     assert api.ws("GET", f"{START}/{flow}", "admin").status == 404
+
+
+def test_the_issuer_client_names_itself_which_the_issuers_edge_requires() -> None:
+    """The real issuer's edge answers urllib's default User-Agent with HTTP 530, so a sign-in
+    could not start (2026-12-03, pegasus); the client sends `sortyard/<version>`."""
+    from sortyard.services.codex_auth import USER_AGENT, HttpCodexIssuer
+
+    with FakeCodex() as codex:
+        bare = urllib.request.Request(
+            codex.url + "/api/accounts/deviceauth/usercode",
+            data=json.dumps({"client_id": "x"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(bare, timeout=10)
+        assert refused.value.code == 530
+        codex.violations.clear()
+        started = HttpCodexIssuer(codex.url).user_code()
+        assert started.user_code and USER_AGENT.startswith("sortyard/")
+        assert not codex.violations
