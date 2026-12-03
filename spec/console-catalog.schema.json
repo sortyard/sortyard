@@ -32,6 +32,9 @@
     },
     {
       "$ref": "#/$defs/Table"
+    },
+    {
+      "$ref": "#/$defs/Chart"
     }
   ],
   "$defs": {
@@ -413,6 +416,59 @@
             }
           }
         }
+      }
+    },
+    "Chart": {
+      "type": "object",
+      "description": "A chart (shadcn chart) of a list in the data model: x and y name fields of each list item. The label is the series label. An absent, empty or unusable list shows an empty state. The chart library loads as its own lazy chunk.",
+      "required": [
+        "id",
+        "component",
+        "kind",
+        "data",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Chart"
+        },
+        "kind": {
+          "enum": [
+            "bar",
+            "line",
+            "area"
+          ]
+        },
+        "data": {
+          "$ref": "#/$defs/PathBinding"
+        },
+        "x": {
+          "$ref": "#/$defs/FieldName",
+          "description": "The item field on the x axis."
+        },
+        "y": {
+          "$ref": "#/$defs/FieldName",
+          "description": "The numeric item field plotted."
+        },
+        "label": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "xLabel": {
+          "$ref": "#/$defs/TextValue"
+        }
+      }
+    },
+    "FieldName": {
+      "description": "The name of a field of the items of a data-model list. It selects a value; it is never displayed.",
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "const": "__proto__"
       }
     }
   },
