@@ -188,6 +188,15 @@ secrets = {{ toJson (default (list) $p.secrets) }}
 {{- with $p.effortFlag }}
 effort-flag = {{ toJson . }}
 {{- end }}
+{{- with $p.credentials }}
+{{- if not (kindIs "slice" .) }}
+{{- fail (printf "kernel.worker.providers.%s.credentials must be a list of credential kinds" $name) }}
+{{- end }}
+credentials = {{ toJson . }}
+{{- end }}
+{{- with $p.credentialPaths }}
+credential-paths = { {{- $first := true }}{{ range $kind, $path := . }}{{ if not $first }},{{ end }} {{ toJson $kind }} = {{ toJson $path }}{{ $first = false }}{{ end }} }
+{{- end }}
 {{- end }}
 
 [secrets]

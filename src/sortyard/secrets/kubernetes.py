@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import os
+import secrets
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -42,6 +43,9 @@ STATUS = "status.sortyard.io/"
 # The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
 # sign-in recorded about that write is bound to. A write without one clears it.
 REVISION = "revision.sortyard.io/"
+# A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
+# within the second of the write before it is a new write all the same.
+GENERATION = "generation.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
@@ -93,6 +97,7 @@ class KubernetesCredentialStore:
             STAMP + name: str(int(self._clock())),
             STATUS + name: None,
             REVISION + name: revision,
+            GENERATION + name: secrets.token_hex(8),
         }
         answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
         if answer is None:
@@ -107,6 +112,7 @@ class KubernetesCredentialStore:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
         labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
+        labels[GENERATION + name] = None
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
     def list(self, kind: str) -> list[dict[str, Any]]:
@@ -155,8 +161,9 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
 
 
 def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
-    """One credential as its Secret's labels tell it: set, keys, updated_at and status, and
-    `revision` when its last write gave one."""
+    """One credential as its Secret's labels tell it: set, keys, updated_at and status,
+    `revision` when its last write gave one, and the write's `generation` (none before
+    SY-DEC-031)."""
     updated = _iso(labels.get(STAMP + name))
     if updated is None:
         return {"set": False, "keys": [], "updated_at": None, "status": None}
@@ -164,6 +171,8 @@ def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any
     found = {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
     if labels.get(REVISION + name):
         found["revision"] = labels[REVISION + name]
+    if labels.get(GENERATION + name):
+        found["generation"] = labels[GENERATION + name]
     return found
 
 
