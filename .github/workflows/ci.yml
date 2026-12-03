@@ -109,12 +109,16 @@ jobs:
           docker run --rm ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-kernel; test $? -eq 2'
           docker run --rm -e SORTYARD_RESULT=/tmp/result ghcr.io/sortyard/sortyard:ci sh -c 'sortyard-worker | grep -q usage'
           docker run --rm ghcr.io/sortyard/sortyard:ci git --version
-          # The console the image built (Dockerfile, console stage): /console/ and the hashed
-          # asset its page names both answer 200.
+          # The console the image built (Dockerfile, console stage): built from the same sources
+          # as the checkout's (one source digest), and /console/ and the hashed asset its page
+          # names both answer exactly 200.
+          built=$(python -c 'import json; print(json.load(open("src/sortyard/console/static/MANIFEST.json"))["source_digest"])')
+          image=$(docker run --rm ghcr.io/sortyard/sortyard:ci python -c 'import json, sortyard.services.api as a; print(json.load(open(a.CONSOLE_ROOT / "MANIFEST.json"))["source_digest"])')
+          test "$built" = "$image"
           docker run -d --name sortyard-console-smoke -p 127.0.0.1:18080:8080 ghcr.io/sortyard/sortyard:ci
           trap 'docker rm -f sortyard-console-smoke >/dev/null' EXIT
-          for _ in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:18080/healthz && break; sleep 1; done
-          page=$(curl -fsS http://127.0.0.1:18080/console/)
-          asset=$(printf '%s' "$page" | grep -o 'assets/[^"]*\.hash-[^"]*\.js' | head -n 1)
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/healthz && break; sleep 1; done
+          test "$(curl -s -o /tmp/sortyard-console.html -w '%{http_code}' http://127.0.0.1:18080/console/)" = 200
+          asset=$(grep -o 'assets/[^"]*\.hash-[^"]*\.js' /tmp/sortyard-console.html | head -n 1)
           test -n "$asset"
-          curl -fsS -o /dev/null "http://127.0.0.1:18080/console/$asset"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080/console/$asset")" = 200

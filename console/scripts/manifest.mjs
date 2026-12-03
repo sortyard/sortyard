@@ -33,8 +33,9 @@ const EXTERNAL = ["../spec/console-catalog.schema.json"];
 
 // Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
 // node_modules are not sources), package-lock.json included.
-// Without git (the image build copies no .git), every file but node_modules and dotfiles: the
-// image's digest is never compared, the checkout's always is (tests/test_console_bundle.py).
+// Without git (the image build copies no .git): every file but node_modules/ (what
+// console/.gitignore ignores) and .DS_Store, which is what git lists in a clean checkout, so the
+// image's digest is the checkout's (ci.yml's image smoke compares them).
 function sourceFiles() {
   try {
     return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
@@ -45,7 +46,7 @@ function sourceFiles() {
       .toString("utf8")
       .split("\0");
   } catch {
-    const skip = (path) => /(^|[\\/])(node_modules|\.[^\\/]*)$/.test(path);
+    const skip = (path) => /(^|[\\/])(node_modules|\.DS_Store)$/.test(path);
     return walk(consoleDir, skip).map((path) => rel(consoleDir, path));
   }
 }
