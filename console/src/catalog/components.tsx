@@ -28,6 +28,7 @@ const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
 const Text = z.union([z.string(), path]);
 const Url = Text;
 const FIELD = new RegExp($defs.Table.properties.linkFields.items.properties.name.pattern);
+const KEY = z.string().min(1); // a row field is a direct property lookup: any JSON key
 export const KINDS: string[] = $defs.Table.properties.columns.items.properties.kind.enum;
 const ChildId = z.string().regex(ID);
 const Id = ChildId;
@@ -45,12 +46,12 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
   Table: strict({
-    columns: z.array(z.object({ key: z.string().regex(FIELD), header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
+    columns: z.array(z.object({ key: KEY, header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
     rows: path,
     empty: Text.optional(),
     route: z.string().optional(),
     linkFields: z
-      .array(z.object({ name: z.string().regex(FIELD), field: z.string().regex(FIELD) }).strict())
+      .array(z.object({ name: z.string().regex(FIELD), field: KEY }).strict())
       .refine((ps) => new Set(ps.map((p) => p.name)).size === ps.length)
       .optional(),
   }),
@@ -327,6 +328,7 @@ function TableView({ p }: { p: Resolved }) {
     [p.rows],
   );
   const [sort, setSort] = useState<{ col: number; dir: 1 | -1 } | null>(null);
+  const [limit, setLimit] = useState(MAX_ROWS);
   const shown = useMemo(() => {
     const col = sort ? cols[sort.col] : undefined;
     if (!sort || !col) return rows;
@@ -385,7 +387,7 @@ function TableView({ p }: { p: Resolved }) {
             </TableCell>
           </TableRow>
         ) : (
-          shown.slice(0, MAX_ROWS).map((row, i) => (
+          shown.slice(0, limit).map((row, i) => (
             <TableRow key={i}>
               {cols.map((c, j) => (
                 <TableCell key={j}>{cell(c, row)}</TableCell>
@@ -393,10 +395,13 @@ function TableView({ p }: { p: Resolved }) {
             </TableRow>
           ))
         )}
-        {shown.length > MAX_ROWS && (
+        {shown.length > limit && (
           <TableRow>
             <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500">
-              {`showing the first ${MAX_ROWS} of ${shown.length} rows; ${shown.length - MAX_ROWS} not shown`}
+              {`showing the first ${limit} of ${shown.length} rows; ${shown.length - limit} not shown `}
+              <button type="button" className="text-sky-700 underline" onClick={() => setLimit((n) => n + MAX_ROWS)}>
+                show more rows
+              </button>
             </TableCell>
           </TableRow>
         )}

@@ -101,6 +101,23 @@ describe("Table", () => {
     expect(container.textContent).toContain("showing the first 500 of 501 rows; 1 not shown");
   });
 
+  test("a row field key need not be an identifier", () => {
+    const { container } = table(
+      { columns: [{ key: "project-id", header: "P", kind: "link" }], route: "/overview/{id}", linkFields: [{ name: "id", field: "project-id" }] },
+      { rows: [{ "project-id": "p1" }] },
+    );
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("#/overview/p1");
+  });
+
+  test("show more rows reaches rows past the cap, even when all tie", () => {
+    const rows = Array.from({ length: 501 }, (_, i) => ({ name: "same", n: 1, last: i }));
+    const { container, getByText } = table({}, { rows });
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(501);
+    fireEvent.click(getByText("show more rows"));
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(501);
+    expect(container.textContent).not.toContain("not shown");
+  });
+
   test("mixed count values sort in one consistent order", () => {
     const { container } = table({}, { rows: [{ n: 2 }, { n: "1x" }, { n: 10 }] });
     fireEvent.click(container.querySelectorAll("th button")[2]);

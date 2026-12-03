@@ -358,7 +358,7 @@
             "properties": {
               "key": {
                 "type": "string",
-                "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+                "minLength": 1
               },
               "header": {
                 "$ref": "#/$defs/TextValue"
@@ -402,7 +402,7 @@
               },
               "field": {
                 "type": "string",
-                "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+                "minLength": 1
               }
             }
           }
