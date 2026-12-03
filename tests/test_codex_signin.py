@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
@@ -461,3 +463,39 @@ def test_an_ended_flow_is_kept_an_hour_then_deleted(api: Api) -> None:
         )
     assert api.ws("GET", "/subscriptions", "admin").status == 200
     assert api.ws("GET", f"{START}/{flow}", "admin").status == 404
+
+
+def test_the_issuer_client_names_itself_which_the_issuers_edge_requires() -> None:
+    """The real issuer's edge answers urllib's default User-Agent with HTTP 530, so a sign-in
+    could not start (2026-12-03, pegasus); the client sends `sortyard/<version>`."""
+    from sortyard import __version__
+    from sortyard.services.codex_auth import USER_AGENT, HttpCodexIssuer
+
+    with FakeCodex() as codex:
+        bare = urllib.request.Request(
+            codex.url + "/api/accounts/deviceauth/usercode",
+            data=json.dumps({"client_id": "x"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(bare, timeout=10)
+        assert refused.value.code == 530
+        codex.violations.clear()
+        del codex.calls[:], codex.agents[:]
+        # All three calls, as a sign-in makes them, name the client.
+        issuer = HttpCodexIssuer(codex.url)
+        started = issuer.user_code()
+        assert issuer.poll(started.device_auth_id, started.user_code) is None  # not approved
+        codex.approve(started.user_code)
+        grant = issuer.poll(started.device_auth_id, started.user_code)
+        assert grant is not None
+        assert issuer.exchange(grant)["access_token"]
+        assert codex.calls == [
+            "/api/accounts/deviceauth/usercode",
+            "/api/accounts/deviceauth/token",
+            "/api/accounts/deviceauth/token",
+            "/oauth/token",
+        ]
+        assert codex.agents == [f"sortyard/{__version__}"] * 4 == [USER_AGENT] * 4
+        assert not codex.violations

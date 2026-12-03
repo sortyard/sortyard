@@ -12,8 +12,12 @@ production (k3s-harness control-plane/auth.py codex_start, codex_poll, _codex_ex
   code_verifier} -> 200 {id_token, access_token, refresh_token}; an authorization code is
   single-use, as the issuer's is (a second exchange is 400).
 
-A request with another content type, a body field it does not know or a missing one, or the
-wrong client id or redirect URI is a violation, kept in `violations` and answered 400. The
+A request without a User-Agent, or with urllib's default one (`Python-urllib/...`), is answered
+530 with a `cf_route_error` body, as the real issuer's edge answers it (observed 2026-12-03 from
+pegasus and from another host: the same request with any other User-Agent is answered 200), and
+kept in `violations`. A request with another content type, a body field it does not know or a
+missing one, or the wrong client id or redirect URI is a violation, kept in `violations` and
+answered 400. The
 tokens are JWT-shaped (unsigned): the id token carries an e-mail and the ChatGPT account id,
 the access token its expiry. `outage` makes every endpoint answer 503, `exchange_outage` only
 the token exchange (before it uses the code); `partial` makes the exchange answer without a
@@ -54,6 +58,8 @@ class FakeCodex:
     truncate: bool = False
     violations: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
+    # The User-Agent of each call, in the order of `calls`.
+    agents: list[str | None] = field(default_factory=list)
     # device_auth_id -> {user_code, approved, code, verifier}
     grants: dict[str, dict[str, Any]] = field(default_factory=dict)
     # authorization code -> verifier, while unused
@@ -71,7 +77,9 @@ class FakeCodex:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
-                status, body = fake.handle(self.path, self.headers.get("Content-Type"), raw)
+                status, body = fake.handle(
+                    self.path, self.headers.get("Content-Type"), raw, self.headers.get("User-Agent")
+                )
                 payload = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -108,9 +116,15 @@ class FakeCodex:
         self.violations.append(what)
         return 400, {"error": "invalid_request"}
 
-    def handle(self, path: str, content_type: str | None, raw: bytes) -> tuple[int, Any]:
+    def handle(
+        self, path: str, content_type: str | None, raw: bytes, user_agent: str | None = None
+    ) -> tuple[int, Any]:
         with self._lock:
             self.calls.append(path)
+            self.agents.append(user_agent)
+            if not user_agent or user_agent.startswith("Python-urllib"):
+                self.violations.append(f"{path}: user agent {user_agent!r}")
+                return 530, {"error": {"code": 530, "type": "cf_route_error"}}
             if self.outage:
                 return 503, {"error": "unavailable"}
             if (content_type or "").split(";")[0].strip() != "application/json":
