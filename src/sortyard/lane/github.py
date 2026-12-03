@@ -55,7 +55,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import Payload
+from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -161,7 +161,9 @@ class GitHub(Protocol):
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
-    def failed_output(self, token: Token, repository: str, sha: str, names: list[str]) -> Any: ...
+    def failed_output(
+        self, token: Token, repository: str, sha: str, names: list[str], stop: float | None = None
+    ) -> Any: ...
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -317,7 +319,8 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        query = {"head": f"{repository.split('/', 1)[0]}:{branch}", "state": "all", "per_page": 100}
+        owner = repository.split("/", 1)[0]
+        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -337,15 +340,15 @@ class HttpGitHub:
         return self._read(_pull, "POST", f"/repos/{repository}/pulls", token, body=sent)
 
     def required_checks(self, token: Token, repository: str, branch: str) -> tuple[str, ...]:
-        def shape(reply: Any) -> tuple[str, ...]:
-            required = (reply.get("protection") or {}).get("required_status_checks") or {}
-            return tuple(str(context) for context in required.get("contexts") or ())
-
-        return self._read(shape, "GET", f"/repos/{repository}/branches/{branch}", token)
+        path = f"/repos/{repository}/branches/{branch}"
+        found = self._read(
+            lambda r: (r.get("protection") or {}).get("required_status_checks"), "GET", path, token
+        )
+        return tuple(str(context) for context in (found or {}).get("contexts") or ())
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         def shape(reply: Any) -> tuple[int, list[Check]]:
-            return int(reply["total_count"]), [
+            runs = [
                 Check(
                     str(run["name"]),
                     str(run["status"]),
@@ -354,14 +357,14 @@ class HttpGitHub:
                 )
                 for run in reply["check_runs"]
             ]
+            return int(reply["total_count"]), runs
 
         found: list[Check] = []
         page = 1
         while True:
             path = f"/repos/{repository}/commits/{sha}/check-runs"
-            total, runs = self._read(
-                shape, "GET", path, token, query={"per_page": 100, "page": page}
-            )
+            query = {"per_page": 100, "page": page}
+            total, runs = self._read(shape, "GET", path, token, query=query)
             found += runs
             if not runs or len(found) >= total:
                 return tuple(found)
@@ -448,7 +451,7 @@ def _waiting(why: str, **more: Any) -> Observation:
 
 
 class _Adapter:
-    PERMISSIONS: ClassVar[Mapping[str, str]] = {}
+    PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES
 
     def __init__(self, port: GitHub, target_of: TargetLookup) -> None:
         self._port, self._target_of = port, target_of
@@ -470,7 +473,8 @@ class _Adapter:
             return self._stuck(f"pull request targets {pull.base}, not {target.base}", **seen)
         if not pull.open and not pull.merged:
             return self._stuck("pull request is closed unmerged", closed=pull.closed, **seen)
-        return self._look(call, target, token, pull, seen)
+        stop = time.monotonic() + STEP_TIMEOUT.total_seconds() - 10  # the owner step's deadline
+        return self._look({**call, "stop": stop}, target, token, pull, seen)
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         """A wait nothing on GitHub's side will end."""
@@ -509,8 +513,6 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS = WRITES
-
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
@@ -520,9 +522,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            output = self._port.failed_output(token, target.repository, pull.head, names)
+            out = self._port.failed_output(token, target.repository, pull.head, names, call["stop"])
             found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            return Observation("red", {**seen, **found, "output": output})
+            return Observation("red", {**seen, **found, "output": out})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
@@ -536,8 +538,6 @@ class MergeAdapter(_Adapter):
     can clear answers `conflict` with a finding that is the same on every look, so the
     repeat-finding limit of `fixing` bounds it.
     """
-
-    PERMISSIONS = WRITES
 
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
         super().__init__(port, target_of)

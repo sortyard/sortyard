@@ -1004,18 +1004,19 @@ def test_a_fix_brief_is_measured_as_stored_and_never_grows_past_what_it_was_with
         w.launcher().launch(call("ITEM-1", "fixing", 5, detail={**detail, "head": HEAD}))
         data = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
         assert json.loads(data)["finding"]["output"].startswith("left out")
-        # Any number of names: they are bounded (10,000 characters), whatever their number.
-        for n, count in enumerate((480, 1050, 1200), 2):
-            names = [f"{k:04}" + "n" * 60 for k in range(count)]
+        # Any number of names: the output goes first, then the names, so it always fits.
+        for n, count in enumerate((480, 20_000), 2):
+            names = [f"{k:05}" + "n" * 60 for k in range(count)]
             detail = {"failed": names, "finding": f"checks failed: {', '.join(names)}"}
             detail["output"] = [{"check": "n", "log": "y"}]
             w.launcher().launch(call(f"ITEM-{n}", "fixing", 5, detail={**detail, "head": HEAD}))
             data = w.cluster.get("configmap", job_name(TENANT, f"ITEM-{n}", 5))["data"][BRIEF_KEY]
             found = json.loads(data)["finding"]
-            assert len(data.encode()) < 1_048_576 and len(found["failed"]) == 152
-            assert found["failed"][-1] == f"(and {count - 151} more)"
-            assert names[0] in found["finding"] and "(and" in found["finding"]
-            assert isinstance(found["output"], list)
+            assert len(data.encode()) < 1_048_576 and "checks failed: " in found["finding"]
+            assert (found.get("failed") == names) == (
+                count == 480
+            )  # names left out only when needed
+            assert (names[0] in found["finding"]) == (count == 480) and "output" in found
 
 
 def test_names_that_fit_are_all_kept_and_the_output_instruction_is_in_the_brief() -> None:

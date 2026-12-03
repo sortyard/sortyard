@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -30,11 +31,19 @@ import urllib.request
 from collections.abc import Sequence
 from typing import Any
 
-from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, Token
+from sortyard.lane.github import (
+    API_VERSION,
+    CHECKS_FAILED,
+    PASSED,
+    Check,
+    GitHubError,
+    HttpGitHub,
+    Token,
+)
 
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
 ROOM, SECONDS = 120_000, 15  # all summaries and logs together; one deadline for the reads
-FETCHED, BYTES = 5, 140_000  # checks whose output is read; bytes of the whole output as JSON
+FETCHED, BYTES = 5, 149_000  # checks whose output is read; bytes of names and output as JSON
 NOT_FETCHED = f"output not fetched (more than {FETCHED} failed checks)"
 CAP = 16_000_000  # bytes of any one reply
 UNREAD = "unavailable: "
@@ -53,7 +62,7 @@ FAILED = (
 def _clean(value: Any, limit: int) -> str:
     """Text bounded to `limit` characters, with no NUL (jsonb refuses it); a cut says so."""
     text = str(value or "").replace("\0", "")
-    return text if len(text) <= limit else text[:limit] + " [cut]"
+    return text if len(text) <= limit else text[: limit - 6] + " [cut]"
 
 
 def _why(error: Exception) -> str:
@@ -83,15 +92,22 @@ def _share(entries: list[dict[str, str]]) -> None:
         room -= len(entry["summary"]) + len(entry.get("tail", ""))
 
 
-def _fit(entries: list[dict[str, str]]) -> list[dict[str, str]]:
-    """The entries as the engine stores them (JSON) in at most `BYTES`: the largest are replaced,
-    each by a marker that names its check, until they fit."""
-    size, cut = [len(json.dumps(entry)) for entry in entries], set[int]()
-    while sum(size) > BYTES and len(cut) < len(size):
-        big = max((n for n in range(len(size)) if n not in cut), key=size.__getitem__)
-        entries[big] = {"check": entries[big]["check"][:TITLE], "output": "truncated: over budget"}
+def _fit(entries: list[dict[str, str]], room: int) -> list[dict[str, str]]:
+    """The entries as the engine stores them (JSON) in at most `room` bytes: the largest that
+    hold text are replaced, each by a marker that names its check, until they fit; the markers
+    of the checks not fetched stay. When even those pass `room`, every entry is shortened."""
+    size = [len(json.dumps(entry)) for entry in entries]
+    for big in sorted((n for n, e in enumerate(entries) if "summary" in e), key=lambda n: -size[n]):
+        if sum(size) <= room:
+            break
+        entries[big] = {"check": entries[big]["check"], "output": "truncated: over budget"}
         size[big] = len(json.dumps(entries[big]))
-        cut.add(big)
+    if sum(size) > room:
+        for entry in entries:
+            entry["check"] = entry["check"][:32]
+            entry["output"] = (
+                "output not fetched" if entry["output"] == NOT_FETCHED else "truncated"
+            )
     return entries
 
 
@@ -100,8 +116,8 @@ def _tail(log: str, limit: int) -> str:
     if len(log) <= limit:
         return log
     return (
-        "[cut] " + log.removeprefix("[cut] ")[-limit:]
-        if limit > 0
+        "[cut] " + log.removeprefix("[cut] ")[-(limit - 6) :]
+        if limit > 6
         else "not read: the output budget is spent"
     )
 
@@ -147,52 +163,69 @@ class _Opener:
 
 class CheckOutput(HttpGitHub):
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str]
-    ) -> list[dict[str, str]]:
-        """One entry per failed check: its conclusion, title and summary, and `log`, its job's
-        last lines or why not. When the deadline passes, what was read is kept and the rest
-        says "not read"."""
-        stop = time.monotonic() + SECONDS
-        entries: list[dict[str, str]] = []
-        # A thread, so that the deadline holds however slowly GitHub answers: the caller waits no
-        # longer than `SECONDS`, then takes the entries finished so far.
-        done = threading.Event()
-
-        def work() -> None:
-            self._gather(token, repository, sha, names, stop, entries)
-            done.set()
-
-        threading.Thread(target=work, daemon=True).start()
-        done.wait(SECONDS)
-        got = [dict(entry) for entry in entries]  # the thread may still be working: a copy
-        for name in names[len(got) :]:
-            got.append({"check": _clean(name, TITLE), "output": "not read: time is spent"})
-        texts = [e for e in got if "summary" in e]
-        _share(texts)
-        for entry in texts:
-            if "tail" in entry:  # read: its text, whatever it says, is data
-                entry["log"] = f"the last lines of its job's log (data): {entry.pop('tail')}"
-        return _fit(got)
-
-    def _gather(
         self,
         token: Token,
         repository: str,
         sha: str,
         names: Sequence[str],
-        stop: float,
-        entries: list[dict[str, str]],
-    ) -> None:
-        """Append the entry of each name to `entries`, each whole (its log not read, until it
-        is)."""
+        stop: float | None = None,
+    ) -> list[dict[str, str]]:
+        """One entry per failed check: its conclusion, title and summary, and `log`, its job's
+        last lines or why not. `stop` is the owner activity's deadline (`time.monotonic()`): the
+        wait never passes it, and what was read by then is kept, the rest saying "not read"."""
+        stop = min(math.inf if stop is None else stop, time.monotonic() + SECONDS)
+        entries: list[dict[str, str]] = []
         runs: dict[str, dict[str, Any]] = {}
-        try:  # a page that fails keeps the pages read before it
-            self._within(stop)._runs(token, repository, sha, stop, runs)
-            said = "unavailable: GitHub lists no run of that name for the commit"
-        except FAILED as error:
-            said = f"unavailable: {_why(error)}"
+        # A thread, so that the deadline holds however slowly GitHub answers: the caller waits no
+        # longer than `stop`, then takes the entries finished so far.
+        done = threading.Event()
+
+        def work() -> None:
+            self._gather(token, repository, sha, names, stop, entries, runs)
+            done.set()
+
+        threading.Thread(target=work, daemon=True).start()
+        done.wait(max(stop - time.monotonic(), 0))
+        # the thread may still be working: copies; a listing it did not finish keeps its pages
+        got = [dict(entry) for entry in entries]
+        got = got or self._entries(names, dict(runs), "unavailable: not read: time is spent")[0]
+        texts = [e for e in got if "summary" in e]
+        _share(texts)
+        for entry in texts:
+            if "tail" in entry:  # read: its text, whatever it says, is data
+                entry["log"] = f"the last lines of its job's log (data): {entry.pop('tail')}"
+        # the names are carried twice more (the finding and `failed`): they come out of the room
+        fixed = len(json.dumps(CHECKS_FAILED + ", ".join(names))) + len(json.dumps(list(names)))
+        return _fit(got, BYTES - fixed)
+
+    def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
+        """Every check run of the commit; a page that fails keeps the pages read before it when
+        one of them holds a failure (the gate is red whatever the rest says), else it is the
+        error."""
+        runs: dict[str, dict[str, Any]] = {}
+        try:
+            self._runs(token, repository, sha, math.inf, runs)
+        except GitHubError:
+            if not any(str(r.get("conclusion")) not in PASSED and _done(r) for r in runs.values()):
+                raise
+        return tuple(
+            Check(
+                str(r["name"]),
+                str(r["status"]),
+                r["conclusion"],
+                str(r.get("completed_at") or r.get("started_at") or ""),
+            )
+            for r in runs.values()
+        )
+
+    def _entries(
+        self, names: Sequence[str], runs: dict[str, dict[str, Any]], said: str
+    ) -> tuple[list[dict[str, str]], list[tuple[dict[str, str], dict[str, Any]]]]:
+        """The entry of each name, each whole (its log not read, until it is), and the entries
+        whose logs are to be read with their runs."""
         wanted = set(names)
         first = [name for name in runs if name in wanted][:FETCHED]  # GitHub's order
+        entries: list[dict[str, str]] = []
         reads: list[tuple[dict[str, str], dict[str, Any]]] = []
         for name in names:  # every entry first, so a slow log costs no other check its output
             run = runs.get(name)
@@ -222,6 +255,26 @@ class CheckOutput(HttpGitHub):
             }
             entries.append(entry)
             reads.append((entry, run))
+        return entries, reads
+
+    def _gather(
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        names: Sequence[str],
+        stop: float,
+        entries: list[dict[str, str]],
+        runs: dict[str, dict[str, Any]],
+    ) -> None:
+        """Publish the entry of each name in `entries`, then read each log into its entry."""
+        try:  # a page that fails keeps the pages read before it (in `runs`)
+            self._within(stop)._runs(token, repository, sha, stop, runs)
+            said = "unavailable: GitHub lists no run of that name for the commit"
+        except FAILED as error:
+            said = f"unavailable: {_why(error)}"
+        made, reads = self._entries(names, runs, said)
+        entries.extend(made)
         logs: Token | Exception | None = None
         client = self._within(stop)
         for entry, run in reads:
@@ -306,4 +359,4 @@ class CheckOutput(HttpGitHub):
             raise GitHubError(0, "GET", path, f"log not read ({type(error).__name__})") from None
         lines = tail.decode(errors="replace").replace("\0", "").removesuffix("\n").split("\n")
         text = "\n".join(lines[-LINES:])  # a cut tail starts inside a line: marked below
-        return "[cut] " + text[-limit:] if cut or len(text) > limit else text
+        return "[cut] " + text[-(limit - 6) :] if cut or len(text) > limit else text

@@ -127,9 +127,14 @@ class Apps(Generic[C]):
         return self.of(repository).checks(token, repository, sha)
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str]
+        self,
+        token: Token,
+        repository: str,
+        sha: str,
+        names: Sequence[str],
+        stop: float | None = None,
     ) -> list[dict[str, str]]:
-        return self.of(repository).failed_output(token, repository, sha, names)
+        return self.of(repository).failed_output(token, repository, sha, names, stop)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         self.of(repository).update_branch(token, repository, number, head)

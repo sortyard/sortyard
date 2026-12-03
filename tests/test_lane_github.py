@@ -132,10 +132,10 @@ def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> N
         assert red is not None and red["outcome"] == "red"
         docs, lint, test = red["detail"]["output"]
         assert (lint["check"], lint["conclusion"], lint["title"]) == ("lint", "failure", "Lint")
-        assert lint["summary"] == "S" * 4000 + " [cut]"
+        assert lint["summary"] == "S" * 3994 + " [cut]"
         tail = lint["log"].split("): ", 1)[1].split("\n")
         assert tail[-1] == "line 999" and len(tail) == 200 and "\0" not in lint["log"]
-        assert len(lint["log"]) < 20_100
+        assert len(lint["log"]) < 20_100 and len(lint["log"].split("): ", 1)[1]) <= 20_000
         assert docs["summary"] == "(none given)" and docs["log"].startswith("unavailable")
         assert test["summary"] == "(none given)" and test["log"].startswith("unavailable")
         # The finding names the checks and nothing of what was read.
@@ -1216,7 +1216,7 @@ def test_514_failed_checks_stay_bounded_name_every_check_and_read_five() -> None
         for n in range(514):
             w.fake.check(
                 w.repo, pull.head, f"c{n:03}", "failure",
-                output={"summary": "\U0001f600" * 4000}, log=b"\U0001f600" * 30_000,
+                output={"summary": "\U0001f600" * 4000}, log="\U0001f600".encode() * 30_000,
             )  # fmt: skip
         red = CiAdapter(w.port, w.target_of)(call("checking"))
         assert red is not None and red["outcome"] == "red"
@@ -1246,3 +1246,80 @@ def test_a_failed_second_page_keeps_the_first_pages_output(monkeypatch: pytest.M
         got = w.port.failed_output(token, REPO, pull.head, names)
         assert got[0]["summary"] == "s0" and got[4]["summary"] == "s4"
         assert got[120]["output"].startswith("unavailable: ") and len(got) == 150
+
+
+def test_the_wait_ends_with_the_owner_activitys_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        release = threading.Event()
+        real = check_output.CheckOutput._gather
+
+        def stuck(self: Any, *args: Any) -> Any:
+            release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_gather", stuck)
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test", "failure")
+        token = w.port.token(REPO, {"checks": "read"})
+        began = time.monotonic()
+        (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"], began + 0.05)
+        release.set()
+        assert time.monotonic() - began < 2 and "not read" in entry["output"]
+
+
+def test_514_long_names_keep_the_whole_observation_under_the_cap() -> None:
+    with world() as w:
+        pull = w.open()
+        names = sorted(f"{n:03}" + "x" * 61 for n in range(514))
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "s" * 4000})
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None
+        out = red["detail"]["output"]
+        assert len(json.dumps(red["detail"])) < 150_000 and [e["check"] for e in out] == names
+        assert all(e["output"] == NOT_FETCHED for e in out[5:])
+
+
+def test_a_second_page_that_stalls_keeps_the_first_pages_summaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    with world() as w:
+        pull = w.open()
+        for n in range(150):
+            w.fake.check(w.repo, pull.head, f"c{n:03}", "failure", output={"summary": f"s{n}"})
+        token = w.port.token(REPO, {"checks": "read"})
+        release, real = threading.Event(), CheckOutput._read
+
+        def second_stalls(self: Any, shape: Any, method: str, path: str, *a: Any, **k: Any) -> Any:
+            if k.get("query", {}).get("page") == 2:
+                release.wait(10)
+            return real(self, shape, method, path, *a, **k)
+
+        monkeypatch.setattr(CheckOutput, "_read", second_stalls)
+        names = [f"c{n:03}" for n in range(150)]
+        began = time.monotonic()
+        got = w.port.failed_output(token, REPO, pull.head, names, began + 0.5)
+        release.set()
+        assert time.monotonic() - began < 3 and len(got) == 150
+        assert got[0]["summary"] == "s0" and got[4]["summary"] == "s4"
+        assert got[120]["output"].startswith("unavailable: ")
+
+
+def test_a_field_never_passes_its_character_limit() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(
+            w.repo, pull.head, "a", "failure", output={"summary": "s" * 9000}, log=b"l" * 90_000
+        )
+        token = w.port.token(REPO, {"checks": "read"})
+        (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert len(a["summary"]) <= 4000 and len(a["log"].split("): ", 1)[1]) <= 20_000

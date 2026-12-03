@@ -46,7 +46,6 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import accumulate
 from typing import Any
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
@@ -174,11 +173,6 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
     if mode == FIX:
-        names = detail.get("failed") or []  # the names are bounded: 10,000 characters, four times
-        fit = sum(n <= 10_000 for n in accumulate(len(str(name)) + 2 for name in names))
-        if fit < len(names):
-            detail["failed"] = [*names[:fit], f"(and {len(names) - fit} more)"]
-            detail["finding"] = CHECKS_FAILED + ", ".join(detail["failed"])
         made["finding"] = detail
         lines += [
             "Fix each finding listed in findings, and nothing else; if one is not caused by this "
@@ -218,10 +212,14 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
-    big = len(json.dumps(made, ensure_ascii=False).encode()) > 1_000_000  # 1 MiB: ConfigMap limit
-    if mode == FIX and big and isinstance(detail.get("output"), list):
-        left = {**call["detail"], "output": "left out: the brief would pass the ConfigMap limit"}
-        return brief(mode, work, {**call, "detail": left}, config)
+    if mode == FIX and len(json.dumps(made, ensure_ascii=False).encode()) > 1_000_000:  # ConfigMap
+        # Too big for a ConfigMap (1 MiB): leave out the output, then the names, one at a time.
+        names, why = detail.get("failed"), "left out: the brief would pass the ConfigMap limit"
+        left = {**call["detail"], "output": why} if isinstance(detail.get("output"), list) else {}
+        if not left and names:
+            left = {"finding": CHECKS_FAILED + f"{len(names)} checks, names {why}", "output": why}
+        if left:
+            return brief(mode, work, {**call, "detail": left}, config)
     return made
 
 
