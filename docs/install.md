@@ -22,8 +22,7 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
 
-Every object is namespaced; nothing is cluster-wide. The shadow conductor (`shadow.*`) is a
-migration tool for the legacy driver and stays off.
+Every object is namespaced; nothing is cluster-wide.
 
 ## Prerequisites
 
@@ -94,6 +93,17 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 ```
 
 `--from-file` keeps the value off the command line and out of your shell history.
+
+### Credential store (groundwork)
+
+The release includes the store that the console's Settings screens will keep model credentials
+in (`kernel.credentialStore`, default `kubernetes`). There is nothing to enter yet: the API
+does not offer it until those screens ship, and this section will then say how to use them.
+With the kubernetes store, the workers in the release's cluster and the kernel on (or
+`kernel.credentialStore=kubernetes` set), the chart makes four empty Secrets
+`sortyard-credential-*` in the worker namespace. It also gives the API get, update and patch
+on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
+uninstall leaves them in place.
 
 ## Lanes and their checks
 
@@ -205,7 +215,10 @@ export SORTYARD_REPLICA_WORKER_IMAGE=ghcr.io/sortyard/sortyard-replica-worker@sh
 ./replica/replica.sh down
 ```
 
-It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
+Before the items it smoke-tests the install: `/healthz`, `/readyz` and `/v1/info` through the
+API Service, the migrations recorded, the engine answering the API pod, the kernel rolled out
+with its replica available, and an operator made by `sortyard-api --bootstrap` reading through
+the API. Each merged item is read back through the API too. It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
 `admitted`, `preflight`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
 a real worker Job running the agent's `review`.
 

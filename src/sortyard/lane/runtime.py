@@ -48,7 +48,15 @@ from typing import Any
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
-from sortyard.kernel.item import PERSON_OWNER, Decide, Owner, Payload, Record, register
+from sortyard.kernel.item import (
+    LIMIT_STATUS,
+    PERSON_OWNER,
+    Decide,
+    Owner,
+    Payload,
+    Record,
+    register,
+)
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
@@ -58,12 +66,14 @@ from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
 from sortyard.lane import worker
 from sortyard.lane.github import (
     CI_OWNER,
+    DEPENDENCY,
     MERGE_OWNER,
     CiAdapter,
     GitHub,
     GitHubError,
     MergeAdapter,
     Observation,
+    Outage,
     RepositoryProbe,
     Target,
     branch_of,
@@ -134,9 +144,12 @@ def build(
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
+    ci_outage: Outage = lambda: None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports."""
+    replaces the repository, secret, service or worker-image probe of the two ports.
+    `ci_outage` is the CI provider's status read: true when down, false when operational, none
+    when not read."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -166,7 +179,7 @@ def build(
         clock=clock,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
+    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
@@ -188,17 +201,25 @@ def build(
             why = str(error)
         return Observation(now.outcome or "red", {**now.detail, "finding": why}).reply()
 
+    def waiting(stay: Payload) -> Payload | None:
+        if (stay.get("detail") or {}).get("need") != DEPENDENCY:
+            return preflight.wait({**stay, "action": None})
+        return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
+
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
-        NEED_OWNER: lambda stay: preflight.wait({**stay, "action": None}),
+        NEED_OWNER: waiting,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
-        CI_OWNER: lambda stay: reopened(ci, stay),
+        CI_OWNER: lambda stay: (
+            ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+        ),
         MERGE_OWNER: lambda stay: reopened(merge, stay),
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
         **preflight.owners(),
+        NEED_OWNER: waiting,  # the owner's dispatch too: a linked gap does not end the CI wait
         **launcher.owners(),
         CI_OWNER: looks[CI_OWNER],  # as its look: a closed pull request is opened again
         MERGE_OWNER: looks[MERGE_OWNER],

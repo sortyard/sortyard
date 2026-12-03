@@ -1,4 +1,7 @@
-"""Acceptance: the size of the hand-written kernel, by the rule of SY-DEC-010 (SY-V3-KERNEL-SIZE).
+"""The size of the hand-written kernel, measured by the rule of SY-DEC-010 (SY-V3-KERNEL-SIZE).
+
+Measured, not gated (SY-DEC-026): the figure is what win criterion 10 of HARNESS-V3 is judged
+on at the project's verdict; no test fails a change for the count.
 
 Win criterion 10 of HARNESS-V3 section 5 keeps the hand-written kernel under 5,000 lines,
 against 37,797 in the conductor. DECISIONS.md, SY-DEC-010, says what is counted; this file is
@@ -207,16 +210,10 @@ def recorded_packages() -> set[str]:
     return set(rows)
 
 
-def test_the_kernel_size_by_the_recorded_rule_is_under_the_budget() -> None:
-    """the kernel size by the recorded rule is under the budget"""
-    found = sizes()
-    total = sum(raw for raw, _ in found.values())
-    assert total < BUDGET, (
-        f"the kernel is {total} lines, and the budget is under {BUDGET} (SY-DEC-010): {found}. "
-        "Remove what repeats. Do not cut an explanation, and do not move code out of the count"
-    )
-    # Not vacuous: every counted package is there and holds code, and code is never the larger.
-    for package, (raw, code) in found.items():
+def test_the_measure_reaches_every_counted_package() -> None:
+    """the measure reaches every counted package, and code lines are never the larger figure
+    (SY-DEC-026: the figure is measured for the HARNESS-V3 verdict and gates no change)"""
+    for package, (raw, code) in sizes().items():
         assert 0 < code <= raw, package
 
 
@@ -241,30 +238,6 @@ def test_the_kernel_imports_nothing_that_escapes_the_count() -> None:
     assert {"sortyard.kernel", "sortyard.engine", "sortyard.lane", "time"} <= seen
     assert seen <= allowed_imports()
     assert {"temporalio", "psycopg", "cryptography"} <= allowed_imports()
-
-
-def test_the_kernel_does_not_import_the_release_package() -> None:
-    """SY-DEC-018: the release code (`src/sortyard/release`) is not kernel and is not counted,
-    so no counted package may reach it. Of the kernel it reaches only the engine boundary (it
-    shares the engine, SY-DEC-018) and the lane's GitHub App client, as the red-main observer
-    does (SY-DEC-020); never the kernel package itself."""
-    assert "release" not in COUNTED and "release" not in MAY_IMPORT
-    assert "sortyard.release" not in allowed_imports()
-    assert (PACKAGE / "release" / "__init__.py").is_file()
-    reaching = {
-        str(path.relative_to(ROOT))
-        for package in COUNTED
-        for path in sources(package)
-        if "sortyard.release" in imports(path.read_text(), module_name(path))
-    }
-    assert reaching == set()
-    release = {
-        target
-        for path in sources("release")
-        for target in imports(path.read_text(), module_name(path))
-        if target.startswith("sortyard")
-    }
-    assert release == {"sortyard.release", "sortyard.engine", "sortyard.lane"}, release
 
 
 def test_a_counted_package_holds_only_python_and_its_data_files() -> None:
@@ -376,6 +349,7 @@ if __name__ == "__main__":
     for name, (raw, code) in measured.items():
         print(f"src/sortyard/{name}: {raw} lines ({code} code lines)")
     print(
-        f"total: {sum(raw for raw, _ in measured.values())} lines (budget: under {BUDGET}); "
+        f"total: {sum(raw for raw, _ in measured.values())} lines "
+        f"(criterion 10: under {BUDGET}, judged at the verdict); "
         f"{sum(code for _, code in measured.values())} code lines, not budgeted"
     )

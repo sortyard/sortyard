@@ -151,6 +151,15 @@ engine:
 # when one is missing. Nothing here is a credential's value.
 kernel:
   enabled: false
+  # Where the API keeps the workspace's model credentials (the Settings screens): an entry point
+  # of the sortyard.credential_stores group, rendered as SORTYARD_CREDENTIAL_STORE whenever set.
+  # The kernel gets the same setting, so it reads the store the API writes. Empty is kubernetes:
+  # with the workers in this cluster and the kernel on (or with kubernetes named here, kernel on
+  # or off) the chart makes four empty Secrets sortyard-credential-<kind> in the worker namespace
+  # (kept on upgrade and uninstall, so the values the API writes survive both) and a Role for the
+  # API on exactly those. With any other store, or the workers in another cluster, it makes none
+  # (register an estate's own store).
+  credentialStore: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
@@ -256,45 +265,6 @@ redMain:
   resources:
     requests:
       cpu: 10m
-      memory: 64Mi
-    limits:
-      memory: 256Mi
-
-# The shadow conductor (design §8 Phase 1): `sortyard-conductor --shadow` reads the production
-# conductor's input path READ-ONLY and records what it would claim/refuse in the DecisionLog.
-# Off by default; it needs the input path configured. Runbook: README "Shadow conductor".
-shadow:
-  enabled: false
-  # Seconds between passes; drive.py's cadence is ~5 minutes.
-  interval: 300
-  # Workspace the DecisionLog entries are scoped to (created if missing).
-  workspace: ws-shadow
-  # snapshot: a pass feed {"passes": [board view, ...]} retaining unread passes, a directory
-  #   of board views (one per pass), or a single board view (file or http(s) URL; see
-  #   sortyard.shadow.sources). Only a feed/directory records every production pass.
-  # plane: the board from Plane's REST API, joined with the lane registry below; every new
-  #   pass in the production pass log is replayed from the inputs it retained.
-  source: snapshot
-  snapshot: ""
-  # Optional task_ready gating output (file or http(s) URL).
-  gating: ""
-  plane:
-    url: ""
-    workspace: ""
-    # Plane project ids to read.
-    projects: []
-    # Name of a Secret with key `api-key`: a READ-ONLY Plane API key.
-    apiKeySecret: ""
-    # The production conductor's pass log (file or http(s) URL), retaining each pass's inputs:
-    # {"passes": [{"production_pass_id": ..., "inputs": {"issues": {<project id>: [...]}, "gating": {...}}}]}.
-    passes: ""
-  # The lane registry (the conductor's products.json), mounted read-only from a ConfigMap.
-  lanes:
-    configMap: ""
-    key: products.json
-  resources:
-    requests:
-      cpu: 20m
       memory: 64Mi
     limits:
       memory: 256Mi

@@ -44,6 +44,7 @@ kept. A request is applied once, however many times it is delivered.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -249,12 +250,10 @@ def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timed
     if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
         return limit.by_tier.get(tier) or min(limit.by_tier.values())
     if limit.kind == "by-need":
-        try:  # the need's end (`until`, with its offset: SY-DEC-017), else the duration it sets
-            if isinstance(until := detail.get("until"), str):
+        with suppress(TypeError, ValueError):  # the need's end (`until`, with its offset:
+            if isinstance(until := detail.get("until"), str):  # SY-DEC-017), else the duration
                 return max(datetime.fromisoformat(until) - now, timedelta(0))
-            return parse_duration(str(detail.get("limit")))
-        except (TypeError, ValueError):
-            return limit.duration
+            return parse_duration(str(detail.get("limit")))  # it sets; else the limit's own
     return limit.duration
 
 
@@ -266,6 +265,26 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
     return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
 
 
+def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], Any]:
+    """A verify round's outcome, judged here (SY-DEC-024): approved only when `fixed` has a "1"
+    for each recorded finding, in their order, and no `new` finding is security or data loss;
+    such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
+    fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
+    blocking = [found for found in new if found.get("kind") in BLOCKING]
+    keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
+    fresh = [found for found in blocking if found["key"] not in keys]
+    unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
+    recorded += fresh  # a new one leads below, so the repeat-finding limit sees it first
+    kept = {"head": detail.get("head"), "dropped": detail.get("dropped", 0)}
+    notes = {**detail, "noticed": [found for found in new if found not in blocking]}
+    if blocks := fresh + unfixed:
+        return ("findings", {**kept, "finding": blocks[0]["key"], "findings": blocks}), notes
+    return ("approved", kept), notes
+
+
+CHECKING, REVIEWING = "checking", "reviewing"
+LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
+VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
@@ -350,6 +369,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     retries_used: dict[str, int] = {}
     findings: list[str] = []
     rounds = 0  # stays entered with a finding since a person last decided
+    recorded: list[Any] | None = None  # the full review's findings, once it gave a verdict (v4)
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -382,6 +402,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
+        if table.version > 3 and state.name == REVIEWING:  # its review's record, on the stay
+            detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         await ctx.step(
             RECORD_STEP,
             {
@@ -506,23 +528,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 repeated, cause = True, "rounds"
 
         outcome: tuple[str, dict[str, Any]] | None = None
+        left = None if deadline is None else deadline - ctx.now()
+        call = {
+            **who,
+            "state": state.name,
+            "owner": state.owner,
+            "dispatch": dispatch,
+            "attempt": attempt[state.name],
+            "cause": move["cause"],
+            "action": move.get("action"),
+            "detail": detail,
+            # What is left of the stay's limit: work the owner starts need not outlive it.
+            "limit_seconds": None if left is None else left.total_seconds(),
+            "deadline": None if deadline is None else deadline.isoformat(),
+        }
         if resumed:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif not repeated:
-            left = None if deadline is None else deadline - ctx.now()
-            call = {
-                **who,
-                "state": state.name,
-                "owner": state.owner,
-                "dispatch": dispatch,
-                "attempt": attempt[state.name],
-                "cause": move["cause"],
-                "action": move.get("action"),
-                "detail": detail,
-                # What is left of the stay's limit: work the owner starts need not outlive it.
-                "limit_seconds": None if left is None else left.total_seconds(),
-            }
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
             except (LimitPassed, StepFailed) as error:
@@ -533,6 +556,28 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
+                if (
+                    outcome is None
+                    and table.version > 4
+                    and state.name == CHECKING
+                    and deadline
+                    and left
+                ):
+                    # The end of a checking stay: the owner is asked once, as a limit, for what
+                    # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
+                    # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
+                    # where it was; no answer, or one this state has no outcome for, leaves the
+                    # limit to the default.
+                    outcome = await inputs.next(
+                        state, dispatch, deadline - min(STEP_TIMEOUT / 2, left)
+                    )
+                    if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
+                        with suppress(LimitPassed, StepFailed):
+                            ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                            ask["limit_seconds"] = rest.total_seconds()
+                            outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                        if outcome is not None and outcome[0] not in state.next:
+                            outcome = None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
@@ -556,6 +601,13 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
+            if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
+                if recorded is None:  # the item's one full review: its findings are the record
+                    recorded = list(outcome[1].get("findings") or [])
+                else:  # what else it noticed is kept on the reviewing stay's run as it closes
+                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                if outcome[1].get("dropped"):  # findings it could not carry: the record is not
+                    recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

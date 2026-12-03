@@ -37,11 +37,12 @@ from sortyard.kernel.item import workflow_id
 from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
-from sortyard.lane.github import GitHubError, HttpGitHub, branch_of
+from sortyard.lane.github import GitHubError, branch_of
 from sortyard.lane.jobs import ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
+from sortyard.services.check_output import CheckOutput
 from tests.api_harness import ITEM, WS
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, Seen, serving
 from tests.kernel_harness import until
@@ -989,7 +990,7 @@ def test_the_pull_request_is_opened_with_a_token_github_lets_open_it() -> None:
         repo = fake.repo(REPO)
         fake.push(repo, branch_of("P"))
         spec = ItemSpec(WS, "P", "A pull request", "lane", REPO, "main", (), {"outcome": "x"})
-        ensure_pull(HttpGitHub(APP_ID, PEM, base_url=url), spec)
+        ensure_pull(CheckOutput(APP_ID, PEM, base_url=url), spec)
     (pull,) = repo.pulls
     assert (pull.title, pull.base, pull.branch) == ("A pull request", "main", "sortyard/P")
     assert [status for name, status, _ in fake.replies if name == "pulls/create"] == [201]
@@ -1009,7 +1010,7 @@ def test_the_pull_request_of_an_item_is_opened_once_however_often_it_is_ensured(
         async with world(tmp_path) as w:
             assert w.admit("P", title="A pull request").status == 201
             w.fake.push(w.repo, branch_of("P"))
-            port = HttpGitHub(APP_ID, PEM, base_url=w.fake.url)
+            port = CheckOutput(APP_ID, PEM, base_url=w.fake.url)
             spec = Items(w.connect).spec(WS, "P")
             ensure = functools.partial(ensure_pull, port, spec)
             with ThreadPoolExecutor(6) as pool:
@@ -1279,3 +1280,94 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
             assert len(job_creates(w)) == 2 and w.repo.pull_of(branch_of("K")).merges == 1
 
     asyncio.run(scenario())
+
+
+def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_when_it_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Acceptance (SY-DEP-OUTAGE-WAIT-CI-4): at a checking limit (the call the workflow makes
+    with the cause limit-status) the provider's status is read. Not operational: the observation
+    is dependency-unavailable, the table routes it to waiting on dependency:github-actions, and
+    the wait polls the status and returns to checking when it is operational. Operational with
+    no check run for the head: red, with a finding the fix brief answers with a push. A status
+    that cannot be read is no answer: the limit does what it does without it. The ordinary
+    polls never read the status. Nothing here writes to GitHub."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.item import LIMIT_STATUS
+    from sortyard.kernel.states import shipped
+    from sortyard.lane.github import DEPENDENCY, NO_RUN
+    from sortyard.lane.runtime import build
+    from sortyard.lane.worker import Work, WorkerConfig, brief
+    from tests.test_lane_github import REPO as REPOSITORY
+    from tests.test_lane_github import call
+    from tests.test_lane_github import world as github_world
+
+    table = shipped()
+    assert table.state("checking").next["dependency-unavailable"] == "waiting"
+    assert table.state("waiting").next["operational"] == "checking"
+    status: list[bool | None] = [None]
+    reads: list[bool | None] = []
+
+    def outage() -> bool | None:
+        reads.append(status[0])
+        return status[0]
+
+    declared = SimpleNamespace(workflow_files=False, checks=None)
+    lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
+    spec = SimpleNamespace(
+        lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+    )
+    monkeypatch.setattr(
+        runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
+    )
+    with github_world() as w:
+        built = build(
+            connect=MagicMock(),
+            lanes={"l": lane},
+            github=w.port,
+            jobs=MagicMock(),
+            config=MagicMock(),
+            probes={"runner-pool": MagicMock()},
+            ci_outage=outage,
+        )
+        limit = {**call("checking"), "cause": LIMIT_STATUS}
+        waiting = {**call("waiting"), "detail": {"need": DEPENDENCY}}
+        pull = w.open()
+        look, wait = built.looks[limit["owner"]], built.looks[waiting["owner"]]
+        for unread in (None, True):  # not read, or an outage: nothing says it is up
+            status[0] = unread
+            assert wait(waiting) is None
+            # The workflow's dispatch of the need owner is the same CI-aware wait: a gap item
+            # linked earlier and closed does not send the item back to preflight.
+            assert (
+                built.owners[waiting["owner"]](
+                    {**waiting, "detail": {"need": DEPENDENCY, "gaps": ["closed-gap"]}}
+                )
+                is None
+            )
+        status[0] = None  # unread at the limit: no outcome, as without the read
+        assert look(limit) is None
+        status[0] = True
+        down = look(limit)
+        assert down is not None and down["outcome"] == "dependency-unavailable"
+        assert down["detail"]["need"] == DEPENDENCY
+        status[0] = False  # operational and no check run for the head: red
+        red = look(limit)
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"] == NO_RUN + pull.head
+        before = len(reads)
+        for ordinary in (call("checking"), call("checking", action="rerun-checks")):
+            status[0] = True  # the ordinary polls and the retry's dispatch never read it
+            assert look(ordinary) is None
+        assert len(reads) == before
+        config = WorkerConfig(agents={m: ["agent"] for m in ("build", "fix", "review")})
+        work = Work(lane, REPOSITORY, {}, "main")
+        text = brief("fix", work, {**limit, "detail": red["detail"]}, config)["text"]
+        assert "starts CI" in text and "empty commit" in text and NO_RUN + pull.head in text
+        status[0] = False
+        assert wait(waiting) == {"outcome": "operational", "detail": {}}
+        w.fake.check(w.repo, pull.head, "test", None)
+        assert look(limit) is None  # a head with a run is read the ordinary way
+        assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))

@@ -199,7 +199,8 @@ provenance; where they conflict, the amendment wins.
   - **Counted:** every line of the `.py` files of `src/sortyard/engine`, `src/sortyard/kernel`
     and `src/sortyard/lane`, sub-packages included, as `wc -l` counts them.
   - **The budget:** that figure stays under 5,000. `tests/test_kernel_size.py` fails when it
-    does not.
+    does not. *Superseded by SY-DEC-026 (2026-12-03): the figure is measured for the verdict
+    and no test fails on it.*
   - **Reported beside it, gating nothing:** code lines, as `code_lines` in that file computes
     them with the standard library (`tokenize`, `ast`): the physical lines that hold a token
     of code. Blank lines, lines holding only a comment and docstrings (the string that opens
@@ -1010,3 +1011,106 @@ provenance; where they conflict, the amendment wins.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
+
+## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)
+
+- **Context:** The estate's review rule (owner intent I74, the standing rule since) is one Codex
+  review, fix its findings, merge, no re-review. The kernel did otherwise: `reviewing` ran a full
+  review of the whole diff on every round, so each round could find new edges and an item had no
+  end. Evidence, 2026-12-02: sy-console-shell (sortyard/sortyard#114) and
+  sy-fix-brief-check-output-10 (#110) both had green CI and reached the 12-round cap on review
+  findings that were new each round (session edge cases; unbounded sizes and times), and both
+  were narrowed and re-admitted by hand. The coordinator ruled on the review rule the same day.
+- **Choice:** State table version 4 (`sortyard.kernel.item`; versions 1 to 3 replay on their
+  own rules: the workflow takes the new path only when `table.version > 3`).
+  1. The full review counts as spent only when it gives a verdict (approved or findings) that
+     carried everything it found. A capacity wait, a passed limit, an unreadable result, or a
+     result that dropped findings to fit (`dropped`) leaves the next reviewing stay a full
+     review. The verdict's findings are the item's recorded set, which the workflow holds and
+     writes into each reviewing stay's detail (`recorded`: none for the full review).
+  2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
+     `sortyard.lane.worker`) names the head checking found green, lists the recorded findings
+     in order, and asks for each whether that commit fixes it, and for anything else noticed,
+     with its kind (security, data-loss or other).
+  3. A version 4 review is pinned to the head checking found green: the worker checks out
+     exactly that commit (fetched by its id if the branch has moved), and if the branch is not
+     at it when the agent ends it reports `moved`, which the table sends back to `checking` for
+     the new head; no verdict for a stale commit is used. The launcher takes a result only for
+     the pinned head, and for a verify stay only a verify report (a full review's result there,
+     or a verify report for a full review, is no reply). Version 3 reviews are not pinned.
+  4. The worker returns, per recorded key, "1" (reported fixed) or "0" in `fixed`, and the new
+     findings in `new`; it drops no recorded key, and makes every finding key unique (among the
+     answer's and against the recorded ones). The workflow decides (`_verified`): approved only
+     when every recorded key is reported fixed (one not answered is not fixed) and no new
+     finding is security or data loss. Such a one blocks, leads the fix round's findings (so the
+     repeat-finding limit sees it) and joins the recorded set.
+  5. Any other new finding is noticed and does not block the merge. The verify report and the
+     noticed findings are kept on the reviewing stay's own run as it closes (`left_detail` of
+     the next transition; migration 0010), with the count of ordinary ones that did not fit
+     (`noticed_dropped`). Nothing is filed from the kernel: filing them as backlog entries is
+     sy-review-findings-filed, a separate backlog entry.
+  6. The verify result fits the 4,096-byte termination message by construction
+     (`sortyard.services.worker`): one byte per recorded key (at most 1,000; a key past that is
+     not answered, so not fixed), and new findings in 300-byte slots (key and a text clipped to
+     180 bytes as JSON), security and data loss first. Blocking ones that find no slot are
+     counted (`dropped`) in the last one, which blocks; and since the record is then not whole,
+     the next reviewing stay is a full review, so the overflow is never cleared by a verify
+     answer.
+- **Not here:** the first review's depth, the repeat-finding limit and the round budget are
+  unchanged; on version 4 they bound verify rounds that keep a recorded finding open.
+- **Deploy:** a lane's worker image runs `sortyard-worker`; one older than this change cannot
+  read a verify answer (its result fails, and the stay ends at its limit and default), so a
+  lane's image is rebuilt from this change before its items reach a verify round.
+- **To reverse:** set the table's version back to 3 for new items; items already on version 4
+  keep the rules they started on.
+
+## SY-DEC-026 — The kernel size is measured for the verdict, not gated per change (2026-12-03)
+
+- **Context:** SY-DEC-010 put the HARNESS-V3 win criterion 10 figure (the hand-written kernel
+  under 5,000 lines) into `tests/test_kernel_size.py` as a test every pull request had to pass,
+  and item specs carried "net-zero" line rules on top. The criterion is a whole-project measure
+  for the day-28 verdict, written by the harness, not a rule the owner set for each change. On
+  2026-12-03 the count stood at 4,999 and the gate held back fix rounds, a refactor whose only
+  aim was room, and every item that needed a line; the owner called the limit arbitrary.
+- **Choice:** decided by the build team's coordinator (I42/I43).
+  - SY-DEC-010 now only defines how the size is measured (what is counted and how), for the
+    verdict. `tests/test_kernel_size.py` no longer fails on the figure: the budget test and the
+    per-package "no larger than the base" test are removed; the measure and its rules (what is
+    counted, what a counted package may import and hold) stay, and `python -m
+    tests.test_kernel_size` prints the figure.
+  - No item spec or review asks for net-zero lines or a line budget; the review brief says line
+    counts are not findings.
+
+## SY-DEC-027 — The shadow conductor and the release side are removed (2026-12-03)
+
+- **Context:** neither runs anywhere. On the estate's install (pegasus, namespace `sortyard`)
+  there is no shadow-conductor or release Deployment, CronJob or pod; the estate's values for it
+  (estate-gitops `sortyard-onprem/values.yaml`) never enable `shadow`; the release side has only
+  its command line, `sortyard-release`, and its one product, Walwarden, has its deploys on hold.
+  Code that does not run still has to be read, kept green and carried through every change, and
+  it is not proven by anything that runs. The coordinator decided the removal on 2026-12-03.
+- **Choice:** removed, each part whole:
+  - the shadow conductor: `src/sortyard/shadow/`, `src/sortyard/services/conductor.py` and the
+    `sortyard-conductor` entry point (and so the `conductor` entry of the service registry and
+    of `/v1/info`), the chart's `templates/shadow-conductor.yaml` and `shadow:` values, and the
+    replica's fake Plane and pass log (`replica/fakes/fake_plane.py`, `fixtures.json`,
+    `fakes.yaml`, the replica's `shadow:` values);
+  - the release side: `src/sortyard/release/` (the prober, its contracts, the release queue and
+    its products), the `sortyard-release` entry point and its package data, and its tests and
+    fixtures (`tests/fake_site.py`, `tests/contracts/walwarden/`), with the five GitHub
+    operations only its port called cut from the vendored GitHub fragment and the fake.
+  What is still used moved, unchanged: `provisional_installation`, which the bootstrap command
+  uses, is in `src/sortyard/services/api.py`, and keeps the name text it was first stored with
+  (the bootstrap compares an existing installation field by field). The replica's smoke test now
+  proves what runs: the API's health, readiness and services, the migrations, the engine
+  answering the API pod, the kernel rolled out with a replica available, and an operator made by
+  `sortyard-api --bootstrap` reading through the API (`replica/read.py`); the lane then reads
+  each merged item back through the API.
+- **Supersedes:** the shadow conductor of design §8 Phase 1 (SORTYARD-8; no record of its own);
+  SY-DEC-018's release code (the release workflow in `src/sortyard/release` and the prober; its
+  design for a Walwarden canary on Container Apps revisions stays the record to start from);
+  SY-DEC-020 (the release queue). The database keeps its tables and ledger rows: the migrations
+  that made `sortyard.decision_log` and the `shadow_*` events are released and immutable.
+- **To reverse:** git history keeps all of it; restore the paths above from the commit before
+  this one. The legacy estate deployment `sortyard-shadow` (estate-gitops `sortyard/`) is a
+  render of chart commit `41f0ff1` with `shadow.enabled: false` and does not follow this chart.

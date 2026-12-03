@@ -207,3 +207,29 @@ def test_open_stays_are_read_from_the_projection_with_what_the_owner_was_called_
     assert Items(connect).spec(WS, "MERGING").repository == "walwarden/app"
     with pytest.raises(LookupError):
         Items(connect).spec(WS, "NEVER-ADMITTED")
+
+
+@requires_postgres
+def test_what_a_review_noticed_is_kept_on_the_reviewing_run_as_it_closes(
+    connect: Connect,
+) -> None:
+    """A transition's `left_detail` (a verify round's report and what it noticed: SY-DEC-024)
+    is merged into the detail of the run it closes, not the one it opens; a transition without
+    it closes its run as before (migration 0010)."""
+    admitted(connect, LANES, "R", lane=LANE.name)
+    enter(connect, "R", "admitted")
+    entered = {"head": "ab" * 20, "recorded": [{"key": "k1", "text": "t1"}]}
+    review = enter(connect, "R", "reviewing", detail=entered)
+    noticed = {"fixed": "1", "noticed": [{"key": "edge", "text": "an edge"}], "noticed_dropped": 2}
+    merging = enter(connect, "R", "merging", detail={"head": "ab" * 20}, left_detail=noticed)
+    enter(connect, "R", "merged")
+    with connect() as conn:
+        runs = dict(
+            conn.execute(
+                "SELECT sequence, detail FROM sortyard.item_run"
+                " WHERE workspace_id = %s AND item_id = %s",
+                (WS, "R"),
+            ).fetchall()
+        )
+    assert runs[review] == {**entered, **noticed}
+    assert runs[merging] == {"head": "ab" * 20}

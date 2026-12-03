@@ -81,11 +81,13 @@ from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
 from sortyard.kernel.preflight import Probe, ProbeResult
-from sortyard.lane.github import API, HttpGitHub
+from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.api import load_lanes
+from sortyard.services.check_output import CheckOutput
+from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -241,11 +243,11 @@ def runner_pool_probe(jobs: Jobs) -> Probe:
     return probe
 
 
-def github_apps(settings: Settings) -> Apps[HttpGitHub]:
+def github_apps(settings: Settings) -> Apps[CheckOutput]:
     """The GitHub port: each repository's calls as the App that serves it, else the default."""
 
-    def app(app_id: str, key: bytes) -> HttpGitHub:
-        return HttpGitHub(app_id, key, base_url=settings.github_api_url)
+    def app(app_id: str, key: bytes) -> CheckOutput:
+        return CheckOutput(app_id, key, base_url=settings.github_api_url)
 
     try:
         default = app(settings.github_app_id, settings.github_app_key)
@@ -270,6 +272,7 @@ def assemble(settings: Settings) -> Runtime:
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         policy=settings.decisions,
+        ci_outage=github_actions_outage,
     )
 
 

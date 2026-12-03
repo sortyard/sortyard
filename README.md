@@ -11,11 +11,11 @@ for agents. The design record is [`DESIGN.md`](DESIGN.md) (architecture: §4); t
 decided in [`DECISIONS.md`](DECISIONS.md) (SY-DEC-001); the frozen domain model and API
 contract are in [`spec/`](spec/).
 
-This repository is at **Phase 1**: the six services exist as entry points, the API service
+This repository is at **Phase 1**: the §4 services exist as entry points, the API service
 serves the Phase 1 REST surface of the OpenAPI spec behind service-account tokens and the §7
 permission matrix (below), the chart installs the API plus Postgres with the §3 domain schema
-and the event ledger migrated in, and the conductor can run in shadow mode (below) — observing
-the production conductor's input path and logging what it would claim.
+and the event ledger migrated in, and the kernel service (below) takes items from admitted to
+merged on the workflow engine.
 
 **The exit test of HARNESS-V3 phase 1 ("Kernel to merge") was met on 2026-11-25:** one
 Walwarden item went from admitted to merged with no hand action, and then 10 more in a row did the
@@ -38,9 +38,9 @@ through review to merge on your cluster.
 ## Quickstart — a running, empty Sortyard on a local cluster
 
 **One command:** `./replica/replica.sh up` checks the tools listed below (and their
-versions), then does all of the following on a kind cluster. It also adds the shadow
-conductor, reading fake outside providers (Plane, the production pass log), and smoke-tests
-the result.
+versions), then does all of the following on a kind cluster. It also adds the workflow engine
+and the kernel, with a fake GitHub as the one outside provider, smoke-tests the result and runs
+two items to merged.
 `./replica/replica.sh down` removes it. Details are in [`AGENTS.md`](AGENTS.md#local-replica).
 The manual steps:
 
@@ -197,8 +197,8 @@ What the command does:
   file and run it again: only the new objects are created.
 - An object that exists with different content is **refused and named, never overwritten**
   (so is an invalid entry). A refused run writes nothing at all and exits 1. To change an
-  existing object, use the API. A workspace the shadow conductor made first has its id as
-  its name: declare that name. A file that leaves `installation_id` out is the same
+  existing object, use the API. A workspace made by the former shadow conductor (removed,
+  SY-DEC-027) has its id as its name: declare that name. A file that leaves `installation_id` out is the same
   declaration only under the same `SORTYARD_INSTALLATION_ID`: run under another value, it
   differs from the stored workspace and is refused.
 - The file declares operators and their bindings (`admin`, `operator`, `viewer`, `filer`). An
@@ -244,51 +244,6 @@ sortyard-backlog drop app-old-idea --reason "superseded by app-login-rate-limit"
 
 `admit` prints the item, or the admission's reasons; its `--lane`, `--repository`, `--base`
 and `--risk-tier` override the entry's for this admission.
-
-## Shadow conductor (Phase 1)
-
-`sortyard-conductor --shadow` is the conductor in observe-only mode (design §8): every pass
-(default every 300 s, drive.py's cadence) it reads the production conductor's input path —
-the board view, the lane registry (`products.json`) and the task_ready gating output —
-**read-only** (GET only; it holds no write credential and no Kubernetes token), computes what
-it would claim and refuse, and appends that to the DecisionLog (`sortyard.decision_log`, plus
-`shadow_would_claim` / `shadow_would_skip` / `shadow_pass` events in the ledger). It never
-claims, merges, comments or writes anywhere but its own database. Each production pass
-(`production_pass_id`) is recorded once.
-
-Two input sources (`charts/sortyard/values.yaml`, `shadow.*`; formats in
-`src/sortyard/shadow/sources.py`): `snapshot` — a **pass feed** by URL or path
-(`{"passes": [board view, ...]}`, or a directory with one board view per pass) that retains
-passes until the shadow has read them, e.g. drive.py's board views exported by the
-production control plane; every pass not yet recorded is recorded on the next read, however
-many arrived in between (a single board view also works, but only sees the pass current at
-read time). `plane` — the board straight from Plane's REST API with a read-only API key,
-plus the lane registry mounted from a ConfigMap, driven by the production conductor's pass log
-(`shadow.plane.passes`), which retains each pass's inputs (the Plane issues and task_ready
-output it read); every new pass is replayed from its own inputs and recorded, however many
-arrived between polls. A pass with no retained inputs can only be read live while it is the
-newest; an older one stops the poll (nothing recorded, logged) instead of being decided
-against a board it never saw. Redirects that would carry the API
-key to another origin, or downgrade https to http, are refused.
-
-Runbook:
-
-```sh
-# Start (pass feed by URL):
-helm upgrade sortyard charts/sortyard --reuse-values --set shadow.enabled=true --set shadow.snapshot=<pass-feed URL>
-# Start (Plane): secret with a READ-ONLY key, then point the shadow at the board + lane registry.
-kubectl create secret generic plane-read --from-literal=api-key=<read-only Plane API key>
-helm upgrade sortyard charts/sortyard --reuse-values --set shadow.enabled=true --set shadow.source=plane --set shadow.plane.url=<Plane URL> --set shadow.plane.workspace=<slug> --set 'shadow.plane.projects={<project id>}' --set shadow.plane.apiKeySecret=plane-read --set shadow.lanes.configMap=<ConfigMap holding products.json> --set shadow.plane.passes=<pass-log URL> --set shadow.interval=15
-# Watch it:
-kubectl logs -f deployment/sortyard-shadow-conductor
-kubectl exec statefulset/sortyard-postgres -- psql -U sortyard sortyard -c "SELECT conductor_pass_id, decision, task_id, doc->'reason_codes' FROM sortyard.decision_log ORDER BY recorded_at DESC, (doc->'inputs'->>'preview_position')::int LIMIT 20"
-# Pause (keeps config): kubectl scale deployment/sortyard-shadow-conductor --replicas=0
-# Stop:
-helm upgrade sortyard charts/sortyard --reuse-values --set shadow.enabled=false
-```
-
-Locally: `SORTYARD_SHADOW_SNAPSHOT=board.json sortyard-conductor --shadow --once` (environment
-variables: `src/sortyard/services/conductor.py`).
 
 ## Kernel service
 
@@ -435,8 +390,11 @@ What an agent command may rely on, and what it must not:
   approval is `{"verdict":"approve","checked":[...],"evidence":[...]}`: the findings the
   reviewer looked for and ruled out, and what it ran and what that showed, each a non-empty
   list of non-empty text. A bare `{"verdict":"approve"}`, or one missing either list, is a
-  failed result, never an approval. A wrapper that adds its own prompt around the brief (the
-  diff, say) must name the same verdict shape and mark what it adds as data. How often a real
+  failed result, never an approval. A verify round (an item's later reviews, SY-DEC-024: the
+  brief lists the recorded findings and its `recorded` names their keys) answers
+  `{"verdict":"verify","fixed":{"<key>":true|false},"new":[...],"evidence":[...]}` instead.
+  A wrapper that adds its own prompt around the brief (the diff, say) must name the same
+  verdict shape and mark what it adds as data. How often a real
   reviewer is still steered is measured by `tests/steering_corpus/run.py` (opt-in: it calls a
   model) and recorded in `docs/evidence/review-steering-2026-11-25.md`.
 - When the command exits, the work is over: what it queued on its output by then is read,
@@ -498,7 +456,7 @@ digest and the commit to the job summary (and as job outputs).
 
 A deployment names the image by that digest, never by a tag: set `image.repository` to
 `ghcr.io/sortyard/sortyard` (the default) and `image.digest` to the `sha256:...` value, and
-every Sortyard container (API, kernel and its init container, shadow conductor) is rendered as
+every Sortyard container (API, kernel and its init container, red-main observer) is rendered as
 `repository@sha256:...`. A value that is not `sha256:` plus 64 lower-case hex characters fails
 the render. With `image.digest` empty the chart names the image by tag, as before.
 
@@ -506,11 +464,10 @@ the render. With `image.digest` empty the chart names the image by tag, as befor
 
 | Path | What |
 |---|---|
-| `src/sortyard/services/` | The six services (§4), one console script each: `sortyard-api`, `sortyard-conductor`, `sortyard-context-assembler`, `sortyard-eval-runner`, `sortyard-sensor-runner`, `sortyard-integrator`. Besides the API (REST surface in `src/sortyard/api/`), only the conductor's shadow mode (`--shadow`) does work yet; the rest are stubs that start, log and idle. |
+| `src/sortyard/services/` | The §4 services, one console script each: `sortyard-api`, `sortyard-context-assembler`, `sortyard-eval-runner`, `sortyard-sensor-runner`, `sortyard-integrator` (the conductor's was removed with the shadow conductor, SY-DEC-027), and the kernel, worker, red-main and backlog entry points. Besides the API (REST surface in `src/sortyard/api/`) and the kernel, the §4 services are stubs that start, log and idle. |
 | `src/sortyard/api/` | The API's REST surface: the §7 permission matrix (`permissions.py`), tokens (`auth.py`), routing, handlers and the Postgres store with its audit/ledger writes. |
-| `src/sortyard/shadow/` | The shadow conductor: read-only input adapters, the claim decision (a pure function), and the DecisionLog writer. |
 | `src/sortyard/models/` | The §3 data models, generated from `spec/` (`codegen.py` is the generator). |
-| `charts/sortyard/` | The Helm chart: API Deployment + Service, Postgres StatefulSet + Service + Secret, the migration Job, and (opt-in) the shadow conductor Deployment, the workflow engine server on Postgres and the kernel service with its worker Role. |
+| `charts/sortyard/` | The Helm chart: API Deployment + Service, Postgres StatefulSet + Service + Secret, the migration Job, and (opt-in) the workflow engine server on Postgres and the kernel service with its worker Role. |
 | `charts/sortyard/migrations/` | The SQL migrations (§3 tables + event ledger; 0002: the API token store) and `migrate.sh`, the Job's runner. |
 | `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). |
 | `spec/` | Phase 0: the §3 JSON Schemas and the OpenAPI spec, with their tests. |

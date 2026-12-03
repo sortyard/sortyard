@@ -28,7 +28,7 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item, workflow_id
 from sortyard.services import api as api_service
-from sortyard.services.conductor import provisional_installation
+from sortyard.services.api import provisional_installation
 from tests.api_harness import Api
 from tests.pg import fresh_database, requires_postgres
 from tests.worker_harness import LANE

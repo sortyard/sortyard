@@ -2,10 +2,7 @@
 
 The fake holds repositories, branches, pull requests, check runs and installation tokens, and
 the Actions workflows, workflow runs and workflow files the red-main observer reads
-(`workflow`, `workflow_run`, `delete_file`), and what the release queue's port calls: a
-`workflow_dispatch` of a workflow that declares it (a queued run, finished by `finish_run`, whose
-jobs carry the annotations the run wrote), a run read by id, and the merged pull request of a
-commit on main (`merged_pull`). It answers in GitHub's JSON. It is held to
+(`workflow`, `workflow_run`, `delete_file`). It answers in GitHub's JSON. It is held to
 GitHub's published API description, vendored as `tests/contracts/github/fragment.json`
 (`Contract`):
 
@@ -96,13 +93,7 @@ NEEDS = {
     "repos/get-content": ("contents", "read"),
     "actions/list-repo-workflows": ("actions", "read"),
     "actions/list-workflow-runs": ("actions", "read"),
-    # The release queue's port (src/sortyard/release/github.py), from GitHub's table of the
-    # permissions each endpoint needs (docs: permissions required for GitHub Apps).
-    "actions/create-workflow-dispatch": ("actions", "write"),
-    "actions/get-workflow-run": ("actions", "read"),
-    "actions/list-jobs-for-workflow-run": ("actions", "read"),
-    "checks/list-annotations": ("checks", "read"),
-    "repos/list-pull-requests-associated-with-commit": ("pull_requests", "read"),
+    "actions/download-job-logs-for-workflow-run": ("actions", "read"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
 # refuses to open a pull request for a token that cannot read the repository's contents, with
@@ -242,7 +233,7 @@ class Contract:
         else:
             schema = operation.responses[str(status)]
         if schema is None:
-            if status < 300:
+            if status < 400:
                 return [] if payload is None else ["a body where none is documented"]
             schema = {"$ref": "#/components/schemas/basic-error"}
         return self.errors(schema, payload)
@@ -288,8 +279,6 @@ class FakeRepo:
     workflows: list[dict[str, Any]] = field(default_factory=list)
     files: set[str] = field(default_factory=set)
     actions: list[dict[str, Any]] = field(default_factory=list)
-    # The workflow_dispatch events GitHub accepted: (workflow file, ref, inputs).
-    dispatched: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
 
     def pull_of(self, branch: str) -> FakePull:
         return [pull for pull in self.pulls if pull.branch == branch][-1]
@@ -332,6 +321,7 @@ class FakeGitHub:
         self.slow_updates = False
         # The next reply says it is longer than it is, and the connection closes.
         self.truncate = False
+        self.short_logs = False  # a download that ends before its Content-Length
         # Runs as each request arrives, before it is served: someone acting between two calls.
         self.arriving: Callable[[Seen], None] | None = None
         self._lock = threading.Lock()
@@ -415,14 +405,21 @@ class FakeGitHub:
         *,
         again: bool = False,
         listed_first: bool = False,
+        output: Mapping[str, str | None] | None = None,
+        log: bytes | None = None,
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress.
+        `output` is the run's output (title, summary), `log` the log of its job; the run's
+        `id` is the job id the log is read by.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
         """
         self._count += 1
         run = {
+            "id": 5000 + self._count,
+            "output": output,
+            "log": log,
             "name": name,
             "status": "in_progress" if conclusion is None else "completed",
             "conclusion": conclusion,
@@ -437,48 +434,13 @@ class FakeGitHub:
         path: str,
         name: str = "",
         state: str = "active",
-        *,
-        dispatch: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
-        """A workflow GitHub lists, with its file on the default branch. `dispatch` names the
-        inputs of its `workflow_dispatch` trigger; None: it has no such trigger."""
+        """A workflow GitHub lists, with its file on the default branch."""
         self._count += 1
         found = {"id": 900 + self._count, "name": name or path.rsplit("/", 1)[-1], "path": path}
-        repo.workflows.append({**found, "state": state, "dispatch": dispatch})
+        repo.workflows.append({**found, "state": state})
         repo.files.add(path)
         return found
-
-    def merged_pull(self, repo: FakeRepo, branch: str, title: str = "") -> tuple[int, str]:
-        """A pull request of a new branch, merged into main as one new commit on main (a
-        squash merge): its number and the commit."""
-        head = self.push(repo, branch)
-        base = repo.refs["refs/heads/main"]
-        pull = FakePull(len(repo.pulls) + 1, branch, "main", title or branch, head, base)
-        repo.pulls.append(pull)
-        pull.merge_sha = repo.refs["refs/heads/main"] = self.commit(repo, [base])
-        pull.merged, pull.open, pull.merges = True, False, 1
-        return pull.number, pull.merge_sha
-
-    def run_of(self, repo: FakeRepo, run_id: int) -> dict[str, Any]:
-        return next(run for run in repo.actions if run["id"] == run_id)
-
-    def start_run(self, repo: FakeRepo, run_id: int) -> None:
-        """A queued run gets a runner."""
-        self.run_of(repo, run_id)["status"] = "in_progress"
-
-    def finish_run(
-        self,
-        repo: FakeRepo,
-        run_id: int,
-        conclusion: str,
-        annotations: tuple[tuple[str, str], ...] = (),
-    ) -> None:
-        """The run completes. Its one job wrote `annotations`, (title, message) pairs, as a
-        `::notice title=...::message` workflow command does."""
-        run = self.run_of(repo, run_id)
-        self._count += 1
-        run["conclusion"] = conclusion
-        run["jobs"] = [{"id": 70_000 + self._count, "name": "canary", "notes": list(annotations)}]
 
     def delete_file(self, repo: FakeRepo, path: str) -> None:
         """The workflow file leaves the default branch; GitHub keeps listing the workflow."""
@@ -508,7 +470,6 @@ class FakeGitHub:
             "at": at
             or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1_767_225_600 + self._count)),
             "status": "in_progress",  # until it has a conclusion (`_status`)
-            "jobs": [],
         }
         repo.actions.append(run)
         return identifier
@@ -518,6 +479,11 @@ class FakeGitHub:
 
     def minted(self) -> list[str]:
         return list(self.tokens)
+
+    def download(self, job_id: str) -> bytes:
+        """The log at the download URL of a job."""
+        runs = [run for each in self.repos.values() for r in each.runs.values() for run in r]
+        return bytes(next(run["log"] for run in runs if str(run["id"]) == job_id))
 
     def seen(self, operation: str) -> list[Seen]:
         return [request for request in self.requests if request.operation == operation]
@@ -777,7 +743,7 @@ class FakeGitHub:
         sha, url = params["ref"], f"{self.url}/repos/{repo.full_name}"
         runs = [
             {
-                "id": index,
+                "id": run["id"],
                 "node_id": f"CR_{index}",
                 "head_sha": sha,
                 "name": run["name"],
@@ -796,6 +762,7 @@ class FakeGitHub:
                     "text": None,
                     "annotations_count": 0,
                     "annotations_url": f"{url}/check-runs/{index}/annotations",
+                    **(run["output"] or {}),
                 },
                 "app": None,
                 "pull_requests": [],
@@ -978,134 +945,14 @@ class FakeGitHub:
             ],
         }
 
-    def _actions_create_workflow_dispatch(
-        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]
-    ) -> Any:
-        """A workflow_dispatch event: a queued run of the workflow on the ref's head.
-
-        A dispatch of a workflow without the trigger, on a ref that is not a branch, or with an
-        input the trigger does not declare is a violation: GitHub refuses each, and the
-        description documents no status for it, so the fake cannot say how it answers."""
-        wanted = params["workflow_id"]
-        workflow = next(
-            (
-                each
-                for each in repo.workflows
-                if wanted in (str(each["id"]), each["path"].rsplit("/", 1)[-1])
-            ),
-            None,
-        )
-        if workflow is None:
-            raise Refused(404, "Not Found")
-        inputs = dict(body.get("inputs") or {})
-        unexpected = sorted(set(inputs) - set(workflow["dispatch"] or ()))
-        wrong = [
-            *(
-                ["the workflow has no workflow_dispatch trigger"]
-                if workflow["dispatch"] is None
-                else []
-            ),
-            *([f"no branch {body['ref']}"] if f"refs/heads/{body['ref']}" not in repo.refs else []),
-            *([f"inputs the trigger does not declare: {unexpected}"] if unexpected else []),
-        ]
-        if wrong:
-            self.violations += [f"actions/create-workflow-dispatch: {each}" for each in wrong]
-            raise Refused(422, "; ".join(wrong))
-        repo.dispatched.append((workflow["path"].rsplit("/", 1)[-1], body["ref"], inputs))
-        found = {key: workflow[key] for key in ("id", "name", "path")}
-        identifier = self.workflow_run(
-            repo, found, None, event="workflow_dispatch", branch=body["ref"]
-        )
-        self.run_of(repo, identifier)["status"] = "queued"
-        if not body.get("return_run_details"):
-            return 204, None
-        url = f"{self.url}/repos/{repo.full_name}/actions/runs/{identifier}"
-        return 200, {"workflow_run_id": identifier, "run_url": url, "html_url": url}
-
-    def _actions_get_workflow_run(
+    def _actions_download_job_logs_for_workflow_run(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
     ) -> Any:
-        found = [run for run in repo.actions if str(run["id"]) == params["run_id"]]
-        if not found:
+        """A redirect to a download URL: the log is served there, and no credential goes."""
+        runs = [run for each in repo.runs.values() for run in each]
+        if not any(run["log"] is not None and str(run["id"]) == params["job_id"] for run in runs):
             raise Refused(404, "Not Found")
-        return 200, self._run(repo, found[0])
-
-    def _actions_list_jobs_for_workflow_run(
-        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
-    ) -> Any:
-        found = [run for run in repo.actions if str(run["id"]) == params["run_id"]]
-        if not found:
-            raise Refused(404, "Not Found")
-        run, url = found[0], f"{self.url}/repos/{repo.full_name}"
-        jobs = [
-            {
-                "id": job["id"],
-                "node_id": f"J_{job['id']}",
-                "run_id": run["id"],
-                "run_url": f"{url}/actions/runs/{run['id']}",
-                "head_sha": run["head"],
-                "workflow_name": run["workflow"]["name"],
-                "head_branch": run["branch"],
-                "name": job["name"],
-                "url": f"{url}/actions/jobs/{job['id']}",
-                "html_url": f"{url}/actions/runs/{run['id']}/job/{job['id']}",
-                "status": _status(run),
-                "conclusion": run["conclusion"],
-                "created_at": run["at"],
-                "started_at": run["at"],
-                "completed_at": run["at"] if run["conclusion"] else None,
-                "check_run_url": f"{url}/check-runs/{job['id']}",
-                "labels": ["self-hosted"],
-                "runner_id": None,
-                "runner_name": None,
-                "runner_group_id": None,
-                "runner_group_name": None,
-            }
-            for job in run["jobs"]
-        ]
-        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
-        return 200, {"total_count": len(jobs), "jobs": jobs[(page - 1) * size : page * size]}
-
-    def _checks_list_annotations(
-        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
-    ) -> Any:
-        jobs = [job for run in repo.actions for job in run["jobs"]]
-        found = [job for job in jobs if str(job["id"]) == params["check_run_id"]]
-        if not found:
-            raise Refused(404, "Not Found")
-        url = f"{self.url}/repos/{repo.full_name}"
-        notes = [
-            {
-                "path": ".github",
-                "blob_href": f"{url}/blob/main/.github",
-                "start_line": 1,
-                "end_line": 1,
-                "start_column": None,
-                "end_column": None,
-                "annotation_level": "notice",
-                "title": title,
-                "message": message,
-                "raw_details": None,
-            }
-            for title, message in found[0]["notes"]
-        ]
-        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
-        return 200, notes[(page - 1) * size : page * size]
-
-    def _repos_list_pull_requests_associated_with_commit(
-        self, repo: FakeRepo, params: Mapping[str, str], query: Mapping[str, str], body: Any
-    ) -> Any:
-        """For a commit on the default branch, the merged pull request that brought it in;
-        for any other commit, the pull requests whose head it is."""
-        sha = params["commit_sha"]
-        if sha not in repo.commits:
-            raise Refused(404, "Not Found")
-        found = [pull for pull in repo.pulls if pull.merge_sha == sha] or [
-            pull for pull in repo.pulls if pull.head == sha
-        ]
-        size, page = int(query.get("per_page", 30)), int(query.get("page", 1))
-        listed = found[(page - 1) * size : page * size]
-        return 200, [self._pull(repo, pull, full=False) for pull in listed]
+        return 302, None
 
     def _git_list_matching_refs(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
@@ -1404,11 +1251,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve(self) -> None:
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        status, payload = self.fake.handle(self.command, self.path, dict(self.headers), raw)
-        data = b"" if payload is None else json.dumps(payload).encode()
+        if self.path.startswith("/_logs/"):  # the download URL: a signed one, no credential
+            if "Authorization" in self.headers:
+                self.fake.violations.append("the log download carried the credential")
+            status, data = 200, self.fake.download(self.path.rpartition("/")[2])
+        else:
+            status, payload = self.fake.handle(self.command, self.path, dict(self.headers), raw)
+            data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
+        if status == 302:
+            self.send_header("Location", f"{self.fake.url}/_logs/{self.path.split('/')[-2]}")
         self.send_header("Content-Type", "application/json")
         cut, self.fake.truncate = self.fake.truncate, False
+        cut = cut or (self.fake.short_logs and self.path.startswith("/_logs/"))
         self.send_header("Content-Length", str(len(data) + (64 if cut else 0)))
         self.end_headers()
         self.wfile.write(data)
