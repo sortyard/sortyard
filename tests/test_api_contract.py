@@ -186,6 +186,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "item_id": "item-1",
         "backlog_entry_id": "bl-contract",
         "stage": "build",
+        "flow_id": "flow-contract",
         "source": "byok",
         "provider": "anthropic",
         "name": "contract",
@@ -226,6 +227,7 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
     "rankBacklogEntry": {"to": "top"},
@@ -335,6 +337,10 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listItemProjects", "grooming-agent", 200),
     ("getProviderConfig", "conductor", 200),
     ("updateProviderConfig", "admin", 200),
+    ("listSubscriptions", "viewer", 200),
+    ("startCodexSignIn", "admin", 201),
+    ("pollCodexSignIn", "admin", 200),  # run after the loop, on the flow started in it
+    ("cancelCodexSignIn", "admin", 200),  # likewise
     ("setCredential", "admin", 201),
     ("listCredentials", "viewer", 200),
     ("removeCredential", "admin", 204),
@@ -411,16 +417,28 @@ def test_the_scenario_covers_every_routed_operation() -> None:
 
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
+    flow = ""
     for op_id, role, expect in SCENARIO:
         method, _, op = SPEC_OPS[op_id]
         assert role in op["x-sortyard-roles"], (op_id, role)
         path, body = target(op_id, role)
-        if op_id in ("instructIntegrator", "admitBacklogEntry"):
+        if op_id in ("instructIntegrator", "admitBacklogEntry", "pollCodexSignIn"):
+            continue
+        if op_id == "cancelCodexSignIn":
             continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
         r = api.call(method, path, role, body)
         assert r.status == expect, (op_id, r.status, r.body)
+        check_response(op_id, r)
+        if op_id == "startCodexSignIn":
+            flow = r.body["flow_id"]
+    # The sign-in the loop started: polled while pending, then cancelled.
+    for op_id in ("pollCodexSignIn", "cancelCodexSignIn"):
+        method, _, _ = SPEC_OPS[op_id]
+        path = target(op_id)[0].replace("flow-contract", flow)
+        r = api.call(method, path, "admin")
+        assert r.status == 200, (op_id, r.status, r.body)
         check_response(op_id, r)
     # The entry the loop admits is dropped by then: admit one of its own.
     fresh = {**BODIES["createBacklogEntry"], "id": "bl-in"}

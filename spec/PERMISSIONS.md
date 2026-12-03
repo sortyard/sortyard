@@ -225,3 +225,7 @@ claim tasks (§7).
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
 | `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
+| `listSubscriptions` | GET | `/v1/workspaces/{workspace_id}/subscriptions` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
+| `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` |  | ✓ |  |  |  |  |  |  |  |
+| `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
+| `cancelCodexSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |

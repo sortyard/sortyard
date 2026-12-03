@@ -128,6 +128,15 @@ The chart settings:
   a store under the `sortyard.credential_stores` entry point and name it in
   `kernel.credentialStore`. The chart then makes none of the Secrets above.
 
+The subscription and sign-in operations answer in `kernel.credentialWorkspace` too, like the
+credential operations. Besides `setCredential`, the API writes the store by a Codex (ChatGPT)
+sign-in by device code (`startCodexSignIn`, then `pollCodexSignIn` until it is complete): it
+stores the Codex CLI's `auth.json` as the named credential `byos/codex/<name>`. The API calls the issuer at
+`https://auth.openai.com` (`SORTYARD_CODEX_ISSUER` overrides it), so its pod needs egress there,
+and the ChatGPT account needs "Allow device code login" turned on (ChatGPT, Settings,
+Security). Worker Jobs do not read the store yet; the console's Settings > Subscriptions page
+will start and show these sign-ins.
+
 ## Lanes and their checks
 
 A lane is a capability file (format: `src/sortyard/kernel/lane_example.toml`) given as a value,
