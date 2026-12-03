@@ -18957,7 +18957,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. Claude Code has no device code: the kernel service starts a short sign-in Job (from kernel.signIn.image, the image that holds the claude CLI) that runs `claude setup-token`; a poll answers its authorize URL, the person signs in there and submits the code it shows (submitClaudeSignIn); the Job writes the long-lived token to the named credential byos/claude/<name> (default `default`) itself, so no token passes through the API. One Claude sign-in at a time in a deployment (409). 503 with reason_code sign_in_unavailable when no sign-in image is configured. Expires in 15 minutes.",
+        "description": "Admin only, workspace-wide. Claude Code has no device code: the kernel service starts a short sign-in Job (from kernel.signIn.image, the image that holds the claude CLI) that runs `claude setup-token`; a poll answers its authorize URL, the person signs in there and submits the code it shows (submitClaudeSignIn); the Job writes the long-lived token to the named credential byos/claude/<name> (default `default`) itself, so no token passes through the API. One Claude sign-in at a time in a deployment (409), and a cancelled one holds its place until the kernel service has stopped its Job. 503 with reason_code sign_in_unavailable when no sign-in image is configured. Expires in 15 minutes.",
         "requestBody": {
           "required": false,
           "content": {
@@ -19106,7 +19106,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the Job stored the token (never in the answer); failed with the Job's reason, or cancelled; expired after 15 minutes.",
+        "description": "Admin only, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
         "responses": {
           "200": {
             "description": "OK",
@@ -19216,7 +19216,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code.",
+        "description": "Admin only, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. A body other than exactly `{code}` is refused (422) without naming what it held.",
         "requestBody": {
           "required": true,
           "content": {
@@ -19357,7 +19357,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is.",
+        "description": "Admin only, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel.",
         "responses": {
           "200": {
             "description": "OK",
@@ -19438,6 +19438,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "503": {
             "description": "The provider or the credential store did not answer as needed",

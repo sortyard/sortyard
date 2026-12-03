@@ -246,3 +246,25 @@ def test_outside_a_pod_the_kubernetes_store_fails_as_a_store_error() -> None:
         KubernetesCredentialStore(environ={})
     with pytest.raises(CredentialStoreError, match="service account"):
         open_store({"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443"})
+
+
+def test_a_claude_credential_of_the_earlier_format_is_cleared_and_read_as_such(
+    cluster: FakeCluster,
+) -> None:
+    """byos/claude held `.credentials.json` before CLAUDE_CODE_OAUTH_TOKEN: a read of a name that
+    has only that says so, and a write or removal of the name clears its old bytes."""
+    store = store_for(cluster)
+    store.put("byos/claude/old", CLAUDE)
+    # What an earlier release wrote: the old file only, under the same stamp.
+    made = cluster.objects[("secret", CLAUDE_SECRET)]
+    made["data"] = {"old..credentials.json": base64.b64encode(b"legacy-login").decode()}
+    with pytest.raises(CredentialStoreError, match="earlier format"):
+        store.read("byos/claude/old")
+    store.put("byos/claude/old", CLAUDE)
+    assert set(cluster.get("secret", CLAUDE_SECRET)["data"]) == {"old.CLAUDE_CODE_OAUTH_TOKEN"}
+    assert store.read("byos/claude/old") == CLAUDE
+    made = cluster.objects[("secret", CLAUDE_SECRET)]
+    made["data"]["old..credentials.json"] = base64.b64encode(b"legacy-login").decode()
+    store.remove("byos/claude/old")
+    assert not cluster.get("secret", CLAUDE_SECRET).get("data")
+    assert not cluster.violations

@@ -60,16 +60,19 @@ class CodexIssuer(Protocol):
 
 class ClaudeChannel(Protocol):
     """The API's side of the channel Secret to the Claude sign-in Job (one flow at a time).
-    It reads the channel's metadata only and writes the person's code without reading it."""
+    It reads the channel's metadata only and writes the person's code without reading it.
+    Its writes are conditional on what the channel says, and answer whether they were made."""
 
-    def request(self, flow: str, name: str) -> None:
-        """Ask the kernel service for a sign-in Job for `flow`, writing credential `name`."""
+    def request(self, flow: str, name: str) -> bool:
+        """Ask the kernel service for a sign-in Job for `flow`, writing credential `name`;
+        False while another flow's Job still holds the channel."""
 
     def notes(self) -> dict[str, str]:
         """What the Job reported: `flow`, `state`, `authorize-url`, `reason`."""
 
-    def send_code(self, flow: str, code: str) -> None:
-        """Hand the person's code to the Job of `flow`."""
+    def send_code(self, flow: str, code: str) -> bool:
+        """Hand the person's code to the Job of `flow`; False unless it waits for one."""
 
-    def cancel(self, flow: str) -> None:
-        """Ask the kernel service to stop the Job of `flow`."""
+    def cancel(self, flow: str) -> bool:
+        """Ask the kernel service to stop the Job of `flow`; False once the Job is storing
+        the credential."""

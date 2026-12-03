@@ -33,6 +33,13 @@ DEFAULT = "default"
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 
 
+#: kind -> file names it held before (the byos/claude login file, before the token): a write or
+#: removal of a credential clears them, and a read of a credential that has only those says so.
+RETIRED: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(
+    {"byos/claude": (".credentials.json",)}
+)
+
+
 def keys_of(kind: str) -> tuple[str, ...]:
     """The file names of `kind`; a ValueError for a kind that is not one of the four."""
     try:
