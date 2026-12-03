@@ -68,6 +68,48 @@ test("a chart in a Row keeps a width of its own", async () => {
   const { container } = render(<Surfaces messages={messages} />);
   await waitFor(() => expect(container.querySelector(".recharts-bar")).not.toBeNull());
   const figure = container.querySelector("figure");
-  expect(figure?.className).toMatch(/\bw-full\b/);
+  // It grows into the line's free space with a floor, but never claims the whole line (w-full),
+  // which would stop two charts in a wrapping Row from sharing it.
+  expect(figure?.className).toMatch(/\bflex-1\b/);
   expect(figure?.className).toMatch(/\bmin-w-/);
+  expect(figure?.className).not.toMatch(/\bw-full\b/);
+});
+
+test("recharts never measures a model string in a span of its own", async () => {
+  // recharts sizes text by writing it into an offscreen span on document.body; record every
+  // string written there while the chart renders.
+  const written: string[] = [];
+  const observer = new MutationObserver((records) => {
+    for (const r of records) {
+      const el = r.target instanceof Element ? r.target : r.target.parentElement;
+      if (el?.id === "recharts_measurement_span") written.push(el.textContent ?? "");
+      for (const n of r.addedNodes) if (n instanceof Element && n.id === "recharts_measurement_span") written.push(n.textContent ?? "");
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  const hostile = [
+    { day: "<img src=x onerror=alert(1)>", n: 3 },
+    { day: "**bold**", n: 1 },
+  ];
+  const { container } = render(<Surfaces messages={surface("bar", hostile)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-xAxis-tick-labels")?.textContent).toContain("**bold**"));
+  written.push(document.getElementById("recharts_measurement_span")?.textContent ?? "");
+  observer.disconnect();
+  for (const w of written) {
+    expect(w).not.toContain("onerror");
+    expect(w).not.toContain("**bold**");
+  }
+});
+
+test("a list longer than the cap says the plot shows only the first points", async () => {
+  const many = Array.from({ length: 501 }, (_, i) => ({ day: `d${i}`, n: i }));
+  const { container } = render(<Surfaces messages={surface("line", many)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
+  expect(container.textContent).toContain("Showing the first 500 of 501 points");
+});
+
+test("a list within the cap has no such notice", async () => {
+  const { container } = render(<Surfaces messages={surface("line", rows)} />);
+  await waitFor(() => expect(container.querySelector(".recharts-line")).not.toBeNull());
+  expect(container.textContent).not.toContain("Showing the first");
 });
