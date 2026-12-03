@@ -29,10 +29,13 @@ class CredentialStoreError(Exception):
 
 
 class CredentialStore(Protocol):
-    def put(self, slot: str, files: dict[str, bytes]) -> dict[str, Any]:
+    def put(
+        self, slot: str, files: dict[str, bytes], revision: str | None = None
+    ) -> dict[str, Any]:
         """Set the named credential `<kind>/<name>` to exactly these files: adds a new name,
         rotates an existing one. The files are the kind's own. Answers the credential as
-        `describe` would after the write, from the write itself."""
+        `describe` would after the write, from the write itself. `revision` names this write
+        (a sign-in's flow id): `describe` and `list` report it until the next write."""
 
     def remove(self, slot: str) -> None:
         """Remove one named credential; removing one that is not set is not an error."""
@@ -40,6 +43,7 @@ class CredentialStore(Protocol):
     def describe(self, slot: str) -> dict[str, Any]:
         """`{set, keys, updated_at, status}` of one named credential: never a value. `status` is
         what a keeper last reported of it (a short word, e.g. `valid` or `expired`), or None.
+        A write that named a revision adds `revision`.
         Not set: `{set: False, keys: [], updated_at: None, status: None}`."""
 
     def list(self, kind: str) -> list[dict[str, Any]]:

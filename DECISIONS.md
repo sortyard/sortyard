@@ -1031,9 +1031,14 @@ provenance; where they conflict, the amendment wins.
   message schemas with stubs that throw or reject (the console renders v1.0 only), and the total is
   409,364 bytes (399.8 KiB) at sy-console-catalog-core-4's final head (merging main's Settings added weight; `console/vite.config.ts` also empties the unused v0.8/v0.9 standard $defs and the v0.8 message conversion), counted as `shipped_gzip_total` does
   (unchanged), under the 409,600-byte cap.
-  **Amended by sy-console-catalog-table:** the Table (its schema-typed props, sort, cell kinds and the shadcn
-  Table) adds 3.4 KB to that total, which leaves no room under 400 KiB and trimming its code saved 40
-  bytes, so the cap is now 416 KiB (`BUDGET` in `tests/test_console_bundle.py`); the stubs above stay.
+- **Amended (2026-12-03, sy-console-settings-byok): the cap counts the shipped payload once.**
+  `shipped_gzip_total` counted every file at its `.gz` sibling's size and then counted each `.gz`
+  again at its own size, so the gzipped payload was counted twice. The 409,364 and 409,468 byte
+  totals above are that double count of about 205 KB. The cap was meant for what is shipped, so
+  each file is now counted once: at its `.gz` sibling's size where it has one, else at its own size.
+  A `<name>.gz` beside a shipped `<name>` is that file's compressed form and is not counted again.
+  The 400 KiB cap is unchanged. With Settings › API keys the total is 206,989 bytes.
+  `tests/test_console_bundle.py` proves that a file and its `.gz` are not both counted.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
 
 ## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)

@@ -31,6 +31,8 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
+from sortyard.services.codex_auth import HttpCodexIssuer
+from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster, add_credential_secrets
 from tests.pg import fresh_database
 
@@ -347,6 +349,8 @@ class Api:
     tokens: dict[str, str]
     #: The Kubernetes fake the service's credential store writes to.
     cluster: FakeCluster | None = None
+    #: The Codex issuer's fake the service's sign-in calls.
+    codex: FakeCodex | None = None
 
     def call(
         self,
@@ -417,6 +421,7 @@ def running_api(
     that runs without one. `credentials`: the credential store is the Kubernetes store on the
     fake cluster; False leaves the service to open its own (it cannot, outside a pod).
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
+    The Codex issuer is its strict fake (`Api.codex`).
     """
     for database in fresh_database():
         proc = database.migrate()
@@ -447,15 +452,19 @@ def running_api(
         client = KubeJobs(
             cluster.url, cluster.namespace, token=functools.partial(str, cluster.token)
         )
+        codex = FakeCodex().__enter__()
         server = api.make_server(
             config,
             connect=connect,
             signal_item=signals,
             kernel=door,
             credentials=KubernetesCredentialStore(client) if credentials else None,
+            codex=HttpCodexIssuer(codex.url),
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        handle = Api(f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster)
+        handle = Api(
+            f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
+        )
         try:
             for role, scope in AGENT_SCOPE.items():
                 issued = handle.issue(role, **scope)
@@ -465,4 +474,5 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
+            codex.__exit__(None, None, None)
             cluster.__exit__(None, None, None)

@@ -45,7 +45,7 @@ AUDIT_KIND = "credential"
 Credentials = CredentialAccess
 
 
-def _access(req: Request) -> CredentialAccess:
+def credential_access(req: Request) -> CredentialAccess:
     """The credential access, once the request's workspace is the one credentials belong to."""
     access = req.credentials
     owner = access.workspace if access is not None else None
@@ -69,7 +69,7 @@ def _access(req: Request) -> CredentialAccess:
     return access
 
 
-def _store(access: CredentialAccess) -> CredentialStore:
+def open_store(access: CredentialAccess) -> CredentialStore:
     try:
         return access.open()
     except CredentialStoreError as error:
@@ -129,7 +129,7 @@ def _serialize(req: Request, slot: str) -> None:
 
 @handles("listCredentials")
 def list_credentials(req: Request) -> Reply:
-    credentials = _store(_access(req))
+    credentials = open_store(credential_access(req))
     writers = _writers(req)
     kinds = []
     for kind in KINDS:
@@ -141,7 +141,7 @@ def list_credentials(req: Request) -> Reply:
 
 @handles("setCredential")
 def set_credential(req: Request) -> Reply:
-    access = _access(req)
+    access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
     kind, name = split(slot)
@@ -156,7 +156,7 @@ def set_credential(req: Request) -> Reply:
         raise unprocessable(f"files must carry exactly the keys {list(keys)}", "credential_keys")
     if not all(isinstance(value, str) and value for value in files.values()):
         raise unprocessable("each file must be a non-empty string", "credential_keys")
-    credentials = _store(access)
+    credentials = open_store(access)
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
     # Audited first, inside the request's transaction: a failed store write rolls it back.
@@ -180,11 +180,11 @@ def set_credential(req: Request) -> Reply:
 
 @handles("removeCredential")
 def remove_credential(req: Request) -> Reply:
-    access = _access(req)
+    access = credential_access(req)
     workspace_wide(req.principal, "the workspace's credentials")
     slot = _slot(req)
     kind, _ = split(slot)
-    credentials = _store(access)
+    credentials = open_store(access)
     _serialize(req, slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)

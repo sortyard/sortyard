@@ -18338,6 +18338,588 @@
           "admin"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/subscriptions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listSubscriptions",
+        "summary": "The state of each subscription credential (Claude, Codex)",
+        "tags": [
+          "Admin"
+        ],
+        "description": "For each provider (claude, codex) the named credentials of its kind in the credential store, each with its state: valid, expiring, refresh-failed, expired, or unknown (set without a sign-in here, so nothing is known of its expiry). A provider with none listed is missing. Never a value or token: the store answers metadata only. A workspace-wide admin also gets the pending sign-ins, with their user codes, so a sign-in can be resumed; nobody else sees a user code.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "provider",
+                          "kind",
+                          "credentials"
+                        ],
+                        "properties": {
+                          "provider": {
+                            "type": "string",
+                            "enum": [
+                              "claude",
+                              "codex"
+                            ]
+                          },
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "byos/claude",
+                              "byos/codex"
+                            ]
+                          },
+                          "credentials": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "name",
+                                "updated_at",
+                                "state",
+                                "reason",
+                                "signed_in_as",
+                                "last_success",
+                                "access_expires_at"
+                              ],
+                              "properties": {
+                                "name": {
+                                  "type": "string"
+                                },
+                                "updated_at": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                },
+                                "state": {
+                                  "type": "string",
+                                  "enum": [
+                                    "valid",
+                                    "expiring",
+                                    "refresh-failed",
+                                    "expired",
+                                    "unknown"
+                                  ]
+                                },
+                                "reason": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "signed_in_as": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "last_success": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                },
+                                "access_expires_at": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "format": "date-time"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "pending_sign_ins": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "flow_id",
+                          "provider",
+                          "name",
+                          "state",
+                          "reason",
+                          "expires_at"
+                        ],
+                        "properties": {
+                          "flow_id": {
+                            "type": "string"
+                          },
+                          "provider": {
+                            "type": "string",
+                            "enum": [
+                              "codex"
+                            ]
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "The named credential the sign-in writes, byos/codex/<name>."
+                          },
+                          "state": {
+                            "type": "string",
+                            "enum": [
+                              "pending",
+                              "complete",
+                              "failed",
+                              "expired"
+                            ]
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "expires_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "user_code": {
+                            "type": "string",
+                            "description": "While pending: the code the person enters at verification_url."
+                          },
+                          "verification_url": {
+                            "type": "string",
+                            "format": "uri"
+                          },
+                          "interval_seconds": {
+                            "type": "integer",
+                            "description": "While pending: how often to poll."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "startCodexSignIn",
+        "summary": "Start a Codex (ChatGPT) sign-in by device code",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, workspace-wide (a project-confined token is refused, 403). Asks the issuer for a device code and answers the user code and where to enter it; the flow expires in 15 minutes. A poll (pollCodexSignIn) that finds it approved writes the Codex CLI's auth.json to the named credential byos/codex/<name> (default `default`). One pending flow per name (409). 422 with reason_code device_code_off when device-code login is turned off for the ChatGPT account.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "flow_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "pollCodexSignIn",
+        "summary": "Poll a Codex sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, workspace-wide. pending while the person has not approved the code (a provider that does not answer keeps it pending, with the reason); complete once approved, the tokens exchanged and written to the credential store (the answer never carries a token); failed (with the provider's or the store's reason, or cancelled); expired after 15 minutes. An ended flow answers the same on every later poll.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "cancelCodexSignIn",
+        "summary": "Cancel a Codex sign-in",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, workspace-wide. A pending flow ends failed, with the reason that it was cancelled; an ended one is answered as it is.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "flow_id",
+                    "provider",
+                    "name",
+                    "state",
+                    "reason",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "flow_id": {
+                      "type": "string"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "codex"
+                      ]
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The named credential the sign-in writes, byos/codex/<name>."
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "pending",
+                        "complete",
+                        "failed",
+                        "expired"
+                      ]
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "user_code": {
+                      "type": "string",
+                      "description": "While pending: the code the person enters at verification_url."
+                    },
+                    "verification_url": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "interval_seconds": {
+                      "type": "integer",
+                      "description": "While pending: how often to poll."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "The provider or the credential store did not answer as needed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
     }
   },
   "components": {

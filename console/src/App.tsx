@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
 import { Overview } from "./shell/Overview";
 import { Shell } from "./shell/Shell";
@@ -34,6 +35,7 @@ export function App() {
   const signOut = useCallback(() => {
     clearSession();
     resetProviders();
+    resetCredentials();
     fresh.current = false;
     setSession(null);
     setError(null);
@@ -42,6 +44,7 @@ export function App() {
   // Called only when apiGet cleared the current token after a 401 for it.
   const rejected = useCallback(() => {
     resetProviders();
+    resetCredentials();
     setSession(null);
     setError(fresh.current ? "That token was not accepted." : EXPIRED);
     fresh.current = false;

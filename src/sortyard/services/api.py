@@ -50,11 +50,13 @@ import psycopg.conninfo
 from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.api.store import ApiError
+from sortyard.api.subscription_ports import CodexIssuer
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
 from sortyard.services import SERVICES
+from sortyard.services.codex_auth import HttpCodexIssuer
 
 log = logging.getLogger("sortyard.api")
 
@@ -238,14 +240,18 @@ class Server(ThreadingHTTPServer):
         signal_item: handlers.SignalItem | None = None,
         kernel: handlers.Kernel | None = None,
         credentials: secrets.CredentialStore | None = None,
+        codex: CodexIssuer | None = None,
     ) -> None:
         self.config = config
         # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
         # cannot be opened answers the credential operations 503 and nothing else.
         self._credentials = credentials
         self._credentials_lock = threading.Lock()
+        # The Codex issuer the subscription sign-in calls (SORTYARD_CODEX_ISSUER overrides it).
         self.credential_access = handlers.CredentialAccess(
-            self.credential_store, config.credential_workspace
+            self.credential_store,
+            config.credential_workspace,
+            codex if codex is not None else HttpCodexIssuer.from_env(),
         )
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
@@ -418,8 +424,9 @@ def make_server(
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
     credentials: secrets.CredentialStore | None = None,
+    codex: CodexIssuer | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel, credentials)
+    return Server(config, connect, signal_item, kernel, credentials, codex)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:

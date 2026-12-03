@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONSOLE = ROOT / "console"
 STATIC = ROOT / "src" / "sortyard" / "console" / "static"
-BUDGET = 416 * 1024  # raised from 400 KiB by the Table (DECISIONS.md, SY-DEC-023)
+BUDGET = 400 * 1024
 
 
 def _sha(data: bytes) -> str:
@@ -135,13 +135,15 @@ def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
 
 
 def shipped_gzip_total(static: Path = STATIC) -> int:
-    """Everything under static/ except MANIFEST.json: its .gz sibling's size, or its own size
-    where it has none. A .gz file follows the same rule: it counts at its own
-    size unless a .gz.gz sibling exists. This bounds any initial load from above, so
-    nothing is parsed for what loads at startup."""
+    """The shipped payload: each file under static/ (MANIFEST.json aside) counted once, at its
+    .gz sibling's size where it has one (what a gzip-accepting browser downloads), else at its
+    own size. A `<name>.gz` beside a shipped `<name>` is that file's compressed form, not a file
+    of its own, so it is not counted again (SY-DEC-023, amended). A .gz with no such source is
+    a file of its own and counts like any other."""
     names = _files_under(static) - {"MANIFEST.json"}
+    compressed = {name for name in names if name.endswith(".gz") and name[:-3] in names}
     total = 0
-    for name in names:
+    for name in names - compressed:
         gz = f"{name}.gz"
         total += (static / (gz if gz in names else name)).stat().st_size
     return total
@@ -158,19 +160,28 @@ def test_adding_any_file_counts_toward_the_budget(tmp_path: Path) -> None:
     (static / "MANIFEST.json").write_text("{}" * 10000)
     (static / "index.html").write_bytes(b"x" * 5000)
     (static / "index.html.gz").write_bytes(b"x" * 100)
-    assert shipped_gzip_total(static) == 200
+    # A file and its .gz are one shipped file, counted once at the .gz's size.
+    assert shipped_gzip_total(static) == 100
     (static / "assets" / "a.png").write_bytes(b"y" * 7000)  # no sibling: its own size
-    assert shipped_gzip_total(static) == 7200
+    assert shipped_gzip_total(static) == 7100
     (static / "assets" / "b.js").write_bytes(b"z" * 900)
     (static / "assets" / "b.js.gz").write_bytes(b"z" * 50)
-    assert shipped_gzip_total(static) == 7300
+    assert shipped_gzip_total(static) == 7150
+    (static / "assets" / "lone.gz").write_bytes(b"w" * 30)  # a .gz with no source: a file
+    assert shipped_gzip_total(static) == 7180
     (static / "sub").mkdir()
     (static / "sub" / "big.bin").write_bytes(b"q" * (BUDGET + 1))
     assert shipped_gzip_total(static) > BUDGET
 
 
-def test_a_gz_file_with_its_own_gz_sibling_counts_at_the_sibling(tmp_path: Path) -> None:
-    (tmp_path / "sample").write_bytes(b"a" * 1000)
-    (tmp_path / "sample.gz").write_bytes(b"b" * 500)
-    (tmp_path / "sample.gz.gz").write_bytes(b"c" * 100)
-    assert shipped_gzip_total(tmp_path) == 500 + 100 + 100
+def test_a_file_and_its_gz_are_not_both_counted(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_bytes(b"a" * 1000)
+    (tmp_path / "app.js.gz").write_bytes(b"b" * 300)
+    assert shipped_gzip_total(tmp_path) == 300  # not 300 + 300, nor 1000 + 300
+    (tmp_path / "app.js.gz.gz").write_bytes(b"c" * 100)  # compressed forms of one file
+    assert shipped_gzip_total(tmp_path) == 300
+    # The committed bundle: every .gz there has its source, so the total is each source's .gz.
+    names = _files_under(STATIC) - {"MANIFEST.json"}
+    sources = {n for n in names if not (n.endswith(".gz") and n[:-3] in names)}
+    assert all(f"{n}.gz" in names for n in sources)
+    assert shipped_gzip_total() == sum((STATIC / f"{n}.gz").stat().st_size for n in sources)

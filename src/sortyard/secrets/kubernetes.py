@@ -39,6 +39,9 @@ STAMP = "updated-at.sortyard.io/"
 # What a keeper last reported of a credential (e.g. `valid`, `expired`), as a label value; a
 # write of a new value clears it.
 STATUS = "status.sortyard.io/"
+# The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
+# sign-in recorded about that write is bound to. A write without one clears it.
+REVISION = "revision.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
@@ -76,14 +79,20 @@ class KubernetesCredentialStore:
             "PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH
         )
 
-    def put(self, slot: str, files: dict[str, bytes]) -> dict[str, Any]:
+    def put(
+        self, slot: str, files: dict[str, bytes], revision: str | None = None
+    ) -> dict[str, Any]:
         kind, name = split(slot)
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
         data = {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
         # A new value has no status yet: what a keeper said of the old one is cleared.
-        labels = {STAMP + name: str(int(self._clock())), STATUS + name: None}
+        labels = {
+            STAMP + name: str(int(self._clock())),
+            STATUS + name: None,
+            REVISION + name: revision,
+        }
         answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
         if answer is None:
             raise CredentialStoreError(
@@ -96,7 +105,7 @@ class KubernetesCredentialStore:
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in keys_of(kind)}
-        labels = {STAMP + name: None, STATUS + name: None}
+        labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
     def list(self, kind: str) -> list[dict[str, Any]]:
@@ -136,12 +145,16 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
 
 
 def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
-    """One credential as its Secret's labels tell it: set, keys, updated_at and status."""
+    """One credential as its Secret's labels tell it: set, keys, updated_at and status, and
+    `revision` when its last write gave one."""
     updated = _iso(labels.get(STAMP + name))
     if updated is None:
         return {"set": False, "keys": [], "updated_at": None, "status": None}
     status = labels.get(STATUS + name) or None
-    return {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
+    found = {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
+    if labels.get(REVISION + name):
+        found["revision"] = labels[REVISION + name]
+    return found
 
 
 def _kinds() -> tuple[str, ...]:
