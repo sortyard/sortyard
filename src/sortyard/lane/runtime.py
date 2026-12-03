@@ -201,9 +201,12 @@ def build(
             why = str(error)
         return Observation(now.outcome or "red", {**now.detail, "finding": why}).reply()
 
-    def waiting(stay: Payload) -> Payload | None:
+    def waiting(stay: Payload, *, dispatched: bool = False) -> Payload | None:
+        """The need owner. A wait on dependency:github-actions polls the CI provider's status;
+        any other wait is preflight's. Its dispatch keeps the stay's action (a preflight that ran
+        out of its limit opens or links its capability gap item there); a look carries none."""
         if (stay.get("detail") or {}).get("need") != DEPENDENCY:
-            return preflight.wait({**stay, "action": None})
+            return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 
     looks: dict[str, Look] = {
@@ -219,7 +222,8 @@ def build(
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
         **preflight.owners(),
-        NEED_OWNER: waiting,  # the owner's dispatch too: a linked gap does not end the CI wait
+        # The owner's dispatch too, so a linked gap does not end the CI wait; with its action.
+        NEED_OWNER: lambda stay: waiting(stay, dispatched=True),
         **launcher.owners(),
         CI_OWNER: looks[CI_OWNER],  # as its look: a closed pull request is opened again
         MERGE_OWNER: looks[MERGE_OWNER],

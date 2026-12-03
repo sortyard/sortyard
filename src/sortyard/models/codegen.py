@@ -37,6 +37,8 @@ SPEC = ROOT / "spec"
 GENERATED = pathlib.Path(__file__).with_name("_generated.py")
 BUNDLE = pathlib.Path(__file__).with_name("schemas.json")
 COMMON = "common.schema.json"
+#: The console catalog (SY-DEC-023) is a view schema the console renders, not a §3 object.
+NOT_MODELS = {"console-catalog.schema.json"}
 RESERVED = {"additional_properties", "from_dict", "to_dict", "json_fields"}
 WIDTH = 100
 
@@ -83,7 +85,7 @@ class Generator:
     def __init__(self, spec: pathlib.Path) -> None:
         self.docs: dict[str, Node] = {}
         self.stems: dict[str, str] = {}
-        for path in sorted(spec.glob("*.schema.json")):
+        for path in sorted(p for p in spec.glob("*.schema.json") if p.name not in NOT_MODELS):
             doc = json.loads(path.read_text())
             self.docs[doc["$id"]] = doc
             self.stems[doc["$id"]] = path.name.removesuffix(".schema.json")
@@ -325,7 +327,7 @@ def generate(spec: pathlib.Path = SPEC) -> str:
 def bundle(spec: pathlib.Path = SPEC) -> str:
     """Every schema in ``spec``, keyed by its ``$id``, as the packaged ``schemas.json``."""
     docs = {}
-    for path in sorted(spec.glob("*.schema.json")):
+    for path in sorted(p for p in spec.glob("*.schema.json") if p.name not in NOT_MODELS):
         doc = json.loads(path.read_text())
         docs[doc["$id"]] = doc
     return json.dumps(docs, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"

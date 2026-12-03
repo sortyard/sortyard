@@ -1,0 +1,525 @@
+{
+ "description": "Shared by tests/test_console_catalog.py (jsonschema against spec/console-catalog.schema.json) and console/src/catalog/schema.test.ts (the console's runtime validator): each component payload is valid or not, and both must agree.",
+ "cases": [
+  {
+   "valid": true,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     "a",
+     "b_1"
+    ]
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": []
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     ""
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     "a b"
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     "1a"
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": {
+     "componentId": "kid",
+     "path": "/items"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "",
+    "component": "Column",
+    "children": []
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "a-b",
+    "component": "Row",
+    "children": []
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "r<script>",
+    "component": "Row",
+    "children": []
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "r",
+    "component": "Row",
+    "children": [
+     "x"
+    ]
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "c",
+    "component": "Card",
+    "child": "x"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "c",
+    "component": "Card",
+    "child": ""
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "c",
+    "component": "Card",
+    "child": [
+     "x"
+    ]
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "h",
+    "component": "Heading",
+    "text": "Hi",
+    "level": 2
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "h",
+    "component": "Heading",
+    "text": "Hi",
+    "level": 4
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "h",
+    "component": "Heading",
+    "text": 5
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "h",
+    "component": "Heading",
+    "text": {
+     "@path": "/t"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "h",
+    "component": "Heading",
+    "text": {
+     "@call": "x"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": "a",
+    "extra": "b"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": "a",
+    "@accessibility": {
+     "label": "x"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "s",
+    "component": "Stat",
+    "label": "L",
+    "value": "1",
+    "delta": "+1"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "s",
+    "component": "Stat",
+    "label": "L"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Badge",
+    "text": "ok",
+    "tone": "danger"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Badge",
+    "text": "ok",
+    "tone": "loud"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "url": "https://example.com"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "url": {
+     "@path": "/u"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": {
+     "@path": "/r"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/nowhere"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview/{id}"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "id",
+      "value": "1"
+     }
+    ]
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "a",
+      "value": {
+       "@path": "/p"
+      }
+     },
+     {
+      "name": "b_2",
+      "value": "2"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "a",
+      "value": "1"
+     },
+     {
+      "name": "a",
+      "value": "2"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "bad-name",
+      "value": "1"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "1a",
+      "value": "1"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "a"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "a",
+      "value": "1",
+      "x": 1
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "params": {
+     "a": "1"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "u",
+    "component": "Unknown"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "\u00e9",
+    "component": "Text",
+    "text": "x"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root\n",
+    "component": "Text",
+    "text": "x"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     "a\n"
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Card",
+    "child": "a\n"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "root",
+    "component": "Column",
+    "children": [
+     "\u00e9"
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "root",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview",
+    "params": [
+     {
+      "name": "a\n",
+      "value": "v"
+     }
+    ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructor"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "l",
+    "component": "Link",
+    "label": "x",
+    "route": {
+     "@path": "/a/__proto__/b"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructors/x"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructor\n"
+    }
+   }
+  }
+ ]
+}
