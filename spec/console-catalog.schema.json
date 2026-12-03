@@ -29,6 +29,9 @@
     },
     {
       "$ref": "#/$defs/Link"
+    },
+    {
+      "$ref": "#/$defs/Board"
     }
   ],
   "$defs": {
@@ -319,6 +322,129 @@
           "$ref": "#/$defs/PathBinding"
         }
       ]
+    },
+    "BoardItem": {
+      "type": "object",
+      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds.",
+      "required": [
+        "id",
+        "title",
+        "state"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "title": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "owner": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "state": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "state_kind": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "age_seconds": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "blocked_by": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TextValue"
+              }
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            }
+          ]
+        }
+      }
+    },
+    "Board": {
+      "type": "object",
+      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (with `id_param`, when given, set to the item's id). No drag: a Board never writes.",
+      "required": [
+        "id",
+        "component",
+        "items",
+        "group_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Board"
+        },
+        "items": {
+          "description": "The cards: a list, or a data-model path to a list of items.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BoardItem"
+              }
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            }
+          ]
+        },
+        "group_by": {
+          "enum": [
+            "state",
+            "state_kind"
+          ]
+        },
+        "columns": {
+          "type": "array",
+          "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
+          "items": {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "value": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "title": {
+                "$ref": "#/$defs/TextValue"
+              }
+            }
+          }
+        },
+        "route": {
+          "$ref": "#/$defs/RouteValue"
+        },
+        "id_param": {
+          "$ref": "#/$defs/ParamName"
+        }
+      }
+    },
+    "ParamName": {
+      "description": "A route parameter name (an identifier, not model text).",
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
     }
   },
   "examples": [

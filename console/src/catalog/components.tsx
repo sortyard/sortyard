@@ -32,6 +32,19 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+const BoardItem = z
+  .object({
+    id: Text,
+    title: Text,
+    owner: Text.optional(),
+    state: Text,
+    state_kind: Text.optional(),
+    age_seconds: z.union([z.number().int().min(0), path]).optional(),
+    reason: Text.optional(),
+    blocked_by: z.union([z.array(Text), path]).optional(),
+  })
+  .strict();
+
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
@@ -41,6 +54,13 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Board: strict({
+    items: z.union([z.array(BoardItem), path]),
+    group_by: z.enum(["state", "state_kind"]),
+    columns: z.array(z.object({ value: Text, title: Text.optional() }).strict()).optional(),
+    route: Text.optional(),
+    id_param: z.string().regex(PARAM_NAME).optional(),
+  }),
   Link: strict({
     label: Text,
     // A route is checked where it is resolved (text.tsx routeHref): a path may supply it.
@@ -268,4 +288,151 @@ export const Link = define(
     );
   },
   (p) => plain(p),
+);
+
+// "3d 4h", "5m 2s": whole seconds as a short age. Anything that is not a non-negative number shows nothing.
+export function formatAge(v: unknown): string {
+  const n = typeof v === "string" && v.trim() !== "" ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return "";
+  let s = Math.floor(n);
+  const parts: string[] = [];
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]] as const) {
+    if (s >= size || (unit === "s" && parts.length === 0)) {
+      parts.push(`${Math.floor(s / size)}${unit}`);
+      s %= size;
+    }
+    if (parts.length === 2) break;
+  }
+  return parts.join(" ");
+}
+
+const records = (v: unknown): Resolved[] =>
+  Array.isArray(v) ? v.filter((x): x is Resolved => typeof x === "object" && x !== null && !Array.isArray(x)) : [];
+const strings = (v: unknown): string[] =>
+  (Array.isArray(v) ? v : []).map(literal).filter((x) => x !== "");
+
+function BoardCard({ item, href, other }: { item: Resolved; href: string | null; other: string }) {
+  const kind = literal(item[other]);
+  const owner = literal(item.owner);
+  const age = formatAge(item.age_seconds);
+  const reason = literal(item.reason);
+  const blockers = strings(item.blocked_by);
+  const body = (
+    <Card className="flex flex-col gap-1 p-3">
+      <span className="text-xs text-slate-500">
+        <InertText value={item.id} />
+      </span>
+      <span className="break-words text-sm font-medium">
+        <InertText value={item.title} />
+      </span>
+      {kind !== "" ? (
+        <span className="text-xs text-slate-500">
+          <InertText value={kind} />
+        </span>
+      ) : null}
+      {owner !== "" || age !== "" ? (
+        <span className="text-xs text-slate-600">
+          {owner !== "" ? <InertText value={owner} /> : null}
+          {owner !== "" && age !== "" ? " · " : null}
+          {age !== "" ? age : null}
+        </span>
+      ) : null}
+      {reason !== "" ? (
+        <span className="break-words text-xs text-amber-900">
+          Reason: <InertText value={reason} />
+        </span>
+      ) : null}
+      {blockers.length > 0 ? (
+        <span className="break-words text-xs text-red-700">
+          Blocked by:{" "}
+          {blockers.map((b, i) => (
+            <span key={i}>
+              {i > 0 ? ", " : null}
+              <InertText value={b} />
+            </span>
+          ))}
+        </span>
+      ) : null}
+    </Card>
+  );
+  return href === null ? body : (
+    <a href={href} className="block">
+      {body}
+    </a>
+  );
+}
+
+// What the library binds each literal item by: every string a Text, the rest left as sent.
+const BOUND_ITEM = z.object({
+  id: Text,
+  title: Text,
+  owner: Text.optional(),
+  state: Text,
+  state_kind: Text.optional(),
+  age_seconds: z.unknown(),
+  reason: Text.optional(),
+  blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
+});
+
+export const Board = define(
+  "Board",
+  {
+    items: z.union([z.array(BOUND_ITEM), path]),
+    group_by: z.string().optional(),
+    columns: z.array(z.object({ value: Text, title: Text.optional() })).optional(),
+    route: Text.optional(),
+    id_param: z.string().optional(),
+  },
+  (p) => {
+    const field = p.group_by === "state_kind" ? "state_kind" : "state";
+    const items = records(p.items);
+    const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
+    const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
+    for (const item of items) {
+      const key = literal(item[field]);
+      let col = columns.find((c) => c.key === key);
+      if (!col) {
+        col = { key, title: "", items: [] };
+        columns.push(col);
+      }
+      col.items.push(item);
+    }
+    const hrefOf = (item: Resolved): string | null => {
+      if (literal(p.route) === "") return null;
+      const param = typeof p.id_param === "string" ? [{ name: p.id_param, value: literal(item.id) }] : [];
+      return routeHref(p.route, param);
+    };
+    // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
+    const probe = typeof p.id_param === "string" ? [{ name: p.id_param, value: "x" }] : [];
+    const unlinked = literal(p.route) !== "" && routeHref(p.route, probe) === null;
+    const note = unlinked ? (
+      <p className="break-words text-xs text-slate-500">
+        Cards not linked: <InertText value={p.route} />
+      </p>
+    ) : null;
+    if (columns.length === 0) return (
+      <div className="flex flex-col gap-2">
+        <p className="text-sm text-slate-500">No items</p>
+        {note}
+      </div>
+    );
+    return (
+      <div className="flex flex-col gap-2">
+      {note}
+      <div className="flex flex-row items-start gap-3 overflow-x-auto">
+        {columns.map((c, i) => (
+          <section key={i} className="flex w-64 shrink-0 flex-col gap-2">
+            <h4 className="flex items-center justify-between text-sm font-semibold">
+              <span className="break-words">{c.title !== "" || c.key !== "" ? <InertText value={c.title !== "" ? c.title : c.key} /> : "(none)"}</span>
+              <span className="text-xs font-normal text-slate-500">{c.items.length}</span>
+            </h4>
+            {c.items.map((item, j) => (
+              <BoardCard key={j} item={item} href={hrefOf(item)} other={field === "state" ? "state_kind" : "state"} />
+            ))}
+          </section>
+        ))}
+      </div>
+      </div>
+    );
+  },
 );

@@ -8,7 +8,7 @@ import { defineConfig, type Plugin } from "vite";
 // (zod-to-json-schema and the runtime's schema generator) is the one part of the runtime it does
 // not run. Those two modules are replaced by ones that throw if ever called. Likewise the runtime's
 // v0.8 and v0.9 message schemas: the console accepts v1.0 only, so those versions' messages are
-// rejected (z.never) rather than parsed. Together this keeps ~45 KB out of the bundle (the 400 KiB
+// rejected (z.never) rather than parsed. The v1.0 standard $defs are emptied too (only read to describe the basic catalog, which is never registered). Together this keeps ~45 KB out of the bundle (the 400 KiB
 // gzip cap, DECISIONS.md).
 const no = 'const no = () => { throw new Error("catalog JSON-schema export is not part of the console bundle"); };';
 const STUBS: Record<string, string> = {
@@ -52,9 +52,9 @@ export class V0Point8Adapter extends BaseVersionAdapter {
   extractOperationsFromObject() { return []; }
 }`;
     }
-    const m = /\/@a2ui\/web_core\/src\/(v0_[89])\/standard_defs\.js$/.exec(id);
+    const m = /\/@a2ui\/web_core\/src\/(v0_[89]|v1_0)\/standard_defs\.js$/.exec(id);
     if (!m) return null;
-    const name = m[1] === "v0_8" ? "V08_STANDARD_DEFS" : "V09_STANDARD_DEFS";
+    const name = { v0_8: "V08_STANDARD_DEFS", v0_9: "V09_STANDARD_DEFS", v1_0: "V10_STANDARD_DEFS" }[m[1]];
     const out = code.replace(new RegExp(`export const ${name} = \\{[\\s\\S]*?\\n\\};`), `export const ${name} = {};`);
     return out === code ? null : out;
   },

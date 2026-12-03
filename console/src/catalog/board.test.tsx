@@ -1,0 +1,93 @@
+// Board (DESIGN §6 view 1): items group into columns in order, each card shows id, title, owner,
+// age, reason and blockers, and links to its route. Read-only.
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, test } from "vitest";
+import { CATALOG_ID } from "./registry";
+import { Surfaces } from "./Surfaces";
+import { formatAge } from "./components";
+
+afterEach(cleanup);
+
+const items = [
+  { id: "sy-a", title: "Alpha", owner: "worker-1", state: "running", state_kind: "active", age_seconds: 125 },
+  { id: "sy-b", title: "Beta", state: "waiting", state_kind: "blocked", age_seconds: 90061, reason: "needs a credential", blocked_by: ["sy-a", "sy-z"] },
+  { id: "sy-c", title: "Gamma", state: "running", state_kind: "active", age_seconds: 3 },
+  { id: "sy-d", title: "Delta", state: "done", state_kind: "ended", age_seconds: 0 },
+];
+
+function board(props: Record<string, unknown>, data: Record<string, unknown> = {}) {
+  const messages = [
+    { version: "1.0", createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+    { version: "1.0", updateComponents: { surfaceId: "s", components: [{ id: "root", component: "Board", ...props }] } },
+    { version: "1.0", updateDataModel: { surfaceId: "s", path: "/", value: data } },
+  ];
+  return render(<Surfaces messages={messages} />).container;
+}
+
+const columnsOf = (c: HTMLElement) =>
+  Array.from(c.querySelectorAll("section")).map((s) => ({
+    title: s.querySelector("h4 > span")?.textContent,
+    cards: Array.from(s.querySelectorAll(":scope > a, :scope > div")).map((x) => x.textContent ?? ""),
+  }));
+
+describe("Board", () => {
+  test("groups into columns in the given order, then by first appearance", () => {
+    const c = board({
+      items,
+      group_by: "state",
+      columns: [
+        { value: "waiting", title: "Waiting" },
+        { value: "running" },
+        { value: "empty" },
+      ],
+    });
+    const cols = columnsOf(c);
+    expect(cols.map((x) => x.title)).toEqual(["Waiting", "running", "empty", "done"]);
+    expect(cols.map((x) => x.cards.length)).toEqual([1, 2, 0, 1]);
+    expect(cols[1].cards[0]).toContain("Alpha");
+    expect(cols[1].cards[1]).toContain("Gamma");
+  });
+
+  test("groups by state_kind, from a data-model list", () => {
+    const c = board({ items: { "@path": "/items" }, group_by: "state_kind" }, { items });
+    expect(columnsOf(c).map((x) => x.title)).toEqual(["active", "blocked", "ended"]);
+  });
+
+  test("a card shows id, title, owner, age, reason and blockers", () => {
+    const c = board({ items, group_by: "state" });
+    const text = c.textContent ?? "";
+    for (const s of ["sy-a", "Alpha", "worker-1", "2m 5s", "Reason: needs a credential", "Blocked by: sy-a, sy-z", "1d 1h"]) expect(text).toContain(s);
+    // No reason or blockers where there are none.
+    const alpha = Array.from(c.querySelectorAll("section div")).find((d) => d.textContent?.includes("Alpha") && d.className.includes("rounded"))!;
+    expect(alpha.textContent).not.toContain("Reason");
+    expect(alpha.textContent).not.toContain("Blocked");
+  });
+
+  test("each card links to its route; the id fills id_param", () => {
+    const c = board({ items, group_by: "state", route: "/overview" });
+    expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(Array(4).fill("#/overview"));
+  });
+
+  test("a route that is unknown, or lacks the id_param's placeholder, leaves cards unlinked", () => {
+    expect(board({ items, group_by: "state", route: "/nowhere" }).querySelector("a")).toBeNull();
+    cleanup();
+    const c = board({ items, group_by: "state", route: "/overview", id_param: "id" });
+    expect(c.querySelector("a")).toBeNull();
+    expect(c.textContent).toContain("Alpha");
+  });
+
+  test("is read-only: nothing draggable, no controls", () => {
+    const c = board({ items, group_by: "state", route: "/overview" });
+    expect(c.querySelector("[draggable], button, input")).toBeNull();
+  });
+
+  test("no items shows an empty board; an invalid component renders nothing", () => {
+    expect(board({ items: [], group_by: "state" }).textContent).toContain("No items");
+    cleanup();
+    expect(board({ items, group_by: "owner" }).textContent).toBe("");
+  });
+
+  test("formatAge", () => {
+    expect([0, 59, 60, 3600, 90061, "7", -1, "x", null].map(formatAge)).toEqual(["0s", "59s", "1m", "1h", "1d 1h", "7s", "", "", ""]);
+  });
+});
