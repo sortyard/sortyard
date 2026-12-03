@@ -77,14 +77,35 @@ test("absent values show as not recorded, never as a failure", () => {
   expect(text).not.toMatch(/error|failed/i);
 });
 
-test("a field value links only when it is an http/https url", () => {
+test("a field url links only when it is an http/https url; a Text value never links", () => {
   const { container } = show([
-    { title: "t", status: "done", fields: [{ label: "PR", value: "https://example.com/1" }, { label: "bad", value: "javascript:alert(1)" }] },
+    {
+      title: "t",
+      status: "done",
+      fields: [
+        { label: "PR", url: "https://example.com/1" },
+        { label: "bad", url: "javascript:alert(1)" },
+        { label: "address", value: "https://example.com/text" },
+      ],
+    },
   ]);
   const links = container.querySelectorAll("a");
   expect(links).toHaveLength(1);
   expect(links[0].getAttribute("href")).toBe("https://example.com/1");
   expect(container.textContent).toContain("javascript:alert(1)");
+  expect(container.textContent).toContain("https://example.com/text");
+});
+
+test("a null value is not recorded and does not hide the timeline", () => {
+  const { container } = show([
+    { title: "ok", status: "done", fields: [{ label: "cost", value: "$1" }] },
+    { title: "gap", status: "done", started_at: null, ended_at: null, body: null, fields: [{ label: "PR", url: null }, { label: "cost", value: null }] },
+  ]);
+  expect(titles(container)).toEqual(["ok", "gap"]);
+  const [, e] = entriesOf(container);
+  // started, ended, two fields, body
+  expect(e.textContent!.match(/not recorded/g)!.length).toBe(5);
+  expect(e.querySelector("a")).toBeNull();
 });
 
 test("a malformed field value does not discard the surface or its siblings", () => {

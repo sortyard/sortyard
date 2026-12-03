@@ -3,7 +3,7 @@
   "$id": "https://sortyard.ai/spec/console-catalog.schema.json",
   "title": "ConsoleCatalog",
   "description": "Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts. Every model-written string is the Text type and is rendered only as a React text node (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for http/https, anything else is shown as text. The A2UI basic catalog is never registered because its Text renders markdown.",
-  "x-sortyard-design-ref": "§6",
+  "x-sortyard-design-ref": "\u00a76",
   "x-sortyard-store": "config",
   "oneOf": [
     {
@@ -333,7 +333,7 @@
     },
     "Timeline": {
       "type": "object",
-      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent) is shown as its own 'not recorded' state, never as a failure.",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
       "required": [
         "id",
         "component",
@@ -370,10 +370,24 @@
                 ]
               },
               "started_at": {
-                "$ref": "#/$defs/TextValue"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "ended_at": {
-                "$ref": "#/$defs/TextValue"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "fields": {
                 "type": "array",
@@ -383,7 +397,7 @@
                     "label"
                   ],
                   "additionalProperties": false,
-                  "description": "A labelled value: Text or Url; a Url value is linked only when it is http/https, else shown as inert text.",
+                  "description": "A labelled value: `value` is Text, always shown as inert text (an address included); `url` is a Url, linked only when it is http/https, else shown as inert text. A recorded url is shown in place of the value; neither recorded (omitted, null or empty) is 'not recorded'.",
                   "properties": {
                     "label": {
                       "$ref": "#/$defs/TextValue"
@@ -394,7 +408,17 @@
                           "$ref": "#/$defs/TextValue"
                         },
                         {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "url": {
+                      "anyOf": [
+                        {
                           "$ref": "#/$defs/UrlValue"
+                        },
+                        {
+                          "type": "null"
                         }
                       ]
                     }
@@ -402,7 +426,14 @@
                 }
               },
               "body": {
-                "$ref": "#/$defs/TextValue"
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           }

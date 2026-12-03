@@ -46,14 +46,16 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+// An entry's absent value may be omitted or null: either is 'not recorded', never a rejection.
+const Absent = <T extends z.ZodTypeAny>(t: T) => t.nullable().optional();
 const Entry = z
   .object({
     title: Text,
     status: z.enum(STATUSES as [string, ...string[]]),
-    started_at: Text.optional(),
-    ended_at: Text.optional(),
-    fields: z.array(z.object({ label: Text, value: Url.optional() }).strict()).optional(),
-    body: Text.optional(),
+    started_at: Absent(Text),
+    ended_at: Absent(Text),
+    fields: z.array(z.object({ label: Text, value: Absent(Text), url: Absent(Url) }).strict()).optional(),
+    body: Absent(Text),
   })
   .strict();
 
@@ -314,10 +316,10 @@ const STATUS_TONE: Record<string, { label: string; variant: "default" | "outline
   done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800" },
   error: { label: "error", variant: "destructive", cls: "" },
   pending: { label: "pending", variant: "default", cls: "" },
-  absent: { label: "not recorded", variant: "outline", cls: "text-slate-500" },
+  absent: { label: "not recorded", variant: "outline", cls: "text-slate-500 dark:text-slate-400" },
 };
 
-const NOT_RECORDED = <span className="italic text-slate-500">not recorded</span>;
+const NOT_RECORDED = <span className="italic text-slate-500 dark:text-slate-400">not recorded</span>;
 
 const asObject = (v: unknown): Resolved => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Resolved) : {});
 
@@ -388,20 +390,23 @@ function bodyText(v: unknown): string {
 }
 
 function TimelineField({ field }: { field: Resolved }) {
-  // A value is Text, or a Url: it links only when it is an http/https address, else inert text.
-  const href = safeHttpUrl(field.value);
+  // `value` is Text: always inert text, an address included. `url` is a Url: it links only when it
+  // is an http/https address, else inert text. A recorded url is shown in place of the value.
+  const isUrl = literal(field.url) !== "";
+  const shown = isUrl ? field.url : field.value;
+  const href = isUrl ? safeHttpUrl(field.url) : null;
   let value: ReactNode;
-  if (literal(field.value) === "") value = NOT_RECORDED;
+  if (literal(shown) === "") value = NOT_RECORDED;
   else if (href !== null) {
     value = (
-      <a href={href} className="text-sky-700 underline" target="_blank" rel="noopener noreferrer">
-        <InertText value={field.value} />
+      <a href={href} className="text-sky-700 underline dark:text-sky-300" target="_blank" rel="noopener noreferrer">
+        <InertText value={shown} />
       </a>
     );
-  } else value = <InertText value={field.value} />;
+  } else value = <InertText value={shown} />;
   return (
     <div className="flex gap-2 text-xs">
-      <dt className="text-slate-500">
+      <dt className="text-slate-500 dark:text-slate-400">
         <InertText value={field.label} />
       </dt>
       <dd className="break-words">{value}</dd>
@@ -432,7 +437,7 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
   // Times and fields are always visible; only the body is behind the expansion.
   const meta = (
     <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4">
-      <div className="flex flex-wrap gap-x-4 text-xs text-slate-600">
+      <div className="flex flex-wrap gap-x-4 text-xs text-slate-600 dark:text-slate-300">
         <span>started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}</span>
         <span>ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}</span>
       </div>
@@ -476,10 +481,10 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
 const ENTRY_BIND = z.object({
   title: Text.optional(),
   status: z.unknown(),
-  started_at: Text.optional(),
-  ended_at: Text.optional(),
-  fields: z.array(z.object({ label: Text.optional(), value: Url.optional() }).passthrough()).optional(),
-  body: Text.optional(),
+  started_at: Absent(Text),
+  ended_at: Absent(Text),
+  fields: z.array(z.object({ label: Text.optional(), value: Absent(Text), url: Absent(Url) }).passthrough()).optional(),
+  body: Absent(Text),
 });
 
 export const Timeline = define(
@@ -488,7 +493,7 @@ export const Timeline = define(
   { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
   (p) => {
     const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
-    if (entries.length === 0) return <p className="text-sm text-slate-500">No entries</p>;
+    if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
     return (
       <Trace>
         {entries.map((e, i) => (
