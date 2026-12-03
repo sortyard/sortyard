@@ -1,7 +1,8 @@
 """What the subscription sign-in operations reach outside the database (owner intents I96, I106).
 
-`Credentials` is handed to the API service at start: the credential store the sign-ins write
-into (`sortyard.secrets`) and the Codex issuer's device-code grant. The HTTP issuer is
+The sign-ins reach the credential store the way the credential operations do, through
+`handlers.CredentialAccess` (its store factory and workspace), which also carries the Codex
+issuer's device-code grant defined here. The HTTP issuer is
 `sortyard.services.codex_auth.HttpCodexIssuer`; tests use a strict fake of the same three
 endpoints. Nothing here carries a token back to a caller: `exchange` returns the provider's
 tokens to the handler, which writes them to the store and answers without them.
@@ -11,8 +12,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Protocol
-
-from sortyard.secrets import CredentialStore
 
 
 class CodexError(Exception):
@@ -57,12 +56,3 @@ class CodexIssuer(Protocol):
     def exchange(self, grant: Grant) -> dict[str, Any]:
         """The provider's tokens for an approved grant (`id_token`, `access_token`,
         `refresh_token`)."""
-
-
-@dataclass(frozen=True)
-class Credentials:
-    store: CredentialStore
-    codex: CodexIssuer
-    #: The one workspace the installation's credentials belong to (kernel.credentialWorkspace,
-    #: SORTYARD_CREDENTIAL_WORKSPACE). None: they belong to none, and the operations answer 503.
-    workspace: str | None = None

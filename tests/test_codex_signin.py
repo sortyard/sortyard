@@ -14,7 +14,6 @@ Secrets) and the strict fake of the Codex issuer's three endpoints, both over re
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -22,10 +21,9 @@ from typing import Any
 import pytest
 
 from sortyard.api import auth
-from sortyard.api.subscription_ports import Credentials
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import REVISION, KubernetesCredentialStore
-from tests.api_harness import OTHER_WS, WS, Api, credential_fakes, role_binding, running_api
+from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.fake_codex import ACCOUNT, EMAIL, FakeCodex
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
@@ -273,14 +271,11 @@ def test_without_a_credential_store_the_operations_answer_503() -> None:
 
 def test_without_a_credential_workspace_the_operations_answer_503() -> None:
     """Nothing is shared by default: the installation's credentials belong to no workspace."""
-    with contextlib.ExitStack() as stack:
-        creds, _, _ = credential_fakes(stack)
-        unowned = Credentials(creds.store, creds.codex, None)
-        for handle in running_api(credentials=unowned):
-            r = handle.ws("POST", START, "admin", {"name": "default"})
-            assert r.status == 503 and r.body["reason_code"] == "credential_workspace", r.body
-            listed = handle.ws("GET", "/subscriptions", "viewer")
-            assert listed.status == 503 and listed.body["reason_code"] == "credential_workspace"
+    for handle in running_api(credential_workspace=None):
+        r = handle.ws("POST", START, "admin", {"name": "default"})
+        assert r.status == 503 and r.body["reason_code"] == "credential_workspace", r.body
+        listed = handle.ws("GET", "/subscriptions", "viewer")
+        assert listed.status == 503 and listed.body["reason_code"] == "credential_workspace"
 
 
 def test_another_workspace_neither_sees_nor_writes_the_installations_credentials(

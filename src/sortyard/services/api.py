@@ -49,14 +49,14 @@ import psycopg.conninfo
 
 from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
-from sortyard.api.subscription_ports import Credentials
+from sortyard.api.store import ApiError
+from sortyard.api.subscription_ports import CodexIssuer
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
 from sortyard.services import SERVICES
 from sortyard.services.codex_auth import HttpCodexIssuer
-from sortyard.services.conductor import provisional_installation
 
 log = logging.getLogger("sortyard.api")
 
@@ -82,6 +82,9 @@ class Config:
     engine_target: str | None = None
     #: The directory of lane capability files (`*.toml`). Unset: admission is answered 503.
     lanes_dir: str | None = None
+    #: The workspace the installation's credentials belong to (the credential operations answer
+    #: only there, 404 elsewhere). Unset: every credential operation answers 503.
+    credential_workspace: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -96,6 +99,7 @@ class Config:
             token_ttl_seconds=int(env.get("SORTYARD_API_TOKEN_TTL_SECONDS", cls.token_ttl_seconds)),
             engine_target=env.get("SORTYARD_ENGINE_TARGET") or None,
             lanes_dir=env.get("SORTYARD_LANES_DIR") or None,
+            credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
     def conninfo(self) -> str:
@@ -235,10 +239,20 @@ class Server(ThreadingHTTPServer):
         connect: Connect | None = None,
         signal_item: handlers.SignalItem | None = None,
         kernel: handlers.Kernel | None = None,
-        credentials: Credentials | None = None,
+        credentials: secrets.CredentialStore | None = None,
+        codex: CodexIssuer | None = None,
     ) -> None:
         self.config = config
-        self.credentials = credentials
+        # The credential store, opened on first use (SORTYARD_CREDENTIAL_STORE): a store that
+        # cannot be opened answers the credential operations 503 and nothing else.
+        self._credentials = credentials
+        self._credentials_lock = threading.Lock()
+        # The Codex issuer the subscription sign-in calls (SORTYARD_CODEX_ISSUER overrides it).
+        self.credential_access = handlers.CredentialAccess(
+            self.credential_store,
+            config.credential_workspace,
+            codex if codex is not None else HttpCodexIssuer.from_env(),
+        )
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
         self.kernel = kernel
@@ -269,6 +283,12 @@ class Server(ThreadingHTTPServer):
                     },
                 )
         super().__init__((config.host, config.port), Handler)
+
+    def credential_store(self) -> secrets.CredentialStore:
+        with self._credentials_lock:
+            if self._credentials is None:
+                self._credentials = secrets.open_store()
+            return self._credentials
 
     def server_close(self) -> None:
         super().server_close()
@@ -357,6 +377,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _operation(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
+        limit = routing.body_limit(method, self.path)
+        if limit is not None and length > limit:
+            # Refused unread: the connection is closed rather than drained.
+            self.close_connection = True
+            problem = routing.problem(
+                ApiError(413, "Content Too Large", f"the body may be at most {limit} bytes", "size")
+            )
+            self._json(HTTPStatus(problem.status), problem.body, problem.content_type)
+            return
         raw = self.rfile.read(length) if length > 0 else b""
         answer = routing.dispatch(
             method,
@@ -367,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.config.token_ttl_seconds,
             self.server.signal_item,
             self.server.kernel,
-            self.server.credentials,
+            self.server.credential_access,
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -394,21 +423,10 @@ def make_server(
     connect: Connect | None = None,
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
-    credentials: Credentials | None = None,
+    credentials: secrets.CredentialStore | None = None,
+    codex: CodexIssuer | None = None,
 ) -> Server:
-    return Server(config, connect, signal_item, kernel, credentials)
-
-
-def open_credentials(environ: Mapping[str, str] = os.environ) -> Credentials | None:
-    """The credential store and the sign-in issuers, or None (the subscription operations then
-    answer 503) when the store cannot be opened here, e.g. outside a cluster."""
-    try:
-        store = secrets.open_store(environ)
-    except (secrets.CredentialStoreError, KeyError, OSError) as error:
-        log.warning("no credential store: %s", type(error).__name__)
-        return None
-    workspace = environ.get("SORTYARD_CREDENTIAL_WORKSPACE") or None
-    return Credentials(store, HttpCodexIssuer.from_env(environ), workspace)
+    return Server(config, connect, signal_item, kernel, credentials, codex)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
@@ -421,6 +439,29 @@ def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int)
         return 1
     print(issued.token)
     return 0
+
+
+def provisional_installation(env: Mapping[str, str]) -> dict[str, Any]:
+    """The installation record the bootstrap's workspace hangs off, when none exists yet.
+
+    Until the definitions loader seeds the real one (SORTYARD-12), this clearly-marked
+    placeholder stands in; ``.invalid`` hosts (RFC 2606) stand in for unknown endpoints. Its
+    name keeps the text it was first stored with, so an existing record still compares equal.
+    """
+    namespace = env.get("SORTYARD_NAMESPACE", "sortyard")
+    return {
+        "id": env.get("SORTYARD_INSTALLATION_ID", "inst-sortyard"),
+        "name": "provisional (created by the shadow conductor until the installation is seeded)",
+        "cluster": {"name": env.get("SORTYARD_CLUSTER_NAME", "unknown")},
+        "namespaces": {"control_plane": namespace, "workers": namespace},
+        "storage": {"storage_class": ""},
+        "ingress": {"host": "sortyard.invalid"},
+        "auth_provider": {
+            "kind": "oidc",
+            "issuer": "https://sortyard.invalid/",
+            "client_id": "sortyard-console",
+        },
+    }
 
 
 def run_bootstrap(config: Config, source: str, env: Mapping[str, str] = os.environ) -> int:
@@ -492,7 +533,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except secrets.CredentialStoreError as error:
         print(f"sortyard-api: {error}", file=sys.stderr)
         return 2
-    server = make_server(Config.from_env(), credentials=open_credentials())
+    server = make_server(Config.from_env())
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)

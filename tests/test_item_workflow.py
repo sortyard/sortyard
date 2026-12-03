@@ -249,7 +249,7 @@ def test_an_owner_is_told_what_is_left_of_the_stays_limit() -> None:
 def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> None:
     """A limit that passes applies the declared default and records it."""
     # The reviewer takes the review twice and never reports. The checks, later, never report.
-    fakes = Fakes(script={"reviewing": [SILENT, SILENT], "checking": [None, SILENT, SILENT]})
+    fakes = Fakes(script={"reviewing": [SILENT, SILENT], "checking": [None, *[SILENT] * 4]})
     fakes.script["checking"][0] = HAPPY["checking"]
     half_hour, ten_minutes = timedelta(minutes=30), timedelta(minutes=10)
 
@@ -276,7 +276,7 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             await k.clock.advance(ten_minutes)
             await until(
                 lambda: asyncio.sleep(0, fakes.calls_for("checking")),
-                lambda calls: len(calls) == 3,
+                lambda calls: len(calls) == 4,  # the limit's status read, then the rerun
                 "the checks rerun",
             )
             one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
@@ -307,7 +307,9 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
     assert [(c["attempt"], c["cause"], c["action"]) for c in fakes.calls_for("checking")] == [
         (1, "outcome", None),
         (2, "outcome", None),
+        (2, "limit-status", None),  # a checking limit asks the owner once more
         (3, "limit", "rerun-checks"),
+        (3, "limit-status", None),
         (4, "decision", None),
     ]
     assert fakes.states() == [
@@ -315,6 +317,34 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
         *["reviewing", "reviewing", "fixing", "checking", "checking", "decision", "checking"],
         *["reviewing", "merging", "merged"],
     ]
+
+
+def test_a_checking_limit_that_reads_an_outage_waits_on_the_need_and_resumes_checking() -> None:
+    """At a checking limit the owner is asked once more (cause limit-status); its
+    dependency-unavailable goes to waiting, and the need's operational outcome to a fresh
+    checking stay, with no decision and no retry spent."""
+    outage = {"outcome": "dependency-unavailable", "detail": {"need": "dependency:github-actions"}}
+    fakes = Fakes(script={"checking": [SILENT, outage], "waiting": [{"outcome": "operational"}]})
+    ten_minutes = timedelta(minutes=10)
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            identifier = await k.start()
+            one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
+            await k.clock.advance(ten_minutes)
+            return await k.result(identifier)
+
+    assert asyncio.run(scenario())["state"] == "merged"
+    assert [c["cause"] for c in fakes.calls_for("checking")] == [
+        "outcome",
+        "limit-status",
+        "outcome",
+    ]
+    assert fakes.states() == [
+        *["admitted", "preflight", "building", "checking", "waiting", "checking"],
+        *["reviewing", "merging", "merged"],
+    ]
+    assert not fakes.questions
 
 
 def test_a_decision_state_returns_an_answer_in_the_same_pass_with_the_reversal_recorded() -> None:

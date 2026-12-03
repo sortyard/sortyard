@@ -18,10 +18,9 @@ from urllib.parse import parse_qsl, unquote
 
 import psycopg
 
-from sortyard.api import auth, handlers, permissions
+from sortyard.api import auth, credentials, handlers, permissions
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
-from sortyard.api.subscription_ports import Credentials
 
 log = logging.getLogger("sortyard.api")
 
@@ -80,7 +79,7 @@ def dispatch(
     token_ttl_seconds: int = auth.DEFAULT_TTL_SECONDS,
     signal_item: handlers.SignalItem | None = None,
     kernel: handlers.Kernel | None = None,
-    credentials: Credentials | None = None,
+    credential_store: credentials.Credentials | None = None,
 ) -> Answer | None:
     """The answer to one request, or None when no operation has this route."""
     path, _, query_string = target.partition("?")
@@ -111,7 +110,7 @@ def dispatch(
                 token_ttl_seconds,
                 signal_item,
                 kernel,
-                credentials,
+                credential_store,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -129,7 +128,7 @@ def _authorized(
     token_ttl_seconds: int,
     signal_item: handlers.SignalItem | None,
     kernel: handlers.Kernel | None,
-    credentials: Credentials | None = None,
+    credential_store: credentials.Credentials | None = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
@@ -162,7 +161,7 @@ def _authorized(
             token_ttl_seconds=token_ttl_seconds,
             signal_item=signal_item,
             kernel=kernel,
-            credentials=credentials,
+            credentials=credential_store,
         )
         if body is None and method_takes_body(op):
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
@@ -171,6 +170,16 @@ def _authorized(
     except ApiError as error:
         return problem(error)
     return Answer(reply.status, reply.body, JSON)
+
+
+# The largest body an operation reads, where it is capped: the service refuses a longer one
+# (413) before reading it.
+BODY_LIMITS = {"setCredential": credentials.MAX_BODY}
+
+
+def body_limit(method: str, path: str) -> int | None:
+    routed = match(method, path.partition("?")[0])
+    return BODY_LIMITS.get(routed[0].operation_id) if routed else None
 
 
 # Operations whose request body the spec marks required.
@@ -184,5 +193,5 @@ _BODY_REQUIRED = {
     "proposePolicyVersion", "createDecision", "answerDecision", "submitStageRunResult",
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
-    "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig",
+    "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
 }  # fmt: skip

@@ -10,7 +10,6 @@ through the API itself (``issueServiceAccountToken``), as an admin would.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
 import threading
@@ -25,18 +24,16 @@ import psycopg.conninfo
 from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, handlers
-from sortyard.api.subscription_ports import Credentials
 from sortyard.engine import WorkflowNotFound
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.ledger import Ledger
 from sortyard.lane.jobs import KubeJobs
-from sortyard.secrets.kubernetes import LABEL, KubernetesCredentialStore
-from sortyard.secrets.slots import secret_names
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
-from tests.fake_jobs import FakeCluster
+from tests.fake_jobs import FakeCluster, add_credential_secrets
 from tests.pg import fresh_database
 
 WS = "ws-a"
@@ -349,8 +346,9 @@ class Api:
     base: str
     conninfo: str
     tokens: dict[str, str]
-    #: The credential store's Kubernetes fake and the Codex issuer's fake (running_api).
+    #: The Kubernetes fake the service's credential store writes to.
     cluster: FakeCluster | None = None
+    #: The Codex issuer's fake the service's sign-in calls.
     codex: FakeCodex | None = None
 
     def call(
@@ -405,45 +403,23 @@ class Api:
         )
 
 
-def credential_fakes(stack: contextlib.ExitStack) -> tuple[Credentials, FakeCluster, FakeCodex]:
-    """The credential store over the strict Kubernetes fake, with the four Secrets the chart
-    makes, and the Codex issuer over its strict fake."""
-    cluster = stack.enter_context(FakeCluster())
-    for name in secret_names():
-        cluster.add_secret(name, {})
-        cluster.objects[("secret", name)]["metadata"]["labels"] = {LABEL: "true"}
-    codex = stack.enter_context(FakeCodex())
-    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-    return (
-        Credentials(KubernetesCredentialStore(client), HttpCodexIssuer(codex.url), WS),
-        cluster,
-        codex,
-    )
-
-
 def running_api(
     signal_item: Any = None,
     kernel: handlers.Kernel | bool | None = True,
-    credentials: bool | Credentials = True,
+    credentials: bool = True,
+    credential_workspace: str | None = WS,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
     `signal_item` is how the service reaches the workflow engine. By default it is a
     `FakeSignals` that knows one running workflow, the seeded item's. `kernel` is what
     admission stands on: by default the example lane and `FakeStarts`; None for a service
-    that runs without one. `credentials`: the credential store and the Codex issuer, each over
-    its strict fake (`Api.cluster`, `Api.codex`); False for a service without a store, or the
-    Credentials to serve with.
+    that runs without one. `credentials`: the credential store is the Kubernetes store on the
+    fake cluster; False leaves the service to open its own (it cannot, outside a pod).
+    `credential_workspace` is the workspace the credentials belong to (WS; None: none).
+    The Codex issuer is its strict fake (`Api.codex`).
     """
     for database in fresh_database():
-        stack = contextlib.ExitStack()
-        cluster = codex = None
-        if isinstance(credentials, Credentials):
-            creds: Credentials | None = credentials
-        elif credentials:
-            creds, cluster, codex = credential_fakes(stack)
-        else:
-            creds = None
         proc = database.migrate()
         assert proc.returncode == 0, proc.stderr
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
@@ -458,14 +434,33 @@ def running_api(
         # One kernel item, not yet started, for the tracker view's operations.
         Ledger(connect).create_item(tenant=WS, item=ITEM, project="proj-a", title="An item")
         signals = signal_item or FakeSignals({workflow_id(WS, ITEM)})
-        config = api.Config(host="127.0.0.1", port=0, database_name=database.name)
+        config = api.Config(
+            host="127.0.0.1",
+            port=0,
+            database_name=database.name,
+            credential_workspace=credential_workspace,
+        )
         door = example_kernel() if kernel is True else (kernel or None)
+        # The credential store: the default Kubernetes store, on the contract-verified fake with
+        # the four Secrets the chart makes.
+        cluster = FakeCluster().__enter__()
+        add_credential_secrets(cluster)
+        client = KubeJobs(
+            cluster.url, cluster.namespace, token=functools.partial(str, cluster.token)
+        )
+        codex = FakeCodex().__enter__()
         server = api.make_server(
-            config, connect=connect, signal_item=signals, kernel=door, credentials=creds
+            config,
+            connect=connect,
+            signal_item=signals,
+            kernel=door,
+            credentials=KubernetesCredentialStore(client) if credentials else None,
+            codex=HttpCodexIssuer(codex.url),
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        handle = Api(f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens)
-        handle.cluster, handle.codex = cluster, codex
+        handle = Api(
+            f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
+        )
         try:
             for role, scope in AGENT_SCOPE.items():
                 issued = handle.issue(role, **scope)
@@ -475,4 +470,5 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
-            stack.close()
+            codex.__exit__(None, None, None)
+            cluster.__exit__(None, None, None)
