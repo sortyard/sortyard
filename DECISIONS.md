@@ -1130,10 +1130,14 @@ provenance; where they conflict, the amendment wins.
      replica); connect a repository; add a subscription (or a model key); watch one starter item
      reach a merged pull request. The bar is wall time from `helm install` returning to the merge
      of the starter item's pull request, cluster creation excluded: **15 minutes, provisional**,
-     the build team's number until the goldfish run (point 5) measures it; the run's figure then
-     replaces it in a later record, whichever way it falls. Wall time, not step count, because
-     waiting is what a newcomer feels. The clock excludes image pulls only if the doc says to
-     pre-pull; it does not otherwise. *Rejected:* a bar from cluster creation (cloud and
+     the build team's number until the goldfish run (point 5) measures it. The check is
+     *continuous elapsed time* from `helm install` returning to the merge, including every wait
+     inside that interval (image pulls, the user's own steps, CI, review); nothing inside it is
+     excluded, and the doc does not get to move the start. The goldfish report states one of
+     three outcomes: *met* (merge within 15 minutes), *missed* (merged, over 15 minutes, with
+     the figure) or *not reached* (no merge, with where it stopped). A later record replaces
+     the 15 minutes with the measured figure. Wall time, not step count, because waiting is
+     what a newcomer feels. *Rejected:* a bar from cluster creation (cloud and
      hardware speed, not ours to bound); a bar of "N steps" (hides a slow step); no bar until
      measured (nothing to build the starter item's size against).
   2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow: the console
@@ -1149,7 +1153,28 @@ provenance; where they conflict, the amendment wins.
      refusal of two Apps for one entry stays as it is. **The extension boundary** stays the
      lane's `GitHub` port (`sortyard.lane.github.GitHub`); the router remains an
      implementation of it in `sortyard.services` (SY-DEC-010), so no counted package learns
-     where an App came from. **Port signature:** one added method,
+     where an App came from. **Install with no App.** The chart today requires an App id and key
+     Secret before it renders the kernel (`charts/sortyard/templates/kernel.yaml`), so a user
+     with no App cannot reach the console that creates one. The path therefore starts with no
+     App: the chart gains a mode (`kernel.github.manifest: true`, set instead of `appId` and
+     `appKeySecret`) in which the kernel renders and starts with no App and an empty Apps
+     router, the console and `GET /v1/onboarding` are served, and the manifest flow is the only
+     thing the user can do until an App exists. Once the credential is stored, the user enables
+     the first repository from it (the connect step, point 4's binding). `kernel.github.apps`
+     and the required-App rule stay for operators who bring their own. **Store write access.**
+     Registering `github/app` in `sortyard.secrets.slots` is not enough: the default Kubernetes
+     store needs the Secret to write into and the kernel's service account a Role to create and
+     update only that Secret (and the kernel to mount it, or read it through the store, since a
+     Secret created after start is not mounted); the chart's Role for the kernel carries it, in
+     manifest mode only. **Repository binding.** `github/app` holds App credentials only, and
+     the port's `token` takes a repository, so the repository is bound separately: the connect
+     step records, in the credential store's own non-secret slot metadata for `github/app`, the
+     `owner/name` of the repository the App was installed on (the installation GitHub
+     reports back on the callback). That binding is the authority the router and the checklist
+     read; it is not a second table and holds no secret. **Probe.** Check (b) is made by the
+     router (it holds the key inside the kernel process), by minting a token for the bound
+     repository through the port; the API returns only `done` and a `detail` without the key,
+     so the key is never read back (write-only custody is unchanged). **Port signature:** one added method,
      `convert_manifest(code: str) -> AppCredentials`, where `AppCredentials` is
      `(app_id: int, slug: str, pem: bytes, webhook_secret: str, html_url: str)` with `pem` and
      `webhook_secret` kept out of `repr` as `Token.value` is. The call needs no installation
@@ -1168,20 +1193,36 @@ provenance; where they conflict, the amendment wins.
      `SORTYARD.md` (a short note on what Sortyard did and how to remove it). Its build is one new
      file, its checks are the repository's own (and cannot fail on a file they do not read, so
      the item cannot break the repository), and its review is a one-file diff and so short
-     (SY-DEC-024: one full review, then verifying). It is admitted from a backlog entry made by
-     the connect step (SY-DEC-021), at the repository's lowest risk tier, with a body that
-     names the one path and says to change nothing else. *Rejected:* a README edit (the file
+     (SY-DEC-024: one full review, then verifying). The connect step makes a backlog
+     entry for it (SY-DEC-021), at the repository's lowest risk tier, with a body that names the
+     one path and says to change nothing else. **Lane and admission.** Admission requires a lane
+     that declares the connected repository (`src/sortyard/kernel/admission.py`). The connect
+     step adds the repository to the starter lane's declared repositories (the chart's lane
+     data, `kernel.lanes`, as the operator would; the chart ships one starter lane, with the
+     build and review roles the item needs, in manifest mode), and the entry names that lane.
+     The transition to a running item is made by the kernel's own admission pass (SY-DEC-021's
+     admission of a backlog entry), not by the console or the user; if no lane declares the
+     repository the entry stays in the backlog and checklist line (d) is false, saying so.
+     **Model credential.** The credential added in step three must reach the build and review
+     jobs: the credentials API writes the store, while the worker reads configured Secret
+     references. The path depends on one of the two meeting: the worker config names the
+     store's model-credential slot as its Secret reference (the store's default Kubernetes
+     Secret is the one the Job mounts). Until that is so, checklist line (c) would be true while
+     the jobs fail, so the line (c) reads done only when the store's slot is the one the worker
+     config references. **CI eligibility.** "Cannot break the repository" holds only where the
+     repository's checks run on a Markdown file or are absent by path filter in a way the lane
+     accepts; see the open points under sy-onboard-first-item. *Rejected:* a README edit (the file
      exists, so the edit can conflict and review has content to argue about); a tiny
      code change (needs the repository's language and can fail its tests); a dry-run with no
      pull request (proves nothing about merge rights, which is what the user is checking); an
      item the user writes (that is the invention step this removes).
   4. **Onboarding state is computed, never stored.** A read, `GET /v1/onboarding`, answers
-     a checklist from existing records: (a) repository connected (an App for it in the store or
-     in `kernel.github.apps`); (b) the App reaches it (a token for that one repository can be
-     made now, by the port's `token`); (c) a subscription or key set (the credential store's
+     a checklist from existing records: (a) repository connected (the `github/app` binding of point 2, or an
+     entry of `kernel.github.apps`, names it); (b) the App reaches it (the router mints a token for that one
+     repository now, by the port's `token`; the API reports only whether it could); (c) a subscription or key set (the credential store's
      `describe`/`list` for the model kinds: whether set, never a value); (d) a lane exists
-     (the kernel's lane capability files); (e) the first item admitted (an item or its backlog
-     entry in state `admitted`); (f) the first item merged (that item's pull request merged, from
+     (the kernel's lane capability files); (e) the first item admitted (an item, past its backlog
+     entry, in a running state: the kernel's admission pass has run it); (f) the first item merged (that item's pull request merged, from
      its `item_run`). Each line is `{id, done, detail}`, where `detail` never carries a
      credential value; a line that cannot be read (GitHub down) is `done: null`, not false.
      The console renders the list and holds none of it. Because nothing is stored, nothing
@@ -1218,34 +1259,48 @@ record merges). Detail an entry settles itself is listed as an open point.
   (`repository`, `app_reaches`, `credential`, `lane`, `first_item_admitted`, `first_item_merged`),
   `done` true, false or null, computed from existing records, no new table. Add the operation to
   `spec/openapi.json`. Open: the exact `detail` text and the `item_run` field that says merged;
-  how one repository is chosen when several are connected (proposed: the newest).
+  how one repository is chosen when several are connected (proposed: the newest). It reads the
+  repository binding of point 2 and asks the router for check (b); it never reads the key.
 - **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
   method and `AppCredentials`; the fragment's new operation in `OPERATIONS` and the fake; the
   store slot `github/app` (kind `github` registered in `sortyard.secrets.slots`, files `id`
   and `key`, `webhook_secret`); the router reading the store as well as `kernel.github.apps`,
-  the file winning on a tie. It depends on sy-secret-store (merged, #127). Open: the manifest's
+  the file winning on a tie; the chart's manifest mode (kernel starts with no App, Role to write
+  the one Secret) and the default store's write path for `github/app`; the repository binding
+  stored as slot metadata. It depends on sy-secret-store (merged, #127). Open: the manifest's
   permission list, the callback route and its state parameter (CSRF), when the router re-reads
   the store (per call or on change), the error codes when the code is expired or reused.
 - **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
   App's installation on the repository (GitHub's own install page, the link the console shows),
   and then check (b) of point 4; it also makes the starter backlog entry of point 3 only
-  when the repository is connected. Drop any wording about a hand-made App or a personal access
-  token. Open: the repository's base branch and risk-tier defaults, the lane the entry names,
+  when the repository is connected. It enables the first repository from the stored credentials (the install on the
+  repository, the binding), adds the repository to the starter lane's declared repositories, and
+  names that lane in the entry; the kernel's admission pass (SY-DEC-021) admits it. Drop any
+  wording about a hand-made App or a personal access token. Open: the repository's base branch and risk-tier defaults, the lane the entry names,
   how a repository with branch protection that requires a review is handled.
 - **sy-onboard-first-item:** amend its spec to point 3: the item adds `SORTYARD.md` and changes
   nothing else; its checks are the repository's own; it is admitted from a backlog entry
   (SY-DEC-021) at the lowest risk tier. Open: the file's text, the item id scheme, what happens
   if `SORTYARD.md` already exists (proposed: the entry is not made and the checklist's line
-  says why).
+  says why). The supported CI conditions: the repository's checks either run on a Markdown
+  change and pass, or are path-filtered so they do not run; with no check run at all on the head
+  the lane's automatic discovery (`src/sortyard/lane/github.py`) leaves the item pending, so
+  the spec says either to declare the check names or to require one always-running check.
+  The fresh goldfish repository's setup (default branch, a trivial always-running check,
+  branch protection, the App installed) is also listed there and in sy-onboard-goldfish. It
+  also depends on the worker config referencing the model-credential slot (point 3).
 - **sy-console-onboarding:** amend its spec: it renders `GET /v1/onboarding` and starts the
   manifest flow (a form post to GitHub), holds no onboarding state, and handles `done: null` as
   "cannot tell". It depends on sy-onboard-status-api and sy-onboard-github-app-manifest, and
-  on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
+  on SY-DEC-023's A2UI views for rendering. It also shows the state before any App (manifest mode). Open: the layout, the polling interval.
 - **sy-onboard-quickstart-doc:** amend its spec: one page, written to point 1's four steps and
   stating the 15-minute bar as provisional until sy-onboard-goldfish; it links `docs/install.md`
-  and does not repeat it. Open: whether to say to pre-pull images.
+  and does not repeat it; it starts from an install with no App (manifest mode). Open: whether
+  to say to pre-pull images (the clock still includes them).
 - **sy-onboard-goldfish:** amend its spec to point 5: the run follows only the public docs,
-  records per-step time, total wall time against the bar and friction, and writes
+  records per-step time, total continuous wall time from `helm install` returning to the merge
+  and which of met, missed or not reached it is, and friction, and writes
   `docs/goldfish/onboarding.md`; it is the last of the seven and depends on all the others
   merged. Its finding states the measured figure, and the bar is replaced by it in a
-  follow-on record. Open: which agent and model, the cluster to use.
+  follow-on record. Open: which agent and model, the cluster to use, the fresh test repository's setup (CI
+  conditions of sy-onboard-first-item).
