@@ -28,6 +28,7 @@ from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.kernel.states import shipped
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -43,7 +44,6 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
-    OUTCOMES,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -1151,11 +1151,16 @@ def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with
             for n, state in enumerate(("building", "fixing", "reviewing"))
         }
         assert answers["fixing"] is None
+        table = shipped()
         for state in ("building", "reviewing"):
             reply = answers[state]
             assert reply is not None
-            assert reply["outcome"] in OUTCOMES[state]
+            # An outcome the state has (version 6), and it goes to a decision: never round a
+            # review and a fix again, never a merge.
+            assert reply["outcome"] == "unrunnable"
+            assert table.state(state).next["unrunnable"] == "decision"
             assert "providers.codex template" in reply["detail"]["finding"]
+        assert table.state("fixing").next["unrunnable"] == "decision"
 
 
 def test_a_retried_dispatch_reuses_its_jobs_argv_and_secrets() -> None:
@@ -1231,3 +1236,65 @@ def test_a_stage_with_no_command_still_deletes_the_earlier_jobs() -> None:
         w.stored["build"] = ("codex", "m", None)
         assert w.launcher().launch(call("ITEM-1", "building", 2)) is not None
         assert w.cluster.names("job") == []
+
+
+def test_the_stays_record_and_its_launch_see_one_choice_even_when_the_dashboard_changes() -> None:
+    """The recorder asks what the Job will run before the launch makes it; a change in Settings
+    in between does not split them: the launch runs the choice the stay recorded."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        launcher = w.launcher()
+        name = job_name(TENANT, "ITEM-1", 1)
+        w.stored["review"] = ("claude", "opus", None)
+        recorded = launcher.chosen(TENANT, "reviewing", name)  # as runtime.record asks
+        w.stored["review"] = ("codex", "newer", "high")
+        launcher.launch(call("ITEM-1", "reviewing", 1))
+        assert (recorded["provider"], recorded["model"]) == ("claude", "opus")
+        assert _agent(w, "ITEM-1", 1) == ["claude", "--model", "opus"]
+        # Once made, the Job's own record answers, and the pin is gone.
+        assert launcher.chosen(TENANT, "reviewing", name)["model"] == "opus"
+        assert name not in launcher._pinned
+
+
+def test_a_job_made_before_jobs_kept_their_choice_keeps_its_brief_on_a_provider_only_install() -> (
+    None
+):
+    """A Job with no record (made by an earlier release) is retried without an error on an
+    install that has templates only: its brief, when there, is kept as it was; a missing one
+    is written with the current choice."""
+    config = WorkerConfig(agents={}, providers=TEMPLATES)
+    with world(config) as w:
+        w.stored["build"] = ("claude", "opus", None)
+        launcher = w.launcher()
+        assert launcher.launch(call("ITEM-1", "building", 1)) is None
+        name = job_name(TENANT, "ITEM-1", 1)
+        job = w.cluster.objects[("job", name)]
+        job["metadata"].pop("annotations")  # as an earlier release made it
+        brief_map = w.cluster.objects[("configmap", name)]
+        old = json.loads(brief_map["data"][BRIEF_KEY])
+        brief_map["data"][BRIEF_KEY] = json.dumps({**old, "agent": ["legacy-agent"]})
+        w.stored["build"] = ("codex", "m", "low")
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["legacy-agent"]  # its own brief, untouched
+        del w.cluster.objects[("configmap", name)]
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "m", "-c", "effort=low"]
+
+
+def test_an_oversized_fix_brief_keeps_its_template_argv_on_a_provider_only_install() -> None:
+    config = WorkerConfig(agents={}, providers=TEMPLATES)
+    huge = {"checks": [{"log": "x" * 600_000}, {"log": "y" * 600_000}]}
+    detail = {"failed": ["test"], "finding": "checks failed: test", "output": huge}
+    with world(config) as w:
+        w.stored["fix"] = ("claude", "opus", "high")
+        assert w.launcher().launch(call("ITEM-1", "fixing", 1, detail=detail)) is None
+        assert _agent(w, "ITEM-1", 1) == ["claude", "--model", "opus", "--effort", "high"]
+        made = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1))["data"][BRIEF_KEY]
+        )
+        assert made["finding"]["output"].startswith("check output left out")
+
+
+def test_with_no_effort_flag_only_the_effort_element_goes() -> None:
+    plain = Provider(["agent", "--prefix", "", "{effort}"], [])
+    assert plain("m", None)[0] == ["agent", "--prefix", ""]
+    assert plain("m", "low")[0] == ["agent", "--prefix", "", "low"]

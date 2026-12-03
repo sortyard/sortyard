@@ -339,12 +339,21 @@ the agent, give a command template per provider in `kernel.worker.providers`:
 kernel:
   worker:
     providers:
-      claude: {argv: ["claude", "-p", "--model", "{model}"], secrets: [CLAUDE_CODE_OAUTH_TOKEN]}
+      claude:
+        argv: ["my-claude-agent", "--model", "{model}", "--effort", "{effort}"]
+        effortFlag: "--effort"
+        secrets: [CLAUDE_CODE_OAUTH_TOKEN]
       codex:
-        argv: ["codex", "exec", "-m", "{model}", "-c", "{effort}"]
-        effortFlag: "-c"
+        argv: ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}"]
         secrets: [OPENAI_API_KEY]
 ```
+
+`{effort}` as a whole element (the claude example) is dropped together with its `effortFlag`
+when the stage has no effort, so the command reads `my-claude-agent --model opus`. Embedded in a
+longer element (the codex example, since `codex exec -c` takes `key=value`), it is replaced by
+the empty string when there is none. Give every stage that runs on such a template an effort
+(the review stage's default is `high`), or put the command in a wrapper script that leaves the
+setting out when it is empty.
 
 A build, fix or review Job runs its stage's provider template, with `{model}` and `{effort}`
 replaced by the stored choice, or the stage's default when nothing is stored. An element that

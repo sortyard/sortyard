@@ -118,7 +118,10 @@
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
 # back and ends at its limit; version 4 (SY-DEC-024) the first whose item has one full review; version 5 the first whose
-# checking limits read the CI provider's status.
+# checking limits read the CI provider's status; version 6 (SY-KERNEL-PROVIDER-ARGV) the first
+# whose building, fixing and reviewing stays answer `unrunnable` at once when the stage has no
+# agent command (no provider template and no kernel.worker.agents fallback): a decision, with
+# the reason as its finding. An older item keeps waiting out the stay's limit there instead.
 # The first reviewing stay that gives a verdict (approved or findings: a capacity wait, a limit
 # passed or an unreadable result is none) is the full review, and its findings are recorded.
 # Every later reviewing stay is a verify round of the commit checking found green: its brief
@@ -131,7 +134,7 @@
 # checking found green; when the branch has moved past it by the time the review ends, the
 # outcome is moved, and the item goes back to checking for the new head (no verdict is used).
 # An item keeps the rules of the version it started on.
-version = 5
+version = 6
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -168,7 +171,7 @@ owner = "executor"
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { retry = 1, then = "decision" }
 reason = "build-in-progress"
-next = { built = "checking", no-change = "decision", capacity = "waiting" }
+next = { built = "checking", no-change = "decision", capacity = "waiting", unrunnable = "decision" }
 
 [states.checking]
 owner = "ci-adapter"
@@ -182,14 +185,14 @@ owner = "reviewer"
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
-next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking" }
+next = { approved = "merging", findings = "fixing", capacity = "waiting", moved = "checking", unrunnable = "decision" }
 
 [states.fixing]
 owner = "executor"
 limit = { by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
-next = { fixed = "checking", no-change = "checking", capacity = "waiting" }
+next = { fixed = "checking", no-change = "checking", capacity = "waiting", unrunnable = "decision" }
 
 [states.merging]
 owner = "merge-adapter"

@@ -85,6 +85,8 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
+# The outcome of a stage with no agent command, and how many choices are held for launch.
+UNRUNNABLE, PINNED = "unrunnable", 1024
 
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
@@ -132,7 +134,7 @@ class Provider:
         for before, part in zip(["", *self.argv], self.argv, strict=False):
             if part != "{effort}" or effort:
                 out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
-            elif before == self.effort_flag and out:  # the flag just before it goes with it
+            elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
                 out.pop()
         return out, self.secrets
 
@@ -198,7 +200,7 @@ def brief(
         "base": work.base,
         "branch": branch_of(item),  # the one the adapters find the pull request by
         "spec": dict(work.spec),
-        "agent": list(agent or config.agents[mode]),
+        "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -271,7 +273,7 @@ def brief(
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
-        return brief(mode, work, {**call, "detail": detail | marker}, config)
+        return brief(mode, work, {**call, "detail": detail | marker}, config, agent)
     return made
 
 
@@ -396,6 +398,7 @@ class Launcher:
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         self._config, self._clock, self._choose = config, clock, choose
+        self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -411,20 +414,33 @@ class Launcher:
         return work, lambda: self._tokens(work.repository, permissions)
 
     def chosen(self, tenant: str, state: str, name: str) -> dict[str, Any]:
-        """What the Job `name` of `state` runs: its own record when it is made, else its stage's
-        provider template, else the `agents` command; `LookupError` with the reason when none."""
+        """What the Job `name` of `state` runs: its own record when it is made, else the choice
+        pinned for it (the stay's record and its launch see one choice, even when the dashboard
+        changes in between), else its stage's provider template, else the `agents` command;
+        `LookupError` with the reason when none.
+
+        A Job made before Jobs kept their record (no annotation) is chosen for afresh: its
+        brief, when it is there, is kept as it is (`launch` never replaces a brief), and only a
+        missing one is written with the current choice."""
+        if (old := self._jobs.get(name)) and (kept := _kept(old)):
+            return kept
+        if name in self._pinned:
+            return self._pinned[name]
         mode = MODES[state]
-        if old := self._jobs.get(name):
-            return _kept(old) or {"agent": self._config.agents.get(mode, ()), "secrets": []}
         provider, model, effort = self._choose(tenant, mode)
         if template := self._config.providers.get(provider):
             argv, secrets = template(model, effort)
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
-            return dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
-        if agents := self._config.agents.get(mode):
-            return {"agent": list(agents), "secrets": []}
-        raise LookupError(f"no kernel.worker.providers.{provider} template or agents.{mode}")
+            made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+        elif agents := self._config.agents.get(mode):
+            made = {"agent": list(agents), "secrets": []}
+        else:
+            raise LookupError(f"no kernel.worker.providers.{provider} template or agents.{mode}")
+        while len(self._pinned) >= PINNED:  # oldest first: a pin outlives its launch only
+            self._pinned.pop(next(iter(self._pinned)))  # when the launch never came
+        self._pinned[name] = made
+        return made
 
     def launch(self, call: Payload) -> Payload | None:
         """Launch the Job of this dispatch, unless it is there already, after deleting the
@@ -438,10 +454,9 @@ class Launcher:
         try:
             chosen = self.chosen(tenant, state, name)
         except LookupError as error:
-            return {
-                "outcome": "findings" if state == "reviewing" else "no-change",
-                "detail": {"finding": str(error)},
-            }
+            # Answered at once, to a decision (table version 6); an item on an older table has
+            # no such outcome and waits out the stay's limit, whose default ends in one too.
+            return {"outcome": UNRUNNABLE, "detail": {"finding": str(error)}}
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
         labels = {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)}
         job = manifest(name, work.lane, self._config, made["limit_seconds"], labels, chosen)
@@ -451,6 +466,7 @@ class Launcher:
             return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
+        self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
 
     def observe(self, stay: Payload) -> Payload | None:
