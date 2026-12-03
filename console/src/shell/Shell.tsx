@@ -19,21 +19,21 @@ function initialTheme(): "light" | "dark" {
 // A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
 // recognised prefix (`#/overview/%`) does not open a view.
 interface Route {
+  segments: string[];
   path: string;
   bad: boolean;
 }
-function routeFromHash(): Route {
-  const raw = window.location.hash.replace(/^#/, "");
-  let decoded = raw;
-  let bad = false;
+// The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
+export function routeFromHash(): Route {
+  const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
   try {
-    decoded = decodeURIComponent(raw);
+    const segments = raw.split("/").map(decodeURIComponent);
+    return { segments, path: segments.join("/"), bad: false };
   } catch {
-    bad = true;
+    return { segments: raw.split("/"), path: raw, bad: true };
   }
-  return { path: decoded.replace(/^\/+/, ""), bad };
 }
-const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.path.split("/")[0]));
+const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
 
 export function Shell({
   session,
@@ -112,7 +112,7 @@ export function Shell({
               onClick={() => {
                 setActive(n.id);
                 // Choosing a view leaves a stale fragment (and its no-view state) behind.
-                setRoute({ path: "", bad: false });
+                setRoute({ segments: [""], path: "", bad: false });
                 if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
                 contentRef.current?.focus();
               }}

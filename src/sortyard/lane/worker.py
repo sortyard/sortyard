@@ -112,8 +112,9 @@ WorkLookup = Callable[[str, str], Work]
 
 @dataclass(frozen=True)
 class Provider:
-    """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced. An
-    element that is exactly `{effort}` goes when no effort is set, and `effort_flag` before it."""
+    """A provider's agent command template: `{model}`, `{effort}` and `{stage}` (build, fix or
+    review: one command can serve every stage) in `argv` are replaced. An element that is
+    exactly `{effort}` goes when no effort is set, and `effort_flag` before it."""
 
     argv: Sequence[str]
     secrets: Sequence[str] = ()
@@ -129,11 +130,14 @@ class Provider:
             [str(a) for a in argv], [str(x) for x in secrets], str(raw.get("effort-flag", ""))
         )
 
-    def __call__(self, model: str, effort: str | None) -> tuple[list[str], Sequence[str]]:
+    def __call__(
+        self, model: str, effort: str | None, stage: str = ""
+    ) -> tuple[list[str], Sequence[str]]:
         out: list[str] = []
         for before, part in zip(["", *self.argv], self.argv, strict=False):
             if part != "{effort}" or effort:
-                out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
+                part = part.replace("{model}", model).replace("{stage}", stage)
+                out.append(part.replace("{effort}", effort or ""))
             elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
                 out.pop()
         return out, self.secrets
@@ -429,7 +433,7 @@ class Launcher:
         mode = MODES[state]
         provider, model, effort = self._choose(tenant, mode)
         if template := self._config.providers.get(provider):
-            argv, secrets = template(model, effort)
+            argv, secrets = template(model, effort, mode)
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
