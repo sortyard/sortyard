@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from types import TracebackType
 from typing import Any
 
 import psycopg
@@ -40,6 +42,33 @@ def database() -> Iterator[Connect]:
                 mine = {**project(PROJECTS[tenant]), "workspace_id": tenant}
                 conn.execute("INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(mine)])
         yield opener
+
+
+class _Kept(psycopg.Connection[Any]):
+    """A connection that outlives its `with` blocks: autocommit, so each statement is its own
+    transaction, as it is on a connection opened for it."""
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        pass
+
+
+@contextmanager
+def kept(connect: Connect) -> Iterator[Connect]:
+    """`connect`'s database through one connection, for setup whose writes are each one
+    statement (`enter`, `Ledger.create_item`): opening a connection for every write was most of
+    such a test's time. Not for code under test that relies on a transaction of its own."""
+    with connect() as first:
+        dsn = first.info.dsn
+    conn = _Kept.connect(dsn, autocommit=True)
+    try:
+        yield lambda: conn
+    finally:
+        conn.close()
 
 
 def admitted(

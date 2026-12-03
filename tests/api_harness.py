@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import json
+import queue
 import threading
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from typing import Any
 
 import psycopg
 import psycopg.conninfo
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from sortyard.api import auth, handlers
@@ -408,6 +410,57 @@ class Api:
         )
 
 
+class _Kept(psycopg.Connection[Any]):
+    """A connection that, leaving its `with` block, ends its transaction as psycopg's does
+    (commit, or roll back on an error) and goes back to its pool instead of closing."""
+
+    pool: queue.SimpleQueue[_Kept]
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self.closed:
+            return
+        try:
+            if exc_type:
+                self.rollback()
+            else:
+                self.commit()
+        except psycopg.Error:
+            self.close()
+            raise
+        if self.info.transaction_status == TransactionStatus.IDLE:
+            self.pool.put(self)
+        else:
+            self.close()
+
+
+class _Pool:
+    """The service's connections in these tests: kept open between requests, so a request
+    does not pay for a new Postgres session (the service as deployed opens one per request;
+    no handler keeps session state: its locks are transaction-scoped)."""
+
+    def __init__(self, conninfo: str) -> None:
+        self.conninfo = conninfo
+        self.idle: queue.SimpleQueue[_Kept] = queue.SimpleQueue()
+        self.made: list[_Kept] = []
+
+    def __call__(self) -> psycopg.Connection[Any]:
+        while True:
+            try:
+                conn = self.idle.get_nowait()
+            except queue.Empty:
+                break
+            if not conn.closed:
+                return conn
+        conn = _Kept.connect(self.conninfo)
+        conn.pool = self.idle
+        self.made.append(conn)
+        return conn
+
+    def close(self) -> None:
+        for conn in self.made:
+            conn.close()
+
+
 def running_api(
     signal_item: Any = None,
     kernel: handlers.Kernel | bool | None = True,
@@ -457,16 +510,20 @@ def running_api(
         codex = FakeCodex().__enter__()
         if claude:
             cluster.add_secret(CHANNEL, {})
+        pool = _Pool(conninfo)
         server = api.make_server(
             config,
-            connect=connect,
+            connect=pool,
             signal_item=signals,
             kernel=door,
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
             claude=ApiChannel(client) if claude else None,
         )
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A short poll: shutdown waits for the loop's next look, half a second by default.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         handle = Api(
             f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
         )
@@ -479,5 +536,6 @@ def running_api(
         finally:
             server.shutdown()
             server.server_close()
+            pool.close()
             codex.__exit__(None, None, None)
             cluster.__exit__(None, None, None)

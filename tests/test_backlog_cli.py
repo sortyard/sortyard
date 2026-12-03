@@ -21,8 +21,6 @@ import http.server
 import io
 import json
 import pathlib
-import subprocess
-import sys
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -31,6 +29,7 @@ from typing import Any
 import psycopg
 import pytest
 import yaml
+from psycopg.types.json import Jsonb
 
 from sortyard.api import handlers
 from sortyard.kernel import capabilities
@@ -115,7 +114,15 @@ def test_list_follows_pages_in_rank_order_and_rank_moves(
     cli: Any, api: Api, tmp_path: pathlib.Path
 ) -> None:
     ids = [f"cli-ls-{n}" for n in range(55)]  # more than one page (the API's default is 50)
-    assert cli("add", *(write(tmp_path, eid) for eid in ids))[0] == 0
+    # Written straight to the table, in rank order: `add` is tested above, one request each.
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.backlog_entry"
+            " (workspace_id, id, project_id, title, spec, rank, source, created_hash)"
+            " SELECT %s, id, 'proj-b', 'Entry ' || id, %s, 1e6 + n, 'native', 'seeded'"
+            " FROM unnest(%s::text[]) WITH ORDINALITY AS t (id, n)",
+            [WS, Jsonb(SPEC), ids],
+        )
 
     def listed(*argv: str) -> list[list[str]]:
         code, out, _ = cli("list", "--project", "proj-b", *argv)
@@ -213,7 +220,7 @@ class StandIn(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def stand_in() -> Iterator[str]:
     server = http.server.HTTPServer(("127.0.0.1", 0), StandIn)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     StandIn.seen.clear()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -248,14 +255,10 @@ def test_a_redirect_or_a_cut_off_body_is_a_refusal(
     assert StandIn.seen[-1] == "/v1/workspaces/ws%2Fa/backlog/x", "one path segment"
 
 
-def test_missing_settings_are_a_usage_error() -> None:
-    proc = subprocess.run(
-        [sys.executable, "-m", "sortyard.services.backlog", "list", "--project", "p"],
-        capture_output=True,
-        text=True,
-        env={"SORTYARD_URL": "http://127.0.0.1:9"},
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 2
-    assert "SORTYARD_WORKSPACE, SORTYARD_TOKEN" in proc.stderr
+def test_missing_settings_are_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SORTYARD_URL", "http://127.0.0.1:9")
+    monkeypatch.delenv("SORTYARD_WORKSPACE", raising=False)
+    monkeypatch.delenv("SORTYARD_TOKEN", raising=False)
+    err = io.StringIO()
+    assert backlog.main(["list", "--project", "p"], stdout=io.StringIO(), stderr=err) == 2
+    assert "SORTYARD_WORKSPACE, SORTYARD_TOKEN" in err.getvalue()

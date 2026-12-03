@@ -92,7 +92,12 @@ describe("Table", () => {
     expect(container.textContent).toContain("javascript:1");
   });
 
-  test("every row is reachable: sorting precedes the 500-row cap, and the cap is stated", () => {
+  // The two tests at the 500-row cap render 501 rows in jsdom, a few hundred ms alone and past
+  // vitest's 5 s default under a loaded runner (I103: one failed so). No timer is involved: the
+  // time is the rendering, so these two get a larger budget.
+  const AT_THE_CAP = { timeout: 30_000 };
+
+  test("every row is reachable: sorting precedes the 500-row cap, and the cap is stated", AT_THE_CAP, () => {
     const rows = Array.from({ length: 501 }, (_, i) => ({ name: `r${i}`, n: 501 - i }));
     const { container } = table({}, { rows });
     fireEvent.click(container.querySelectorAll("th button")[2]);
@@ -109,7 +114,7 @@ describe("Table", () => {
     expect(container.querySelector("a")?.getAttribute("href")).toBe("#/overview/p1");
   });
 
-  test("show more rows reaches rows past the cap, even when all tie", () => {
+  test("show more rows reaches rows past the cap, even when all tie", AT_THE_CAP, () => {
     const rows = Array.from({ length: 501 }, (_, i) => ({ name: "same", n: 1, last: i }));
     const { container, getByText } = table({}, { rows });
     expect(container.querySelectorAll("tbody tr")).toHaveLength(501);

@@ -1049,40 +1049,6 @@ def in_checking_with_its_pull_request(w: World, item: str) -> bool:
     return w.states()[item] == "checking" and bool(w.repo.pulls)
 
 
-@requires_postgres
-def test_a_pull_request_closed_unmerged_while_checking_is_reopened_or_answered_on_the_next_pass(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Acceptance (SY-V3-CLOSED-PULL): someone closes the item's pull request unmerged while it
-    is in checking. The next pass of the observer opens one again for the branch, and the item
-    merges from there, with no limit passed and no decision on the way."""
-
-    async def scenario() -> None:
-        async with world(tmp_path) as w:
-            w.ci_held = True
-            assert w.admit("C").status == 201
-            service = Service(w)
-            try:
-                await drive(w, service, lambda: in_checking_with_its_pull_request(w, "C"), "C")
-                (closed,) = w.repo.pulls
-                w.fake.close(w.repo, closed)
-                await service.run_pass()  # one pass, and nothing outside moves meanwhile
-                assert [(pull.open, pull.branch) for pull in w.repo.pulls] == [
-                    (False, branch_of("C")),
-                    (True, branch_of("C")),
-                ]
-                assert w.states()["C"] == "checking"
-                w.ci_held = False
-                await drive(w, service, lambda: all_merged(w, 1), "C merged")
-            finally:
-                await service.kill()
-            assert w.path("C") == HAPPY
-            assert [(pull.merged, pull.merges) for pull in w.repo.pulls] == [(False, 0), (True, 1)]
-            w.verify()
-
-    asyncio.run(scenario())
-
-
 ENSURE_MINT = {"pull_requests": "write", "contents": "read"}  # what `ensure_pull` asks for
 
 
@@ -1135,9 +1101,11 @@ def test_a_closed_pull_request_that_a_person_reopens_meanwhile_is_not_opened_twi
 def test_a_pull_request_closed_unmerged_again_after_it_was_opened_again_is_answered_with_a_finding(
     tmp_path: pathlib.Path,
 ) -> None:
-    """must_catch (SY-V3-CLOSED-PULL), bounded: the kernel opens a closed pull request again
-    once per branch. Closed again, the next pass opens no third one and answers checking `red`
-    with the finding "pull request closed unmerged again"."""
+    """Acceptance and must_catch (SY-V3-CLOSED-PULL), bounded: someone closes the item's pull
+    request unmerged while it is in checking, and the next pass of the observer opens one again
+    for the branch (the item merging a pull request opened again is the next test's). The kernel
+    does that once per branch: closed again, the next pass opens no third one and answers
+    checking `red` with the finding "pull request closed unmerged again"."""
 
     async def scenario() -> None:
         async with world(tmp_path) as w:
@@ -1148,9 +1116,12 @@ def test_a_pull_request_closed_unmerged_again_after_it_was_opened_again_is_answe
                 await drive(w, service, lambda: in_checking_with_its_pull_request(w, "T"), "T")
                 (first,) = w.repo.pulls
                 w.fake.close(w.repo, first)
-                await service.run_pass()
+                await service.run_pass()  # one pass, and nothing outside moves meanwhile
+                # Closed once: that pass opens one again for the branch, and the item stays in
+                # checking, with no limit passed and no decision.
                 first, second = w.repo.pulls
-                assert second.open
+                assert second.open and (first.branch, second.branch) == (branch_of("T"),) * 2
+                assert w.states()["T"] == "checking"
                 w.fake.close(w.repo, second)
                 await service.run_pass()
                 await drive(w, service, lambda: w.states()["T"] == "fixing", "T fixing")
@@ -1241,7 +1212,7 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
     with the dead one but the engine server and the database, and the item merges."""
 
     def launch(w: World, name: str) -> subprocess.Popen[bytes]:
-        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.2"}
+        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.05"}
         with (tmp_path / f"{name}.log").open("wb") as log:
             return subprocess.Popen(
                 [sys.executable, "-m", "sortyard.services.kernel"], env=env, stdout=log, stderr=log

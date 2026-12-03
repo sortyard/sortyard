@@ -358,9 +358,21 @@ def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api
     assert api.ws("DELETE", "/credentials/byos/codex/kept", "admin").status == 204
 
 
+CODEX_SIGN_IN = "/credentials/byos/codex/sign-in"
+CLAUDE_SIGN_IN = "/credentials/byos/claude/sign-in"
+
+
 @requires_postgres
 def test_a_store_that_cannot_be_opened_answers_503() -> None:
-    for handle in running_api(credentials=False):
+    """The credential operations, the subscriptions list and the Codex sign-in answer 503 when
+    the store cannot be opened; a deployment whose chart names no kernel.signIn.image opens no
+    Claude sign-in channel, and says that, store or no store."""
+    for handle in running_api(credentials=False, claude=False):
+        r = handle.ws("POST", CODEX_SIGN_IN, "admin", {"name": "default"})
+        assert r.status == 503 and r.body["reason_code"] == "credential_store", r.body
+        assert handle.ws("GET", "/subscriptions", "viewer").status == 503
+        r = handle.ws("POST", CLAUDE_SIGN_IN, "admin", {})
+        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
         for method, rest, body in (
             ("GET", "/credentials", None),
             ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
@@ -379,7 +391,12 @@ def test_a_store_that_cannot_be_opened_answers_503() -> None:
 
 @requires_postgres
 def test_without_a_credential_workspace_every_operation_answers_503() -> None:
+    """Nothing is shared by default: the installation's credentials belong to no workspace."""
     for handle in running_api(credential_workspace=None):
+        r = handle.ws("POST", CODEX_SIGN_IN, "admin", {"name": "default"})
+        assert r.status == 503 and r.body["reason_code"] == "credential_workspace", r.body
+        listed = handle.ws("GET", "/subscriptions", "viewer")
+        assert listed.status == 503 and listed.body["reason_code"] == "credential_workspace"
         for method, rest, body in (
             ("GET", "/credentials", None),
             ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
