@@ -1861,3 +1861,34 @@ this record does not settle it.
   failover across providers (claude to codex), and refreshing a login (the keeper).
 - **To reverse:** drop `credentials` from the templates. Jobs then run on lane secrets and
   capacity waits are per account again; the table can stay.
+
+## SY-DEC-032 — The estate worker image is built for every worker-touching pin, by a workflow the follower dispatches (2026-12-03)
+
+- **Context:** the on-prem install follows sortyard main through estate-gitops' follower
+  (`sortyard-onprem/follower.py`, README "Following main"). A pin whose range changed
+  `src/sortyard/services/worker.py` was held: someone rebuilt `ghcr.io/sortyard/walwarden-worker`
+  with `sortyard-worker/build.sh` on the new sortyard image, edited the digest in by hand and
+  merged, so every worker-touching merge waited on a person. The coordinator asked for this to be
+  removed with no new gate (origin: harness, 2026-12-03).
+- **Choice:**
+  - estate-gitops `.github/workflows/worker-image.yml` builds `sortyard-worker/` on a given
+    sortyard image by digest (`workflow_dispatch` inputs `base`, `sortyard_commit`; a push to main
+    under `sortyard-worker/**` builds on the pinned image) and pushes
+    `ghcr.io/sortyard/walwarden-worker:<sortyard commit>-<estate commit, 12>` with the run's own
+    `GITHUB_TOKEN`. The image is labelled with its base's digest and the estate commit it built,
+    and stays public (pulled with no credential, no pull secret).
+  - When the worker entry point changed, the follower finds the run for that commit **on that
+    base** (its run name carries both, so a republish on a new image builds again), or dispatches
+    it with an installation token of `actions: write` alone. It waits up to 10 minutes and reads
+    the image by the run's tag. It checks the manifest's sha256, both labels and an anonymous
+    pull, then pins the worker with the rest (`source.yaml` `worker`, the lane files,
+    `follower.yaml`) with no hold.
+  - A build that failed, has not finished or does not check out keeps the hold, with the run's
+    link and reason. The pull request's title and body are written again on every run from that
+    run's facts, so nothing pins a stale worker and a cleared hold is never left standing.
+- **Credential:** the workflow pushes with its own `GITHUB_TOKEN`. That needs estate-gitops
+  granted **Write** on the package `sortyard/walwarden-worker` ("Manage Actions access"), which
+  has no REST API and is set by a package admin. No personal token is stored. Until the grant is
+  in place the change is not merged, and the image is rebuilt by hand as before.
+- **To reverse:** remove the dispatch from the follower; it holds worker-touching pins again,
+  and the workflow can stay for builds by hand.
