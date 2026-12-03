@@ -520,6 +520,105 @@
      "@path": "/constructor\n"
     }
    }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "name",
+      "header": "Name",
+      "kind": "text"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "__proto__",
+      "header": "X",
+      "kind": "text"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "constructor",
+      "header": "X",
+      "kind": "text"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "name",
+      "header": "Name",
+      "kind": "text"
+     }
+    ],
+    "route": "/overview/{id}",
+    "linkFields": [
+     {
+      "name": "id",
+      "field": "__proto__"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "name",
+      "header": "Name",
+      "kind": "text"
+     }
+    ],
+    "route": "/overview/{id}",
+    "linkFields": [
+     {
+      "name": "id",
+      "field": "name"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
   }
  ]
 }
