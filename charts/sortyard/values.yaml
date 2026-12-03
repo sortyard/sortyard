@@ -151,6 +151,13 @@ engine:
 # when one is missing. Nothing here is a credential's value.
 kernel:
   enabled: false
+  # Where the API keeps the workspace's model credentials (the Settings screens): an entry point
+  # of the sortyard.credential_stores group, rendered as SORTYARD_CREDENTIAL_STORE whenever set.
+  # Empty is kubernetes: with the workers in this cluster the chart makes four empty Secrets
+  # sortyard-credential-<kind> in the worker namespace (kept on upgrade and uninstall, so the
+  # values the API writes survive both) and a Role for the API on exactly those. With any other
+  # store, or the workers in another cluster, it makes none (register an estate's own store).
+  credentialStore: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
