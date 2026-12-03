@@ -19,7 +19,7 @@ export interface Credential {
 
 /** "out of quota until 3:40 PM" (viewer local time; the date too when it is not today), or
  * null when the credential has quota. */
-export function quotaText(c: Credential, now: Date = new Date()): string | null {
+export function quotaText(c: Pick<Credential, "capacity">, now: Date = new Date()): string | null {
   if (c.capacity?.state !== "exhausted") return null;
   if (!c.capacity.until) return "out of quota";
   const until = new Date(c.capacity.until);

@@ -1851,8 +1851,8 @@ this record does not settle it.
     of a kind standing in for them is stored.
   - `GET /credentials`, and each subscription credential in `GET /subscriptions`, gives
     `capacity: {state: ok|exhausted, until}`. Settings › API keys shows "out of quota until
-    <time>" in the viewer's local time. Settings › Subscriptions has no screen yet; it will
-    read the same field with the same `quotaText`.
+    <time>" in the viewer's local time. Settings › Subscriptions shows the same
+    for each subscription credential, with the same `quotaText`.
 - **State table:** unchanged. A failover happens inside the stay, so no new outcome and no
   version bump are needed. A first cut sent it through SY-DEC-017's wait with a limit of 0, which
   went preflight → building and so rebuilt a reviewing or fixing item; the in-place relaunch
