@@ -9,9 +9,9 @@ about 3 minutes.
 
 | | Before (main baseline) | After (this PR) |
 |---|---|---|
-| CI `test` job wall time | 12m15s | FINAL_JOB (run FINAL_RUN, the PR head) |
-| pytest `tests/` in CI | 11m02s (662 s), serial | FINAL_PYTEST, 4 workers |
-| Tests collected (`tests/`) | 1,078 | 891 |
+| CI `test` job wall time | 12m15s | 2m44s (run 47218732271, head c3663e7) |
+| pytest `tests/` in CI | 11m02s (662 s), serial | 1m51s (111.4 s), 4 workers |
+| Tests collected (`tests/`, CI) | 1,078 | 894 |
 
 Runner time varies between runs of the same code: two earlier runs of this PR took 2m52s (pytest
 95.9 s, run 47213390658) and 3m49s (pytest 149.1 s, run 47214083357), with only a docs change
