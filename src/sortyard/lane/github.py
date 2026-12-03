@@ -539,7 +539,11 @@ class CiAdapter(_Adapter):
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         state, names = self._checks(token, target, pull)
-        if state == "red" and self._updated(token, target.repository, pull):
+        if (
+            state == "red"
+            and not call.get("runless")
+            and self._updated(token, target.repository, pull)
+        ):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
             # What the failed checks said: a call beyond `GitHub` (services.check_output has it).

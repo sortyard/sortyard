@@ -48,7 +48,15 @@ from typing import Any
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
-from sortyard.kernel.item import PERSON_OWNER, Decide, Owner, Payload, Record, register
+from sortyard.kernel.item import (
+    LIMIT_STATUS,
+    PERSON_OWNER,
+    Decide,
+    Owner,
+    Payload,
+    Record,
+    register,
+)
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
@@ -203,12 +211,15 @@ def build(
         NEED_OWNER: waiting,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
-        CI_OWNER: lambda stay: reopened(ci, stay),
+        CI_OWNER: lambda stay: (
+            ci(stay) if stay.get("cause") == LIMIT_STATUS else reopened(ci, stay)
+        ),
         MERGE_OWNER: lambda stay: reopened(merge, stay),
     }
     owners: dict[str, Owner] = {
         SCHEDULER_OWNER: scheduler,
         **preflight.owners(),
+        NEED_OWNER: waiting,  # the owner's dispatch too: a linked gap does not end the CI wait
         **launcher.owners(),
         CI_OWNER: looks[CI_OWNER],  # as its look: a closed pull request is opened again
         MERGE_OWNER: looks[MERGE_OWNER],

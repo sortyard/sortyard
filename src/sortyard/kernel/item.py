@@ -556,17 +556,30 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
+                if (
+                    outcome is None
+                    and table.version > 4
+                    and state.name == CHECKING
+                    and deadline
+                    and left
+                ):
+                    # The end of a checking stay: the owner is asked once, as a limit, for what
+                    # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
+                    # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
+                    # where it was; no answer, or one this state has no outcome for, leaves the
+                    # limit to the default.
+                    outcome = await inputs.next(
+                        state, dispatch, deadline - min(STEP_TIMEOUT / 2, left)
+                    )
+                    if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
+                        with suppress(LimitPassed, StepFailed):
+                            ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                            ask["limit_seconds"] = rest.total_seconds()
+                            outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                        if outcome is not None and outcome[0] not in state.next:
+                            outcome = None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
-        if outcome is None and cause == "limit" and table.version > 4 and state.name == CHECKING:
-            # A checking limit: the owner is asked once more, as a limit, for what the CI
-            # provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). An answer it does not give, or
-            # one this state has no outcome for, leaves the limit to the default.
-            with suppress(LimitPassed, StepFailed):
-                limit_call = {**call, "cause": LIMIT_STATUS, "action": None, "limit_seconds": None}
-                outcome = _outcome(await ctx.step(OWNER_STEP, limit_call, limit=STEP_TIMEOUT))
-            if outcome is not None and outcome[0] not in state.next:
-                outcome = None
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
