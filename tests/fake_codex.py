@@ -58,6 +58,8 @@ class FakeCodex:
     truncate: bool = False
     violations: list[str] = field(default_factory=list)
     calls: list[str] = field(default_factory=list)
+    # The User-Agent of each call, in the order of `calls`.
+    agents: list[str | None] = field(default_factory=list)
     # device_auth_id -> {user_code, approved, code, verifier}
     grants: dict[str, dict[str, Any]] = field(default_factory=dict)
     # authorization code -> verifier, while unused
@@ -116,6 +118,7 @@ class FakeCodex:
     ) -> tuple[int, Any]:
         with self._lock:
             self.calls.append(path)
+            self.agents.append(user_agent)
             if not user_agent or user_agent.startswith("Python-urllib"):
                 self.violations.append(f"{path}: user agent {user_agent!r}")
                 return 530, {"error": {"code": 530, "type": "cf_route_error"}}
