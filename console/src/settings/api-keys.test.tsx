@@ -131,7 +131,11 @@ test("an admin adds and rotates a key: the field clears, is never pre-filled, an
   fireEvent.click(c.getByRole("button", { name: "Add Anthropic key" }));
   await c.findByText("2 keys");
   // No key is anywhere in the page, and no field holds one.
-  const page = document.body.innerHTML;
+  // The page's text and every attribute of every element (no raw-HTML read: SY-DEC-023).
+  const attributes = Array.from(document.body.querySelectorAll("*")).flatMap((el) =>
+    Array.from(el.attributes).map((a) => a.value),
+  );
+  const page = [document.body.textContent ?? "", ...attributes].join("\n");
   for (const value of [SECRET, ROTATED, "sk-spare"]) expect(page).not.toContain(value);
   for (const input of Array.from(document.querySelectorAll("input"))) expect(input.value).not.toMatch(/^sk-/);
   // An existing name is not added again: rotate it instead.
