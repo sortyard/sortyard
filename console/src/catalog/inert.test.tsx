@@ -456,6 +456,8 @@ describe("a malformed Link params container does not blank the surface", () => {
 describe("a rejected Link params value is visible as literal text", () => {
   const cases: [string, unknown, string][] = [
     ["object container", { a: "REJ-OBJ<b>" }, "REJ-OBJ<b>"],
+    ["colliding keys", { "@note": "first-literal", "x-note": "second-literal" }, "first-literal"],
+    ["colliding keys (second)", { "@note": "first-literal", "x-note": "second-literal" }, "second-literal"],
     ["scalar container", "REJ-STR", "REJ-STR"],
     ["scalar entry", ["REJ-ENT@here"], "REJ-ENT@here"],
     ["numeric entry", [7123], "7123"],

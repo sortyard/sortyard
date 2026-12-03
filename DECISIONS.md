@@ -1029,7 +1029,7 @@ provenance; where they conflict, the amendment wins.
   `@a2ui/react`) first took the total to 428,520 bytes. `console/vite.config.ts` now replaces the
   runtime's JSON-schema export path (zod-to-json-schema, its schema generator) and its v0.8/v0.9
   message schemas with stubs that throw or reject (the console renders v1.0 only), and the total is
-  409,292 bytes (399.7 KiB) at sy-console-catalog-core-4's final head (merging main's Settings added weight; `console/vite.config.ts` also empties the unused v0.8/v0.9 standard $defs and the v0.8 message conversion), counted as `shipped_gzip_total` does
+  409,364 bytes (399.8 KiB) at sy-console-catalog-core-4's final head (merging main's Settings added weight; `console/vite.config.ts` also empties the unused v0.8/v0.9 standard $defs and the v0.8 message conversion), counted as `shipped_gzip_total` does
   (unchanged), under the 409,600-byte cap.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
 

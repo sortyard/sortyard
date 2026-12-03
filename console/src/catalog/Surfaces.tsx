@@ -21,6 +21,12 @@ const risky = (k: string) => k.startsWith("@") || k in Object.prototype;
 const rename = (k: string) => (k.startsWith("@") ? `x-${k.slice(1)}` : `x-${k}`);
 const own = (o: object, k: string, v: unknown) =>
   Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+// Renamed keys never overwrite a value the model supplied under the target name.
+const fresh = (o: object, k: string) => {
+  let n = k;
+  while (Object.prototype.hasOwnProperty.call(o, n)) n = `x-${n}`;
+  return n;
+};
 function defang(v: unknown, depth: number): unknown {
   // No depth limit here: the processor accepts nested batches of any depth, so a Link in one must be
   // found too (a stack overflow on absurd nesting is caught in process() like any malformed set).
@@ -53,7 +59,7 @@ function params(v: unknown): unknown {
   return v.map((e) => {
     if (typeof e !== "object" || e === null || Array.isArray(e)) return neutralize(e, 0);
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(e)) own(out, k !== "name" && k !== "value" ? rename(k) : k, k === "value" && isBinding(x) ? x : neutralize(x, 0));
+    for (const [k, x] of Object.entries(e)) own(out, fresh(out, k !== "name" && k !== "value" ? rename(k) : k), k === "value" && isBinding(x) ? x : neutralize(x, 0));
     return out;
   });
 }
@@ -62,7 +68,7 @@ function neutralize(v: unknown, depth: number): unknown {
   if (depth >= DEPTH) return null;
   if (Array.isArray(v)) return v.map((x) => neutralize(x, depth + 1));
   const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(v)) own(out, risky(k) ? rename(k) : k, neutralize(x, depth + 1));
+  for (const [k, x] of Object.entries(v)) own(out, fresh(out, risky(k) ? rename(k) : k), neutralize(x, depth + 1));
   return out;
 }
 
