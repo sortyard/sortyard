@@ -418,6 +418,13 @@ class FakeCluster:
                     self.objects
                 ):
                     missing.append(f"secret {volume['secret']['secretName']}")
+                elif "secret" in volume:  # a projected key that is not there stops the pod too
+                    held = self.objects[("secret", volume["secret"]["secretName"])]
+                    for item in volume["secret"].get("items") or ():
+                        if item["key"] not in (held.get("data") or {}):
+                            missing.append(
+                                f"secret {volume['secret']['secretName']} key {item['key']}"
+                            )
             for container in [*spec.get("initContainers", ()), *spec["containers"]]:
                 for variable in container.get("env") or ():
                     ref = (variable.get("valueFrom") or {}).get("secretKeyRef")

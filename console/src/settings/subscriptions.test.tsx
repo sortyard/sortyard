@@ -23,6 +23,7 @@ type Cred = {
   signed_in_as: string | null;
   last_success: string | null;
   access_expires_at: string | null;
+  capacity?: { state: string; until: string | null };
 };
 type Flow = Record<string, unknown> & { flow_id: string; provider: string; name: string; state: string };
 
@@ -283,6 +284,21 @@ test("a viewer sees status without actions and the page never renders a token", 
   expect(pageText()).not.toContain(TOKEN);
   // Only reads were made.
   expect(fn.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+});
+
+test("a subscription out of quota says until when, in the viewer's time; one with quota says nothing", async () => {
+  const until = new Date(Date.now() + 2 * 3600_000);
+  signedIn("codex", "default", "dev@example.com");
+  store["byos/claude/old"].cred.capacity = { state: "exhausted", until: until.toISOString() };
+  store["byos/codex/default"].cred.capacity = { state: "ok", until: null };
+  fakeApi("viewer");
+  const { claude, codex } = await openSubscriptions();
+  const time = until.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const row = claude.getByRole("listitem", { name: "Claude Code old" });
+  // The date is added when the reset is not today.
+  const said = new RegExp(`^out of quota until (.* )?${time.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+  expect(within(row).getByText(said)).toBeTruthy();
+  expect(within(codex.getByRole("listitem", { name: "Codex (ChatGPT) default" })).queryByText(/out of quota/)).toBeNull();
 });
 
 test("an admin removes a credential only after confirming it", async () => {

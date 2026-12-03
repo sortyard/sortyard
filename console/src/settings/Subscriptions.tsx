@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Input } from "../components/ui/input";
 import { QrCode } from "../components/ui/qr-code";
 import { ApiError, Unauthorized, type Session } from "../shell/session";
+import { quotaText } from "./credential-store";
 import { who } from "./provider-store";
 import {
   cancel,
@@ -78,7 +79,10 @@ function CredentialRow({
     <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-slate-900">{c.name}</span>
-        <StateBadge state={c.state} />
+        <span className="flex flex-wrap items-center gap-2">
+          {quotaText(c) && <Badge variant="destructive">{quotaText(c)}</Badge>}
+          <StateBadge state={c.state} />
+        </span>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
         <dt className="text-slate-500">Signed in as</dt>

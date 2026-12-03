@@ -55,6 +55,7 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     stored = base64.b64decode(made["data"]["default.CLAUDE_CODE_OAUTH_TOKEN"])
     assert stored == CLAUDE["CLAUDE_CODE_OAUTH_TOKEN"]
     described = store.describe("byos/claude/default")
+    generation = described.pop("generation")  # new with every write (SY-DEC-031)
     assert described == {
         "set": True,
         "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],
@@ -62,11 +63,13 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
         "status": None,
     }
     # The write answers what describe answers after it, from the write's own answer.
-    assert written == described
+    assert written == {**described, "generation": generation}
     assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
     # A rotate replaces the value: same Secret, still no annotation.
     store.put("byos/claude/default", {"CLAUDE_CODE_OAUTH_TOKEN": b"second"})
     assert cluster.secret_value(CLAUDE_SECRET, "default.CLAUDE_CODE_OAUTH_TOKEN") == "second"
+    # Within the same second: a new write all the same.
+    assert store.describe("byos/claude/default")["generation"] != generation
     assert "annotations" not in cluster.get("secret", CLAUDE_SECRET)["metadata"]
     # Nothing the API side calls (put, list, describe, remove) ever received a value.
     assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0

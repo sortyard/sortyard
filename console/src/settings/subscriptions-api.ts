@@ -1,4 +1,5 @@
 import { apiGet, apiSend } from "../shell/session";
+import type { Credential } from "./credential-store";
 
 // The calls Settings › Subscriptions makes (spec/openapi.json): listSubscriptions and
 // listCredentials to show each credential, the Codex and Claude sign-in operations, and
@@ -16,6 +17,8 @@ export interface SubscriptionCredential {
   signed_in_as: string | null;
   last_success: string | null;
   access_expires_at: string | null;
+  // Whether Jobs can run on it now (SY-DEC-031); absent from an API that predates it.
+  capacity?: Credential["capacity"];
 }
 
 export interface Subscription {

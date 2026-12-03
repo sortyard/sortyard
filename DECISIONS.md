@@ -687,6 +687,8 @@ provenance; where they conflict, the amendment wins.
 
 ## SY-DEC-017 — A model account out of capacity parks the item until the reset (2026-11-28)
 
+*Amended by SY-DEC-031: capacity is per stored credential, and an item waits only when every credential of its kinds is out of capacity.*
+
 - **Context:** SORTYARD-258 (SY-V3-MODEL-CAPACITY-WAIT; origin: harness, the build lead, not an
   owner ask). A worker whose Claude Code account had hit its weekly limit failed in minutes; the
   kernel read the failed Job as no outcome, so the item spent the state's limit, a retry, two
@@ -1799,3 +1801,63 @@ this record does not settle it.
   503 `console_not_built` with how to build it (`tests/test_console_static.py`).
 - **To reverse:** commit `static/` again (drop it from .gitignore and .dockerignore) and bring
   back the rebuild comparison.
+
+## SY-DEC-031 — Jobs run on the stored credentials, and capacity is per credential (2026-12-03)
+
+- **Context:** Owner intent I106: "That should open up more build lanes and keep things moving if
+  we hit a quota." A provider kind holds named credentials in the store (#127, #130). Until now
+  no Job read them. Jobs took their model credential from fixed lane secrets, and a `capacity`
+  outcome (SY-DEC-017) parked the item until that one account reset. This amends SY-DEC-017.
+- **Choice:**
+  - A provider template may name the credential kinds it runs on, most preferred first:
+    `kernel.worker.providers.<p>.credentials`, e.g. `["byos/claude", "byok/anthropic"]`.
+    A kind whose file is not an environment variable name is mounted at
+    `credentialPaths.<kind>`.
+  - When the store holds a usable credential of those kinds, the Job's agent container reads it
+    by `secretKeyRef` from `sortyard-credential-<kind>`, key `<name>.<file>`. It is never copied,
+    and is in no ConfigMap, brief or record. An env-named file (an API key, or
+    byos/claude's `CLAUDE_CODE_OAUTH_TOKEN` since SY-CLAUDE-SIGNIN) becomes that variable, in place of the
+    lane secret of the same name. Any other file is mounted read-only (`subPath`).
+  - The Job's record (`sortyard.io/chosen`) names the slot and the write it ran on, never a value.
+  - A template with no kinds, or a store with no credential of them, keeps the lane secrets, so
+    an empty store changes nothing. Only the kubernetes store's credentials can be referenced
+    this way. With another store, Jobs keep lane secrets.
+  - **Capacity is per credential.** A `capacity` outcome of a Job that ran on a stored credential
+    marks that credential out of capacity in `sortyard.credential_capacity` (migration 0014).
+    The mark lasts until the worker's reset plus SY-DEC-017's margin, an hour when there is no
+    reset, at most 7 days. The mark is bound to that write of the credential, so a rotation or a
+    removal ends it. It is not recorded per lane or per account.
+  - The order of choice is the kinds' order, then `default`, then by name.
+  - The mark belongs to that write of the credential. Each write carries a new generation token
+    (label `generation.sortyard.io/<name>`), so a rotation within the same second still counts.
+    A late result from a write that has since been replaced marks nothing.
+  - When another credential is usable, the same stage runs again at once on it, in place. The
+    launcher starts Job `<job>-f<n>` for the same dispatch, with the stay's detail (head,
+    findings) and what is left of its limit. The item stays in building, fixing or reviewing,
+    with no outcome, no wait, no new round and no escalation. A review that runs out of quota
+    is reviewed again, not rebuilt. One dispatch hands on at most 16 times.
+  - Only when every credential of the kinds is out of capacity does the item wait. The wait
+    lasts until the earliest mark ends, using the mark's own time with no second margin, and
+    carries the `kinds`. A dispatch made meanwhile answers that wait at once, with no Job. The
+    need owner ends the wait as soon as one of the kinds is usable again, for example after a
+    rotation or a new credential.
+  - A choice pinned for a launch (the stay's record reads it first) is checked again at launch.
+    If its credential was marked since, the next one is used; the provider and model stay.
+  - With a stored credential in use, no lane or template secret of the same purpose reaches
+    the agent, so it cannot fall back on an account the marks do not see. "Same purpose" means
+    the model credential variables of its kinds: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+    `CLAUDE_CODE_OAUTH_TOKEN` for the Claude kinds, `OPENAI_API_KEY` and `CODEX_API_KEY` for
+    the OpenAI kinds. The preflight's secret probe passes for those variables while a credential
+    of a kind standing in for them is stored.
+  - `GET /credentials`, and each subscription credential in `GET /subscriptions`, gives
+    `capacity: {state: ok|exhausted, until}`. Settings › API keys shows "out of quota until
+    <time>" in the viewer's local time. Settings › Subscriptions shows the same
+    for each subscription credential, with the same `quotaText`.
+- **State table:** unchanged. A failover happens inside the stay, so no new outcome and no
+  version bump are needed. A first cut sent it through SY-DEC-017's wait with a limit of 0, which
+  went preflight → building and so rebuilt a reviewing or fixing item; the in-place relaunch
+  replaced that before merge.
+- **Not here:** more Jobs at once per extra credential (lane concurrency is unchanged),
+  failover across providers (claude to codex), and refreshing a login (the keeper).
+- **To reverse:** drop `credentials` from the templates. Jobs then run on lane secrets and
+  capacity waits are per account again; the table can stay.

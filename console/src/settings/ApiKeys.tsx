@@ -8,6 +8,7 @@ import type { Session } from "../shell/session";
 import {
   NAME,
   credentialState,
+  quotaText,
   loadCredentials,
   removeCredential,
   setCredential,
@@ -114,6 +115,7 @@ function KeyRow({
         <span className="font-medium">{name}</span>
         <Badge variant="outline">Set</Badge>
         {credential.status && <Badge>{credential.status}</Badge>}
+        {quotaText(credential) && <Badge variant="destructive">{quotaText(credential)}</Badge>}
         {credential.updated_at && (
           <span className="text-xs text-slate-500">
             Updated by {who(credential.updated_by)} at {when(credential.updated_at)}
