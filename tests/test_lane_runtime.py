@@ -1339,6 +1339,14 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         for unread in (None, True):  # not read, or an outage: nothing says it is up
             status[0] = unread
             assert wait(waiting) is None
+            # The workflow's dispatch of the need owner is the same CI-aware wait: a gap item
+            # linked earlier and closed does not send the item back to preflight.
+            assert (
+                built.owners[waiting["owner"]](
+                    {**waiting, "detail": {"need": DEPENDENCY, "gaps": ["closed-gap"]}}
+                )
+                is None
+            )
         status[0] = None  # unread at the limit: no outcome, as without the read
         assert look(limit) is None
         status[0] = True
