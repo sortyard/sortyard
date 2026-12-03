@@ -199,7 +199,8 @@ provenance; where they conflict, the amendment wins.
   - **Counted:** every line of the `.py` files of `src/sortyard/engine`, `src/sortyard/kernel`
     and `src/sortyard/lane`, sub-packages included, as `wc -l` counts them.
   - **The budget:** that figure stays under 5,000. `tests/test_kernel_size.py` fails when it
-    does not.
+    does not. *Superseded by SY-DEC-026 (2026-12-03): the figure is measured for the verdict
+    and no test fails on it.*
   - **Reported beside it, gating nothing:** code lines, as `code_lines` in that file computes
     them with the standard library (`tokenize`, `ast`): the physical lines that hold a token
     of code. Blank lines, lines holding only a comment and docstrings (the string that opens

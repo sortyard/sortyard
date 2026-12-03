@@ -292,7 +292,11 @@ Worked example (a first change): make `/v1/info` report something new.
   (SY-DEC-026): a pull request is not refused, and a review does not raise a finding, for the
   lines it adds. `python -m tests.test_kernel_size` prints the figure by package, with code
   lines beside it. A new failure class is still a row in `item_states.toml` or
-  `decision_policy.toml`, not a module.
+  `decision_policy.toml`, not a module. `src/sortyard/services` imports the kernel, so it holds
+  wiring and entry points only: a state, an owner, an adapter, a decision or a retry belongs in
+  `engine`, `kernel` or `lane`. The one exception is recorded: `src/sortyard/services/red_main.py`
+  (SY-DEC-014) is a client of the public API, not part of the kernel: it holds no item state and
+  admits and asks only through the API, as any operator tool could.
 - **Generated code.** `src/sortyard/models/_generated.py` comes only from `codegen.py`.
 - **Security posture.** Read-only adapters, least privilege (`runAsNonRoot`, read-only root
   filesystem, dropped capabilities, no service-account token unless needed). Secrets come in by

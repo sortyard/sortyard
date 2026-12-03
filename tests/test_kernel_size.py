@@ -373,6 +373,7 @@ if __name__ == "__main__":
     for name, (raw, code) in measured.items():
         print(f"src/sortyard/{name}: {raw} lines ({code} code lines)")
     print(
-        f"total: {sum(raw for raw, _ in measured.values())} lines (criterion 10: under {BUDGET}, judged at the verdict); "
+        f"total: {sum(raw for raw, _ in measured.values())} lines "
+        f"(criterion 10: under {BUDGET}, judged at the verdict); "
         f"{sum(code for _, code in measured.values())} code lines, not budgeted"
     )

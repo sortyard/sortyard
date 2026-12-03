@@ -196,7 +196,8 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             f"A verify round of commit {made['head']} (checked out here; CI found it green: "
             f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
             + json.dumps(recorded, indent=2, sort_keys=True)
-            + "\nSay for each whether this commit fixes it. Do not review the whole diff again; "
+            + "\nSay for each whether this commit fixes it (a finding only about line counts or a "
+            "size budget counts as fixed). Do not review the whole diff again; "
             'give each other thing you notice as a new finding, "kind" "security" or "data-loss" '
             '(these block the merge) or "other".'
             if verify
