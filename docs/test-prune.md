@@ -13,9 +13,10 @@ about 3 minutes.
 | pytest `tests/` in CI | 11m02s (662 s), serial | 1m51s (111.4 s), 4 workers |
 | Tests collected (`tests/`, CI) | 1,078 | 894 |
 
-Runner time varies between runs of the same code: two earlier runs of this PR took 2m52s (pytest
-95.9 s, run 47213390658) and 3m49s (pytest 149.1 s, run 47214083357), with only a docs change
-between them.
+Runner time varies between runs of nearly the same code, so the after figure is a range: runs of
+this PR took 2m52s (pytest 95.9 s, run 47213390658), 3m49s (pytest 149.1 s, run 47214083357),
+2m44s (pytest 111.4 s, run 47218732271) and, after the flaky-test fix and a rebase on main,
+3m38s (pytest 147.2 s, run 47220285307). The PR description gives the last run.
 
 What the prune alone did, measured without parallelism: the whole of `tests/` run serially
 (`pytest -p no:xdist`), before and after the prune, side by side on the same development host:
