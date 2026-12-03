@@ -150,6 +150,7 @@ class Contract:
         raw = json.loads(FRAGMENT.read_text())
         self.source = {key: raw[key] for key in ("source", "file", "commit", "version")}
         self._components = _json_schema(raw["components"])
+        self._validators: dict[str, Any] = {}
         self.operations: list[Operation] = []
         for template, methods in raw["paths"].items():
             # A ref, a branch or a file path may hold slashes; no other path parameter does.
@@ -192,10 +193,14 @@ class Contract:
 
     def errors(self, schema: Any, value: Any) -> list[str]:
         """How `value` fails the published `schema`; empty when it matches."""
-        document = {**_json_schema(schema), "components": self._components}
+        key = json.dumps(schema, sort_keys=True)
+        validator = self._validators.get(key)
+        if validator is None:  # one per schema: its references are resolved once
+            document = {**_json_schema(schema), "components": self._components}
+            validator = self._validators[key] = Draft4Validator(document)
         return sorted(
             f"{'/'.join(str(p) for p in error.absolute_path) or '.'}: {error.message}"
-            for error in Draft4Validator(document).iter_errors(value)
+            for error in validator.iter_errors(value)
         )
 
     def request_errors(
@@ -237,6 +242,17 @@ class Contract:
                 return [] if payload is None else ["a body where none is documented"]
             schema = {"$ref": "#/components/schemas/basic-error"}
         return self.errors(schema, payload)
+
+
+_SHARED: list[Contract] = []
+
+
+def shared_contract() -> Contract:
+    """The one `Contract` of this process: it is read-only once made, and reading the vendored
+    description and resolving its schemas again for every fake is most of a short test's time."""
+    if not _SHARED:
+        _SHARED.append(Contract())
+    return _SHARED[0]
 
 
 class Refused(Exception):
@@ -301,7 +317,7 @@ class FakeGitHub:
     def __init__(
         self, app_id: str, public_key: rsa.RSAPublicKey, clock: Callable[[], float] = time.time
     ) -> None:
-        self.contract = Contract()
+        self.contract = shared_contract()
         self.app_id, self._clock = app_id, clock
         # The Apps by id, and the one installed on each owner (unnamed: `app_id`'s): an App's
         # web token finds and mints only its own installations, as GitHub's does.
@@ -1279,7 +1295,7 @@ def serving(fake: FakeGitHub) -> Iterator[str]:
     """Serve the fake over HTTP on a free local port; yields (and sets `fake.url` to) its URL."""
     handler = type("Handler", (_Handler,), {"fake": fake})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     fake.url = f"http://127.0.0.1:{server.server_address[1]}"
     try:

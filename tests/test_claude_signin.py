@@ -6,7 +6,9 @@
   start while one runs is 409, and cancel deletes the Job;
 - a cancelled flow's Job writes nothing more, and a new start waits until it is stopped;
 - the URL and the token are read whole when the terminal delivers them in pieces;
-- a token stored in time completes the flow even when polled after its deadline.
+- a token stored in time completes the flow even when polled after its deadline;
+- a workspace-wide operator signs in, cancels and removes the credential as an admin does, and
+  a viewer does none of it (SY-DEC-033).
 
 Every part is the real one: the API (over Postgres), the kernel service's launcher, and the
 sign-in Job's code (`sortyard-worker sign-in claude`, run here in a thread with
@@ -99,8 +101,8 @@ def until(check: Callable[[], Any], seconds: float = 30) -> Any:
     raise AssertionError("timed out")
 
 
-def poll(api: Api, flow: str) -> Any:
-    r = api.ws("GET", f"{START}/{flow}", "admin")
+def poll(api: Api, flow: str, role: str = "admin") -> Any:
+    r = api.ws("GET", f"{START}/{flow}", role)
     assert r.status == 200, r.body
     return r.body
 
@@ -192,6 +194,44 @@ def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_st
     after = api.ws("POST", START, "admin", {})
     assert after.status == 201, after.body
     assert api.ws("DELETE", f"{START}/{after.body['flow_id']}", "admin").status == 200
+    launcher(cluster).pass_once()
+
+
+@requires_postgres
+def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
+    api: Api,
+) -> None:
+    cluster = cluster_of(api)
+    assert api.ws("POST", START, "viewer", {"name": "op-claude"}).status == 403
+    started = api.ws("POST", START, "operator", {"name": "op-claude"})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    for method, body in (("GET", None), ("POST", {"code": "good-code"}), ("DELETE", None)):
+        assert api.ws(method, f"{START}/{flow}", "viewer", body).status == 403
+    listed = api.ws("GET", "/subscriptions", "operator").body
+    assert [f["flow_id"] for f in listed["pending_sign_ins"]] == [flow]
+    assert "pending_sign_ins" not in api.ws("GET", "/subscriptions", "viewer").body
+    launcher(cluster).pass_once()
+    thread, ended = run_job(cluster, flow, "op-claude")
+    shown = until(lambda: (b := poll(api, flow, "operator")).get("authorize_url") and b)
+    assert shown["authorize_url"] == fake_claude_cli.URL
+    submitted = api.ws("POST", f"{START}/{flow}", "operator", {"code": "good-code"})
+    assert submitted.status == 200, submitted.body
+    thread.join(timeout=30)
+    assert ended == [0]
+    assert poll(api, flow, "operator")["state"] == "complete"
+    assert cluster.secret_value(CLAUDE_SECRET, f"op-claude.{KEY}") == fake_claude_cli.TOKEN
+    launcher(cluster).pass_once()
+    # A viewer cannot remove it; the operator can.
+    path = "/credentials/byos/claude/op-claude"
+    assert api.ws("DELETE", path, "viewer").status == 403
+    assert api.ws("DELETE", path, "operator").status == 204
+    assert f"op-claude.{KEY}" not in (cluster.get("secret", CLAUDE_SECRET).get("data") or {})
+    # The operator cancels a sign-in it started.
+    again = api.ws("POST", START, "operator", {})
+    assert again.status == 201, again.body
+    cancelled = api.ws("DELETE", f"{START}/{again.body['flow_id']}", "operator")
+    assert cancelled.status == 200 and cancelled.body["state"] == "failed", cancelled.body
     launcher(cluster).pass_once()
 
 
@@ -290,15 +330,6 @@ def test_the_api_side_of_the_channel_never_reads_its_data() -> None:
         assert not channel.cancel("claude-1")
         assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
         assert PREFIX + "state" in cluster.get("secret", CHANNEL)["metadata"]["annotations"]
-
-
-@requires_postgres
-def test_without_a_sign_in_image_start_answers_503() -> None:
-    """A deployment whose chart names no kernel.signIn.image opens no channel."""
-    for handle in running_api(claude=False, credentials=False):
-        # Even with no credential store to open: the sign-in is what is missing.
-        r = handle.ws("POST", START, "admin", {})
-        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
 
 
 def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it() -> None:

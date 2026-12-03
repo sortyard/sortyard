@@ -192,6 +192,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "provider": "anthropic",
         "name": "contract",
     }
+    if op_id == "removeCredential" and role == "operator":
+        # An operator removes a subscription only (SY-DEC-033): aim it at one.
+        ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
     body: Any = BODIES.get(op_id)
@@ -311,26 +314,28 @@ BODIES: dict[str, Any] = {
 
 
 @requires_postgres
-@pytest.mark.parametrize("op_id", sorted(permissions.OPERATIONS))
-def test_roles_outside_the_matrix_are_forbidden(api: Api, op_id: str) -> None:
-    method, _, op = SPEC_OPS[op_id]
-    path, body = target(op_id)
-    for role in ROLES:
-        if role in op["x-sortyard-roles"]:
-            continue
-        r = api.call(method, path, role, body)
-        assert r.status == 403, (op_id, role, r.status, r.body)
-        check_response(op_id, r)
+def test_roles_outside_the_matrix_are_forbidden(api: Api) -> None:
+    """Every operation refuses every role outside its x-sortyard-roles with the 403 the spec
+    declares."""
+    for op_id in sorted(permissions.OPERATIONS):
+        method, _, op = SPEC_OPS[op_id]
+        path, body = target(op_id)
+        for role in ROLES:
+            if role in op["x-sortyard-roles"]:
+                continue
+            r = api.call(method, path, role, body)
+            assert r.status == 403, (op_id, role, r.status, r.body)
+            check_response(op_id, r)
 
 
 @requires_postgres
-@pytest.mark.parametrize("op_id", sorted(permissions.OPERATIONS))
-def test_unauthenticated_calls_are_refused(api: Api, op_id: str) -> None:
-    method, _, _ = SPEC_OPS[op_id]
-    path, body = target(op_id)
-    r = api.call(method, path, None, body)
-    assert r.status == 401
-    check_response(op_id, r)
+def test_unauthenticated_calls_are_refused(api: Api) -> None:
+    for op_id in sorted(permissions.OPERATIONS):
+        method, _, _ = SPEC_OPS[op_id]
+        path, body = target(op_id)
+        r = api.call(method, path, None, body)
+        assert r.status == 401, (op_id, r.status)
+        check_response(op_id, r)
 
 
 # A successful call of every routed operation, in an order the state machines accept; each

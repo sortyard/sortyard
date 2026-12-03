@@ -16,10 +16,12 @@ import shutil
 from collections.abc import Iterator
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard import models
-from tests.pg import MIGRATIONS, Database, fresh_database, requires_postgres
+from tests.pg import MIGRATIONS, Database, fresh_database, migrated_database, requires_postgres
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec"
@@ -123,10 +125,7 @@ def empty_db() -> Iterator[Database]:
 @pytest.fixture
 def migrated_db() -> Iterator[Database]:
     """A fresh database of its own, migrated and holding no rows."""
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
-        yield database
+    yield from migrated_database()
 
 
 @pytest.fixture
@@ -174,43 +173,45 @@ def test_clean_install_on_an_empty_database(empty_db: Database) -> None:
     assert set(tables.split(",")) == created_tables() | {"schema_migration"}
 
 
+# The next three start from a copy of a database the script already migrated (tests/pg.py):
+# the state the second run of the migration Job meets.
+
+
 @requires_postgres
-def test_migrating_twice_is_a_no_op(empty_db: Database) -> None:
-    assert empty_db.migrate().returncode == 0
-    again = empty_db.migrate()
+def test_migrating_twice_is_a_no_op(migrated_db: Database) -> None:
+    again = migrated_db.migrate()
     assert again.returncode == 0, again.stderr
     assert "already applied" in again.stdout
-    assert empty_db.value("SELECT count(*) FROM sortyard.schema_migration") == str(
+    assert migrated_db.value("SELECT count(*) FROM sortyard.schema_migration") == str(
         len(migration_files())
     )
 
 
 @requires_postgres
 def test_an_applied_migration_that_changed_is_refused(
-    empty_db: Database, tmp_path: pathlib.Path
+    migrated_db: Database, tmp_path: pathlib.Path
 ) -> None:
-    assert empty_db.migrate().returncode == 0
     edited = tmp_path / "migrations"
     shutil.copytree(MIGRATIONS, edited)
     first = sorted(edited.glob("*.sql"))[0]
     first.write_text(first.read_text() + "\n-- edited after release\n")
-    proc = empty_db.migrate(edited)
+    proc = migrated_db.migrate(edited)
     assert proc.returncode != 0
     assert "changed after it was applied" in proc.stderr
 
 
 @requires_postgres
-def test_a_failing_migration_leaves_no_trace(empty_db: Database, tmp_path: pathlib.Path) -> None:
+def test_a_failing_migration_leaves_no_trace(migrated_db: Database, tmp_path: pathlib.Path) -> None:
     broken = tmp_path / "migrations"
     shutil.copytree(MIGRATIONS, broken)
     (broken / "9999_broken.sql").write_text(
         "CREATE TABLE sortyard.half_done (x int);\nSELECT 1/0;\n"
     )
-    proc = empty_db.migrate(broken)
+    proc = migrated_db.migrate(broken)
     assert proc.returncode != 0
-    assert empty_db.value("SELECT to_regclass('sortyard.half_done') IS NULL") == "t"
+    assert migrated_db.value("SELECT to_regclass('sortyard.half_done') IS NULL") == "t"
     assert (
-        empty_db.value(
+        migrated_db.value(
             "SELECT count(*) FROM sortyard.schema_migration WHERE version = '9999_broken'"
         )
         == "0"
@@ -219,19 +220,30 @@ def test_a_failing_migration_leaves_no_trace(empty_db: Database, tmp_path: pathl
 
 @requires_postgres
 def test_every_section_3_example_round_trips_through_postgres(migrated_db: Database) -> None:
-    db = migrated_db
-    # Unseeded: this test inserts the prerequisites itself, in dependency order.
-    assert db.value("SELECT count(*) FROM sortyard.workspace") == "0"
-    for kind, example in ordered_examples():
-        model = models.MODELS[kind]
-        expected = insert(db, kind, model.from_dict(copy.deepcopy(example)).to_dict())
-        stored = db.json(
-            f"SELECT doc FROM sortyard.{table(kind)} WHERE id = :'id'", {"id": example["id"]}
-        )
-        assert model.from_dict(stored).to_dict() == expected, kind
-        assert {k: v for k, v in expected.items() if k != "seq"} == {
-            k: v for k, v in example.items() if k != "seq"
-        }, kind
+    # One session for every example (a psql process per statement was most of the time).
+    with psycopg.connect(dbname=migrated_db.name, autocommit=True) as conn:
+        # Unseeded: this test inserts the prerequisites itself, in dependency order.
+        assert conn.execute("SELECT count(*) FROM sortyard.workspace").fetchone() == (0,)
+        for kind, example in ordered_examples():
+            model = models.MODELS[kind]
+            expected = model.from_dict(copy.deepcopy(example)).to_dict()
+            if kind == "event":  # the ledger, not the writer, assigns an event's position
+                expected = {k: v for k, v in expected.items() if k != "seq"}
+                (seq,) = conn.execute(
+                    "SELECT sortyard.append_event(%s)", [Jsonb(expected)]
+                ).fetchone() or (None,)
+                expected = {**expected, "seq": int(seq)}
+            else:
+                conn.execute(
+                    f"INSERT INTO sortyard.{table(kind)} (doc) VALUES (%s)", [Jsonb(expected)]
+                )
+            (stored,) = conn.execute(
+                f"SELECT doc FROM sortyard.{table(kind)} WHERE id = %s", [example["id"]]
+            ).fetchone() or (None,)
+            assert model.from_dict(stored).to_dict() == expected, kind
+            assert {k: v for k, v in expected.items() if k != "seq"} == {
+                k: v for k, v in example.items() if k != "seq"
+            }, kind
 
 
 @requires_postgres

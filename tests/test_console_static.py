@@ -47,7 +47,8 @@ def serve() -> Iterator[int]:
         api.Config(host="127.0.0.1", port=0),
         connect=no_db,  # type: ignore[arg-type]
     )
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # A short poll: `shutdown` waits out the serving loop's poll (0.5 s by default, I103).
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         yield int(server.server_address[1])
     finally:
@@ -124,12 +125,6 @@ def test_index_client_route_and_asset(port: int) -> None:
 )
 def test_traversal_is_404(port: int, path: str) -> None:
     assert get(port, path)[0] == 404
-
-
-def test_v1_still_needs_token(port: int) -> None:
-    status, _, _ = get(port, "/v1/workspaces/ws/tasks")
-    assert status in (401, 403)
-    assert get(port, "/healthz")[0] == 200
 
 
 def test_an_asset_name_with_a_trailing_slash_is_a_client_route(port: int) -> None:

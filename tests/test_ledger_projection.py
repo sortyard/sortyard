@@ -31,7 +31,7 @@ from sortyard.kernel.ledger import LIFECYCLE_KINDS, Ledger, LinkRefused, event_f
 from sortyard.kernel.states import shipped
 from tests.api_harness import INSTALLATION, OTHER_WS, WS
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
-from tests.pg import fresh_database, requires_postgres
+from tests.pg import migrated_database, requires_postgres
 
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 ENTERED = "2026-11-23T10:00:00+00:00"
@@ -40,9 +40,7 @@ ENTERED = "2026-11-23T10:00:00+00:00"
 @pytest.fixture
 def connect() -> Iterator[Any]:
     """A fresh migrated database with two tenants; yields how to connect to it."""
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         opener = functools.partial(
             psycopg.connect, psycopg.conninfo.make_conninfo(dbname=database.name)
         )
