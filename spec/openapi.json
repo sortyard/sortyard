@@ -18401,7 +18401,8 @@
                                 "reason",
                                 "signed_in_as",
                                 "last_success",
-                                "access_expires_at"
+                                "access_expires_at",
+                                "capacity"
                               ],
                               "properties": {
                                 "name": {
@@ -18449,6 +18450,31 @@
                                     "null"
                                   ],
                                   "format": "date-time"
+                                },
+                                "capacity": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "state",
+                                    "until"
+                                  ],
+                                  "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+                                  "properties": {
+                                    "state": {
+                                      "type": "string",
+                                      "enum": [
+                                        "ok",
+                                        "exhausted"
+                                      ]
+                                    },
+                                    "until": {
+                                      "type": [
+                                        "string",
+                                        "null"
+                                      ],
+                                      "format": "date-time"
+                                    }
+                                  }
                                 }
                               }
                             }
@@ -19959,7 +19985,8 @@
           "keys",
           "updated_at",
           "updated_by",
-          "status"
+          "status",
+          "capacity"
         ],
         "properties": {
           "kind": {
@@ -20005,6 +20032,31 @@
               "null"
             ],
             "description": "What a keeper last reported of the credential (for example whether it still signs in); null until a keeper reports one."
+          },
+          "capacity": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "state",
+              "until"
+            ],
+            "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "exhausted"
+                ]
+              },
+              "until": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
           }
         }
       }

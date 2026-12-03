@@ -296,3 +296,27 @@ test("the remove confirmation takes focus and gives it back when kept", async ()
     expect(document.activeElement).toBe(within(row).getByRole("button", { name: "Remove default" })),
   );
 });
+
+test("a key out of quota says so, with when it is back, and one with quota says nothing", async () => {
+  held = { "byok/anthropic": ["default", "spare"] };
+  const until = new Date(Date.now() + 2 * 3600_000);
+  const fn = fakeApi("viewer");
+  const real = fn.getMockImplementation()!;
+  fn.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url === BASE) {
+      const body = listing();
+      for (const k of body.kinds)
+        for (const c of k.credentials as Array<Record<string, unknown>>)
+          c.capacity =
+            c.name === "default" ? { state: "exhausted", until: until.toISOString() } : { state: "ok", until: null };
+      return Response.json(body);
+    }
+    return real(url, init);
+  });
+  const c = within(await openKeys());
+  const row = await c.findByRole("listitem", { name: "default" });
+  const time = until.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  expect(within(row).getByText(new RegExp(`out of quota until .*${time.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))).toBeTruthy();
+  const spare = c.getByRole("listitem", { name: "spare" });
+  expect(within(spare).queryByText(/out of quota/)).toBeNull();
+});

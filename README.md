@@ -380,6 +380,34 @@ gives the reason. `getProviderConfig` reports `applied: true` for the stages a t
 The Job's stay records the provider and model, and a retried dispatch reuses the argv and
 secrets its Job was made with.
 
+A template can run on the credentials entered in Settings, not a fixed lane secret, by naming
+their kinds in order of preference (DECISIONS.md SY-DEC-031):
+
+```yaml
+      claude:
+        argv: ["my-claude-agent", "--model", "{model}"]
+        credentials: ["byos/claude", "byok/anthropic"]
+      codex:
+        argv: ["codex", "exec", "-m", "{model}"]
+        credentials: ["byos/codex", "byok/openai"]
+        credentialPaths: {"byos/codex": "/home/worker/.codex/auth.json"}
+```
+
+The Job gets the first usable credential by reference to its Secret, never as a copy. An API
+key becomes the environment variable of its name. A login file is mounted read-only at its
+`credentialPaths` entry; the kernel does not start when a template names a file kind without
+one. While a credential is in use, no lane or template secret of the same purpose reaches the
+agent (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` for the Claude
+kinds, `OPENAI_API_KEY` and `CODEX_API_KEY` for the OpenAI kinds), and the preflight accepts
+the stored credential for a lane's secret need of those names.
+
+When a Job reports `capacity`, its credential is out of quota until the reset, and the same
+stage runs again at once on the next usable credential. This is the same stay, with what is
+left of its limit, as Job `<job>-f1`, then `-f2`, and so on. The item waits only when every
+credential of those kinds is out of quota, until the first one is back. Writing one of them
+again ends that wait at once. Settings › API keys shows which keys are out of quota and until
+when. With no credential stored, Jobs run on the lane secrets as before.
+
 The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
 `limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job
 was launched for (a longer tier gives a longer figure), or the configured deadline

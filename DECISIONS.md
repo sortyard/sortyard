@@ -687,6 +687,8 @@ provenance; where they conflict, the amendment wins.
 
 ## SY-DEC-017 — A model account out of capacity parks the item until the reset (2026-11-28)
 
+*Amended by SY-DEC-031: capacity is per stored credential, and an item waits only when every credential of its kinds is out of capacity.*
+
 - **Context:** SORTYARD-258 (SY-V3-MODEL-CAPACITY-WAIT; origin: harness, the build lead, not an
   owner ask). A worker whose Claude Code account had hit its weekly limit failed in minutes; the
   kernel read the failed Job as no outcome, so the item spent the state's limit, a retry, two
@@ -1800,7 +1802,67 @@ this record does not settle it.
 - **To reverse:** commit `static/` again (drop it from .gitignore and .dockerignore) and bring
   back the rebuild comparison.
 
-## SY-DEC-031 — A product's errors: one error-source port, items for new groups after promote, an error-rate check in the release contract (2026-12-03)
+## SY-DEC-031 — Jobs run on the stored credentials, and capacity is per credential (2026-12-03)
+
+- **Context:** Owner intent I106: "That should open up more build lanes and keep things moving if
+  we hit a quota." A provider kind holds named credentials in the store (#127, #130). Until now
+  no Job read them. Jobs took their model credential from fixed lane secrets, and a `capacity`
+  outcome (SY-DEC-017) parked the item until that one account reset. This amends SY-DEC-017.
+- **Choice:**
+  - A provider template may name the credential kinds it runs on, most preferred first:
+    `kernel.worker.providers.<p>.credentials`, e.g. `["byos/claude", "byok/anthropic"]`.
+    A kind whose file is not an environment variable name is mounted at
+    `credentialPaths.<kind>`.
+  - When the store holds a usable credential of those kinds, the Job's agent container reads it
+    by `secretKeyRef` from `sortyard-credential-<kind>`, key `<name>.<file>`. It is never copied,
+    and is in no ConfigMap, brief or record. An env-named file (an API key, or
+    byos/claude's `CLAUDE_CODE_OAUTH_TOKEN` since SY-CLAUDE-SIGNIN) becomes that variable, in place of the
+    lane secret of the same name. Any other file is mounted read-only (`subPath`).
+  - The Job's record (`sortyard.io/chosen`) names the slot and the write it ran on, never a value.
+  - A template with no kinds, or a store with no credential of them, keeps the lane secrets, so
+    an empty store changes nothing. Only the kubernetes store's credentials can be referenced
+    this way. With another store, Jobs keep lane secrets.
+  - **Capacity is per credential.** A `capacity` outcome of a Job that ran on a stored credential
+    marks that credential out of capacity in `sortyard.credential_capacity` (migration 0014).
+    The mark lasts until the worker's reset plus SY-DEC-017's margin, an hour when there is no
+    reset, at most 7 days. The mark is bound to that write of the credential, so a rotation or a
+    removal ends it. It is not recorded per lane or per account.
+  - The order of choice is the kinds' order, then `default`, then by name.
+  - The mark belongs to that write of the credential. Each write carries a new generation token
+    (label `generation.sortyard.io/<name>`), so a rotation within the same second still counts.
+    A late result from a write that has since been replaced marks nothing.
+  - When another credential is usable, the same stage runs again at once on it, in place. The
+    launcher starts Job `<job>-f<n>` for the same dispatch, with the stay's detail (head,
+    findings) and what is left of its limit. The item stays in building, fixing or reviewing,
+    with no outcome, no wait, no new round and no escalation. A review that runs out of quota
+    is reviewed again, not rebuilt. One dispatch hands on at most 16 times.
+  - Only when every credential of the kinds is out of capacity does the item wait. The wait
+    lasts until the earliest mark ends, using the mark's own time with no second margin, and
+    carries the `kinds`. A dispatch made meanwhile answers that wait at once, with no Job. The
+    need owner ends the wait as soon as one of the kinds is usable again, for example after a
+    rotation or a new credential.
+  - A choice pinned for a launch (the stay's record reads it first) is checked again at launch.
+    If its credential was marked since, the next one is used; the provider and model stay.
+  - With a stored credential in use, no lane or template secret of the same purpose reaches
+    the agent, so it cannot fall back on an account the marks do not see. "Same purpose" means
+    the model credential variables of its kinds: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+    `CLAUDE_CODE_OAUTH_TOKEN` for the Claude kinds, `OPENAI_API_KEY` and `CODEX_API_KEY` for
+    the OpenAI kinds. The preflight's secret probe passes for those variables while a credential
+    of a kind standing in for them is stored.
+  - `GET /credentials`, and each subscription credential in `GET /subscriptions`, gives
+    `capacity: {state: ok|exhausted, until}`. Settings › API keys shows "out of quota until
+    <time>" in the viewer's local time. Settings › Subscriptions has no screen yet; it will
+    read the same field with the same `quotaText`.
+- **State table:** unchanged. A failover happens inside the stay, so no new outcome and no
+  version bump are needed. A first cut sent it through SY-DEC-017's wait with a limit of 0, which
+  went preflight → building and so rebuilt a reviewing or fixing item; the in-place relaunch
+  replaced that before merge.
+- **Not here:** more Jobs at once per extra credential (lane concurrency is unchanged),
+  failover across providers (claude to codex), and refreshing a login (the keeper).
+- **To reverse:** drop `credentials` from the templates. Jobs then run on lane secrets and
+  capacity waits are per account again; the table can stay.
+
+## SY-DEC-032 — A product's errors: one error-source port, items for new and risen groups after promote, an error-rate check in the release contract (2026-12-03)
 
 - **Context:** SORTYARD item `sy-prodfeedback-design-34` (design; origin: owner intent I99,
   Sortyard's next capabilities). Sortyard learns that a release went wrong only from a failed
@@ -1816,7 +1878,7 @@ this record does not settle it.
   `src/sortyard/release/contracts/<product>.toml`) as the homes of what it adds; the build
   entries that need the release workflow (4 and 5) depend on the release items that bring it
   back (SY-V3-RELEASE-CANARY, sortyard-246; SY-V3-ROLLBACK-LEASE, sortyard-249), and the
-  entries that do not (1 to 3) land without it.
+  entries that do not (1 to 3) land without it. Entry 4 does not depend on entry 5.
 - **Choice:**
 
   **(1) The error-source port.**
@@ -1842,9 +1904,15 @@ this record does not settle it.
        "requests" | "sessions"` (which one; one adapter answers one basis for a given source,
        never a mix) and `rate: float | None` (`events / denominator`, `None` when the
        denominator is 0).
-     - Both raise **`ErrorSourceUnavailable(reason)`** for anything that is not an answer (the
-       source unreachable, a refused credential, a rate limit, a response it cannot read). An
-       adapter never answers an empty list or a zero rate for a failed read.
+     - `groups(source: ErrorSourceRef, release: str, window: Window) -> list[ErrorGroup]`:
+       every group with at least one event in `release` within `window`, new or not, with
+       `count` the events in that window. It is what point (3).5 needs to see a known group
+       rise; the item's two methods are kept as given.
+     - All three raise **`ErrorSourceUnavailable(reason)`** for anything that is not an answer.
+       Which provider responses are "not an answer" (statuses, rate limits, truncated or
+       unreadable bodies, pagination failures) is each adapter's, listed as open points of its
+       build entry; the shared rule is decided here: an adapter never answers an empty list or
+       a zero rate for a failed read.
      - `ErrorSourceRef` is the product file's `[errors]` table (point (2)) plus the credential
        read from its slot; the port receives the value, it never opens the store itself.
      - `fingerprint` is opaque to core and stable across calls: the adapter prefixes it with
@@ -1865,8 +1933,11 @@ this record does not settle it.
     error store); vendor SDKs (the Sentry SDK reports errors, it does not read them, and an SDK
     per provider puts dependencies in core); Sentry only (SigNoz is the self-hosted, open-source
     option the open-source rule of SY-DEC-028 asks to be first-class); a per-group rate method
-    (see (3), rejected there); a `rate` that answers 0 for no traffic (a zero would read as a
-    healthy release, point (4).4).
+    reading the group's own rate from the source (sources disagree on per-group traffic; a
+    group's count over the release's denominator, both from the port, is one formula for every
+    adapter); answering a known group's rise from `new_groups` (by definition it returns no
+    known group); a `rate` that answers 0 for no traffic (a zero would read as a healthy
+    release, point (4).4).
 
   **(2) Where a product names its source.**
   1. In the product's release file, **`src/sortyard/release/products/<product>.toml`** (SY-DEC-020's
@@ -1890,8 +1961,17 @@ this record does not settle it.
      existing write-only operations (`setCredential` on `/credentials/errors/sentry/<name>`),
      admin only, never read by the API, read only by kernel-side code (the release worker), as
      slots.py already rules for every kind. They are **workspace-shared only** (SY-DEC-028 (3)):
-     the watch and the probe act for the product, under no principal, so there is no personal
+     the watch and the probe act for the product, not for a person, so there is no personal
      credential to prefer; a personal error-source credential is refused.
+  3. **Attribution (SY-DEC-028 (4)).** The watch and the probe are **pre-run machine actions**
+     (SY-DEC-028 (4).2): they run before any run of the items they may admit and are no item's
+     stage. Each read of the error-source credential is recorded as a credential use with
+     `actor` = the release worker's service account, `on_behalf_of` = the workspace's **system
+     principal**, the credential id and its scope `workspace`, and the watch's or probe's
+     workflow id as its detail; neither party is empty. The system principal holds no
+     credential: the credential is the workspace's, the system principal only answers for the
+     use, as SY-DEC-028 lets it answer for an admission. No operator token is used: operator
+     tokens are only for bootstrap and break-glass by a named human (SY-DEC-028 (1).6, (4).3).
   - **Rejected:** the lane capability file (a lane is where work is built and can hold several
     repositories; the error source belongs to what runs, the product); new API operations and a
     table for product configuration (a second home for what the release file already holds,
@@ -1900,7 +1980,10 @@ this record does not settle it.
     file already; two files for one product drift); the token in the product file or an
     environment variable (credentials live in the store, SY-DEC-028, and the product file is
     in git); a byok kind (byok is a model provider's key, which the precedence of SY-DEC-028
-    (3) resolves per stage; an error source is not a stage's provider).
+    (3) resolves per stage; an error source is not a stage's provider); recording the use with no
+    principal (SY-DEC-028 rejects an empty party); binding the use to whoever promoted the
+    release (a promotion by the release workflow has no person, and "whoever last acted" is the
+    binding SY-DEC-028 rejected).
 
   **(3) Which errors become items.**
   1. **Trigger:** a **promotion** of a product's release, as the release workflow records it
@@ -1916,38 +1999,65 @@ this record does not settle it.
   2. **What becomes an item:** a group returned by `new_groups` whose `count` is at least
      `[errors] item-min-events` (default 3: one stray event from a single client is not an
      item) becomes one **triage item admitted through the API** (`admitItem`), as the red-main
-     observer admits (SY-DEC-014): an API client outside the counted kernel, with a short-lived
-     operator token for the product lane's role binding. Its spec carries
-     `incident = {kind = "error-group", product, adapter, fingerprint, release, previous_release,
-     first_seen, count, users, link, title}` and names the release's commits and merged items
-     (the release record), so the agent starts from the change that introduced the error.
+     observer admits (SY-DEC-014): an API client outside the counted kernel. It authenticates
+     with the release worker's **service-account token** holding only the admission role on
+     the `[errors] lane`, and the admission records `admitted_by` = the workspace's system
+     principal (SY-DEC-028 (4).2), never an operator token. The admitted item is dispatched
+     only as SY-DEC-028 (4).2 allows (a standing start authorization that covers it, or a
+     person's start); the watch never starts it.
+     The admission's spec holds **only what does not change** for the group:
+     `incident = {kind = "error-group" | "error-group-rise", product, adapter, fingerprint,
+     release, previous_release, first_seen, link, title}` with `title` as first read, and the
+     release's commits and merged items (the release record), so the agent starts from the
+     change that introduced the error, and the source's link to the group. The figures that
+     move (`count`, `users`, and for a rise both rates and windows) are **not** in the
+     admission: they are the first evidence request, sent right after the admission is
+     answered, and later ones (3).3.
   3. **Deduplicated by fingerprint:** the item's id is fixed by the fingerprint,
      `errors-<product>-<digest of fingerprint>`, so a second poll, a restarted watch or two
-     watches admit one item (the API answers 200 to the same admission), and a group is
-     answered once for its life, not once per release. While its item is open, the watch records
-     the group's later figures at most once per watch, at its end, as evidence (a
-     `requestItemChange` with the answer `resume`, SY-DEC-014's evidence form). An item withdrawn
-     or ended is not admitted again for the same fingerprint (the API refuses the id): a
-     regression of a fixed group is the source's "regressed" state, not a new group, and is not
-     in scope.
+     watches admit one item. A retry recognizes the existing item in this order: the watch
+     first reads the id (`getItem`); an item that exists and whose `incident.fingerprint` is
+     the group's is the group's item, and is not admitted again. A 404 admits. A retried
+     admission carries the same immutable body (from the watch's durable state), so the API
+     answers 200 to it; a 409 `different_item` (a race with another watch that read another
+     `title`) is answered by reading the item again and, when its fingerprint matches, taking
+     it as the group's item. A 409 whose item names another fingerprint is a digest collision:
+     the watch admits nothing for that group and records it on the release's last item as
+     evidence. The figures that moved are never re-admitted: while the item is open, the watch
+     records them as evidence (a `requestItemChange` with the answer `resume`, SY-DEC-014's
+     evidence form) once after admission and at most once more, at the watch's end. An item
+     withdrawn or ended keeps its id for life; a later rise of that group is point (3).5.
   4. **Bounded:** at most `[errors] max-items` (default 5) items per release. Past the cap the
      watch admits no more; the groups it did not admit are named in one evidence request on the
      last item it admitted for that release. A bad release is one rollback (point (4)), not a
      queue full of its symptoms (SY-DEC-015: churn goes to a person, not to the queue).
-  5. **"Rose past a threshold" is decided at release level, not per group.** A rise in the
-     error rate is the verdict's (point (4)): it fails the live probe and the release is rolled
-     back (sortyard-249). When that happens the release workflow admits **one** triage item for
-     the release, id `errors-<product>-rate-<release>`, `incident.kind = "error-rate"`, carrying
-     both rates, their windows and samples, and the release's commits. A release rolled back for
-     its rate gets that item and no per-group items after the rollback.
+  5. **A known group whose rate rose past a threshold** becomes an item too, per group, whether
+     or not the release is rolled back. At each poll the watch reads `groups(source, release,
+     [promoted_at, now))` and `rate` for the same window, and for the previous live release
+     `groups` and `rate` over a window of the same length just before promotion. A group's rate
+     is its `count` over the release's `denominator`; `previous` is its rate in the previous
+     live release (0 when it had no events there). A group not new in the release **rose**
+     when, with both releases' denominators at least `[errors] rise-min-sample` (default 500)
+     and the group's count at least `item-min-events`, its rate exceeds `previous × (1 +
+     rise-relative-margin) + rise-absolute-margin` (defaults 1.0 and 0.001). It is admitted as
+     in (3).2 with `incident.kind = "error-group-rise"`, the same id rule and the same cap. If
+     the group's item `errors-<product>-<digest>` is open, the rise is evidence on it, not a
+     second item. If that item has ended (the group was fixed and came back), the rise admits
+     `errors-<product>-<digest>-<release[:12]>`, once per group per release. Below
+     `rise-min-sample` no rise is read (the watch decides no item from a thin sample; the
+     verdict of point (4) is where a thin sample fails). A rollback ends the watch after one
+     last poll; groups that qualified by then are still admitted, naming the rolled-back
+     release, its commits and the group's link.
   - **Rejected:** a standalone observer service polling the sources, as red-main does (it would
     have to rediscover promotions, the previous release and the commit list that the release
     workflow already holds durably, and keep its own state of what it has seen); one item per
     new group with no floor or cap (a noisy release floods the queue); one item per release
     listing every group (one agent cannot fix unrelated errors in one change, and a dedup by
-    release lets the same group reappear under every later release); a per-group rate rise
-    (the port would need a per-group rate on every adapter, and a group's share of traffic
-    moves with traffic; the release rate already answers "this release is worse"); watching
+    release lets the same group reappear under every later release); one release-level item
+    when the verdict rolls a release back, in place of per-group rises (it names no group and
+    no link, and a known group can rise past the threshold while the release rate stays within
+    its margin, so no rollback and no item); a group's raw count rise without the denominator
+    (a count moves with traffic); watching
     every release, not only promoted ones (a canary at zero weight, SY-DEC-018, sees only the
     prober's traffic); items from the source's own alert rules (thresholds in a second place,
     unreviewed).
@@ -1962,7 +2072,7 @@ this record does not settle it.
      relative-margin = 0.5         # fail when candidate > baseline * (1 + relative) + absolute
      absolute-margin = 0.001
      min-sample = 500              # the least denominator a rate is read from, each side
-     max-rate = 0.02               # the ceiling when there is no baseline (point 3)
+     max-rate = 0.02               # the ceiling when there is no previous release (point 3)
      ```
      Every key is required; the loader refuses an unknown one.
   2. **The comparison:** the candidate's rate is `rate(source, candidate, [t, t + window))`,
@@ -1972,9 +2082,17 @@ this record does not settle it.
      exceeds `baseline × (1 + relative-margin) + absolute-margin`. The probe waits for the
      window to close before it answers (the canary and live stages already wait for their
      probes; the lease of sortyard-249 must be at least the window).
-  3. **No baseline:** the product's first release with a check, or a previous release whose
-     baseline denominator is below `min-sample`, is compared with `max-rate` alone. A missing
-     baseline never skips the check.
+  3. **No predecessor versus a thin baseline.** Two cases are told apart:
+     - **No predecessor:** the product has no previous live release at all (its first
+       promotion). There is nothing to compare with; the candidate (with at least `min-sample`,
+       point 4) is compared with `max-rate` alone.
+     - **A predecessor with too little data:** a previous live release exists but its baseline
+       denominator is below `min-sample`, or it reported nothing to the source (for example
+       before `[errors]` was added). The check **fails** with the reason `no_baseline_sample`
+       and the figures it has; `max-rate` is never its fallback. A missing sample is
+       fail-empty on either side.
+     A missing baseline never skips the check. A product adding `[errors.check]` adds it once
+     its live release reports to the source; the sequencing is an open point of entry 5.
   4. **No sample is fail-empty, never a pass:** a candidate whose denominator is below
      `min-sample`, or a `rate` that raises `ErrorSourceUnavailable`, **fails** the check with
      the reason `no_sample` or `source_unavailable` (and the figures it has). An unreachable
@@ -1988,7 +2106,9 @@ this record does not settle it.
      only: its canary is at zero weight (SY-DEC-018 rejected weighted canary traffic), so a
      canary-stage rate would always be `no_sample` and fail every release.
   - **Rejected:** comparing with the previous release over the same window after promotion (it
-    has no traffic then); a fixed absolute threshold only (a product with a steady background
+    has no traffic then); comparing a predecessor with too little data with `max-rate` (a thin
+    baseline would turn the comparison into a ceiling that a worse release passes; no sample is
+    fail-empty); a fixed absolute threshold only (a product with a steady background
     rate either always fails or never does); a relative margin only (a baseline of 0 makes any
     single error a failure); passing when there is no sample or the source is down (the rule
     this item was given: silence is not health); a separate "error verdict" weighed by its own
@@ -2016,7 +2136,8 @@ this record does not settle it.
   3. **`tests/error_source_fake.py`**, the port's strict fake for core tests (the watch, the
      verdict): it serves only the groups and rates a test gave it, fails the test on a call for
      a source, release or window it was not given, on a naive time, on `since` after now, and on
-     a window that does not match the contract; it can raise `ErrorSourceUnavailable`. A core
+     a window that does not match the contract or the watch's rule; it serves `groups` only
+     for what the test set per release and window; it can raise `ErrorSourceUnavailable`. A core
      path that reads an empty answer as healthy, or calls the source outside the watch and the
      probe, fails.
   - **Rejected:** recorded live responses only (a recording proves one day's shape and lets a
@@ -2025,8 +2146,8 @@ this record does not settle it.
 
 - **The extension boundary, its port and its strict fake:** the boundary is the entry-point
   group `sortyard.error_sources`; the port is `sortyard.errors.ports.ErrorSource` with
-  `new_groups(source, release, since) -> list[ErrorGroup]` and `rate(source, release, window) ->
-  ErrorRate` (point (1).2); the strict fakes are `tests/error_source_fake.py` for the port and
+  `new_groups(source, release, since) -> list[ErrorGroup]`, `rate(source, release, window) ->
+  ErrorRate` and `groups(source, release, window) -> list[ErrorGroup]` (point (1).2); the strict fakes are `tests/error_source_fake.py` for the port and
   `tests/fake_sentry.py`, `tests/fake_signoz.py` held to `tests/contracts/sentry/` and
   `tests/contracts/signoz/` for the adapters (point (5)).
 - **Agreement with existing records:** SY-DEC-027 (the release side stays removed by this
@@ -2037,7 +2158,11 @@ this record does not settle it.
   engine); SY-DEC-014 (items are admitted through the API with a fixed id, evidence is a
   `resume` request, the code sits outside the counted kernel); SY-DEC-015 (bounded items per
   release, no flood); SY-DEC-028 (credentials in the store, workspace-shared kinds, extension by
-  entry point); SY-DEC-029 (same port, entry-point and strict-fake style); SY-DEC-010/026 (no
+  entry point; the watch and probe are pre-run machine actions attributed to the system
+  principal, credential uses included; admission by service-account token with `admitted_by` =
+  system principal, operator tokens left to bootstrap and break-glass); SY-DEC-031 (its
+  per-credential capacity marks are for a provider template's model credentials; the
+  error-source kinds are in no template and take no mark); SY-DEC-029 (same port, entry-point and strict-fake style); SY-DEC-010/026 (no
   counted kernel lines; the release code is measured beside it).
 - **To reverse:** remove `[errors]` from a product file and `[errors.check]` from its contract:
   the watch is not started and the probe records `errors: not configured`. Open triage items
@@ -2046,27 +2171,34 @@ this record does not settle it.
 ### Build entries
 
 Applied to the backlog by the build lead after the merge. Project `sortyard`; each is small
-enough for one item, and the order is the dependency order. Detail a build entry settles is
+enough for one item, and the order is the dependency order: no entry depends on one listed
+after it. Admission sequence: 1; then 2 and 3 (either order, or together); then 4 and 5 (each
+needs 1 and one of 2 or 3, and both wait for sortyard-246 and sortyard-249; 4 does not need 5,
+nor 5 4). Detail a build entry settles is
 listed as its open points; this record does not settle it. "Spec amendments" are the edits to
 the entry's existing spec that this record requires before it is admitted.
 
 1. **`sy-errors-port`**: *The error-source port, the product file's `[errors]` table and the
    credential kinds.* Outcome: `src/sortyard/errors/ports.py` (`ErrorSource`, `ErrorGroup`,
-   `Window`, `ErrorRate`, `ErrorSourceUnavailable`), discovery of `sortyard.error_sources`, the
+   `Window`, `ErrorRate`, `ErrorSourceUnavailable`; the methods `new_groups`, `rate` and
+   `groups`), discovery of `sortyard.error_sources`, the
    loader of `[errors]` in `src/sortyard/release/products/<product>.toml` (the directory comes
    back holding the keys this entry needs; the release queue's keys of SY-DEC-020 come back with
    the release side), the kinds `errors/sentry` and `errors/signoz` in `slots.py` (workspace
    scope only), the strict port fake `tests/error_source_fake.py`, and the boundary test (no
    provider SDK in core; nothing in `engine`, `kernel`, `lane` imports `sortyard.errors`).
    **Spec amendments:** (a) `ErrorRate` carries `basis` and `denominator`, and `rate` is `None`
-   when the denominator is 0 (not 0); (b) both methods raise `ErrorSourceUnavailable` and never
-   answer empty for a failed read; (c) `release` is the full commit sha; (d) the fingerprint is
+   when the denominator is 0 (not 0); (b) every method raises `ErrorSourceUnavailable` and never
+   answers empty for a failed read; (c) `release` is the full commit sha; (d) the fingerprint is
    prefixed by adapter and project; (e) `[errors]` carries `url`, `credential` and `lane` beside
    `adapter`, `project`, `environment`, with unknown keys refused; (f) the credential is a new
-   fixed kind `errors/<adapter>`, workspace-shared only, read by kernel-side code only.
+   fixed kind `errors/<adapter>`, workspace-shared only, read by kernel-side code only, each
+   read recorded as a credential use with `actor` = the release worker's service account and
+   `on_behalf_of` = the workspace system principal (point (2).3); (g) the port gains a third
+   method, `groups(source, release, window)`, for the rise of point (3).5.
    Acceptance test: `tests/test_error_port.py` (an unknown adapter refuses the file; an
    unknown key refuses it; a personal credential is refused; a naive time is refused; the fake
-   fails an unexpected call) and `tests/test_error_boundary.py`. Open points: a product whose
+   fails an unexpected call; a credential read records both parties) and `tests/test_error_boundary.py`. Open points: a product whose
    sites report to separate projects (`[errors.site.<site>]`); the product file as package data
    versus a mounted override; whether `users` is required of every adapter.
 2. **`sy-errors-sentry`**: *The Sentry adapter.* Outcome: `sortyard.errors.sentry:SentrySource`,
@@ -2074,12 +2206,16 @@ the entry's existing spec that this record requires before it is admitted.
    README) and `tests/fake_sentry.py` held to it. Depends on 1. **Spec amendments:** the
    denominator is sessions where the project has release health, else transactions, reported
    as `basis`, never both for one source; `count`, `users` and `first_seen` are those of the
-   group in the given release; a 401, 403, 429 or 5xx raises `ErrorSourceUnavailable`.
-   Acceptance test: `tests/test_errors_sentry.py` (the real adapter against the fake over HTTP:
-   new groups in a release, none in another, a rate with each basis, every failure raising).
-   Open points: the exact endpoints and query syntax (issues by first release, sessions or
-   events counts), pagination, the token's scopes, self-hosted version differences, how the
-   fragment is cut from Sentry's published API schema.
+   group in the given release; a read that is not an answer raises `ErrorSourceUnavailable`
+   (the shared rule of point (1).2). Acceptance test: `tests/test_errors_sentry.py` (the real
+   adapter against the fake over HTTP: new groups in a release, none in another, `groups` over
+   a window, a rate with each basis, each failure the fake can serve raising). Open points: the
+   exact endpoints and query syntax (issues by first release, groups by release and window,
+   sessions or events counts), pagination, the token's scopes, self-hosted version
+   differences, how the fragment is cut from Sentry's published API schema, and the exact
+   mapping of Sentry's responses to `ErrorSourceUnavailable` and its reasons (which statuses,
+   e.g. 401, 403, 404 for a missing project or release, 429 and its retry headers, 5xx;
+   partial pages; a release Sentry does not know versus one with no events).
 3. **`sy-errors-signoz`**: *The SigNoz adapter.* Outcome: `sortyard.errors.signoz:SignozSource`,
    registered in `sortyard.error_sources`; `tests/contracts/signoz/` and `tests/fake_signoz.py`.
    Depends on 1. **Spec amendments:** a group is SigNoz's exception grouping for
@@ -2088,28 +2224,41 @@ the entry's existing spec that this record requires before it is admitted.
    is `None` unless a user attribute is configured. Acceptance test:
    `tests/test_errors_signoz.py` (as entry 2). Open points: the query API version (v3, v4 or
    v5 `query_range`) and its body, whether a published description exists or the fragment is
-   hand-written from the documentation, the fingerprint SigNoz groups by, the user attribute.
-4. **`sy-errors-to-items`**: *The watch: new groups after promote become triage items.*
-   Outcome: the child workflow `sortyard-errors-<product>-<release>` started at promotion,
-   polling `new_groups`, admitting one item per qualifying group through the API with the id
-   fixed by fingerprint, evidence at its end, the per-release cap, and the release-level
-   `error-rate` item when the verdict rolls a release back (point (3)). Depends on 1, on 2 or 3,
-   on 5 for the `error-rate` item, and on sortyard-246 and sortyard-249 (the promotion and
-   rollback it hangs on, and the release workflow SY-DEC-027 removed). **Spec amendments:**
-   (a) items come from groups **first seen** in the promoted release with at least
-   `item-min-events` events; "or whose rate rose past a threshold" is replaced by the one
-   release-level `error-rate` item of point (3).5; (b) the watch is a child workflow of the
-   release workflow, not a separate observer service; (c) dedup is by an item id fixed by the
-   fingerprint, for the group's life; a withdrawn group is not admitted again; (d) at most
-   `max-items` per release, the rest named as evidence; (e) the watch ends at a newer
-   promotion or a rollback. Acceptance test: `tests/test_error_watch.py` on the port's strict
-   fake and the strict fake API (`tests/fake_kernel_api.py`): a new group admits one item
-   naming the release, its commits and the link; a repeated poll and a restarted watch admit
-   none more; a group below the floor admits none; the cap holds; a newer promotion ends the
-   watch; an unavailable source admits nothing and retries next poll. Open points: the default
-   window, poll and cap figures per product, the evidence text, the triage item's brief, how
-   the operator token is issued from the release worker (as red-main does, or a binding of its
-   own).
+   hand-written from the documentation, the fingerprint SigNoz groups by, the user attribute,
+   and the mapping of SigNoz's responses to `ErrorSourceUnavailable` and its reasons.
+4. **`sy-errors-to-items`**: *The watch: new and risen groups after promote become triage
+   items.* Outcome: the child workflow `sortyard-errors-<product>-<release>` started at
+   promotion, polling `new_groups`, `groups` and `rate`, admitting one item per qualifying group
+   through the API with the id fixed by fingerprint, the moving figures as evidence, the
+   per-release cap (point (3)). Depends on 1, on 2 or 3, and on sortyard-246 and sortyard-249
+   (the promotion and rollback it hangs on, and the release workflow SY-DEC-027 removed); not
+   on 5. **Spec amendments:** (a) items come from groups **first seen** in the promoted release
+   with at least `item-min-events` events, and from known groups whose rate (count over the
+   release's denominator) rose past `previous × (1 + rise-relative-margin) +
+   rise-absolute-margin` with at least `rise-min-sample` (point (3).5), each one item per group
+   naming the release, its commits and the group's link, whether or not the release is rolled
+   back; (b) the watch is a child workflow of the release workflow, not a separate observer
+   service; (c) dedup is by an item id fixed by the fingerprint: an existing item is found by
+   `getItem` before admitting, a 409 `different_item` is resolved by reading the item and
+   matching its fingerprint, and a group whose item has ended is admitted again only for a
+   rise, once per release, under `errors-<product>-<digest>-<release[:12]>`; (d) the admission
+   holds only the immutable fields of point (3).2; `count`, `users` and rates are evidence
+   (`requestItemChange`, answer `resume`), so a retried admission is the same body and answers
+   200; (e) at most `max-items` per release, the rest named as evidence; (f) the watch ends at
+   a newer promotion or a rollback, after one last poll; (g) admission uses the release
+   worker's service-account token with only the admission role on the `[errors] lane`, records
+   `admitted_by` = the workspace system principal, and starts no stage; no operator token.
+   Acceptance test: `tests/test_error_watch.py` on the port's strict fake and the strict fake
+   API (`tests/fake_kernel_api.py`): a new group admits one item naming the release, its
+   commits and the link; a repeated poll, a restarted watch and a retried admission after the
+   count changed admit none more and record the new count as evidence; a 409 for the same
+   fingerprint is taken as admitted; a known group that rose admits one rise item with no
+   rollback; a rise below `rise-min-sample` admits none; a group below the floor admits none;
+   the cap holds; a newer promotion ends the watch; an unavailable source admits nothing and
+   retries next poll; the admission records the system principal and the fake API refuses an
+   operator token. Open points: the default window, poll, cap and rise figures per product,
+   the evidence text, the triage item's brief, how the release worker's service account and
+   its admission-only role binding are provisioned (chart values), the digest length.
 5. **`sy-verdict-error-rate`**: *The error check of the release contract.* Outcome: the
    `[errors.check]` table in `src/sortyard/release/contracts/<product>.toml`, its loader, and
    the check in the prober's canary and live probes (point (4)), its figures in the probe's
@@ -2117,13 +2266,18 @@ the entry's existing spec that this record requires before it is admitted.
    SY-DEC-027) with sortyard-246 and sortyard-249, **whose specs need no change**. **Spec
    amendments:** (a) the baseline is the previous live release over the window just before the
    stage's traffic began, not the same window after; (b) the margin is `baseline × (1 +
-   relative) + absolute`; (c) `min-sample` applies to both sides; a missing baseline is
-   compared with `max-rate`, never skipped; (d) a candidate below `min-sample` or an
-   unavailable source fails (`no_sample`, `source_unavailable`); (e) the check runs only in the
-   stages the contract lists, and records `errors: not configured` elsewhere; walwarden lists
-   `live` only. Acceptance test: `tests/test_error_verdict.py` on the port's strict fake: a
-   candidate within the margin passes; above it fails; no candidate sample fails; source down
-   fails; no baseline uses `max-rate`; an unlisted stage records not configured; and a canary
-   and a rollback test showing 246 and 249 weigh the failed probe unchanged. Open points: the
-   walwarden figures (window, margins, sample, ceiling), how the probe waits out the window
-   within 249's lease, the record's field names.
+   relative) + absolute`; (c) `min-sample` applies to both sides; only a product with **no
+   previous live release** is compared with `max-rate`; a previous release whose baseline is
+   below `min-sample` or absent fails with `no_baseline_sample`, never falls back to
+   `max-rate` and never passes; (d) a candidate below `min-sample` or an unavailable source
+   fails (`no_sample`, `source_unavailable`); (e) the check runs only in the stages the
+   contract lists, and records `errors: not configured` elsewhere; walwarden lists `live` only;
+   (f) the probe's credential reads are attributed as in entry 1 (f). Acceptance test:
+   `tests/test_error_verdict.py` on the port's strict fake: a candidate within the margin
+   passes; above it fails; no candidate sample fails; source down fails; no predecessor uses
+   `max-rate`; a predecessor with a baseline below `min-sample`, or with none, fails
+   `no_baseline_sample` even when the candidate is under `max-rate`; an unlisted stage records
+   not configured; and a canary and a rollback test showing 246 and 249 weigh the failed probe
+   unchanged. Open points: the walwarden figures (window, margins, sample, ceiling), how the
+   probe waits out the window within 249's lease, the record's field names, the sequencing of
+   adding `[errors.check]` to a product whose live release does not yet report (point (4).3).
