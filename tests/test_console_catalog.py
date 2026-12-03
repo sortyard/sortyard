@@ -106,6 +106,8 @@ _JOIN = re.compile(r"""(["'`])\s*\+\s*(["'`])""")
 # Ways to build a property name at run time, and the name fragments a sink is assembled from.
 _DYNAMIC = re.compile(
     r"(?<=[\w)\]])\s*\??\.?\s*\[[^\]\n]*(?:\+|\$\{)"  # a computed member key being concatenated
+    r"|(?<=[\w)\]])\s*\??\.?\s*\[[^\]\n]*\("  # a computed member key built by a call
+    r"|\.\s*(?:concat|join|repeat|replace|replaceAll|slice|substring|substr|reverse)\s*\("
     r"|fromCharCode|fromCodePoint|\batob\b|Reflect\s*\.\s*get|getOwnPropertyDescriptor"
     r"|\beval\s*\(|new\s+Function"
 )

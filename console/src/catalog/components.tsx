@@ -55,7 +55,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
 /** Whether a raw component (as sent) satisfies the schema's constraints for its type. */
 export function isValidComponent(raw: unknown): boolean {
   const name = (raw as { component?: unknown } | null)?.component;
-  const check = typeof name === "string" ? VALID[name] : undefined;
+  const check = typeof name === "string" && Object.hasOwn(VALID, name) ? VALID[name] : undefined;
   if (!check || !check.safeParse(raw).success) return false;
   // The route list is the schema's: a literal route outside it is invalid; a path is resolved later.
   const route = (raw as { route?: unknown }).route;
@@ -205,7 +205,8 @@ const LINK_BIND = {
   // not make the processor discard the whole surface.
   // `value` likewise: a missing or numeric value must reach the literal fallback, not make the
   // processor discard the whole surface with its valid siblings.
-  params: z.array(z.object({ name: z.unknown(), value: z.union([Text, z.unknown()]) })).optional(),
+  // A null or scalar element must reach the fallback too (paramList drops it), not discard the surface.
+  params: z.array(z.union([z.object({ name: z.unknown(), value: z.union([Text, z.unknown()]) }), z.null()]).catch(null)).optional(),
   url: Url.optional(),
 };
 

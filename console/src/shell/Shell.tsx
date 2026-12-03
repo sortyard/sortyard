@@ -176,7 +176,7 @@ export function Shell({
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {children}
+            {noView ? null : children}
           </section>
         </main>
       </div>

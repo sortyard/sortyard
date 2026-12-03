@@ -26,13 +26,22 @@ type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-ex
 const defs = schema.$defs as Record<string, Json>;
 const TEXTISH = new Set(["#/$defs/TextValue", "#/$defs/UrlValue", "#/$defs/RouteValue"]);
 
-/** Paths (`["params", "*", "value"]`) of every prop the schema types Text, Url or Route. */
+const BRANCHES = ["oneOf", "anyOf", "allOf"] as const;
+const same = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** Paths (`["params", "*", "value"]`) of every prop the schema types Text, Url or Route, through
+ * $ref, oneOf/anyOf/allOf, items and properties. */
 function textPaths(node: Json, prefix: string[] = []): string[][] {
   if (node.$ref) return TEXTISH.has(node.$ref) ? [prefix] : textPaths(defs[node.$ref.replace("#/$defs/", "")], prefix);
-  if (node.type === "array") return textPaths(node.items, [...prefix, "*"]);
-  return Object.entries((node.properties ?? {}) as Record<string, Json>)
-    .filter(([k]) => k !== "id" && k !== "component")
-    .flatMap(([k, v]) => textPaths(v, [...prefix, k]));
+  const found: string[][] = [];
+  for (const key of BRANCHES) for (const b of (node[key] ?? []) as Json[]) found.push(...textPaths(b, prefix));
+  if (node.items) found.push(...textPaths(node.items, [...prefix, "*"]));
+  // Only the component's own `id` and `component` are structural; a nested prop may use those names.
+  for (const [k, v] of Object.entries((node.properties ?? {}) as Record<string, Json>)) {
+    if (prefix.length === 0 && (k === "id" || k === "component")) continue;
+    found.push(...textPaths(v, [...prefix, k]));
+  }
+  return found.filter((p, i) => found.findIndex((q) => same(p, q)) === i);
 }
 
 /**
@@ -40,17 +49,24 @@ function textPaths(node: Json, prefix: string[] = []): string[][] {
  * null off the selected path: the hostile string is injected into the selected prop only, so a
  * sibling that still renders cannot make the selected prop's assertion pass.
  */
-function build(node: Json, path: string[] | null, leaf: unknown): unknown {
+function build(node: Json, path: string[] | null, leaf: unknown, top = true): unknown {
   if (node.$ref && TEXTISH.has(node.$ref)) return path !== null && path.length === 0 ? leaf : "x";
-  if (node.$ref) return build(defs[node.$ref.replace("#/$defs/", "")], path, leaf);
-  if (node.type === "array") return path === null || path.length === 0 ? [] : [build(node.items, path.slice(1), leaf)];
+  if (node.$ref) return build(defs[node.$ref.replace("#/$defs/", "")], path, leaf, top);
+  for (const key of BRANCHES) {
+    const branches = (node[key] ?? []) as Json[];
+    if (!branches.length) continue;
+    // The branch that holds the selected path (the first one off the path).
+    const pick = path === null ? branches[0] : (branches.find((b) => textPaths(b).some((p) => same(p, path))) ?? branches[0]);
+    return build(pick, path, leaf, top);
+  }
+  if (node.type === "array") return path === null || path.length === 0 ? [] : [build(node.items, path.slice(1), leaf, false)];
   if (node.type === "object") {
     const out: Json = {};
     for (const k of node.required ?? []) {
-      if (k === "id" || k === "component") continue;
-      out[k] = build(node.properties[k], path !== null && path[0] === k ? path.slice(1) : null, leaf);
+      if (top && (k === "id" || k === "component")) continue;
+      out[k] = build(node.properties[k], path !== null && path[0] === k ? path.slice(1) : null, leaf, false);
     }
-    if (path !== null && path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf);
+    if (path !== null && path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf, false);
     return out;
   }
   return "p";
@@ -123,9 +139,12 @@ function textNodes(container: Node): string[] {
 describe.each(REGISTRY)("$name", (entry) => {
   const paths = textPaths(defs[entry.name]);
   test("its Text and Url props are found in the schema", () => {
-    const props = Object.keys(defs[entry.name].properties).filter((k) => k !== "id" && k !== "component");
-    const textual = props.filter((k) => paths.some((p) => p[0] === k));
-    expect(textual.length === 0 ? true : paths.length > 0).toBe(true);
+    // Every prop the schema types Text, Url or Route, in any composition, is among the paths.
+    for (const k of Object.keys(defs[entry.name].properties)) {
+      if (k === "id" || k === "component") continue;
+      if (/TextValue|UrlValue|RouteValue/.test(JSON.stringify(defs[entry.name].properties[k])))
+        expect(paths.some((p) => p[0] === k), k).toBe(true);
+    }
     if (entry.name !== "Column" && entry.name !== "Row" && entry.name !== "Card") expect(paths.length).toBeGreaterThan(0);
   });
 
@@ -299,4 +318,22 @@ describe("the shipped App", () => {
     expect(container.textContent).toContain("<b>w</b>@here");
     expect(container.querySelector("b")).toBeNull();
   });
+});
+
+// A malformed Link param (null, a scalar, a list) renders the Link's literal fallback and never
+// makes the processor discard the surface: the valid sibling still shows.
+describe("a rejected Link param does not blank the surface", () => {
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    test.each([null, 1, "s", true, [], {}, { name: "id" }])(`${shapeName}: %j`, (junk) => {
+      const comps = [
+        { id: "root", component: "Column", children: ["bad", "ok"] },
+        { id: "bad", component: "Link", label: "bad link", route: "/overview", params: [junk] },
+        { id: "ok", component: "Text", text: "sibling" },
+      ];
+      const { container } = render(<Surfaces messages={shape(comps, {})} />);
+      expect(container.textContent).toContain("sibling");
+      expect(container.textContent).toContain("bad link");
+      expect(container.querySelector("a")).toBeNull();
+    });
+  }
 });
