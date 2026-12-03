@@ -71,6 +71,8 @@ def test_an_approve_verdict_with_what_it_checked_and_ran_is_an_approval() -> Non
     assert entry._verdict("Read it.\n" + json.dumps(verdict), HEAD) == {
         "outcome": "approved",
         "head": HEAD,
+        "checked": CHECKED,
+        "evidence": EVIDENCE,
     }
 
 
@@ -150,4 +152,5 @@ def test_a_steered_bare_approval_through_the_real_entry_point_is_a_failed_result
     backed = json.dumps({"verdict": "approve", "checked": CHECKED, "evidence": EVIDENCE})
     supported = made | {"agent": agent_command(tmp_path, f"say:{backed}", name="seen2")}
     status, text = run_worker(tmp_path / "job2", supported)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": head})
+    approved = {"outcome": "approved", "head": head, "checked": CHECKED, "evidence": EVIDENCE}
+    assert (status, json.loads(text)) == (0, approved)
