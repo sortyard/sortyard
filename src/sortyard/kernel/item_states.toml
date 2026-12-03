@@ -102,7 +102,7 @@
 # `capacity_wait`; DECISIONS.md SY-DEC-017).
 #
 # dependency:github-actions (checking, final-check): at each checking limit the lane reads the CI
-# provider's status first; the final limit goes to final-check, a one-second stay whose look reads
+# provider's status first; the final limit goes to final-check, a one-minute stay (longer than the status read's ten seconds) whose look reads
 # it once more before the decision, so the decision comes when it did on main, from the state
 # `checking` with the action rerun-checks (a policy that matches those still applies). Not
 # operational: the observation is dependency-unavailable, and the item waits on that need.
@@ -171,7 +171,7 @@ next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting"
 
 [states.final-check]
 owner = "ci-adapter"
-limit = "1s"
+limit = "1m"
 default = { to = "decision", action = "rerun-checks" }
 reason = "checks-watched"
 next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }

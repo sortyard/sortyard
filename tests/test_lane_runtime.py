@@ -1364,12 +1364,12 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         w.fake.check(w.repo, pull.head, "test", None)
         assert look(final) is None  # a head with a run is read the ordinary way
         # The final limit is a stay of its own, read like the retry: never a decision first, and
-        # a short one, so that with the status unread the decision is where main has it.
+        # longer than the status read's timeout, and its decision resumes checking.
         retries, last = table.state("checking").default, table.state("final-check").default
         assert retries and retries.to == "final-check" and last and last.to == "decision"
         assert last.action == retries.action == "rerun-checks"
         final_limit = table.state("final-check").limit
-        assert final_limit and final_limit.duration and final_limit.duration.total_seconds() <= 1
+        assert final_limit and final_limit.duration and final_limit.duration.total_seconds() >= 10
         assert table.state("final-check").next == table.state("checking").next
         status[0] = True
         with (

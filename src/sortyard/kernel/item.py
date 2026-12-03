@@ -268,7 +268,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
 
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
-ASKED_AS = {"final-check": "checking"}  # its decision is asked as checking's
+ASKED_AS = {"final-check": "checking"}  # its decision is asked as, and resumes, checking
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
@@ -416,7 +416,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if state.decision:
             question = {
                 **who,
-                "state": origin and ASKED_AS.get(origin.name, origin.name),
+                "state": origin.name if origin else None,
                 "cause": move["cause"],
                 **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
                 "detail": detail,
@@ -541,7 +541,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
 
-        origin = state
+        origin = table.state(ASKED_AS.get(state.name, state.name))
         if outcome is not None and outcome[0] == REQUESTED:
             interrupted = (state.name, dispatch, deadline)
             move = {**here, "cause": "request", "request": outcome[1]}

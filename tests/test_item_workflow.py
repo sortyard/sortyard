@@ -250,11 +250,11 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
     fakes = Fakes(
         script={
             "reviewing": [SILENT, SILENT],
-            "checking": [None, SILENT, SILENT],
+            "checking": [None, SILENT, SILENT, None],
             "final-check": [SILENT],
         }
     )
-    fakes.script["checking"][0] = HAPPY["checking"]
+    fakes.script["checking"][0] = fakes.script["checking"][3] = HAPPY["checking"]
     half_hour, ten_minutes = timedelta(minutes=30), timedelta(minutes=10)
 
     async def scenario() -> Any:
@@ -286,9 +286,9 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
             await k.clock.advance(ten_minutes)
             # The final limit is final-check's stay, which reads the provider once more.
-            one_timer(await k.idle_in(identifier, "final-check"), timedelta(seconds=1))
-            await k.clock.advance(timedelta(seconds=1))
-            # The decision (table default: resume) sends it back to final-check, which is green.
+            one_timer(await k.idle_in(identifier, "final-check"), timedelta(minutes=1))
+            await k.clock.advance(timedelta(minutes=1))
+            # The decision (table default: resume) sends it back to checking, which is green.
             return await k.result(identifier)
 
     result = asyncio.run(scenario())
@@ -328,15 +328,15 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
         (1, "outcome", None),
         (2, "outcome", None),
         (3, "limit", "rerun-checks"),
+        (4, "decision", None),  # the final limit's decision resumes checking
     ]
     assert [(c["cause"], c["action"]) for c in fakes.calls_for("final-check")] == [
         ("limit", "rerun-checks"),
-        ("decision", None),
     ]
     assert fakes.states() == [
         *["admitted", "preflight", "building", "checking"],
         *["reviewing", "reviewing", "fixing", "checking", "checking", "final-check", "decision"],
-        *["final-check"],
+        *["checking"],
         *["reviewing", "merging", "merged"],
     ]
 
