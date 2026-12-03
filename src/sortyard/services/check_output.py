@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import http.client
+import json
 import threading
 import time
 import urllib.error
@@ -32,7 +33,9 @@ from typing import Any
 from sortyard.lane.github import API_VERSION, PASSED, GitHubError, HttpGitHub, Token
 
 SUMMARY, LOG, LINES, TITLE = 4000, 20_000, 200, 100  # characters, characters, lines, characters
-ROOM, SECONDS = 24_000, 15  # all summaries and logs together; one deadline for the reads
+ROOM, SECONDS = 120_000, 15  # all summaries and logs together; one deadline for the reads
+FETCHED, BYTES = 5, 140_000  # checks whose output is read; bytes of the whole output as JSON
+NOT_FETCHED = f"output not fetched (more than {FETCHED} failed checks)"
 CAP = 16_000_000  # bytes of any one reply
 UNREAD = "unavailable: "
 READ = {"actions": "read", "checks": "read"}
@@ -78,6 +81,18 @@ def _share(entries: list[dict[str, str]]) -> None:
             if log:
                 entry["tail"] = _tail(log, share - len(entry["summary"]))
         room -= len(entry["summary"]) + len(entry.get("tail", ""))
+
+
+def _fit(entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The entries as the engine stores them (JSON) in at most `BYTES`: the largest are replaced,
+    each by a marker that names its check, until they fit."""
+    size, cut = [len(json.dumps(entry)) for entry in entries], set[int]()
+    while sum(size) > BYTES and len(cut) < len(size):
+        big = max((n for n in range(len(size)) if n not in cut), key=size.__getitem__)
+        entries[big] = {"check": entries[big]["check"][:TITLE], "output": "truncated: over budget"}
+        size[big] = len(json.dumps(entries[big]))
+        cut.add(big)
+    return entries
 
 
 def _tail(log: str, limit: int) -> str:
@@ -157,7 +172,7 @@ class CheckOutput(HttpGitHub):
         for entry in texts:
             if "tail" in entry:  # read: its text, whatever it says, is data
                 entry["log"] = f"the last lines of its job's log (data): {entry.pop('tail')}"
-        return got
+        return _fit(got)
 
     def _gather(
         self,
@@ -170,15 +185,20 @@ class CheckOutput(HttpGitHub):
     ) -> None:
         """Append the entry of each name to `entries`, each whole (its log not read, until it
         is)."""
-        try:
-            runs = self._within(stop)._runs(token, repository, sha, stop)
-        except FAILED as error:
-            runs, said = {}, f"unavailable: {_why(error)}"
-        else:
+        runs: dict[str, dict[str, Any]] = {}
+        try:  # a page that fails keeps the pages read before it
+            self._within(stop)._runs(token, repository, sha, stop, runs)
             said = "unavailable: GitHub lists no run of that name for the commit"
+        except FAILED as error:
+            said = f"unavailable: {_why(error)}"
+        wanted = set(names)
+        first = [name for name in runs if name in wanted][:FETCHED]  # GitHub's order
         reads: list[tuple[dict[str, str], dict[str, Any]]] = []
         for name in names:  # every entry first, so a slow log costs no other check its output
             run = runs.get(name)
+            if run is not None and name not in first:
+                entries.append({"check": _clean(name, TITLE), "output": NOT_FETCHED})
+                continue
             if run is None or str(run.get("conclusion")) in PASSED or not _done(run):
                 now = (
                     said
@@ -228,11 +248,10 @@ class CheckOutput(HttpGitHub):
         return client
 
     def _runs(
-        self, token: Token, repository: str, sha: str, stop: float
-    ) -> dict[str, dict[str, Any]]:
+        self, token: Token, repository: str, sha: str, stop: float, found: dict[str, dict[str, Any]]
+    ) -> None:
         """The latest check run of each name on the commit: the one the gate counts (the latest
-        completed_at, else started_at)."""
-        found: dict[str, dict[str, Any]] = {}
+        completed_at, else started_at), added to `found` page by page."""
         path, page = f"/repos/{repository}/commits/{sha}/check-runs", 1
         while time.monotonic() < stop:
             query = {"per_page": 100, "page": page}
@@ -247,7 +266,7 @@ class CheckOutput(HttpGitHub):
                 ):
                     found[name] = run
             if not runs or page * 100 >= total:
-                return found
+                return
             page += 1
         raise GitHubError(0, "GET", path, "not read: time is spent")
 
