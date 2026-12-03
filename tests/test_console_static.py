@@ -1,9 +1,16 @@
-"""Acceptance: the API serves the packaged console bundle at /console/, without a token."""
+"""Acceptance: the API serves the console bundle at /console/, without a token, and an install
+with no built bundle says so there (SY-DEC-030).
+
+The serving is tested on a bundle laid out as `npm run build` lays it out, in a temporary
+directory: the real build is a build output, checked by tests/test_console_bundle.py and by
+the image smoke in ci.yml."""
 
 from __future__ import annotations
 
 import gzip
 import http.client
+import json
+import pathlib
 import threading
 from collections.abc import Iterator
 
@@ -11,9 +18,28 @@ import pytest
 
 from sortyard.services import api
 
+ASSET = "index.hash-AbCd1234.js"
+
 
 @pytest.fixture
-def port() -> Iterator[int]:
+def built(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    """A bundle as the build lays it out: index.html and a hashed asset, each with a .gz."""
+    static = tmp_path / "static"
+    (static / "assets").mkdir(parents=True)
+    files = {
+        "index.html": b'<!doctype html><script type="module" src="./assets/'
+        + ASSET.encode()
+        + b'"></script>',
+        f"assets/{ASSET}": b"console.log('sortyard console');\n" * 20,
+    }
+    for name, data in files.items():
+        (static / name).write_bytes(data)
+        (static / f"{name}.gz").write_bytes(gzip.compress(data))
+    monkeypatch.setattr(api, "CONSOLE_ROOT", static)
+    return static
+
+
+def serve() -> Iterator[int]:
     def no_db() -> object:
         raise OSError("no database in this test")
 
@@ -29,6 +55,28 @@ def port() -> Iterator[int]:
         server.server_close()
 
 
+@pytest.fixture
+def port(built: pathlib.Path) -> Iterator[int]:
+    yield from serve()
+
+
+def test_an_install_without_the_console_serves_the_rest_and_says_why(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pip install` from git carries no bundle: the API starts, and /console/ answers 503
+    with the reason instead of failing."""
+    monkeypatch.setattr(api, "CONSOLE_ROOT", tmp_path / "missing")
+    for port in serve():
+        for path in ("/console/", "/console/assets/index.hash-AbCd1234.js", "/console/x/y"):
+            status, h, body = get(port, path)
+            assert status == 503, (path, status)
+            answer = json.loads(body)
+            assert answer["error"] == "console_not_built" and "npm run build" in answer["detail"]
+            assert h["X-Content-Type-Options"] == "nosniff"
+        assert get(port, "/healthz")[0] == 200
+        assert get(port, "/v1/workspaces/ws/tasks")[0] in (401, 403)
+
+
 def get(port: int, path: str, **headers: str) -> tuple[int, http.client.HTTPMessage, bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -40,7 +88,7 @@ def get(port: int, path: str, **headers: str) -> tuple[int, http.client.HTTPMess
 
 
 def asset() -> str:
-    return next((api.CONSOLE_ROOT / "assets").glob("*.js")).name
+    return ASSET
 
 
 def test_index_client_route_and_asset(port: int) -> None:

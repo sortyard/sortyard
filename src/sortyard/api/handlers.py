@@ -28,7 +28,7 @@ from sortyard import models
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
-from sortyard.api.subscription_ports import CodexIssuer
+from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
@@ -90,6 +90,9 @@ class CredentialAccess:
     #: The Codex issuer the subscription sign-in reaches (subscriptions.py); None: the
     #: Codex sign-in operations answer 503.
     codex: CodexIssuer | None = None
+    #: The API's side of the Claude sign-in channel; None: no sign-in image is configured
+    #: (kernel.signIn.image), and startClaudeSignIn answers 503.
+    claude: ClaudeChannel | None = None
 
 
 @dataclass

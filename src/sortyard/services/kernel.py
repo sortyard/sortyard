@@ -90,6 +90,7 @@ from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import Provider, WorkerConfig
+from sortyard.services import sign_in_launcher
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
@@ -328,6 +329,10 @@ async def serve(
             runtime.observer(engine).run(settings.interval, sleep), name="observer"
         ),
     ]
+    jobs = settings.jobs()
+    launcher = sign_in_launcher.from_env(jobs) if isinstance(jobs, KubeJobs) else None
+    if launcher is not None:
+        tasks.append(asyncio.create_task(launcher.run(settings.interval, sleep), name="sign-in"))
     stopping: asyncio.Task[Any] = asyncio.create_task(stop.wait())
     log.info("sortyard-kernel serving lanes %s", sorted(settings.lanes))
     try:

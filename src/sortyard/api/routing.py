@@ -194,4 +194,5 @@ _BODY_REQUIRED = {
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
+    "submitClaudeSignIn",
 }  # fmt: skip
