@@ -8,7 +8,7 @@ set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
-paths=(console src/sortyard/console/static)
+paths=(console src/sortyard/console/static spec/console-catalog.schema.json spec/console-catalog.cases.json)
 
 on_main() {
   # On main: the branch is main, or a detached HEAD is origin/main itself.
@@ -39,7 +39,7 @@ if [ -z "$base" ] && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; th
 fi
 
 if [ -n "$base" ]; then
-  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others --exclude-standard -- console; git ls-files --others -- src/sortyard/console/static)"
+  changed="$(git diff --name-only "$base" -- "${paths[@]}"; git ls-files --others --exclude-standard -- console spec/console-catalog.schema.json spec/console-catalog.cases.json; git ls-files --others -- src/sortyard/console/static)"
   if [ -z "$changed" ]; then
     echo "console-ci: console/ and static/ match the base; nothing to build"
     exit 0

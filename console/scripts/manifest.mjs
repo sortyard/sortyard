@@ -29,6 +29,8 @@ function walk(dir, skip = () => false) {
 
 const rel = (base, path) => relative(base, path).split(sep).join("/");
 
+const EXTERNAL = ["../spec/console-catalog.schema.json"];
+
 // Sources: every file under console/ that git tracks or would add (ignored files such as .DS_Store and
 // node_modules are not sources), package-lock.json included.
 function sourceDigest() {
@@ -41,7 +43,8 @@ function sourceDigest() {
     .split("\0")
     .filter((f) => f && existsSync(join(consoleDir, f)));
   const files = [...new Set(listed)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))); // code point order, as pytest's sorted()
-  for (const f of files) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
+  // Inputs outside console/ the renderer imports (twin of EXTERNAL in tests/test_console_bundle.py).
+  for (const f of [...files, ...EXTERNAL]) h.update(`${f}\0${sha256(readFileSync(join(consoleDir, f)))}\n`);
   return h.digest("hex");
 }
 
