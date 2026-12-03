@@ -19,6 +19,7 @@ from urllib.parse import parse_qsl, unquote
 import psycopg
 
 from sortyard.api import auth, credentials, handlers, permissions
+from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
 
 log = logging.getLogger("sortyard.api")

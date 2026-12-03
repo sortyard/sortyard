@@ -1,10 +1,14 @@
 import { useState } from "react";
 import type { Session } from "../shell/session";
+import { ApiKeys } from "./ApiKeys";
 import { Providers } from "./Providers";
 
 // Settings: fixed, hand-built screens (I96), never agent-generated views. Later pages
 // (Subscriptions, API keys) are added to PAGES.
-const PAGES = [{ id: "providers", label: "Providers" }] as const;
+const PAGES = [
+  { id: "providers", label: "Providers" },
+  { id: "api-keys", label: "API keys" },
+] as const;
 type PageId = (typeof PAGES)[number]["id"];
 
 export function Settings({ session }: { session: Session }) {
@@ -25,6 +29,7 @@ export function Settings({ session }: { session: Session }) {
         ))}
       </nav>
       {page === "providers" && <Providers session={session} />}
+      {page === "api-keys" && <ApiKeys session={session} />}
     </div>
   );
 }

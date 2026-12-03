@@ -11,6 +11,8 @@ export interface ProviderEntry {
   effort: string | null;
   source: "stored" | "default";
   applied: boolean;
+  // Why the stage does not run on this entry (applied false), from the API; null when it does.
+  reason?: string | null;
   updated_by: { kind?: string; id?: string } | null;
   updated_at: string | null;
 }

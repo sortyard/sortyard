@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ from sortyard import models
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
+from sortyard.api.subscription_ports import CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
@@ -85,6 +87,9 @@ class CredentialAccess:
     #: The workspace the credentials belong to; None: none is configured (every credential
     #: operation answers 503).
     workspace: str | None = None
+    #: The Codex issuer the subscription sign-in reaches (subscriptions.py); None: the
+    #: Codex sign-in operations answer 503.
+    codex: CodexIssuer | None = None
 
 
 @dataclass
@@ -1326,9 +1331,10 @@ def renew_session(req: Request) -> Reply:
 
 # --- the provider configuration (owner intent I96) ------------------------------------------
 #
-# Which provider, model and effort each kind of work runs on. Stored and served here only:
-# worker Jobs start using it in sy-kernel-provider-argv, so until then every entry is reported
-# `applied: false`.
+# Which provider, model and effort each kind of work runs on. Worker Jobs of kind build, fix and
+# review use it where the chart has a template for the provider (SORTYARD_WORKER_PROVIDERS lists
+# them): `applied: true`. Otherwise the Job runs kernel.worker.agents and the entry says why.
+# No view Job runs yet, so a view entry is never applied.
 
 PROVIDER_STAGES = ("build", "fix", "review", "view")
 PROVIDERS = ("claude", "codex")
@@ -1348,6 +1354,18 @@ _PROVIDER_ROW = (
 
 
 def _provider_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:
+    entry = _stored_entry(stage, row)
+    if stage == "view":
+        why = "no view Jobs yet"
+    elif entry["provider"] in os.environ.get("SORTYARD_WORKER_PROVIDERS", "").split(","):
+        return {**entry, "applied": True, "reason": None}
+    else:
+        why = f"the chart has no kernel.worker.providers.{entry['provider']} template: Jobs run "
+        why += f"kernel.worker.agents.{stage}, and fail when it has none"
+    return {**entry, "reason": why}
+
+
+def _stored_entry(stage: str, row: Mapping[str, Any] | None) -> Doc:
     if row is None:
         provider, model, effort = PROVIDER_DEFAULTS[stage]
         return {
