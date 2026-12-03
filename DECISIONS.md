@@ -1799,3 +1799,331 @@ this record does not settle it.
   503 `console_not_built` with how to build it (`tests/test_console_static.py`).
 - **To reverse:** commit `static/` again (drop it from .gitignore and .dockerignore) and bring
   back the rebuild comparison.
+
+## SY-DEC-031 — A product's errors: one error-source port, items for new groups after promote, an error-rate check in the release contract (2026-12-03)
+
+- **Context:** SORTYARD item `sy-prodfeedback-design-34` (design; origin: owner intent I99,
+  Sortyard's next capabilities). Sortyard learns that a release went wrong only from a failed
+  probe: a release that serves the right commit and answers its checks while throwing errors at
+  its users passes, and the errors reach nobody's queue. This record decides how a product's
+  error tracker (Sentry, SigNoz) feeds the release verdict and the triage queue. Doc-only: it
+  changes no code; its "Build entries" section is applied to the backlog by the build lead after
+  the merge.
+  **The release side is removed (SY-DEC-027).** The product file, the release contract, the
+  prober and the release workflow this record extends are not on `main`; SY-DEC-027 keeps
+  SY-DEC-018 as the design to start from and git history keeps the code. This record does not
+  restore them. It names the paths they had (`src/sortyard/release/products/<product>.toml`,
+  `src/sortyard/release/contracts/<product>.toml`) as the homes of what it adds; the build
+  entries that need the release workflow (4 and 5) depend on the release items that bring it
+  back (SY-V3-RELEASE-CANARY, sortyard-246; SY-V3-ROLLBACK-LEASE, sortyard-249), and the
+  entries that do not (1 to 3) land without it.
+- **Choice:**
+
+  **(1) The error-source port.**
+  1. A port in core, `sortyard.errors.ports.ErrorSource`, with adapters discovered as Python
+     entry points in the group **`sortyard.error_sources`**, selected by the `adapter` named in
+     the product file (point (2)), as credential stores (`sortyard.credential_stores`), auth
+     providers (SY-DEC-028 (1)) and usage parsers (SY-DEC-029 (6)) are. An unknown adapter name
+     refuses the product file at load. The package `src/sortyard/errors/` is imported by the
+     release workflow and its watch (points (3), (4)) and by nothing in the counted kernel
+     (`engine`, `kernel`, `lane`); core imports no provider SDK (an architecture-boundary test
+     holds it). Adapters talk HTTP on the standard library, as the GitHub and Kubernetes
+     clients do.
+  2. **Port signature** (all times timezone-aware UTC; a naive time is a `ValueError`):
+     - `new_groups(source: ErrorSourceRef, release: str, since: datetime) -> list[ErrorGroup]`:
+       the groups whose **first** event is in `release` and at or after `since`.
+       `ErrorGroup` is `fingerprint: str`, `title: str`, `count: int` (events in `release`
+       since `since`), `users: int | None` (distinct users, `None` where the source does not
+       count them), `first_seen: datetime`, `release: str`, `link: str` (an https URL to the
+       group in the source's UI).
+     - `rate(source: ErrorSourceRef, release: str, window: Window) -> ErrorRate`, where
+       `Window` is `start`, `end` (end exclusive, `end > start`). `ErrorRate` is `events: int`
+       (error events), `denominator: int` (requests or sessions in the window), `basis:
+       "requests" | "sessions"` (which one; one adapter answers one basis for a given source,
+       never a mix) and `rate: float | None` (`events / denominator`, `None` when the
+       denominator is 0).
+     - Both raise **`ErrorSourceUnavailable(reason)`** for anything that is not an answer (the
+       source unreachable, a refused credential, a rate limit, a response it cannot read). An
+       adapter never answers an empty list or a zero rate for a failed read.
+     - `ErrorSourceRef` is the product file's `[errors]` table (point (2)) plus the credential
+       read from its slot; the port receives the value, it never opens the store itself.
+     - `fingerprint` is opaque to core and stable across calls: the adapter prefixes it with
+       its own name and project (`sentry:<organization>/<project>:<issue id>`), so two sources
+       never share one. `release` is the full 40-character commit sha the release was built
+       from: the product reports it as the release (Sentry `release`, SigNoz/OpenTelemetry
+       `service.version`). A product that names its releases otherwise is not supported by this
+       record.
+  3. **Adapters:** `sortyard.errors.sentry:SentrySource` (Sentry's REST API: issues filtered by
+     first release, and the release's session or transaction counts for the denominator) and
+     `sortyard.errors.signoz:SignozSource` (SigNoz's query API: exceptions grouped by their
+     fingerprint, server-span counts for the denominator). Both read a configurable base `url`,
+     so self-hosted and cloud instances take the same adapter.
+  - **Rejected:** one generic `query(text)` method (every provider's query language would leak
+    into core and the verdict); a Sentry or SigNoz webhook (Sortyard has no inbound webhook
+    receiver, AGENTS.md, and a missed delivery would be a missed error: polling a window can be
+    re-read); ingesting OpenTelemetry or Sentry events into Sortyard (Sortyard would become an
+    error store); vendor SDKs (the Sentry SDK reports errors, it does not read them, and an SDK
+    per provider puts dependencies in core); Sentry only (SigNoz is the self-hosted, open-source
+    option the open-source rule of SY-DEC-028 asks to be first-class); a per-group rate method
+    (see (3), rejected there); a `rate` that answers 0 for no traffic (a zero would read as a
+    healthy release, point (4).4).
+
+  **(2) Where a product names its source.**
+  1. In the product's release file, **`src/sortyard/release/products/<product>.toml`** (SY-DEC-020's
+     product file), a table:
+     ```toml
+     [errors]
+     adapter = "sentry"            # an entry point of sortyard.error_sources
+     url = "https://sentry.io"
+     project = "noncelogic/walwarden-web"   # sentry: <organization>/<project>; signoz: service.name
+     environment = "production"
+     credential = "default"        # the name in the kind errors/<adapter>
+     lane = "walwarden"            # the lane triage items are admitted to (point (3))
+     ```
+     plus the watch's own keys of point (3). The loader refuses unknown keys, as the release
+     contract's loader refused them (a misspelt key would otherwise watch nothing). A product
+     without `[errors]` has no watch and no error check (point (4).5). One product, one source:
+     a product whose sites report to separate projects is an open point of `sy-errors-port`.
+  2. **The credential slot:** two new fixed kinds in `sortyard.secrets.slots.KINDS`,
+     **`errors/sentry`** (file `SENTRY_AUTH_TOKEN`, an organization or internal-integration
+     token, read scopes only) and **`errors/signoz`** (file `SIGNOZ_API_KEY`), set through the
+     existing write-only operations (`setCredential` on `/credentials/errors/sentry/<name>`),
+     admin only, never read by the API, read only by kernel-side code (the release worker), as
+     slots.py already rules for every kind. They are **workspace-shared only** (SY-DEC-028 (3)):
+     the watch and the probe act for the product, under no principal, so there is no personal
+     credential to prefer; a personal error-source credential is refused.
+  - **Rejected:** the lane capability file (a lane is where work is built and can hold several
+    repositories; the error source belongs to what runs, the product); new API operations and a
+    table for product configuration (a second home for what the release file already holds,
+    and a source that changes with no review; a later change if products outgrow package data);
+    the chart's values, as the red-main watch file is (the release worker reads the product
+    file already; two files for one product drift); the token in the product file or an
+    environment variable (credentials live in the store, SY-DEC-028, and the product file is
+    in git); a byok kind (byok is a model provider's key, which the precedence of SY-DEC-028
+    (3) resolves per stage; an error source is not a stage's provider).
+
+  **(3) Which errors become items.**
+  1. **Trigger:** a **promotion** of a product's release, as the release workflow records it
+     (the release, its commits and merged items from the release record of SY-DEC-020, the
+     previous live release, and the time traffic moved). At promotion the release workflow
+     starts one child workflow, the **watch**, id `sortyard-errors-<product>-<release>` (so a
+     replayed or repeated start starts one), on the same engine and task queue. The watch runs
+     `[errors] watch-seconds` (default 86,400) after promotion, calling `new_groups(source,
+     release, promoted_at)` every `poll-seconds` (default 300). It ends early, after one last
+     poll, when a newer release of the product is promoted (that release's watch takes over:
+     a group whose first event is in the older release is still the older release's) or when
+     the release is rolled back.
+  2. **What becomes an item:** a group returned by `new_groups` whose `count` is at least
+     `[errors] item-min-events` (default 3: one stray event from a single client is not an
+     item) becomes one **triage item admitted through the API** (`admitItem`), as the red-main
+     observer admits (SY-DEC-014): an API client outside the counted kernel, with a short-lived
+     operator token for the product lane's role binding. Its spec carries
+     `incident = {kind = "error-group", product, adapter, fingerprint, release, previous_release,
+     first_seen, count, users, link, title}` and names the release's commits and merged items
+     (the release record), so the agent starts from the change that introduced the error.
+  3. **Deduplicated by fingerprint:** the item's id is fixed by the fingerprint,
+     `errors-<product>-<digest of fingerprint>`, so a second poll, a restarted watch or two
+     watches admit one item (the API answers 200 to the same admission), and a group is
+     answered once for its life, not once per release. While its item is open, the watch records
+     the group's later figures at most once per watch, at its end, as evidence (a
+     `requestItemChange` with the answer `resume`, SY-DEC-014's evidence form). An item withdrawn
+     or ended is not admitted again for the same fingerprint (the API refuses the id): a
+     regression of a fixed group is the source's "regressed" state, not a new group, and is not
+     in scope.
+  4. **Bounded:** at most `[errors] max-items` (default 5) items per release. Past the cap the
+     watch admits no more; the groups it did not admit are named in one evidence request on the
+     last item it admitted for that release. A bad release is one rollback (point (4)), not a
+     queue full of its symptoms (SY-DEC-015: churn goes to a person, not to the queue).
+  5. **"Rose past a threshold" is decided at release level, not per group.** A rise in the
+     error rate is the verdict's (point (4)): it fails the live probe and the release is rolled
+     back (sortyard-249). When that happens the release workflow admits **one** triage item for
+     the release, id `errors-<product>-rate-<release>`, `incident.kind = "error-rate"`, carrying
+     both rates, their windows and samples, and the release's commits. A release rolled back for
+     its rate gets that item and no per-group items after the rollback.
+  - **Rejected:** a standalone observer service polling the sources, as red-main does (it would
+    have to rediscover promotions, the previous release and the commit list that the release
+    workflow already holds durably, and keep its own state of what it has seen); one item per
+    new group with no floor or cap (a noisy release floods the queue); one item per release
+    listing every group (one agent cannot fix unrelated errors in one change, and a dedup by
+    release lets the same group reappear under every later release); a per-group rate rise
+    (the port would need a per-group rate on every adapter, and a group's share of traffic
+    moves with traffic; the release rate already answers "this release is worse"); watching
+    every release, not only promoted ones (a canary at zero weight, SY-DEC-018, sees only the
+    prober's traffic); items from the source's own alert rules (thresholds in a second place,
+    unreviewed).
+
+  **(4) The verdict: an error check in the release contract.**
+  1. The release contract, **`src/sortyard/release/contracts/<product>.toml`**, gains one
+     table:
+     ```toml
+     [errors.check]
+     stages = ["live"]             # the probes it runs in: "canary", "live" or both
+     window-seconds = 1800         # the candidate's window, and the baseline's
+     relative-margin = 0.5         # fail when candidate > baseline * (1 + relative) + absolute
+     absolute-margin = 0.001
+     min-sample = 500              # the least denominator a rate is read from, each side
+     max-rate = 0.02               # the ceiling when there is no baseline (point 3)
+     ```
+     Every key is required; the loader refuses an unknown one.
+  2. **The comparison:** the candidate's rate is `rate(source, candidate, [t, t + window))`,
+     with `t` the time the probe stage's traffic began (the promotion for `live`); the
+     baseline is `rate(source, previous_release, [t - window, t))`, the previous **live**
+     release over the same length just before. The check fails when the candidate's rate
+     exceeds `baseline × (1 + relative-margin) + absolute-margin`. The probe waits for the
+     window to close before it answers (the canary and live stages already wait for their
+     probes; the lease of sortyard-249 must be at least the window).
+  3. **No baseline:** the product's first release with a check, or a previous release whose
+     baseline denominator is below `min-sample`, is compared with `max-rate` alone. A missing
+     baseline never skips the check.
+  4. **No sample is fail-empty, never a pass:** a candidate whose denominator is below
+     `min-sample`, or a `rate` that raises `ErrorSourceUnavailable`, **fails** the check with
+     the reason `no_sample` or `source_unavailable` (and the figures it has). An unreachable
+     error source fails a probe as an unreachable site does.
+  5. **It is one check of the probe** (the prober of SORTYARD-247 as SY-DEC-018 designed it):
+     its result is part of the probe's pass or fail, in the probe's record with its figures.
+     SY-V3-RELEASE-CANARY (sortyard-246) and SY-V3-ROLLBACK-LEASE (sortyard-249) weigh the
+     probe as they already do, with **no change of their own**. A stage not listed in
+     `stages`, or a product without `[errors]`, runs no error check: the probe's record says
+     `errors: not configured`, which is not a pass of an error check. Walwarden lists `live`
+     only: its canary is at zero weight (SY-DEC-018 rejected weighted canary traffic), so a
+     canary-stage rate would always be `no_sample` and fail every release.
+  - **Rejected:** comparing with the previous release over the same window after promotion (it
+    has no traffic then); a fixed absolute threshold only (a product with a steady background
+    rate either always fails or never does); a relative margin only (a baseline of 0 makes any
+    single error a failure); passing when there is no sample or the source is down (the rule
+    this item was given: silence is not health); a separate "error verdict" weighed by its own
+    rule in 246 and 249 (it would change both; one probe answer keeps them as they are);
+    statistical tests (a stated margin is readable by a person deciding a rollback; a test can
+    replace the formula in a later record).
+  - **Limit, recorded:** the baseline window is the half hour before the candidate's, so a
+    product whose error rate swings with time of day can fail or pass on the clock; the margins
+    absorb it, and a product for which they do not names a longer window.
+
+  **(5) Strict fakes.**
+  1. **`tests/contracts/sentry/`** and **`tests/contracts/signoz/`**: the API description each
+     adapter is held to, vendored as `tests/contracts/github/` and `tests/contracts/kubernetes/`
+     are (a fragment of the provider's published description with the operations the adapter
+     calls, an `extract.py` that cuts it from the published file, and a README naming the
+     source and its version). A provider with no published machine-readable description has the
+     fragment written by hand from its documentation, the README naming the pages and the date
+     read; the build entry says which.
+  2. **`tests/fake_sentry.py`** and **`tests/fake_signoz.py`**: HTTP fakes held to those
+     fragments (as `tests/fake_github.py` is held to GitHub's): they refuse any operation, query
+     parameter or body field not in the fragment, a missing or wrong token, a time without an
+     offset, and answer the fragment's shapes only; tests set their groups, events and traffic
+     per release and can make them fail (5xx, 401, 429, a truncated body). The adapters' tests
+     run the real adapter against them over HTTP.
+  3. **`tests/error_source_fake.py`**, the port's strict fake for core tests (the watch, the
+     verdict): it serves only the groups and rates a test gave it, fails the test on a call for
+     a source, release or window it was not given, on a naive time, on `since` after now, and on
+     a window that does not match the contract; it can raise `ErrorSourceUnavailable`. A core
+     path that reads an empty answer as healthy, or calls the source outside the watch and the
+     probe, fails.
+  - **Rejected:** recorded live responses only (a recording proves one day's shape and lets a
+    request the provider would refuse pass); calling the providers in CI (a network and a
+    credential in every pull request).
+
+- **The extension boundary, its port and its strict fake:** the boundary is the entry-point
+  group `sortyard.error_sources`; the port is `sortyard.errors.ports.ErrorSource` with
+  `new_groups(source, release, since) -> list[ErrorGroup]` and `rate(source, release, window) ->
+  ErrorRate` (point (1).2); the strict fakes are `tests/error_source_fake.py` for the port and
+  `tests/fake_sentry.py`, `tests/fake_signoz.py` held to `tests/contracts/sentry/` and
+  `tests/contracts/signoz/` for the adapters (point (5)).
+- **Agreement with existing records:** SY-DEC-027 (the release side stays removed by this
+  record; entries 4 and 5 wait for the items that restore it); SY-DEC-018 (a zero-weight
+  canary, so the error check is configured per stage and walwarden checks `live`; the probe is
+  the independent prober's); SY-DEC-020 (the product file and the release record are where the
+  source and the commits come from; the watch is a child of the release workflow on the same
+  engine); SY-DEC-014 (items are admitted through the API with a fixed id, evidence is a
+  `resume` request, the code sits outside the counted kernel); SY-DEC-015 (bounded items per
+  release, no flood); SY-DEC-028 (credentials in the store, workspace-shared kinds, extension by
+  entry point); SY-DEC-029 (same port, entry-point and strict-fake style); SY-DEC-010/026 (no
+  counted kernel lines; the release code is measured beside it).
+- **To reverse:** remove `[errors]` from a product file and `[errors.check]` from its contract:
+  the watch is not started and the probe records `errors: not configured`. Open triage items
+  are withdrawn by request like any item. The credential kinds can stay unused.
+
+### Build entries
+
+Applied to the backlog by the build lead after the merge. Project `sortyard`; each is small
+enough for one item, and the order is the dependency order. Detail a build entry settles is
+listed as its open points; this record does not settle it. "Spec amendments" are the edits to
+the entry's existing spec that this record requires before it is admitted.
+
+1. **`sy-errors-port`**: *The error-source port, the product file's `[errors]` table and the
+   credential kinds.* Outcome: `src/sortyard/errors/ports.py` (`ErrorSource`, `ErrorGroup`,
+   `Window`, `ErrorRate`, `ErrorSourceUnavailable`), discovery of `sortyard.error_sources`, the
+   loader of `[errors]` in `src/sortyard/release/products/<product>.toml` (the directory comes
+   back holding the keys this entry needs; the release queue's keys of SY-DEC-020 come back with
+   the release side), the kinds `errors/sentry` and `errors/signoz` in `slots.py` (workspace
+   scope only), the strict port fake `tests/error_source_fake.py`, and the boundary test (no
+   provider SDK in core; nothing in `engine`, `kernel`, `lane` imports `sortyard.errors`).
+   **Spec amendments:** (a) `ErrorRate` carries `basis` and `denominator`, and `rate` is `None`
+   when the denominator is 0 (not 0); (b) both methods raise `ErrorSourceUnavailable` and never
+   answer empty for a failed read; (c) `release` is the full commit sha; (d) the fingerprint is
+   prefixed by adapter and project; (e) `[errors]` carries `url`, `credential` and `lane` beside
+   `adapter`, `project`, `environment`, with unknown keys refused; (f) the credential is a new
+   fixed kind `errors/<adapter>`, workspace-shared only, read by kernel-side code only.
+   Acceptance test: `tests/test_error_port.py` (an unknown adapter refuses the file; an
+   unknown key refuses it; a personal credential is refused; a naive time is refused; the fake
+   fails an unexpected call) and `tests/test_error_boundary.py`. Open points: a product whose
+   sites report to separate projects (`[errors.site.<site>]`); the product file as package data
+   versus a mounted override; whether `users` is required of every adapter.
+2. **`sy-errors-sentry`**: *The Sentry adapter.* Outcome: `sortyard.errors.sentry:SentrySource`,
+   registered in `sortyard.error_sources`; `tests/contracts/sentry/` (fragment, `extract.py`,
+   README) and `tests/fake_sentry.py` held to it. Depends on 1. **Spec amendments:** the
+   denominator is sessions where the project has release health, else transactions, reported
+   as `basis`, never both for one source; `count`, `users` and `first_seen` are those of the
+   group in the given release; a 401, 403, 429 or 5xx raises `ErrorSourceUnavailable`.
+   Acceptance test: `tests/test_errors_sentry.py` (the real adapter against the fake over HTTP:
+   new groups in a release, none in another, a rate with each basis, every failure raising).
+   Open points: the exact endpoints and query syntax (issues by first release, sessions or
+   events counts), pagination, the token's scopes, self-hosted version differences, how the
+   fragment is cut from Sentry's published API schema.
+3. **`sy-errors-signoz`**: *The SigNoz adapter.* Outcome: `sortyard.errors.signoz:SignozSource`,
+   registered in `sortyard.error_sources`; `tests/contracts/signoz/` and `tests/fake_signoz.py`.
+   Depends on 1. **Spec amendments:** a group is SigNoz's exception grouping for
+   `service.name = project` and `deployment.environment = environment`; `release` is matched
+   on `service.version`; the denominator is server-span count (`basis = "requests"`); `users`
+   is `None` unless a user attribute is configured. Acceptance test:
+   `tests/test_errors_signoz.py` (as entry 2). Open points: the query API version (v3, v4 or
+   v5 `query_range`) and its body, whether a published description exists or the fragment is
+   hand-written from the documentation, the fingerprint SigNoz groups by, the user attribute.
+4. **`sy-errors-to-items`**: *The watch: new groups after promote become triage items.*
+   Outcome: the child workflow `sortyard-errors-<product>-<release>` started at promotion,
+   polling `new_groups`, admitting one item per qualifying group through the API with the id
+   fixed by fingerprint, evidence at its end, the per-release cap, and the release-level
+   `error-rate` item when the verdict rolls a release back (point (3)). Depends on 1, on 2 or 3,
+   on 5 for the `error-rate` item, and on sortyard-246 and sortyard-249 (the promotion and
+   rollback it hangs on, and the release workflow SY-DEC-027 removed). **Spec amendments:**
+   (a) items come from groups **first seen** in the promoted release with at least
+   `item-min-events` events; "or whose rate rose past a threshold" is replaced by the one
+   release-level `error-rate` item of point (3).5; (b) the watch is a child workflow of the
+   release workflow, not a separate observer service; (c) dedup is by an item id fixed by the
+   fingerprint, for the group's life; a withdrawn group is not admitted again; (d) at most
+   `max-items` per release, the rest named as evidence; (e) the watch ends at a newer
+   promotion or a rollback. Acceptance test: `tests/test_error_watch.py` on the port's strict
+   fake and the strict fake API (`tests/fake_kernel_api.py`): a new group admits one item
+   naming the release, its commits and the link; a repeated poll and a restarted watch admit
+   none more; a group below the floor admits none; the cap holds; a newer promotion ends the
+   watch; an unavailable source admits nothing and retries next poll. Open points: the default
+   window, poll and cap figures per product, the evidence text, the triage item's brief, how
+   the operator token is issued from the release worker (as red-main does, or a binding of its
+   own).
+5. **`sy-verdict-error-rate`**: *The error check of the release contract.* Outcome: the
+   `[errors.check]` table in `src/sortyard/release/contracts/<product>.toml`, its loader, and
+   the check in the prober's canary and live probes (point (4)), its figures in the probe's
+   record. Depends on 1, on 2 or 3, and on the prober coming back (SORTYARD-247's, removed by
+   SY-DEC-027) with sortyard-246 and sortyard-249, **whose specs need no change**. **Spec
+   amendments:** (a) the baseline is the previous live release over the window just before the
+   stage's traffic began, not the same window after; (b) the margin is `baseline × (1 +
+   relative) + absolute`; (c) `min-sample` applies to both sides; a missing baseline is
+   compared with `max-rate`, never skipped; (d) a candidate below `min-sample` or an
+   unavailable source fails (`no_sample`, `source_unavailable`); (e) the check runs only in the
+   stages the contract lists, and records `errors: not configured` elsewhere; walwarden lists
+   `live` only. Acceptance test: `tests/test_error_verdict.py` on the port's strict fake: a
+   candidate within the margin passes; above it fails; no candidate sample fails; source down
+   fails; no baseline uses `max-rate`; an unlisted stage records not configured; and a canary
+   and a rollback test showing 246 and 249 weigh the failed probe unchanged. Open points: the
+   walwarden figures (window, margins, sample, ceiling), how the probe waits out the window
+   within 249's lease, the record's field names.
