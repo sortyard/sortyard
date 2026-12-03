@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CONSOLE = ROOT / "console"
 STATIC = ROOT / "src" / "sortyard" / "console" / "static"
-BUDGET = 400 * 1024
+BUDGET = 416 * 1024  # raised from 400 KiB by the Table (DECISIONS.md, SY-DEC-023)
 
 
 def _sha(data: bytes) -> str:
