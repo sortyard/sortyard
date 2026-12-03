@@ -91,16 +91,16 @@ def migrated_database() -> Iterator[Database]:
     does not run every migration again. The migrations themselves are tested on an empty
     database (tests/test_migrations.py)."""
     admin = Database(os.environ.get("PGDATABASE", "postgres"))
-    template = _template()
+    source = template()
     name = f"sortyard_test_{uuid.uuid4().hex[:12]}"
-    admin.run(f'CREATE DATABASE "{name}" TEMPLATE "{template}"')
+    admin.run(f'CREATE DATABASE "{name}" TEMPLATE "{source}"')
     try:
         yield Database(name)
     finally:
         admin.run(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-def _template() -> str:
+def template() -> str:
     """The migrated template for the current migration files, made when it is not there. Made
     under another name and renamed when done, so a parallel worker never copies a half-migrated
     one; when two make it at once, the second rename fails and that copy is dropped."""
