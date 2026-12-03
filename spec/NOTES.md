@@ -198,3 +198,4 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `provider` (`updateProviderConfig`): which agent CLI a stage runs on, `claude` (Claude Code) or `codex` (Codex CLI). Stored in `sortyard.provider_config`; worker Jobs do not use it yet, so reads report `applied: false`.
 - `model` (`updateProviderConfig`): the model the provider is asked for, a token of letters, digits and `. _ : / -` (at most 128 characters, no whitespace).
 - `effort` (`updateProviderConfig`): the reasoning effort, `low`, `medium` or `high`, or null to leave it to the provider.
+- `files` (`setCredential`): a named credential's files, file name to value, exactly the file names of its kind (`.credentials.json`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). The value goes to the credential store (`sortyard.secrets`) only and is never read back or stored by the API.

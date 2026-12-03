@@ -485,3 +485,16 @@ def _merge(target: dict[str, Any] | None, patch: dict[str, Any]) -> dict[str, An
         else:
             merged[key] = value
     return merged
+
+
+def add_credential_secrets(cluster: FakeCluster, annotations: dict[str, str] | None = None) -> None:
+    """The four credential Secrets as the chart makes them: empty, Opaque, labelled."""
+    from sortyard.secrets.kubernetes import LABEL
+    from sortyard.secrets.slots import secret_names
+
+    for name in secret_names():
+        cluster.add_secret(name, {})
+        made = cluster.objects[("secret", name)]["metadata"]
+        made["labels"] = {LABEL: "true"}
+        if annotations:
+            made["annotations"] = dict(annotations)
