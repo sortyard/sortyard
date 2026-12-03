@@ -1346,7 +1346,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         assert red["detail"]["finding"] == NO_RUN + pull.head
         assert look(plain) is None  # only a limit's dispatch reads the status
         config = WorkerConfig(agents={m: ["agent"] for m in ("build", "fix", "review")})
-        work = Work(lane, REPOSITORY, {}, "main")  # type: ignore[arg-type]
+        work = Work(lane, REPOSITORY, {}, "main")
         text = brief("fix", work, {**retry, "detail": red["detail"]}, config)["text"]
         assert "starts CI" in text and "empty commit" in text and NO_RUN + pull.head in text
         resumed = wait(waiting)  # operational: the wait ends and checking is read afresh
@@ -1362,7 +1362,8 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         }
         status[0] = True
         answer = built.decide(question)
-        assert answer["answer"] == "wait" and answer["detail"] == {"need": DEPENDENCY}
+        assert answer is not None and answer["answer"] == "wait"
+        assert answer["detail"] == {"need": DEPENDENCY}
         status[0] = None
         assert built.decide(question) is None  # the table's own answer (resume) stands
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))
