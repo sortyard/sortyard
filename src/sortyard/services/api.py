@@ -446,7 +446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--ttl",
         type=int,
-        default=12 * 3600,
+        default=auth.OPERATOR_TTL_SECONDS,
         metavar="SECONDS",
         help="lifetime of a token from --issue-operator-token (default 43200)",
     )

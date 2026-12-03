@@ -42,6 +42,8 @@ from sortyard.api import permissions, store
 from sortyard.api.store import ApiError, Conn, Doc
 
 DEFAULT_TTL_SECONDS = 24 * 3600
+#: What --issue-operator-token gives when --ttl is not passed; a renewal gets the same.
+OPERATOR_TTL_SECONDS = 12 * 3600
 TOKEN_PREFIX = "sy_"
 
 
@@ -187,9 +189,10 @@ def renew_filer_token(
     conn: Conn, principal: Principal, ttl_seconds: int = DEFAULT_TTL_SECONDS
 ) -> Issued:
     """renewSession: a filer token for a fresh one of the same role binding, and the presented
-    token revoked in the same transaction (the caller's). Refused (401) when the token was
-    revoked or expired meanwhile, or its binding no longer grants filer; the lifetime is the
-    one --issue-operator-token gives."""
+    token revoked in the same transaction (the caller's), both written to the AuditLog and the
+    ledger. Refused (401) when the token was revoked or expired meanwhile, or its binding is
+    gone or disabled; the lifetime is the one --issue-operator-token gives by default, capped
+    at the server's."""
     refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
     if principal.role != "filer":
         raise store.forbidden("only a filer token renews itself", "role")
@@ -212,7 +215,20 @@ def renew_filer_token(
     conn.execute(
         "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
     )
-    return _store_token(conn, binding, "filer", ttl_seconds)
+    issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
+    summary = {k: v for k, v in issued.body().items() if k != "token"}
+    store.record(
+        conn,
+        binding["workspace_id"],
+        principal.actor,
+        "api_token",
+        issued.token_id,
+        action="renew",
+        transition="token_renewed",
+        before={"id": principal.token_id, "revoked": False},
+        after={**summary, "role_binding_id": binding["id"], "replaces": principal.token_id},
+    )
+    return issued
 
 
 def lock_principal(conn: Conn, workspace_id: str, principal: Doc) -> None:

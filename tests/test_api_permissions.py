@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
@@ -540,14 +541,28 @@ def test_only_a_live_filer_token_renews(api: Api) -> None:
 
 
 @requires_postgres
-def test_a_renewed_token_lives_no_longer_than_the_servers_ttl(api: Api) -> None:
-    renewed = api.call("POST", "/v1/session/renew", token=filer_token(api, "filer-t"))
+def test_a_renewal_lives_the_cli_default_or_the_servers_smaller_cap(api: Api) -> None:
+    for name, cap, expected in (("filer-c1", 86400, 12 * 3600), ("filer-c2", 600, 600)):
+        token = filer_token(api, name)
+        with api.db() as conn:
+            principal = auth.authenticate(conn, token)
+            assert principal is not None
+            issued = auth.renew_filer_token(conn, principal, cap)
+            lifetime = (issued.expires_at - datetime.now(UTC)).total_seconds()
+        assert expected - 5 < lifetime <= expected, name
+
+
+@requires_postgres
+def test_a_renewal_is_audited_and_ledgered(api: Api) -> None:
+    renewed = api.call("POST", "/v1/session/renew", token=filer_token(api, "filer-au"))
     assert renewed.status == 201
     with api.db() as conn:
-        row = conn.execute(
-            "SELECT extract(epoch FROM max(expires_at) - min(expires_at)) FROM sortyard.api_token"
-            " WHERE role_binding_id = 'rb-filer-t'"
+        audited = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'renew'"
+            " AND doc -> 'actor' ->> 'id' = 'op-filer-au'"
         ).fetchone()
-    assert row is not None
-    (seconds,) = row
-    assert 0 <= seconds < 5  # the same lifetime rule as the first token, from now
+        ledgered = conn.execute(
+            "SELECT count(*) FROM sortyard.event WHERE transition = 'token_renewed'"
+        ).fetchone()
+    assert audited is not None and audited[0] == 1
+    assert ledgered is not None and ledgered[0] >= 1
