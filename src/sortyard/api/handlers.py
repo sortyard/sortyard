@@ -33,6 +33,7 @@ from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.models import schema
+from sortyard.secrets import CredentialStore
 
 SignalItem = Callable[[str, str, Any], None]
 
@@ -67,10 +68,24 @@ class Request:
     signal_item: SignalItem | None = None
     #: None when the service runs without an engine or without lane capability files.
     kernel: Kernel | None = None
+    #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
+    #: service runs without one.
+    credentials: CredentialAccess | None = None
 
     @property
     def actor(self) -> Doc:
         return self.principal.actor
+
+
+@dataclass(frozen=True)
+class CredentialAccess:
+    """How the credential operations reach the installation's credential store."""
+
+    #: Opens the store (once; later calls answer the same one). Raises CredentialStoreError.
+    open: Callable[[], CredentialStore]
+    #: The workspace the credentials belong to; None: none is configured (every credential
+    #: operation answers 503).
+    workspace: str | None = None
 
 
 @dataclass

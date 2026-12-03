@@ -1653,3 +1653,13 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     assert "providers.codex.argv" in render_fails(*kernel_values(tmp_path, worker=empty))
     none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
+
+
+def test_the_credential_workspace_reaches_the_api_when_set() -> None:
+    def api_env(*sets: str) -> dict[str, Any]:
+        docs = render(*RELEASE, *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+
+    assert "SORTYARD_CREDENTIAL_WORKSPACE" not in api_env()
+    env = api_env("--set", "kernel.credentialWorkspace=ws-estate")
+    assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
