@@ -469,12 +469,16 @@ class _Adapter:
         token, branch = self._port.token(target.repository, permissions), branch_of(call["item"])
         if (pull := self._port.find_pull(token, target.repository, branch)) is None:
             return self._stuck(f"no pull request for branch {branch}")
+        pull = self._recovered(call, token, target, pull)
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
             return self._stuck(f"pull request targets {pull.base}, not {target.base}", **seen)
         if not pull.open and not pull.merged:
             return self._stuck("pull request is closed unmerged", closed=pull.closed, **seen)
         return self._look(call, target, token, pull, seen)
+
+    def _recovered(self, call: Payload, token: Token, target: Target, pull: Pull) -> Pull:
+        return pull
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         """A wait nothing on GitHub's side will end."""
@@ -523,7 +527,24 @@ class CiAdapter(_Adapter):
     ) -> None:
         super().__init__(port, target_of)
         self._outage = outage  # the provider's: true in an outage, false up, none not known
-        self._asked: set[tuple[int, str]] = set()  # the heads whose checks were asked for again
+        self._asked: dict[tuple[int, str], Any] = {}  # head -> its runs when asked for again
+        self._closing: set[int] = set()  # pull requests closed to be opened again, not yet open
+
+    def observe(self, call: Payload) -> Observation:
+        try:
+            return super().observe(call)
+        except GitHubError:  # GitHub down too: the outage is read first, it is the finding
+            if call.get("action") != RERUN_ACTION or self._outage() is not True:
+                raise
+            return Observation("dependency-unavailable", dict(DEPENDENCY_WAIT))
+
+    def _recovered(self, call: Payload, token: Token, target: Target, pull: Pull) -> Pull:
+        """A pull request this adapter closed and could not open: opened again, not stranded."""
+        if pull.number not in self._closing or pull.open or pull.merged:
+            return pull
+        self._port.reopen(token, target.repository, pull.number)
+        self._closing.discard(pull.number)
+        return replace(pull, open=True, closed=max(pull.closed - 1, 0))
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -560,13 +581,18 @@ class CiAdapter(_Adapter):
         that is fresh, and a fresh red is checking's to read. A head with no run is asked for
         and checking resumes at once; a red run waits only until the asking is done."""
         runs = self._port.checks(token, target.repository, pull.head)
-        state, names = self._checks(token, target, pull)
-        stale = state == "red" or (state == "pending" and not {r.name for r in runs} >= set(names))
-        if runs and (not stale or (pull.number, pull.head) in self._asked):
+        state, key = self._checks(token, target, pull)[0], (pull.number, pull.head)
+        seen_runs = tuple(sorted((r.name, r.status, r.conclusion, r.at) for r in runs))
+        if runs and state == "green":
             return Observation("operational", seen)
-        self._asked.add((pull.number, pull.head))
+        if key in self._asked:  # asked: what it shows once its runs changed is fresh
+            fresh = runs and self._asked[key] != seen_runs
+            return Observation("operational", seen) if fresh else _waiting("checks asked", **seen)
+        self._closing.add(pull.number)
         if not self._updated(token, target.repository, pull):
             self._port.reopen(token, target.repository, pull.number)
+        self._closing.discard(pull.number)
+        self._asked[key] = seen_runs
         return Observation(None if runs else "operational", seen)
 
 

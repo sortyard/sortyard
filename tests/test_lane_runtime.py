@@ -1313,6 +1313,13 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
     for gone in ("checking", "waiting"):
         del custom["states"][gone]
     assert "checking" not in from_record(custom).states
+    own = to_record(table)  # a v3 table with its own route to a state it has: kept as it is
+    own["version"] = 3
+    del own["states"]["waiting"]
+    own["states"]["checking"]["next"]["dependency-unavailable"] = "merging"
+    assert from_record(own).state("checking").next["dependency-unavailable"] == "merging"
+    del own["states"]["checking"]["next"]["dependency-unavailable"]  # a lost target is not added
+    assert "dependency-unavailable" not in from_record(own).state("checking").next
     for name, route in (("checking", "dependency-unavailable"), ("waiting", "unavailable")):
         del old["states"][name]["next"][route]
     del old["states"]["waiting"]["next"]["operational"]
@@ -1361,7 +1368,9 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
         assert looks[waiting["owner"]](waiting) is None  # asked for again, the red one is stale
         assert w.calls("pulls/update-branch") == updates + 1
         assert w.calls("pulls/update") == reopens + 2  # closed and opened again
-        fresh = looks[waiting["owner"]](waiting)  # asked once: what the head shows now is fresh,
+        assert looks[waiting["owner"]](waiting) is None  # asked, the old red still shown: stale
+        w.fake.check(w.repo, pull.head, "lint", "failure")  # a new run: fresh,
+        fresh = looks[waiting["owner"]](waiting)
         assert (
             fresh is not None and fresh["outcome"] == "operational"
         )  # a red is checking's to read

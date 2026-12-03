@@ -990,8 +990,7 @@ def test_a_retrigger_asks_once_for_a_missing_required_check_and_reads_a_fresh_re
         asked = w.calls("pulls/update")
         assert ci(retrigger) is None  # a required check has no run: asked for, still waiting
         assert w.calls("pulls/update") == asked + 2
-        reply = ci(retrigger)  # asked already: checked as it stands (pending is checking's)
-        assert reply is not None and reply["outcome"] == "operational"
+        assert ci(retrigger) is None  # asked, its runs unchanged: nothing fresh yet
         w.fake.check(w.repo, pull.head, "test", "failure")
         reply = ci(retrigger)  # a fresh red: not asked for again
         assert reply is not None and reply["outcome"] == "operational"

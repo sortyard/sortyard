@@ -374,9 +374,10 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
     if record["version"] < 4:  # the dependency wait of checking is read into an older table
         more = {"checking": {"dependency-unavailable": "waiting"}}
         more["waiting"] = {"unavailable": "waiting", "operational": "checking"}
-        for name, routes in more.items():
+        for name, routes in more.items():  # a route the table has is kept; a lost target is not
             if name in states:
-                states[name] = replace(states[name], next={**states[name].next, **routes})
+                new = {k: v for k, v in routes.items() if v in states}
+                states[name] = replace(states[name], next={**new, **states[name].next})
     return StateTable(record["version"], record["reasons"], states, record["initial"], "")
 
 
