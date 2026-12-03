@@ -63,6 +63,9 @@ API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
+RERUN_ACTION = "rerun-checks"  # what checking's limit passing hands its next look
+RETRIGGER_ACTION = "retrigger"  # the look of a wait on the provider, once it is operational
+DEPENDENCY_NEED = "dependency:github-actions"  # the need a head with no check run waits on
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -515,12 +518,30 @@ class CiAdapter(_Adapter):
 
     PERMISSIONS = WRITES
 
+    def __init__(
+        self, port: GitHub, target_of: TargetLookup, outage: Callable[[], bool] = lambda: False
+    ) -> None:
+        super().__init__(port, target_of)
+        self._outage = outage  # whether the CI provider reports an outage (a port in services)
+
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
         state, names = self._checks(token, target, pull)
+        if call.get("action") == RETRIGGER_ACTION:  # a new head for the provider to check
+            return _waiting(
+                "branch update tried", updated=self._updated(token, target.repository, pull)
+            )
+        # Checking reached its limit (it is the retry): a head no check ran on, or a provider in
+        # outage, is a dependency to wait on, not a finding to escalate.
+        if (
+            state == "pending"
+            and call.get("action") == RERUN_ACTION
+            and (not self._port.checks(token, target.repository, pull.head) or self._outage())
+        ):
+            return Observation("dependency-unavailable", {**seen, "need": DEPENDENCY_NEED})
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":

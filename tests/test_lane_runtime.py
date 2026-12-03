@@ -1279,3 +1279,40 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
             assert len(job_creates(w)) == 2 and w.repo.pull_of(branch_of("K")).merges == 1
 
     asyncio.run(scenario())
+
+
+def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in_outage() -> None:
+    """Acceptance (SY-DEP-OUTAGE-WAIT-CI): a checking stay that reached its limit (the retry,
+    action rerun-checks) on a head with no check run, or while the provider reports an outage,
+    is observed as dependency-unavailable on the need dependency:github-actions, which the
+    state table routes to waiting; operational again, the branch is updated and checking
+    resumes. Before the limit, or with a run on the head and the provider up, it only waits."""
+    from sortyard.kernel.states import shipped
+    from sortyard.lane.github import DEPENDENCY_NEED, CiAdapter
+    from tests.test_lane_github import call
+    from tests.test_lane_github import world as github_world
+
+    table = shipped()
+    assert table.state("checking").next["dependency-unavailable"] == "waiting"
+    assert table.state("waiting").next["operational"] == "checking"
+    down = [False]
+    with github_world() as w:
+        ci = CiAdapter(w.port, w.target_of, lambda: down[0])
+        retry = call("checking", action="rerun-checks")
+        pull = w.open()
+        assert ci(call("checking")) is None  # not at its limit: it only waits
+        seen = ci(retry)
+        assert seen is not None and seen["outcome"] == "dependency-unavailable"
+        assert seen["detail"]["need"] == DEPENDENCY_NEED == "dependency:github-actions"
+        w.fake.check(w.repo, pull.head, "test", None)
+        assert ci(retry) is None  # a run on the head, the provider up: pending, not an outage
+        down[0] = True
+        outage = ci(retry)
+        assert outage is not None and outage["outcome"] == "dependency-unavailable"
+        w.fake.check(w.repo, pull.head, "test")
+        assert ci(retry) is not None  # an outage is an outage for a pending head only
+        w.fake.protect(w.repo, "main", ["lint"])  # `lint` has not reported: pending again
+        assert ci(retry) is not None
+        before = w.calls("pulls/update-branch")
+        ci.observe(call("checking", action="retrigger"))
+        assert w.calls("pulls/update-branch") == before + 1
