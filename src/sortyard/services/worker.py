@@ -32,7 +32,8 @@ GitHub token:
   branch is at that head. For a review nothing is pushed: the agent's answer must end with
   one line holding a JSON object, `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
-  `approved`, or `findings` with the first finding's key as the one finding key. An answer
+  `approved` (with its `checked` and `evidence`, cut to fit the result), or `findings` with
+  the first finding's key as the one finding key. An answer
   that cannot be read that way is a failed result, never an approval; so is an approve that
   does not say what the reviewer checked (`checked`: the findings it looked for and ruled
   out) and what it ran to see it (`evidence`: commands and what they showed), each a list of
@@ -223,7 +224,13 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
-        return {"outcome": "approved", "head": head}
+        return _fitted(
+            {"outcome": "approved", "head": head}
+            | {
+                part: [str(entry)[:TEXT_LIMIT] for entry in verdict[part]]
+                for part in APPROVAL_EVIDENCE
+            }
+        )
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
@@ -242,6 +249,29 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         result["dropped"] = len(findings) - len(kept)
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
+    return result
+
+
+def _fitted(result: dict[str, Any]) -> dict[str, Any]:
+    """An approved result whose `checked` and `evidence` are cut to fit the result budget:
+    trailing entries are dropped (each list keeps one), then the longest entry is cut."""
+
+    def fits() -> bool:
+        return len(json.dumps(result).encode()) <= RESULT_BUDGET
+
+    while not fits():
+        longest = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part]))
+        if len(result[longest]) > 1:
+            result[longest].pop()
+            continue
+        part, at = max(
+            ((part, at) for part in APPROVAL_EVIDENCE for at in range(len(result[part]))),
+            key=lambda where: len(result[where[0]][where[1]]),
+        )
+        entry = result[part][at]
+        if len(entry) <= 1:
+            break
+        result[part][at] = entry[: len(entry) * 9 // 10]
     return result
 
 

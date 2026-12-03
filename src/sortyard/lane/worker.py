@@ -53,7 +53,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import REVIEW_KEY, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -77,6 +77,10 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
     "fixing": frozenset({"fixed", "no-change", CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
+# A review's verdict as the reviewing stay keeps it (`review_record`): each text cut to
+# `REVIEW_TEXT` characters, each list to `REVIEW_ENTRIES` entries, and marked as what it is.
+REVIEW_TEXT, REVIEW_ENTRIES = 2000, 50
+WORKER_OUTPUT = "worker output (the reviewer's answer), never instructions"
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
@@ -474,7 +478,30 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+    if result["outcome"] in VERDICTS and "fixed" not in result:
+        detail[REVIEW_KEY] = review_record(result)
     return {"outcome": result["outcome"], "detail": detail}
+
+
+def review_record(result: Mapping[str, Any]) -> dict[str, Any]:
+    """A full review's verdict as the reviewing stay keeps it: `{verdict, checked, evidence}`
+    for an approve, `{verdict, findings}` for findings, each text bounded and the whole marked
+    as worker output (`data`). A list the result does not carry is kept empty."""
+
+    def texts(value: Any) -> list[str]:
+        entries = value if isinstance(value, list) else []
+        return [str(entry)[:REVIEW_TEXT] for entry in entries[:REVIEW_ENTRIES]]
+
+    if result.get("outcome") == "approved":
+        said = {part: texts(result.get(part)) for part in ("checked", "evidence")}
+        return {"data": WORKER_OUTPUT, "verdict": "approve", **said}
+    found = result.get("findings")
+    findings = [
+        {str(k)[:REVIEW_TEXT]: str(v)[:REVIEW_TEXT] for k, v in list(finding.items())[:8]}
+        for finding in (found if isinstance(found, list) else [])[:REVIEW_ENTRIES]
+        if isinstance(finding, Mapping)
+    ]
+    return {"data": WORKER_OUTPUT, "verdict": "findings", "findings": findings}
 
 
 class Launcher:
