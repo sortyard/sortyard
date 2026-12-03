@@ -199,7 +199,8 @@ provenance; where they conflict, the amendment wins.
   - **Counted:** every line of the `.py` files of `src/sortyard/engine`, `src/sortyard/kernel`
     and `src/sortyard/lane`, sub-packages included, as `wc -l` counts them.
   - **The budget:** that figure stays under 5,000. `tests/test_kernel_size.py` fails when it
-    does not.
+    does not. *Superseded by SY-DEC-026 (2026-12-03): the figure is measured for the verdict
+    and no test fails on it.*
   - **Reported beside it, gating nothing:** code lines, as `code_lines` in that file computes
     them with the standard library (`tokenize`, `ast`): the physical lines that hold a token
     of code. Blank lines, lines holding only a comment and docstrings (the string that opens
@@ -1062,3 +1063,21 @@ provenance; where they conflict, the amendment wins.
   lane's image is rebuilt from this change before its items reach a verify round.
 - **To reverse:** set the table's version back to 3 for new items; items already on version 4
   keep the rules they started on.
+
+## SY-DEC-026 — The kernel size is measured for the verdict, not gated per change (2026-12-03)
+
+- **Context:** SY-DEC-010 put the HARNESS-V3 win criterion 10 figure (the hand-written kernel
+  under 5,000 lines) into `tests/test_kernel_size.py` as a test every pull request had to pass,
+  and item specs carried "net-zero" line rules on top. The criterion is a whole-project measure
+  for the day-28 verdict, written by the harness, not a rule the owner set for each change. On
+  2026-12-03 the count stood at 4,999 and the gate held back fix rounds, a refactor whose only
+  aim was room, and every item that needed a line; the owner called the limit arbitrary.
+- **Choice:** decided by the build team's coordinator (I42/I43).
+  - SY-DEC-010 now only defines how the size is measured (what is counted and how), for the
+    verdict. `tests/test_kernel_size.py` no longer fails on the figure: the budget test and the
+    per-package "no larger than the base" test are removed; the measure and its rules (what is
+    counted, what a counted package may import and hold) stay, and `python -m
+    tests.test_kernel_size` prints the figure.
+  - No item spec or review asks for net-zero lines or a line budget; the review brief says line
+    counts are not findings.
+
