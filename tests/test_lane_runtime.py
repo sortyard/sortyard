@@ -1418,6 +1418,7 @@ def test_a_preflight_that_ran_out_of_its_limit_still_opens_its_gap_item_beside_t
             jobs=MagicMock(),
             config=MagicMock(),
             probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
             ci_outage=outage,
         )
         dispatch, look = built.owners[NEED_OWNER], built.looks[NEED_OWNER]
