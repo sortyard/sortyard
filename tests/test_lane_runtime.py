@@ -1330,6 +1330,7 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
             jobs=MagicMock(),
             config=MagicMock(),
             probes={"runner-pool": MagicMock()},
+            choose=MagicMock(),
             ci_outage=outage,
         )
         limit = {**call("checking"), "cause": LIMIT_STATUS}

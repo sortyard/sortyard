@@ -40,7 +40,8 @@ Three things happen here that no single adapter owns:
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -141,15 +142,16 @@ def build(
     jobs: Jobs,
     config: WorkerConfig,
     probes: Mapping[str, Probe],
+    choose: Callable[[str, str], Sequence[Any]],
     policy: policies.Policy | None = None,
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
-    replaces the repository, secret, service or worker-image probe of the two ports.
-    `ci_outage` is the CI provider's status read: true when down, false when operational, none
-    when not read."""
+    replaces the repository, secret, service or worker-image probe of the two ports. `choose`
+    gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
+    provider's status read: true when down, false when operational, none when not read."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -171,7 +173,9 @@ def build(
         gaps=gaps,
         sink=items.record_probe,
     )
+
     launcher = Launcher(
+        choose=choose,
         jobs=jobs,
         lookup=work,
         tokens=lambda repository, permissions: github.token(repository, permissions).value,
@@ -229,6 +233,12 @@ def build(
 
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
+        if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
+            with suppress(LookupError):
+                job = worker.job_name(tenant, item, int(transition["dispatch"]))
+                got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
+                named = {k: got[k] for k in ("provider", "model") if k in got}
+                transition = {**transition, "detail": {**transition["detail"], **named}}
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
             if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay

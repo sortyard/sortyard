@@ -50,6 +50,10 @@ The worker configuration file says how workers run in this deployment
   build = ["agent", "--build"]
   fix = ["agent", "--fix"]
   review = ["agent", "--review"]
+  [providers.codex]                                  # optional: a template per provider, run by
+  argv = ["codex", "-m", "{model}", "-c", "effort={effort}"]  # a stage configured on it; then
+  secrets = ["CODEX_API_KEY"]                        # [agents] may be empty. Secrets: more names
+  effort-flag = "-c"                                 # for the agent; the flag goes with {effort}
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -77,6 +81,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
@@ -84,7 +89,7 @@ from sortyard.kernel.preflight import Probe, ProbeResult
 from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
-from sortyard.lane.worker import WorkerConfig
+from sortyard.lane.worker import Provider, WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
@@ -104,7 +109,16 @@ REQUIRED = (
     "SORTYARD_GITHUB_APP_KEY_FILE",
     "SORTYARD_JOBS_NAMESPACE",
 )
-_WORKER_KEYS = {"git-url", "command", "deadline", "ttl", "token-age", "agents", "secrets"}
+_WORKER_KEYS = {
+    "git-url",
+    "command",
+    "deadline",
+    "ttl",
+    "token-age",
+    "agents",
+    "secrets",
+    "providers",
+}
 _WORKER_KEYS |= {"services"}
 
 
@@ -128,7 +142,9 @@ def worker_config(text: str) -> WorkerConfig:
             for key in ("git-url", "command", "deadline", "ttl", "token-age")
             if key in raw
         }
+        providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
         return WorkerConfig(
+            providers=providers,
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
             secrets=secrets,
             services={name: str(url) for name, url in dict(raw.get("services", {})).items()},
@@ -259,6 +275,23 @@ def github_apps(settings: Settings) -> Apps[CheckOutput]:
         raise SettingsError(str(error)) from None
 
 
+_STORED = (
+    "SELECT provider, model, effort FROM sortyard.provider_config"
+    " WHERE (workspace_id, stage) = (%s, %s)"
+)
+
+
+def chosen(conninfo: str) -> Callable[[str, str], Sequence[Any]]:
+    """The (provider, model, effort) a tenant's stage runs on: what the dashboard stored, else
+    the stage's default."""
+
+    def choose(tenant: str, mode: str) -> Sequence[Any]:
+        with psycopg.connect(conninfo) as conn:
+            return conn.execute(_STORED, [tenant, mode]).fetchone() or PROVIDER_DEFAULTS[mode]
+
+    return choose
+
+
 def assemble(settings: Settings) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
     cluster. Nothing is contacted here."""
@@ -271,6 +304,7 @@ def assemble(settings: Settings) -> Runtime:
         jobs=jobs,
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
+        choose=chosen(settings.conninfo),
         policy=settings.decisions,
         ci_outage=github_actions_outage,
     )
