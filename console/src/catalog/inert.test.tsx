@@ -306,6 +306,52 @@ test("a function call inside Link params leaves the label and every sibling, in 
   }
 });
 
+function deepCall(n: number): Json {
+  let v: Json = { "@call": "nope" };
+  for (let i = 0; i < n; i++) v = { a: v };
+  return v;
+}
+
+test("an unknown reserved key, a deep call or an unused binding in Link params keeps the fallback and siblings", () => {
+  const bad: Json[] = [
+    [{ name: "id", value: { "@bogus": 1 } }],
+    { "@bogus": 1 },
+    deepCall(100),
+    [{ name: "id", value: deepCall(100) }],
+    [{ name: "unused", value: { "@path": "/constructor" } }],
+    [{ name: "unused", value: { "@path": "/__proto__" } }],
+  ];
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    for (const params of bad) {
+      const messages = shape(
+        [
+          { id: "root", component: "Column", children: ["t", "l"] },
+          { id: "t", component: "Text", text: "sibling" },
+          { id: "l", component: "Link", label: "go", route: "/overview", params },
+        ],
+        {},
+      );
+      const r = render(<Surfaces messages={messages} />);
+      const where = `${shapeName} ${JSON.stringify(params).slice(0, 60)}`;
+      expect(r.container.textContent, where).toContain("sibling");
+      expect(r.container.textContent, where).toContain("go");
+      expect(r.container.querySelector("a, [href]"), where).toBeNull();
+      r.unmount();
+    }
+  }
+});
+
+test("a data record shaped like a Link keeps its keys in the data model", () => {
+  const messages = SHAPES["top-level"](
+    [
+      { id: "root", component: "Text", text: { "@path": "/record/params/@call" } },
+    ],
+    { record: { component: "Link", params: { "@call": "literal-kept" } } },
+  );
+  const r = render(<Surfaces messages={messages} />);
+  expect(r.container.textContent).toContain("literal-kept");
+});
+
 test("an http url beside a data-bound unknown route is text, not a link", () => {
   const link = REGISTRY.find((e) => e.name === "Link")!;
   const messages = SHAPES["top-level"](

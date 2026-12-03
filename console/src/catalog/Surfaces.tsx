@@ -6,33 +6,52 @@ import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState } from "react";
 import { catalog } from "./registry";
 
-// The processor walks every property of every component for function calls and rejects the whole
-// message set when one is unknown; the catalog has no functions, so a call inside a Link's params
-// would discard the surface and its valid siblings. Link renders a malformed params as literal text,
-// so the call key is renamed there (wherever a Link component sits in the messages), which makes
-// it an ordinary malformed entry for Link to fall back on. Nothing else is rewritten.
+// The processor walks every property of every component for function calls and reserved keys and
+// rejects the whole message set on an unknown one; the catalog has no functions, so such a key
+// inside a Link's params would discard the surface and its valid siblings. Link renders a malformed
+// params as literal text, so inside a Link's params every reserved ("@"-prefixed) key other than an
+// entry value that is exactly a data binding is renamed, which makes it an ordinary malformed entry
+// for Link to fall back on, and anything nested deeper than the limit is cut to null. Link
+// components are found only in the message's component lists: the data model (`value`,
+// `dataModel`) is data, not components, and is passed on untouched.
 const DEPTH = 64;
+const DATA_KEYS = new Set(["value", "dataModel"]);
+const own = (o: object, k: string, v: unknown) =>
+  Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
 function defang(v: unknown, depth: number): unknown {
   if (depth > DEPTH || typeof v !== "object" || v === null) return v;
   if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1));
   const o = v as Record<string, unknown>;
-  const isLink = o.component === "Link";
+  const isLink = o.component === "Link" && typeof o.id === "string";
   const out: Record<string, unknown> = {};
   for (const [k, x] of Object.entries(o)) {
-    Object.defineProperty(out, k, {
-      value: isLink && k === "params" ? neutralize(x, 0) : defang(x, depth + 1),
-      enumerable: true, writable: true, configurable: true,
-    });
+    if (isLink && k === "params") own(out, k, params(x));
+    else own(out, k, DATA_KEYS.has(k) && !isLink ? x : defang(x, depth + 1));
   }
   return out;
 }
+// The data model refuses these path segments by throwing while the surface is set up.
+const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
+const isBinding = (v: unknown) => {
+  if (typeof v !== "object" || v === null || Array.isArray(v) || Object.keys(v).length !== 1) return false;
+  const path = (v as Record<string, unknown>)["@path"];
+  return typeof path === "string" && !path.split("/").some((seg) => FORBIDDEN.has(seg.replace(/~([01])/g, (_, g) => (g === "1" ? "/" : "~"))));
+};
+function params(v: unknown): unknown {
+  if (!Array.isArray(v)) return neutralize(v, 0);
+  return v.map((e) => {
+    if (typeof e !== "object" || e === null || Array.isArray(e)) return neutralize(e, 0);
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(e)) own(out, k.startsWith("@") ? `x-${k.slice(1)}` : k, k === "value" && isBinding(x) ? x : neutralize(x, 0));
+    return out;
+  });
+}
 function neutralize(v: unknown, depth: number): unknown {
-  if (depth > DEPTH || typeof v !== "object" || v === null) return v;
+  if (typeof v !== "object" || v === null) return v;
+  if (depth >= DEPTH) return null;
   if (Array.isArray(v)) return v.map((x) => neutralize(x, depth + 1));
   const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    Object.defineProperty(out, k === "@call" ? "x-call" : k, { value: neutralize(x, depth + 1), enumerable: true, writable: true, configurable: true });
-  }
+  for (const [k, x] of Object.entries(v)) own(out, k.startsWith("@") ? `x-${k.slice(1)}` : k, neutralize(x, depth + 1));
   return out;
 }
 
