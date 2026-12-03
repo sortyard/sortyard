@@ -67,7 +67,7 @@ def lifecycle_kind(transition: Mapping[str, Any]) -> str | None:
     if entered == "decision":
         return None if transition.get("cause") == "request" else "handback"
     if entered == "need":
-        return "readiness_hold"
+        return None if left == "need" else "readiness_hold"  # a wait that waits again: one hold
     if left == "need" and entered == "work":
         return "readiness_cleared"
     if left == "queue" and entered == "work":

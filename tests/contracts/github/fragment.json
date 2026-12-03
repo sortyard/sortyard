@@ -8325,6 +8325,69 @@
       "type": "object"
      }
     }
+   },
+   "patch": {
+    "operationId": "pulls/update",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "pull_number",
+      "schema": {
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": {
+     "nullable": true,
+     "properties": {
+      "base": {
+       "type": "string"
+      },
+      "body": {
+       "type": "string"
+      },
+      "maintainer_can_modify": {
+       "type": "boolean"
+      },
+      "state": {
+       "enum": [
+        "open",
+        "closed"
+       ],
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/pull-request"
+     },
+     "403": {
+      "$ref": "#/components/schemas/basic-error"
+     },
+     "422": {
+      "$ref": "#/components/schemas/validation-error"
+     }
+    }
    }
   },
   "/repos/{owner}/{repo}/pulls/{pull_number}/merge": {

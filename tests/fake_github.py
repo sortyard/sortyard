@@ -82,6 +82,7 @@ NEEDS = {
     "pulls/list": ("pull_requests", "read"),
     "pulls/get": ("pull_requests", "read"),
     "pulls/create": ("pull_requests", "write"),
+    "pulls/update": ("pull_requests", "write"),
     "pulls/update-branch": ("pull_requests", "write"),
     "pulls/merge": ("contents", "write"),
     "repos/get-branch": ("contents", "read"),
@@ -704,6 +705,12 @@ class FakeGitHub:
         )
         repo.pulls.append(pull)
         return 201, self._pull(repo, pull, full=True)
+
+    def _pulls_update(self, repo: FakeRepo, params: Any, query: Any, body: dict[str, Any]) -> Any:
+        pull = self._find(repo, params)
+        if body.get("state") in ("open", "closed"):
+            pull.open = body["state"] == "open"
+        return 200, self._pull(repo, pull, full=True)
 
     def _pulls_update_branch(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: dict[str, Any]

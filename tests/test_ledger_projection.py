@@ -423,6 +423,7 @@ def test_the_lifecycle_mapping_covers_every_move_of_the_shipped_table() -> None:
         ("work", "terminal"): "merged",
         ("need", "work"): "readiness_cleared",
         ("need", "decision"): "handback",
+        ("need", "need"): None,  # waiting on the provider again: still the one hold
         ("decision", "work"): None,
         ("decision", "need"): "readiness_hold",
         # withdrawn: the item ended without a merged change, and v1 has no kind for that.

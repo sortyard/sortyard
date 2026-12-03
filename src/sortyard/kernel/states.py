@@ -166,11 +166,9 @@ def _default(name: str, raw: Any) -> Default:
         return Default("none", "none")
     if not isinstance(raw, Mapping) or not raw:
         raise _fail(name, 'default must be a table (to, retry/then, redispatch, answer) or "none"')
-    unknown = set(raw) - _DEFAULT_KEYS
-    if unknown:
+    if unknown := set(raw) - _DEFAULT_KEYS:
         raise _fail(name, f"default has unknown keys {sorted(unknown)}")
-    action = raw.get("action")
-    if action is not None and (not isinstance(action, str) or not action):
+    if (action := raw.get("action")) is not None and not (isinstance(action, str) and action):
         raise _fail(name, "default action must be a word")
     shape = frozenset(raw) - {"action"}
     suffix = f" ({action})" if action else ""
@@ -204,8 +202,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, "there is no blocked state; an item waits on a named need or a decision")
     if not isinstance(raw, Mapping):
         raise _fail(name, "must be a table")
-    unknown = set(raw) - _STATE_KEYS
-    if unknown:
+    if unknown := set(raw) - _STATE_KEYS:
         raise _fail(name, f"unknown keys {sorted(unknown)}")
     reason = raw.get("reason")
     if not isinstance(reason, str) or not reason:
@@ -213,17 +210,17 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     if reason not in reasons:
         raise _fail(name, f"reason {reason!r} is not declared in [reasons]")
     flags = {key: raw.get(key, False) for key in ("initial", "queue", "decision", "terminal")}
-    for key, value in flags.items():
-        if not isinstance(value, bool):
-            raise _fail(name, f"{key} must be true or false")
+    if wrong := [key for key, value in flags.items() if not isinstance(value, bool)]:
+        raise _fail(name, f"{wrong[0]} must be true or false")
     next_raw = raw.get("next", {})
     if not isinstance(next_raw, Mapping) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in next_raw.items()
     ):
         raise _fail(name, "next must map outcomes to state names")
     transitions = dict(next_raw)
-    lifecycle = raw.get("lifecycle")
-    if lifecycle is not None and (not isinstance(lifecycle, str) or not lifecycle):
+    if (lifecycle := raw.get("lifecycle")) is not None and not (
+        isinstance(lifecycle, str) and lifecycle
+    ):
         raise _fail(name, "lifecycle names the lifecycle kind of entering the state")
 
     if flags["terminal"]:
@@ -234,9 +231,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
             )
         return State(name, reason, terminal=True, lifecycle=lifecycle)
 
-    for required in ("owner", "limit", "default"):
-        if required not in raw:
-            raise _fail(name, f"has no {required}")
+    if missing := [key for key in ("owner", "limit", "default") if key not in raw]:
+        raise _fail(name, f"has no {missing[0]}")
     owner = raw["owner"]
     if not isinstance(owner, str) or not owner.strip():
         raise _fail(name, "has no owner")
@@ -292,12 +288,10 @@ def load(text: str) -> StateTable:
     version = raw.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         raise StateTableError("the table has no version number")
-    reasons_raw = raw.get("reasons")
-    if not isinstance(reasons_raw, Mapping) or not reasons_raw:
+    if not isinstance(reasons_raw := raw.get("reasons"), Mapping) or not reasons_raw:
         raise StateTableError("the table declares no [reasons]")
     reasons = {str(key): str(value) for key, value in reasons_raw.items()}
-    states_raw = raw.get("states")
-    if not isinstance(states_raw, Mapping) or not states_raw:
+    if not isinstance(states_raw := raw.get("states"), Mapping) or not states_raw:
         raise StateTableError("the table declares no states")
     states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
 
@@ -392,6 +386,11 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             default=default and Default(**default),
             lifecycle=raw.get("lifecycle"),
         )
+    if record["version"] < 4:  # the dependency wait of checking is read into an older table
+        more = {"checking": {"dependency-unavailable": "waiting"}}
+        more["waiting"] = {"unavailable": "waiting", "operational": "checking"}
+        for name, routes in more.items():
+            states[name] = replace(states[name], next={**states[name].next, **routes})
     return StateTable(record["version"], record["reasons"], states, record["initial"], "")
 
 

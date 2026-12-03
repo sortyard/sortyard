@@ -1293,7 +1293,7 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
     a decision; the table routes it to waiting. Provider operational, and only then (an unread
     status page is not that), the branch is updated and checking resumes; a head GitHub will
     not update (the base already in it) keeps waiting."""
-    from sortyard.kernel.states import shipped
+    from sortyard.kernel.states import from_record, shipped, to_record
     from sortyard.lane.github import DEPENDENCY_WAIT
     from sortyard.lane.runtime import build
     from tests.test_lane_github import REPO as REPOSITORY
@@ -1303,7 +1303,16 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
     table = shipped()
     assert table.state("checking").next["dependency-unavailable"] == "waiting"
     assert table.state("waiting").next["operational"] == "checking"
-    assert DEPENDENCY_WAIT["at_limit"] in table.state("waiting").next
+    # The limit passing resumes nothing: it waits again, and only a look that finds the provider
+    # up resumes checking. An older table gains the routes when it is read back.
+    assert table.state("waiting").next[DEPENDENCY_WAIT["at_limit"]] == "waiting"
+    old = to_record(table)
+    old["version"] = 3
+    for name, route in (("checking", "dependency-unavailable"), ("waiting", "unavailable")):
+        del old["states"][name]["next"][route]
+    del old["states"]["waiting"]["next"]["operational"]
+    assert from_record(old).state("waiting").next["operational"] == "checking"
+    assert from_record(old).state("checking").next["dependency-unavailable"] == "waiting"
     status: list[bool | None] = [None]
     declared = SimpleNamespace(workflow_files=False, checks=None)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
@@ -1332,19 +1341,59 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
         seen = looks[retry["owner"]](retry)
         assert seen is not None and seen["outcome"] == "dependency-unavailable"
         assert seen["detail"]["need"] == "dependency:github-actions"
-        assert seen["detail"]["limit"] and seen["detail"]["at_limit"] == "operational"
+        assert seen["detail"]["limit"] and seen["detail"]["at_limit"] == "unavailable"
         status[0] = False
         red = looks[retry["owner"]](retry)
         assert red is not None and red["outcome"] == "red"  # operational: a red is a red
-        updates = w.calls("pulls/update-branch")
+        updates, reopens = w.calls("pulls/update-branch"), w.calls("pulls/update")
         for unread in (None, True):  # an unread status page is not recovery; nor is an outage
             status[0] = unread
             assert looks[waiting["owner"]](waiting) is None
-        assert w.calls("pulls/update-branch") == updates
-        status[0] = False  # operational, but the base is already in the branch: GitHub refuses
-        assert looks[waiting["owner"]](waiting) is None
+        assert (w.calls("pulls/update-branch"), w.calls("pulls/update")) == (updates, reopens)
+        status[0] = False  # up, a red run on the head, the base already in the branch (422):
+        assert looks[waiting["owner"]](waiting) is None  # asked for again, the red one is stale
         assert w.calls("pulls/update-branch") == updates + 1
-        w.fake.push(w.repo, "main")  # the base moves on: the update is taken, checking resumes
+        assert w.calls("pulls/update") == reopens + 2  # closed and opened again
+        w.fake.push(w.repo, "main")  # the base moves on: the update is taken, the head is new
+        assert looks[waiting["owner"]](waiting) is None  # but this look read the old red run
+        assert w.calls("pulls/update-branch") == updates + 2
+        resumed = looks[waiting["owner"]](waiting)  # the new head has no run: asked for again
+        assert resumed is not None and resumed["outcome"] == "operational"
+        assert w.calls("pulls/update") == reopens + 4
+        w.fake.check(w.repo, pull.head, "test", None)  # runs that are not red: checked as they are
+        asked = (w.calls("pulls/update-branch"), w.calls("pulls/update"))
         resumed = looks[waiting["owner"]](waiting)
         assert resumed is not None and resumed["outcome"] == "operational"
-        assert w.calls("pulls/update-branch") == updates + 2
+        assert (w.calls("pulls/update-branch"), w.calls("pulls/update")) == asked
+        w.fake.close(w.repo, pull)  # a closed pull request has nothing to update: still waiting
+        assert looks[waiting["owner"]](waiting) is None
+
+
+def test_a_status_page_that_does_not_say_is_read_as_none_not_as_an_outage(tmp_path: Any) -> None:
+    """The Actions component not operational is an outage; a page with no answer, no components
+    or no status for Actions says nothing (none)."""
+    import json
+
+    from sortyard.services.ci_status import github_actions_outage
+
+    def read(body: Any) -> bool | None:
+        page = tmp_path / "components.json"
+        page.write_text(json.dumps(body))
+        return github_actions_outage(page.as_uri())
+
+    def actions(status: dict[str, Any]) -> dict[str, Any]:
+        return {"components": [{"name": "Actions", **status}]}
+
+    assert read(actions({"status": "operational"})) is False
+    assert read(actions({"status": "major_outage"})) is True
+    odd: Any
+    for odd in (
+        actions({}),
+        actions({"status": None}),
+        {"components": None},
+        {"components": [None]},
+        {},
+        [],
+        None,
+    ):
+        assert read(odd) is None

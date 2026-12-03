@@ -61,7 +61,7 @@ from sortyard.lane.github import (
     DEPENDENCY_WAIT,
     MERGE_OWNER,
     RERUN_ACTION,
-    UPDATE_BRANCH_ACTION,
+    RETRIGGER_ACTION,
     CiAdapter,
     GitHub,
     GitHubError,
@@ -173,8 +173,7 @@ def build(
     ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
-        reply = launcher.observe(stay)
-        if reply is not None and reply["outcome"] in PUSHED:
+        if (reply := launcher.observe(stay)) is not None and reply["outcome"] in PUSHED:
             ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
         return reply
 
@@ -195,11 +194,10 @@ def build(
     def needed(stay: Payload) -> Payload | None:
         if (stay.get("detail") or {}).get("need") != DEPENDENCY_WAIT["need"]:
             return preflight.wait({**stay, "action": None})
-        # Operational (unknown is not) and the branch updated: its checks run again.
-        update = {**stay, "action": UPDATE_BRANCH_ACTION}
-        if ci_outage() is False and ci.observe(update).detail["updated"]:
-            return {"outcome": "operational", "detail": {"need": DEPENDENCY_WAIT["need"]}}
-        return None  # a refused update leaves the head as it is: it keeps waiting
+        # Operational (unknown is not): its checks are asked for again, and checking resumes.
+        if ci_outage() is False:
+            return ci.observe({**stay, "action": RETRIGGER_ACTION}).reply()
+        return None  # nothing says it is up: it keeps waiting
 
     def checked(stay: Payload) -> Payload | None:  # the provider's outage is read before checks
         if stay.get("action") == RERUN_ACTION and ci_outage() is True:

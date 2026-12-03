@@ -79,6 +79,7 @@ def every_call(fake: FakeGitHub, port: HttpGitHub) -> tuple[FakeRepo, Token]:
     assert refused(lambda: port.update_branch(token, REPO, opened.number, "0" * 40)) == 422
     assert refused(lambda: port.required_checks(token, REPO, "no-such-branch")) == 404
     port.update_branch(token, REPO, opened.number, head)
+    port.reopen(token, REPO, opened.number)
     updated = port.find_pull(token, REPO, "sortyard/ITEM-1")
     assert updated is not None and updated.head != head
     # The update is a merge of the base on top of the old head.
@@ -215,7 +216,8 @@ def test_the_fake_refuses_what_the_published_description_does_not_document() -> 
 
     cases: list[tuple[str, str, Any, str]] = [
         ("GET", f"/repos/{REPO}/issues", None, "undocumented call"),
-        ("PATCH", f"/repos/{REPO}/pulls/1", {"state": "closed"}, "undocumented call"),
+        ("PATCH", f"/repos/{REPO}/pulls/1", {"draft": True}, "undocumented body field"),
+        ("DELETE", f"/repos/{REPO}/pulls/1", None, "undocumented call"),
         ("GET", f"/repos/{REPO}/pulls?branch=x", None, "undocumented query parameter branch"),
         ("GET", f"/repos/{REPO}/pulls?state=merged", None, "query state"),
         ("POST", f"/repos/{REPO}/git/refs", {"ref": "refs/heads/x"}, "body"),

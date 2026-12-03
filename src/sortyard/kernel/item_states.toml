@@ -103,9 +103,12 @@
 #
 # dependency:github-actions (checking): at its limit, a head with no check run, or a CI provider
 # that reports an outage, is observed as dependency-unavailable and waits on that need; the
-# provider operational again, the branch is updated from its base and the item is checking.
-# Its wait is set by the need (detail `limit` 30m, `at_limit` operational): it is polled, and
-# passing its limit resumes checking, which looks again; it never reaches a decision.
+# provider operational again, its checks are asked for again (the branch updated from its base,
+# else the pull request closed and opened) and the item is checking once no stale red run is
+# what checking would read. Its wait is set by the need (detail `limit` 30m, `at_limit`
+# unavailable): it is polled, and passing its limit waits again, because nothing said the
+# provider is up; it never reaches a decision and never resumes checking without a look.
+# Items of versions before 4 gain these two routes when their table is read back.
 #
 # merging: section 3.1 gives its default as "update the branch and re-arm". That is what each
 # passed limit does, three times; a merge that still has not happened after four half hours
@@ -115,8 +118,9 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+# back and ends at its limit; version 4 (SY-DEP-OUTAGE-WAIT-CI) the first to route checking's
+# dependency-unavailable to waiting. An item keeps the rules of the version it started on.
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -188,7 +192,7 @@ owner = "need"
 limit = { by = "need", otherwise = "24h" }
 default = { to = "decision" }
 reason = "waiting-on-need"
-next = { closed = "preflight", operational = "checking" }
+next = { closed = "preflight", operational = "checking", unavailable = "waiting" }
 
 [states.decision]
 decision = true

@@ -64,8 +64,9 @@ CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
 RERUN_ACTION = "rerun-checks"  # what checking's limit passing hands its next look
-# Its wait is polled every half hour and, unanswered, resumes checking: never a decision.
-DEPENDENCY_WAIT = {"need": "dependency:github-actions", "limit": "30m", "at_limit": "operational"}
+RETRIGGER_ACTION = "retrigger-checks"  # what the wait on the provider asks once it is up
+# Polled every half hour; an unanswered limit waits again (nothing says it is up): no decision.
+DEPENDENCY_WAIT = {"need": "dependency:github-actions", "limit": "30m", "at_limit": "unavailable"}
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -168,6 +169,8 @@ class GitHub(Protocol):
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
+    def reopen(self, token: Token, repository: str, number: int) -> None: ...  # close, open again
+
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         """Merge the pull request if its head is `head`; the merge commit."""
 
@@ -239,10 +242,8 @@ class HttpGitHub:
         """The App's JSON web token (RS256), valid nine minutes; GitHub allows ten."""
         now = int(self._clock())
         claims = {"iat": now - 60, "exp": now + 480, "iss": self._app_id}
-        signed = ".".join(
-            _b64(json.dumps(part, separators=(",", ":")).encode())
-            for part in ({"alg": "RS256", "typ": "JWT"}, claims)
-        )
+        parts = ({"alg": "RS256", "typ": "JWT"}, claims)
+        signed = ".".join(_b64(json.dumps(p, separators=(",", ":")).encode()) for p in parts)
         signature = self._key.sign(signed.encode(), padding.PKCS1v15(), hashes.SHA256())
         return f"{signed}.{_b64(signature)}"
 
@@ -293,8 +294,7 @@ class HttpGitHub:
 
     def token(self, repository: str, permissions: Mapping[str, str]) -> Token:
         app = Token(self._app_token(), "", {})
-        installation = self._installations.get(repository)
-        if installation is None:
+        if (installation := self._installations.get(repository)) is None:
             path = f"/repos/{repository}/installation"
             installation = self._read(lambda r: int(r["id"]), "GET", path, app)
             self._installations[repository] = installation
@@ -368,6 +368,12 @@ class HttpGitHub:
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
+
+    def reopen(self, token: Token, repository: str, number: int) -> None:
+        for state in ("closed", "open"):
+            self._call(
+                "PATCH", f"/repos/{repository}/pulls/{number}", token.value, {"state": state}
+            )
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         def shape(reply: Any) -> str:
@@ -500,8 +506,7 @@ class _Adapter:
         for run in sorted(runs, key=lambda run: run.at):
             latest[run.name] = run
         wanted = sorted(latest if names is None else set(names))
-        failed = [name for name in wanted if name in latest and latest[name].failed]
-        if failed:
+        if failed := [name for name in wanted if name in latest and latest[name].failed]:
             return "red", failed
         # A wanted check with no run has not reported: it is pending, not passed.
         if any(name not in latest or not latest[name].done for name in wanted):
@@ -519,8 +524,8 @@ class CiAdapter(_Adapter):
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        if call.get("action") == UPDATE_BRANCH_ACTION:  # a new head for the provider to check
-            return _waiting("branch update", updated=self._updated(token, target.repository, pull))
+        if call.get("action") == RETRIGGER_ACTION:
+            return self._retrigger(token, target, pull, seen)
         state, names = self._checks(token, target, pull)
         # Checking reached its limit (it is the retry): a head no check ran on is a dependency
         # to wait on, not a finding to escalate.
@@ -537,6 +542,20 @@ class CiAdapter(_Adapter):
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
+
+    def _retrigger(
+        self, token: Token, target: Target, pull: Pull, seen: dict[str, Any]
+    ) -> Observation:
+        """The provider is up: a head with runs the provider took is checked as it stands; any
+        other is updated from its base, else (up to date) closed and opened again. A head with a
+        red run keeps waiting until that run is not what checking would read: its new head, or
+        its new runs. A head with no run has nothing stale to read: checking resumes at once."""
+        runs = self._port.checks(token, target.repository, pull.head)
+        if runs and self._checks(token, target, pull)[0] != "red":
+            return Observation("operational", seen)
+        if not self._updated(token, target.repository, pull):
+            self._port.reopen(token, target.repository, pull.number)
+        return Observation(None if runs else "operational", seen)
 
 
 class MergeAdapter(_Adapter):
@@ -565,9 +584,9 @@ class MergeAdapter(_Adapter):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
             parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
-                return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
+            if len(parents) != 2 or not self._port.on_branch(
+                token, repository, pull.base, parents[1]
+            ):
                 return False
             sha = parents[0]
         return bool(sha == reviewed)
@@ -643,11 +662,9 @@ class RepositoryProbe:
         ref = self._prefix + self._unique()
         try:
             token = self._port.token(need.name, wanted)
-            short = sorted(k for k, level in wanted.items() if token.permissions.get(k) != level)
-            if short:
+            if short := sorted(k for k, v in wanted.items() if token.permissions.get(k) != v):
                 return ProbeResult(False, f"the token for {need.name} lacks {', '.join(short)}")
-            heads = self._port.refs(token, need.name, "heads")
-            if not heads:
+            if not (heads := self._port.refs(token, need.name, "heads")):
                 return ProbeResult(False, f"{need.name} has no branch to point a scratch ref at")
             self._port.create_ref(token, need.name, ref, heads[0].sha)
         except GitHubError as error:
