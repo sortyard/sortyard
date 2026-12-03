@@ -108,6 +108,8 @@ class FakeCluster:
     violations: list[str] = field(default_factory=list)
     # Reads of a Secret that asked for more than its metadata.
     secret_data_reads: int = 0
+    # Answers to a Secret patch that carried its data (the patch did not ask for metadata only).
+    secret_data_answers: int = 0
     # Scripted refusals: (method, resource) -> HTTP status, answered instead of acting.
     refuse: dict[tuple[str, str], int] = field(default_factory=dict)
     url: str = ""
@@ -246,21 +248,37 @@ class FakeCluster:
             self._remove(resource, name, cascade=not orphan)
             return self._status(200, "", "")
         if method == "PATCH":
-            # A JSON merge patch (RFC 7386) of a Secret, as far as the port uses one.
+            # A JSON merge patch (RFC 7386) of a Secret's labels, annotations and data: a null
+            # removes a key. Anything else in a patch is refused.
             merged = copy.deepcopy(current)
-            merged["metadata"].setdefault("annotations", {}).update(
-                (request.get("metadata") or {}).get("annotations") or {}
-            )
+            meta = request.get("metadata") or {}
+            for part in ("labels", "annotations"):
+                if part in meta:
+                    merged["metadata"][part] = _merge(merged["metadata"].get(part), meta[part])
+            data = _merge(merged.get("data"), request.get("data") or {})
             for key, value in (request.get("stringData") or {}).items():
-                merged["data"][key] = base64.b64encode(value.encode()).decode()
-            if set(request) - {"metadata", "stringData"} or self.contract.errors(
-                "io.k8s.api.core.v1.Secret", merged
+                data[key] = base64.b64encode(value.encode()).decode()
+            merged["data"] = data
+            for part in ("labels", "annotations"):
+                if merged["metadata"].get(part) == {}:
+                    del merged["metadata"][part]
+            if (
+                set(request) - {"metadata", "data", "stringData"}
+                or set(meta) - {"labels", "annotations"}
+                or self.contract.errors("io.k8s.api.core.v1.Secret", merged)
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
                 return self._status(422, "Invalid", "patch refused")
             self._serial += 1
             merged["metadata"]["resourceVersion"] = str(self._serial)
             self.objects[(resource, name)] = merged
+            if headers.get("Accept") == METADATA_ONLY:
+                return 200, {
+                    "kind": PARTIAL,
+                    "apiVersion": "meta.k8s.io/v1",
+                    "metadata": copy.deepcopy(merged["metadata"]),
+                }
+            self.secret_data_answers += 1
             return 200, copy.deepcopy(merged)
         if resource == "secret":
             if headers.get("Accept") == METADATA_ONLY:
@@ -456,3 +474,14 @@ class FakeCluster:
         with self._lock:
             self.objects.pop(("pod", self._pod_of(job)["metadata"]["name"]))
             self.objects.pop(("job", job))
+
+
+def _merge(target: dict[str, Any] | None, patch: dict[str, Any]) -> dict[str, Any]:
+    """One level of an RFC 7386 merge: a null value removes the key, any other sets it."""
+    merged = dict(target or {})
+    for key, value in patch.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged

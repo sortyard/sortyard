@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import pathlib
@@ -17,10 +18,13 @@ from typing import Any
 import pytest
 import yaml
 
+from sortyard import secrets
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import policy
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, manifest
+from sortyard.secrets.kubernetes import KubernetesCredentialStore, namespace_of
+from sortyard.secrets.slots import secret_names
 from sortyard.services import kernel, red_main
 from sortyard.services.api import load_lanes
 from tests import pg
@@ -915,6 +919,13 @@ def test_kernel_enabled_renders_the_engine_on_postgres_the_kernel_deployment_and
         ("RoleBinding", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-kernel"),
         ("ConfigMap", "sy-sortyard-lanes"),
+        # The API's credential store: its service account, Role and binding, and the four
+        # credential Secrets it writes (tested in
+        # test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_namespace).
+        ("ServiceAccount", "sy-sortyard-api"),
+        ("Role", "sy-sortyard-api"),
+        ("RoleBinding", "sy-sortyard-api"),
+        *(("Secret", name) for name in secret_names()),
     }
     assert set(engine_only) <= set(on)
     # One existing object changes: the API, which is given the lane files to admit against.
@@ -1459,7 +1470,10 @@ def test_the_worker_role_grants_what_the_jobs_port_calls_in_the_worker_namespace
             {"kind": "ServiceAccount", "name": "sy-sortyard-kernel", "namespace": NAMESPACE}
         ]
         kinds = [d["kind"] for d in docs]
-        assert kinds.count("Role") == 1 and kinds.count("RoleBinding") == 1
+        # The kernel's Role, and the API's for the credential Secrets (tested on its own).
+        roles = sorted(d["metadata"]["name"] for d in by_kind(docs, "Role"))
+        assert roles == ["sy-sortyard-api", "sy-sortyard-kernel"]
+        assert kinds.count("RoleBinding") == 2
         assert not {"ClusterRole", "ClusterRoleBinding"} & set(kinds)
         deploy = named(docs, "Deployment", "sy-sortyard-kernel")
         env = env_of(container_of(deploy, "kernel"))
@@ -1557,3 +1571,134 @@ def test_the_kernel_pod_waits_for_the_engine_and_gives_up_at_its_limit(
     nothing = run("127.0.0.1:9")  # the discard port: nothing answers there
     assert nothing.returncode != 0 and "127.0.0.1:9" in nothing.stderr
     assert time.monotonic() - began < 60
+
+
+def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_namespace(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The API's Role: get, update and patch on the four credential Secrets, nothing else; the
+    Secrets are kept ordinary objects with no data; no admission policy is rendered."""
+    for namespace in ("", "lanes"):
+        where = namespace or NAMESPACE
+        over = {"workers": {"namespace": namespace}} if namespace else {}
+        docs = render(*kernel_values(tmp_path, **over))
+        on = keyed(docs)
+        role = on[("Role", "sy-sortyard-api")]
+        assert role["metadata"]["namespace"] == where
+        (rule,) = role["rules"]
+        assert rule == {
+            "apiGroups": [""],
+            "resources": ["secrets"],
+            "resourceNames": list(secret_names()),
+            "verbs": ["get", "update", "patch"],
+        }
+        binding = on[("RoleBinding", "sy-sortyard-api")]
+        assert binding["metadata"]["namespace"] == where
+        assert "annotations" not in binding["metadata"]  # an ordinary object, not a hook
+        assert binding["roleRef"]["name"] == "sy-sortyard-api"
+        assert binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": "sy-sortyard-api", "namespace": NAMESPACE}
+        ]
+        for name in secret_names():
+            secret = on[("Secret", name)]
+            assert secret["type"] == "Opaque" and secret["metadata"]["namespace"] == where
+            assert "data" not in secret and "stringData" not in secret
+            assert secret["metadata"]["labels"]["sortyard.io/credential"] == "true"
+            # Kept on uninstall; an ordinary release object, not a hook Helm would recreate.
+            assert secret["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep"}
+        kinds = {d["kind"] for d in docs}
+        assert not {"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} & kinds
+        assert not {"ClusterRole", "ClusterRoleBinding"} & kinds
+        api = on[("Deployment", "sy-sortyard-api")]
+        assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
+        env = env_of(container_of(api, "api"))
+        assert env["SORTYARD_JOBS_NAMESPACE"]["value"] == where
+        assert "SORTYARD_CREDENTIAL_STORE" not in env  # unset: the kubernetes default
+        kernel_env = env_of(container_of(on[("Deployment", "sy-sortyard-kernel")], "kernel"))
+        assert "SORTYARD_CREDENTIAL_STORE" not in kernel_env
+        # No other pod holds the API's service account.
+        for other in by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet"):
+            if other is not api:
+                assert other["spec"]["template"]["spec"].get("serviceAccountName") != (
+                    "sy-sortyard-api"
+                )
+
+
+def test_another_credential_store_or_remote_workers_render_no_credential_secrets(
+    tmp_path: pathlib.Path,
+) -> None:
+    remote = {"sameCluster": False, "clusterSecret": "lanes"}
+    for over in (
+        {"credentialStore": "vault"},
+        {"workers": remote},
+        {"credentialStore": "vault", "workers": remote},
+    ):
+        docs = render(*kernel_values(tmp_path, **over))
+        assert ("Role", "sy-sortyard-api") not in keyed(docs)
+        assert ("ServiceAccount", "sy-sortyard-api") not in keyed(docs)
+        assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"] in secret_names()]
+        api = named(docs, "Deployment", "sy-sortyard-api")
+        assert "serviceAccountName" not in api["spec"]["template"]["spec"]
+        env = env_of(container_of(api, "api"))
+        assert "SORTYARD_JOBS_NAMESPACE" not in env
+        store = over.get("credentialStore")
+        assert env.get("SORTYARD_CREDENTIAL_STORE", {}).get("value") == store
+        # The kernel opens the same store the API does.
+        kernel_env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-kernel"), "kernel"))
+        assert kernel_env.get("SORTYARD_CREDENTIAL_STORE", {}).get("value") == store
+
+
+def test_the_credential_store_setting_reaches_the_api_with_the_kernel_off() -> None:
+    docs = render(*RELEASE, "--set", "kernel.credentialStore=vault")
+    env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+    assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "vault"
+    assert not by_kind(docs, "Role")
+    assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"] in secret_names()]
+
+
+def test_the_kubernetes_store_named_explicitly_is_provisioned_with_the_kernel_off() -> None:
+    docs = render(*RELEASE, "--set", "kernel.credentialStore=kubernetes")
+    on = keyed(docs)
+    assert on[("Role", "sy-sortyard-api")]["rules"][0]["resourceNames"] == list(secret_names())
+    assert ("RoleBinding", "sy-sortyard-api") in on and ("ServiceAccount", "sy-sortyard-api") in on
+    for name in secret_names():
+        assert on[("Secret", name)]["metadata"]["namespace"] == NAMESPACE
+    api = on[("Deployment", "sy-sortyard-api")]
+    assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
+    env = env_of(container_of(api, "api"))
+    assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "kubernetes"
+    assert env["SORTYARD_JOBS_NAMESPACE"]["value"] == NAMESPACE
+    # Left empty with the kernel off, nothing is provisioned (the default install is unchanged).
+    assert not by_kind(render(*RELEASE), "Role")
+
+
+def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib.Path) -> None:
+    """The API and the kernel, each on the environment its Deployment gives it, open the same
+    store in the same worker namespace: what one writes, the other reads."""
+    for store_name in ("", "kubernetes"):
+        over: dict[str, Any] = {"workers": {"namespace": "lanes"}}
+        if store_name:
+            over["credentialStore"] = store_name
+        docs = render(*kernel_values(tmp_path, **over))
+        started = {}
+        for deploy, container in (("sy-sortyard-api", "api"), ("sy-sortyard-kernel", "kernel")):
+            env = env_of(container_of(named(docs, "Deployment", deploy), container))
+            started[container] = {k: v["value"] for k, v in env.items() if "value" in v}
+        assert secrets.resolve(started["api"]) is secrets.resolve(started["kernel"])
+        namespaces = {namespace_of(env) for env in started.values()}
+        assert namespaces == {"lanes"}
+        with FakeCluster(namespace="lanes") as cluster:
+            # The four Secrets as the chart renders them, in the worker namespace.
+            for name in secret_names():
+                made = copy.deepcopy(named(docs, "Secret", name))
+                made["metadata"]["uid"] = name
+                cluster.objects[("secret", name)] = made
+
+            def store(env: dict[str, str]) -> KubernetesCredentialStore:
+                client = KubeJobs(cluster.url, str(namespace_of(env)), token=lambda: cluster.token)
+                return KubernetesCredentialStore(client, environ=env)
+
+            store(started["api"]).put("byos/codex/default", {"auth.json": b'{"k": 1}'})
+            assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
+            assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
+            assert cluster.violations == []

@@ -427,6 +427,14 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
         ("RoleBinding", "sortyard-kernel"),
         ("ConfigMap", "sortyard-kernel"),
         ("ConfigMap", "sortyard-lanes"),
+        # The API's credential store: its Role on the four credential Secrets the chart makes.
+        ("ServiceAccount", "sortyard-api"),
+        ("Role", "sortyard-api"),
+        ("RoleBinding", "sortyard-api"),
+        ("Secret", "sortyard-credential-byos-claude"),
+        ("Secret", "sortyard-credential-byos-codex"),
+        ("Secret", "sortyard-credential-byok-anthropic"),
+        ("Secret", "sortyard-credential-byok-openai"),
     }
     # The API Deployment is the deployment's own, image tag aside.
     api_default = default[("Deployment", "sortyard-api")]
@@ -449,6 +457,11 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
     assert list(api_replica["spec"]["template"]["metadata"].pop("annotations")) == [
         "checksum/lanes"
     ]
+    # ... and the namespace its credential Secrets live in, and the account its Role is bound to.
+    (namespace,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_JOBS_NAMESPACE"]
+    assert namespace["value"] == "sortyard"
+    c_replica["env"].remove(namespace)
+    assert api_replica["spec"]["template"]["spec"].pop("serviceAccountName") == "sortyard-api"
     assert api_replica == api_default
     assert replica[("Service", "sortyard-api")] == default[("Service", "sortyard-api")]
     # The worker Jobs run in the release's own namespace, under the chart's Role.

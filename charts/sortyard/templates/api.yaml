@@ -1,5 +1,11 @@
 {{- $name := printf "%s-api" (include "sortyard.fullname" .) }}
 {{- $selector := dict "root" . "component" "api" }}
+{{- /* The kubernetes credential store (src/sortyard/secrets) keeps credentials in the worker
+namespace of this cluster, beside the Jobs that mount them. The chart provisions it with the
+kernel on (the default store) or when it is named explicitly, kernel on or off. */}}
+{{- $kubeStore := eq (.Values.kernel.credentialStore | default "kubernetes") "kubernetes" }}
+{{- $wanted := or .Values.kernel.enabled (eq .Values.kernel.credentialStore "kubernetes") }}
+{{- $credentials := and $wanted .Values.kernel.workers.sameCluster $kubeStore }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -43,6 +49,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $credentials }}
+      serviceAccountName: {{ $name }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -79,6 +88,16 @@ spec:
             - name: SORTYARD_LANES_DIR
               value: /etc/sortyard/lanes
             {{- end }}
+            {{- with .Values.kernel.credentialStore }}
+            - name: SORTYARD_CREDENTIAL_STORE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $credentials }}
+            # Where the credential store keeps its Secrets: the worker namespace (the kernel's
+            # variable, so the API and the kernel open the same store).
+            - name: SORTYARD_JOBS_NAMESPACE
+              value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -106,3 +125,68 @@ spec:
           configMap:
             name: {{ include "sortyard.lanes.fullname" . }}
           {{- end }}
+{{- if $credentials }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+{{- range $kind := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
+---
+# The credentials of one kind, written by the API (src/sortyard/secrets/kubernetes.py). An
+# ordinary object with no data in the template: Helm's three-way merge leaves what the API wrote
+# alone on upgrade, and resource-policy keep leaves the Secret (and its values) on uninstall.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: sortyard-credential-{{ $kind }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" $ }}
+  labels:
+    {{- include "sortyard.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: api
+    sortyard.io/credential: "true"
+  annotations:
+    helm.sh/resource-policy: keep
+{{- end }}
+---
+# The credential store in the worker namespace: get, update and patch on exactly the four
+# credential Secrets above, and nothing else: no create, no delete, no other Secret. The API
+# never reads a value back (it asks for metadata only).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      {{- range $kind := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
+      - sortyard-credential-{{ $kind }}
+      {{- end }}
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
