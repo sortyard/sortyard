@@ -195,6 +195,10 @@ describe.each(REGISTRY)("$name", (entry) => {
         style: "@here",
       }));
       const baseline = show(shape(plain, {}));
+      // The component's own content rendered (a text node inside the surface), so a surface the
+      // processor dropped cannot pass this case by being empty.
+      const baselineText = textNodes(baseline.container).filter((t) => t.trim() !== "");
+      expect(baselineText.length).toBeGreaterThan(0);
       cleanup();
       const withExtra = show(shape(extra, {}));
       expect(withExtra.html).toBe(baseline.html);
@@ -202,7 +206,6 @@ describe.each(REGISTRY)("$name", (entry) => {
       expect(withExtra.container.textContent).not.toContain("@here");
       cleanup();
       // The surface does render: the shape is one the processor accepts.
-      expect(baseline.html.length).toBeGreaterThan(0);
       expect(baseline.html).toContain("<");
     });
   }
@@ -334,6 +337,24 @@ describe("a rejected Link param does not blank the surface", () => {
       const comps = [
         { id: "root", component: "Column", children: ["bad", "ok"] },
         { id: "bad", component: "Link", label: "bad link", route: "/overview", params: [junk] },
+        { id: "ok", component: "Text", text: "sibling" },
+      ];
+      const { container } = render(<Surfaces messages={shape(comps, {})} />);
+      expect(container.textContent).toContain("sibling");
+      expect(container.textContent).toContain("bad link");
+      expect(container.querySelector("a")).toBeNull();
+    });
+  }
+});
+
+// A malformed `params` container (an object, a string, a number) is the same: the Link falls back to
+// its literal text and every valid sibling still renders, in all four message forms.
+describe("a malformed Link params container does not blank the surface", () => {
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    test.each([{ a: "1" }, { name: "id", value: "1" }, "s", 1, true, null])(`${shapeName}: %j`, (junk) => {
+      const comps = [
+        { id: "root", component: "Column", children: ["bad", "ok"] },
+        { id: "bad", component: "Link", label: "bad link", route: "/overview", params: junk },
         { id: "ok", component: "Text", text: "sibling" },
       ];
       const { container } = render(<Surfaces messages={shape(comps, {})} />);

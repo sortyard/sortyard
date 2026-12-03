@@ -206,7 +206,10 @@ const LINK_BIND = {
   // `value` likewise: a missing or numeric value must reach the literal fallback, not make the
   // processor discard the whole surface with its valid siblings.
   // A null or scalar element must reach the fallback too (paramList drops it), not discard the surface.
-  params: z.array(z.union([z.object({ name: z.unknown(), value: z.union([Text, z.unknown()]) }), z.null()]).catch(null)).optional(),
+  // A params container that is not a list (an object, a scalar) falls to the literal fallback too.
+  params: z
+    .union([z.array(z.union([z.object({ name: z.unknown(), value: z.union([Text, z.unknown()]) }), z.null()]).catch(null)), z.unknown()])
+    .optional(),
   url: Url.optional(),
 };
 
