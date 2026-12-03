@@ -170,10 +170,9 @@ def test_the_slow_suite_runs_the_kernel_acceptance_against_the_booted_replica() 
 
 def test_the_image_smoke_runs_the_kernel_and_worker_entry_points_and_git() -> None:
     runs = run_lines(gate())
-    for command in ("sortyard-conductor --once", "sortyard-api --help", "git --version"):
+    for command in ("sortyard-api --help", "git --version"):
         assert f"sortyard:ci {command}" in runs, command
     assert "sortyard-kernel; test $? -eq 2" in runs
     assert "sortyard-worker | grep -q usage" in runs
-    # The release prober runs from the image with its contract (a fail, not a fail-empty).
-    assert "sortyard-release probe --product walwarden" in runs
-    assert 'grep -q "\\"verdict\\": \\"fail\\"," /tmp/r' in runs
+    # The removed entry points stay out (SY-DEC-027).
+    assert "sortyard-conductor" not in runs and "sortyard-release" not in runs

@@ -47,14 +47,13 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import __version__
+from sortyard import __version__, secrets
 from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
 from sortyard.services import SERVICES
-from sortyard.services.conductor import provisional_installation
 
 log = logging.getLogger("sortyard.api")
 
@@ -405,6 +404,29 @@ def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int)
     return 0
 
 
+def provisional_installation(env: Mapping[str, str]) -> dict[str, Any]:
+    """The installation record the bootstrap's workspace hangs off, when none exists yet.
+
+    Until the definitions loader seeds the real one (SORTYARD-12), this clearly-marked
+    placeholder stands in; ``.invalid`` hosts (RFC 2606) stand in for unknown endpoints. Its
+    name keeps the text it was first stored with, so an existing record still compares equal.
+    """
+    namespace = env.get("SORTYARD_NAMESPACE", "sortyard")
+    return {
+        "id": env.get("SORTYARD_INSTALLATION_ID", "inst-sortyard"),
+        "name": "provisional (created by the shadow conductor until the installation is seeded)",
+        "cluster": {"name": env.get("SORTYARD_CLUSTER_NAME", "unknown")},
+        "namespaces": {"control_plane": namespace, "workers": namespace},
+        "storage": {"storage_class": ""},
+        "ingress": {"host": "sortyard.invalid"},
+        "auth_provider": {
+            "kind": "oidc",
+            "issuer": "https://sortyard.invalid/",
+            "client_id": "sortyard-console",
+        },
+    }
+
+
 def run_bootstrap(config: Config, source: str, env: Mapping[str, str] = os.environ) -> int:
     """Create what the declaration at `source` (a path, or `-` for standard input) names and
     the database lacks; print each object created or left as it was. Refused: each reason on
@@ -469,6 +491,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--issue-operator-token needs a role binding id")
         return issue_operator_token(Config.from_env(), args.issue_operator_token, args.ttl)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    try:
+        secrets.resolve()  # an unknown SORTYARD_CREDENTIAL_STORE stops the service here
+    except secrets.CredentialStoreError as error:
+        print(f"sortyard-api: {error}", file=sys.stderr)
+        return 2
     server = make_server(Config.from_env())
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:

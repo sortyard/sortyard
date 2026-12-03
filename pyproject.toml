@@ -10,7 +10,7 @@ readme = "README.md"
 license = "FSL-1.1-ALv2"
 license-files = ["LICENSE.md", "LICENSE-APACHE", "NOTICE"]
 requires-python = ">=3.11"
-# psycopg: the services' Postgres driver (the shadow conductor writes the DecisionLog).
+# psycopg: the services' Postgres driver.
 # jsonschema: the API validates every document against its full §3 JSON Schema before storing.
 # temporalio: the durable workflow engine SDK, imported only by src/sortyard/engine
 # (docs/decisions/workflow-engine.md).
@@ -37,15 +37,14 @@ dev = [
     "types-PyYAML",
 ]
 
-# The six §4 services, one entry point each (SY-DEC-001).
+# The §4 services, one entry point each (SY-DEC-001); the conductor's was removed (SY-DEC-027).
 [project.scripts]
 sortyard-api = "sortyard.services.api:main"
-sortyard-conductor = "sortyard.services.conductor:main"
 sortyard-context-assembler = "sortyard.services.context_assembler:main"
 sortyard-eval-runner = "sortyard.services.eval_runner:main"
 sortyard-sensor-runner = "sortyard.services.sensor_runner:main"
 sortyard-integrator = "sortyard.services.integrator:main"
-# What a worker Job runs (SY-V3-WORKER-LAUNCHER); not one of the six services.
+# What a worker Job runs (SY-V3-WORKER-LAUNCHER); not one of the §4 services.
 sortyard-worker = "sortyard.services.worker:main"
 # The kernel service (SY-V3-LANE-RUNTIME): the engine worker and the observer loop.
 sortyard-kernel = "sortyard.services.kernel:main"
@@ -54,17 +53,19 @@ sortyard-kernel = "sortyard.services.kernel:main"
 sortyard-red-main = "sortyard.services.red_main:main"
 # The phase 1 exit report (SY-V3-PHASE1-EXIT): reads the ledger, writes nothing.
 sortyard-exit-report = "sortyard.report.exit_report:main"
-# The release side (SY-DEC-018): `probe` is the independent prober (SY-V3-RELEASE-PROBER), `queue`
-# the release queue's worker and watcher (SY-V3-RELEASE-QUEUE, SY-DEC-020).
-sortyard-release = "sortyard.release.cli:main"
 # The backlog's command line (SORTYARD-275, SY-DEC-021): a client of the public API.
 sortyard-backlog = "sortyard.services.backlog:main"
+
+# Credential stores (sortyard.secrets): SORTYARD_CREDENTIAL_STORE names one of these; an estate
+# adds its own under the same group.
+[project.entry-points."sortyard.credential_stores"]
+kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "release/contracts/*.toml", "release/products/*.toml", "console/static/**/*"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

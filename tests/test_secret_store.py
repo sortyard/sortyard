@@ -1,0 +1,226 @@
+"""The credential store: the Kubernetes store against the strict fake, and its selection."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import pathlib
+from collections.abc import Iterator
+from importlib import metadata
+
+import pytest
+
+from sortyard.lane.jobs import KubeJobs
+from sortyard.secrets import CredentialStoreError, open_store, resolve
+from sortyard.secrets.kubernetes import LABEL, STAMP, KubernetesCredentialStore
+from sortyard.secrets.slots import KINDS, default_name, secret_name, secret_names, split
+from tests.fake_jobs import FakeCluster
+
+
+class Mine:
+    """A store an estate would register."""
+
+
+CLAUDE = {".credentials.json": b'{"token": "s3cret-value"}'}
+UNSET = {"set": False, "keys": [], "updated_at": None}
+CLAUDE_SECRET = "sortyard-credential-byos-claude"
+
+
+def chart_secrets(cluster: FakeCluster, annotations: dict[str, str] | None = None) -> None:
+    """The four Secrets as the chart makes them: empty, Opaque, labelled."""
+    for name in secret_names():
+        cluster.add_secret(name, {})
+        made = cluster.objects[("secret", name)]["metadata"]
+        made["labels"] = {LABEL: "true"}
+        if annotations:
+            made["annotations"] = dict(annotations)
+
+
+@pytest.fixture
+def cluster() -> Iterator[FakeCluster]:
+    with FakeCluster() as made:
+        chart_secrets(made)
+        yield made
+
+
+def store_for(cluster: FakeCluster, now: float = 1_767_225_600) -> KubernetesCredentialStore:
+    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    return KubernetesCredentialStore(client, clock=lambda: now)
+
+
+def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
+    cluster: FakeCluster,
+) -> None:
+    store = store_for(cluster)
+    assert store.describe("byos/claude/default") == UNSET
+    assert store.list("byos/claude") == []
+    store.put("byos/claude/default", CLAUDE)
+    made = cluster.get("secret", CLAUDE_SECRET)
+    assert made["metadata"]["labels"][LABEL] == "true"
+    assert "annotations" not in made["metadata"]
+    stored = base64.b64decode(made["data"]["default..credentials.json"])
+    assert stored == CLAUDE[".credentials.json"]
+    described = store.describe("byos/claude/default")
+    assert described == {
+        "set": True,
+        "keys": [".credentials.json"],
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
+    # A rotate replaces the value: same Secret, still no annotation.
+    store.put("byos/claude/default", {".credentials.json": b"second"})
+    assert cluster.secret_value(CLAUDE_SECRET, "default..credentials.json") == "second"
+    assert "annotations" not in cluster.get("secret", CLAUDE_SECRET)["metadata"]
+    # Nothing the API side calls (put, list, describe, remove) ever received a value.
+    assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
+    assert store.read("byos/claude/default") == {".credentials.json": b"second"}
+    store.remove("byos/claude/default")
+    store.remove("byos/claude/default")  # not set: not an error
+    assert store.describe("byos/claude/default") == UNSET
+    assert cluster.get("secret", CLAUDE_SECRET)["data"] == {}
+    assert cluster.get("secret", CLAUDE_SECRET)["metadata"]["labels"] == {LABEL: "true"}
+    with pytest.raises(CredentialStoreError, match="not set"):
+        store.read("byos/claude/default")
+    # Get and merge-patch alone: never a create, a delete, a replace or an apply.
+    assert {e.operation for e in cluster.exchanges} == {
+        "readCoreV1NamespacedSecret",
+        "patchCoreV1NamespacedSecret",
+    }
+    assert cluster.violations == []
+
+
+def test_a_kind_holds_named_credentials_each_added_rotated_and_removed_alone(
+    cluster: FakeCluster,
+) -> None:
+    store = store_for(cluster)
+    store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"k-team"})
+    store_for(cluster, now=1_767_225_660).put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+    listed = store.list("byok/anthropic")
+    assert [(c["name"], c["updated_at"]) for c in listed] == [
+        ("spare", "2026-01-01T00:01:00Z"),
+        ("team", "2026-01-01T00:00:00Z"),
+    ]
+    assert all(c["set"] and c["keys"] == ["ANTHROPIC_API_KEY"] for c in listed)
+    # Rotating one leaves the other alone.
+    store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"k-team-2"})
+    assert store.read("byok/anthropic/spare") == {"ANTHROPIC_API_KEY": b"k2"}
+    assert store.read("byok/anthropic/team") == {"ANTHROPIC_API_KEY": b"k-team-2"}
+    # Another kind is another Secret, untouched.
+    assert store.list("byok/openai") == []
+    store.remove("byok/anthropic/spare")
+    assert [c["name"] for c in store.list("byok/anthropic")] == ["team"]
+    assert store.read("byok/anthropic/team") == {"ANTHROPIC_API_KEY": b"k-team-2"}
+    assert cluster.violations == []
+
+
+def test_a_read_of_a_bare_kind_takes_its_default_credential(cluster: FakeCluster) -> None:
+    assert default_name([]) is None
+    assert default_name(["solo"]) == "solo"
+    assert default_name(["b", "default", "a"]) == "default"
+    assert default_name(["b", "a"]) == "a"
+    store = store_for(cluster)
+    with pytest.raises(CredentialStoreError, match="not set"):
+        store.read("byok/openai")
+    store.put("byok/openai/zeta", {"OPENAI_API_KEY": b"z"})
+    assert store.read("byok/openai") == {"OPENAI_API_KEY": b"z"}  # the only one
+    store.put("byok/openai/alpha", {"OPENAI_API_KEY": b"a"})
+    assert store.read("byok/openai") == {"OPENAI_API_KEY": b"a"}  # the first by name
+    store.put("byok/openai/default", {"OPENAI_API_KEY": b"d"})
+    assert store.read("byok/openai") == {"OPENAI_API_KEY": b"d"}  # the one named default
+
+
+def test_kinds_are_fixed_names_are_checked_and_a_put_carries_exactly_the_kinds_keys(
+    cluster: FakeCluster,
+) -> None:
+    assert set(KINDS) == {"byos/claude", "byos/codex", "byok/anthropic", "byok/openai"}
+    assert secret_name("byok/openai") == "sortyard-credential-byok-openai"
+    assert split("byos/codex/work-2") == ("byos/codex", "work-2")
+    store = store_for(cluster)
+    malformed = (
+        "byok/other/x",
+        "byok/openai",
+        "byok/openai/Up",
+        "byok/openai/a.b",
+        "byok/openai/-x",
+    )
+    for slot in malformed:
+        with pytest.raises(ValueError):
+            store.put(slot, {"OPENAI_API_KEY": b"1"})
+    with pytest.raises(ValueError):
+        split("byok/openai/" + "a" * 41)
+    with pytest.raises(ValueError):
+        store.put("byos/claude/default", {"wrong": b"1"})
+    assert cluster.exchanges == []
+
+
+def test_the_store_never_touches_the_charts_annotations_and_needs_the_charts_secret() -> None:
+    kept = {"helm.sh/resource-policy": "keep", "meta.helm.sh/release-name": "sy"}
+    with FakeCluster() as cluster:
+        chart_secrets(cluster, annotations=kept)
+        store = store_for(cluster)
+        store.put("byos/codex/default", {"auth.json": b"{}"})
+        store.remove("byos/codex/default")
+        assert (
+            cluster.get("secret", "sortyard-credential-byos-codex")["metadata"]["annotations"]
+            == kept
+        )
+        # The chart's Secret missing: the store never creates one, and says what makes it.
+        del cluster.objects[("secret", "sortyard-credential-byos-codex")]
+        with pytest.raises(CredentialStoreError, match="chart creates it"):
+            store.put("byos/codex/default", {"auth.json": b"{}"})
+        store.remove("byos/codex/default")
+        assert store.list("byos/codex") == []
+        assert cluster.violations == []
+
+
+def test_a_stamp_that_is_not_a_time_is_not_a_credential(cluster: FakeCluster) -> None:
+    labels = cluster.objects[("secret", CLAUDE_SECRET)]["metadata"]["labels"]
+    labels[STAMP + "odd"] = "yesterday"
+    assert store_for(cluster).list("byos/claude") == []
+
+
+def test_a_refused_call_names_the_request_and_no_value(cluster: FakeCluster) -> None:
+    cluster.refuse[("PATCH", "secret")] = 403
+    with pytest.raises(CredentialStoreError) as error:
+        store_for(cluster).put("byos/claude/default", CLAUDE)
+    assert "403" in str(error.value) and "s3cret-value" not in str(error.value)
+
+
+def test_the_store_is_selected_by_entry_point_and_an_unknown_one_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert resolve({}) is KubernetesCredentialStore
+    assert resolve({"SORTYARD_CREDENTIAL_STORE": "kubernetes"}) is KubernetesCredentialStore
+
+    point = metadata.EntryPoint(
+        name="mine", value="tests.test_secret_store:Mine", group="sortyard.credential_stores"
+    )
+    real = metadata.entry_points
+    monkeypatch.setattr(
+        metadata, "entry_points", lambda **kw: [point, *real(**kw)] if kw.get("group") else real()
+    )
+    assert resolve({"SORTYARD_CREDENTIAL_STORE": "mine"}) == Mine  # type: ignore[comparison-overlap]
+    # a zero-argument factory opens too
+    assert isinstance(open_store({"SORTYARD_CREDENTIAL_STORE": "mine"}), Mine)
+    with pytest.raises(CredentialStoreError, match="nope"):
+        resolve({"SORTYARD_CREDENTIAL_STORE": "nope"})
+
+
+def test_the_api_service_refuses_to_start_on_an_unknown_store(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sortyard.services import api
+
+    monkeypatch.setenv("SORTYARD_CREDENTIAL_STORE", "nope")
+    assert api.main([]) == 2
+    assert "nope" in capsys.readouterr().err
+
+
+def test_nothing_on_the_api_side_reads_a_credential() -> None:
+    """`read` is kernel-side only: no module of the API calls it."""
+    src = pathlib.Path(__file__).parents[1] / "src" / "sortyard"
+    files = [*(src / "api").rglob("*.py"), src / "services" / "api.py"]
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Attribute) and node.attr == "read":
+                assert "store" not in ast.unparse(node.value).lower(), path

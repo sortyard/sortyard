@@ -1,5 +1,5 @@
 # One image for every Sortyard service; the Deployment's command picks the entry point
-# (sortyard-api, sortyard-kernel, sortyard-conductor, ...). It is also the base of a lane's
+# (sortyard-api, sortyard-kernel, sortyard-worker, ...). It is also the base of a lane's
 # worker image: the three containers of a worker Job run `sortyard-worker`, which needs git.
 # No agent is in this image. A worker image is this image plus the agent command the
 # deployment configures (README, "Worker image"; replica/worker/Dockerfile is an example).

@@ -226,6 +226,11 @@ spec:
             {{- end }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
+            {{- with $k.credentialStore }}
+            # The API's credential store, so a kernel-side read opens the store the API writes.
+            - name: SORTYARD_CREDENTIAL_STORE
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $clusterSecret }}
             # The worker Jobs run in another cluster: its API server, a token and its CA.
             - name: SORTYARD_KUBE_URL
