@@ -18,8 +18,8 @@ SORTYARD_LANES_DIR (`*.toml`, the files the kernel service reads) and starts its
 that engine. Without both settings admission is answered 503.
 
 Operator credential (interim, until OIDC sessions): ``sortyard-api --issue-operator-token
-<role-binding-id>`` prints a bearer token for an admin/operator/viewer RoleBinding. The binding,
-its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
+<role-binding-id>`` prints a bearer token for an admin/operator/viewer/filer RoleBinding. The
+binding, its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
 (sortyard.api.bootstrap): it creates what a declaration file names and the database lacks.
 """
 
@@ -440,7 +440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_argument(
         "--issue-operator-token",
         metavar="ROLE_BINDING_ID",
-        help="print a bearer token for an admin/operator/viewer RoleBinding and exit "
+        help="print a bearer token for an admin/operator/viewer/filer RoleBinding and exit "
         "(the interim operator credential until OIDC sessions)",
     )
     parser.add_argument(

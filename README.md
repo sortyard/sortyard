@@ -126,10 +126,14 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   refused (422 `create_and_claim`) if it — together with the service account's other live
   tokens — would both create and claim tasks; the table refuses such a row too.
 - **Operators**: until OIDC sessions land, an operator credential is printed by
-  `sortyard-api --issue-operator-token <role-binding-id>` (admin/operator/viewer bindings;
+  `sortyard-api --issue-operator-token <role-binding-id>` (admin/operator/viewer/filer bindings;
   the binding's current role applies on every call), e.g.
   `kubectl exec deployment/sortyard-api -- sortyard-api --issue-operator-token rb-admin`.
   The binding comes from `sortyard-api --bootstrap` ([First operator](#first-operator)).
+  A `filer` binding is for an agent that files ad-hoc work: its token creates backlog entries
+  and reads backlog entries, items and timelines (in its project, if the binding is
+  project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
+  a fresh token of the same binding, the presented one revoked.
 
 Every mutation writes an AuditLog entry and a ledger event.
 
@@ -169,7 +173,7 @@ state = "active"
 [[role_bindings]]
 id = "rb-first-admin"
 principal = { kind = "operator", id = "op-first" }
-role = "admin"                # admin, operator or viewer
+role = "admin"                # admin, operator, viewer or filer
 scope = { kind = "workspace" } # or { kind = "project", ref = "proj-app" }
 ```
 
@@ -197,7 +201,7 @@ What the command does:
   its name: declare that name. A file that leaves `installation_id` out is the same
   declaration only under the same `SORTYARD_INSTALLATION_ID`: run under another value, it
   differs from the stored workspace and is refused.
-- The file declares operators and their bindings (`admin`, `operator`, `viewer`). An
+- The file declares operators and their bindings (`admin`, `operator`, `viewer`, `filer`). An
   `agent-service-account` binding is refused here: an admin grants those through the API.
 - `--bootstrap` and `--issue-operator-token` are separate runs; giving both, or an empty
   value, is a usage error (exit 2).

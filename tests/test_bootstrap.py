@@ -251,6 +251,40 @@ def test_bootstrap_creates_what_a_file_declares_and_a_token_for_a_declared_bindi
 
 
 @requires_postgres
+def test_a_declared_filer_binding_gets_a_token_that_files_in_its_project(
+    deployment: Deployment,
+) -> None:
+    """A declaration binds an operator with role filer to a project, and
+    --issue-operator-token issues a token for that binding."""
+    declaration = (
+        DECLARED
+        + project("proj-other", "Other")
+        + operator("op-agent")
+        + binding("rb-agent", "op-agent", "filer", '{ kind = "project", ref = "proj-app" }')
+    )
+    code, lines, err = deployment.bootstrap(declaration)
+    assert code == 0, err
+    assert (
+        "created role_binding rb-agent (filer for operator op-agent, scope project proj-app)"
+        in lines
+    )
+    token = deployment.token("rb-agent")
+    with deployment.serving() as api:
+        ws = f"/v1/workspaces/{WS}"
+        session = api.call("GET", "/v1/session", token=token)
+        assert (session.body["role"], session.body["project_id"]) == ("filer", "proj-app")
+        entry = {
+            "id": "bl-agent",
+            "project_id": "proj-app",
+            "title": "Ad-hoc",
+            "spec": {"outcome": "o", "acceptance": [{"test": "t.py", "name": "n"}]},
+        }
+        assert api.call("POST", f"{ws}/backlog", body=entry, token=token).status == 201
+        other = {**entry, "id": "bl-other", "project_id": "proj-other"}
+        assert api.call("POST", f"{ws}/backlog", body=other, token=token).status == 403
+
+
+@requires_postgres
 def test_running_bootstrap_twice_changes_nothing_the_second_time(deployment: Deployment) -> None:
     """Running bootstrap twice changes nothing the second time."""
     code, first, err = deployment.bootstrap(DECLARED)

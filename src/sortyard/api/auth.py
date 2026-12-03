@@ -14,9 +14,11 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   A project-scoped admin issues only tokens confined to its own project.
 - **Operator tokens** — the interim operator credential until OIDC sessions land
   (``sortyard-api --issue-operator-token <role-binding>``). The role is always the binding's
-  current role (admin, operator or viewer); changing or deleting the binding takes effect on
-  the next request. No token is issued for a disabled operator, and an operator's token is
-  refused while the operator is disabled.
+  current role (admin, operator, viewer or filer); changing or deleting the binding takes
+  effect on the next request. No token is issued for a disabled operator, and an operator's
+  token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
+  and reads) renews itself (``renewSession``): a fresh token of the same binding, the
+  presented one revoked.
 
 A binding whose scope is a project names that project (``scope.ref``; the RoleBinding schema
 refuses one without it at creation). One stored without it, from before that rule or written
@@ -179,6 +181,38 @@ def issue_operator_token(
             f"{binding['principal'].get('id')!r}, which is disabled"
         )
     return _store_token(conn, binding, binding["role"], ttl_seconds)
+
+
+def renew_filer_token(
+    conn: Conn, principal: Principal, ttl_seconds: int = DEFAULT_TTL_SECONDS
+) -> Issued:
+    """renewSession: a filer token for a fresh one of the same role binding, and the presented
+    token revoked in the same transaction (the caller's). Refused (401) when the token was
+    revoked or expired meanwhile, or its binding no longer grants filer; the lifetime is the
+    one --issue-operator-token gives."""
+    refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
+    if principal.role != "filer":
+        raise store.forbidden("only a filer token renews itself", "role")
+    row = conn.execute(
+        "SELECT role_binding_id FROM sortyard.api_token WHERE id = %s AND revoked_at IS NULL"
+        " AND expires_at > now() FOR UPDATE",
+        [principal.token_id],
+    ).fetchone()
+    if row is None:
+        raise refused
+    binding = _binding(conn, row[0])
+    if (
+        binding is None
+        or binding.get("role") != "filer"
+        or binding.get("principal") != principal.actor
+        or unnamed_project(binding)
+        or operator_disabled(conn, binding["workspace_id"], binding["principal"])
+    ):
+        raise refused
+    conn.execute(
+        "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
+    )
+    return _store_token(conn, binding, "filer", ttl_seconds)
 
 
 def lock_principal(conn: Conn, workspace_id: str, principal: Doc) -> None:
