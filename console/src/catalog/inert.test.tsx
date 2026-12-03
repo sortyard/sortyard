@@ -150,6 +150,31 @@ describe("Url and route", () => {
   });
 });
 
+describe("findings", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  test("an internal Link shows a hostile param its template does not use", () => {
+    const { container } = render(
+      <Surfaces messages={surface(link, { label: "go", route: "/p/{id}", params: [{ name: "id", value: "x1" }, { name: "extra", value: "@here" }] })} />,
+    );
+    expect(container.querySelector("a")!.getAttribute("href")).toBe("#/p/x1");
+    expect(container.textContent).toContain("@here");
+  });
+  test("@accessibility, which the schema rejects, is refused so no aria-label carries model text", () => {
+    const text = REGISTRY.find((e) => e.name === "Text")!;
+    expect(() =>
+      render(<Surfaces messages={surface(text, { text: "a", "@accessibility": { label: "@here" } })} />),
+    ).toThrow(/@accessibility/);
+  });
+  test("empty child ids and data-bound child lists are refused", () => {
+    const column = REGISTRY.find((e) => e.name === "Column")!;
+    for (const children of [[""], { componentId: "kid", path: "/items" }]) {
+      const msgs = surface(column, {});
+      (msgs[1] as any).updateComponents.components[0].children = children; // eslint-disable-line @typescript-eslint/no-explicit-any
+      expect(() => render(<Surfaces messages={msgs} />)).toThrow();
+    }
+  });
+});
+
 describe("registry and schema", () => {
   const defs = schema.$defs as Record<string, { properties?: Record<string, { $ref?: string }> }>;
   test("each entry's Text and Url props are exactly the schema's", () => {
@@ -195,9 +220,8 @@ describe("registry and schema", () => {
 describe("the shipped App", () => {
   test("renders an A2UI surface from the catalog", async () => {
     const { Overview } = await import("../shell/Overview");
-    const { container } = render(<Overview session={{ workspace_id: "<b>w</b>", role: "@here", project_id: null, expires_at: "" }} />);
-    expect(container.textContent).toContain("<b>w</b>");
-    expect(container.textContent).toContain("@here");
+    const { container } = render(<Overview session={{ workspace_id: "<b>w</b>@here", role: "operator", project_id: null, expires_at: "" }} />);
+    expect(container.textContent).toContain("<b>w</b>@here");
     expect(container.querySelector("b")).toBeNull();
   });
 });

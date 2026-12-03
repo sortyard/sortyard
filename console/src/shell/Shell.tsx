@@ -14,6 +14,11 @@ function initialTheme(): "light" | "dark" {
   return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
 }
 
+// An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
+function routeFromHash(): string {
+  return decodeURIComponent(window.location.hash.replace(/^#/, "")).replace(/^\/+/, "");
+}
+
 export function Shell({
   session,
   onSignOut,
@@ -28,7 +33,22 @@ export function Shell({
   const [projectsFailed, setProjectsFailed] = useState(false);
   const contentRef = useRef<HTMLElement>(null);
   const [active, setActive] = useState(NAV_ITEMS[0].id);
+  const [route, setRoute] = useState(routeFromHash);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
+
+  // Following an internal link: a route whose first segment is a view opens it; any other route
+  // is reported below, not silently ignored.
+  useEffect(() => {
+    const onHash = () => {
+      const r = routeFromHash();
+      setRoute(r);
+      const view = NAV_ITEMS.find((n) => n.id === r.split("/")[0]);
+      if (view) setActive(view.id);
+    };
+    window.addEventListener("hashchange", onHash);
+    onHash();
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -125,6 +145,11 @@ export function Shell({
           )}
         </header>
         <main className="flex-1 p-3 md:p-6">
+          {route !== "" && !NAV_ITEMS.some((n) => n.id === route.split("/")[0]) && (
+            <p role="status" className="mb-3 text-sm text-slate-600 dark:text-slate-300">
+              No view at <span>{"/" + route}</span>.
+            </p>
+          )}
           <section
             ref={contentRef}
             tabIndex={-1}

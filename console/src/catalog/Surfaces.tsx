@@ -4,8 +4,25 @@ import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState } from "react";
 import { catalog } from "./registry";
 
+// The library's message processor accepts mixin props (`@accessibility`, whose label lands in an
+// aria-label) that the catalog schema rejects, and they would bypass text.tsx. A component carrying
+// any key outside the schema's own is refused before the processor sees it.
+function refuseUndeclaredProps(messages: unknown[]) {
+  for (const m of messages as { updateComponents?: { components?: Record<string, unknown>[] } }[]) {
+    for (const c of m?.updateComponents?.components ?? []) {
+      const impl = catalog.components.get(String(c?.component));
+      if (!impl) continue;
+      const allowed = new Set(["id", "component", ...Object.keys((impl.schema as unknown as { shape: object }).shape)]);
+      for (const k of Object.keys(c)) {
+        if (!allowed.has(k)) throw new Error(`${String(c.component)} ${String(c.id)}: property ${k} is not in the catalog schema`);
+      }
+    }
+  }
+}
+
 export function Surfaces({ messages }: { messages: unknown[] }) {
   const processor = useMemo(() => {
+    refuseUndeclaredProps(messages);
     const p = new MessageProcessor([catalog]);
     p.processMessages(messages as never);
     return p;

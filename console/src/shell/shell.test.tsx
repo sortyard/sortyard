@@ -268,3 +268,17 @@ test("Retry after a stall waits its own 10 s", async () => {
     vi.useRealTimers();
   }
 });
+
+test("following an internal link opens its view, and an unknown route is reported", async () => {
+  mockApi();
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  window.location.hash = "#/p/x1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect((await screen.findByRole("status")).textContent).toContain("/p/x1");
+  window.location.hash = "#/overview";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect(screen.queryByRole("status")).toBeNull();
+  window.location.hash = "";
+});

@@ -15,17 +15,15 @@ export function overviewMessages(session: Session): unknown[] {
         components: [
           { id: "root", component: "Column", children: ["title", "stats"] },
           { id: "title", component: "Heading", text: "Overview", level: 1 },
-          { id: "stats", component: "Row", children: ["workspace", "role"] },
+          { id: "stats", component: "Row", children: ["workspace"] },
           { id: "workspace", component: "Card", child: "workspacestat" },
           { id: "workspacestat", component: "Stat", label: "Workspace", value: { "@path": "/workspace" } },
-          { id: "role", component: "Card", child: "rolebadge" },
-          { id: "rolebadge", component: "Badge", text: { "@path": "/role" }, tone: "info" },
         ],
       },
     },
     {
       version: "1.0",
-      updateDataModel: { surfaceId: "overview", path: "/", value: { workspace: session.workspace_id, role: session.role } },
+      updateDataModel: { surfaceId: "overview", path: "/", value: { workspace: session.workspace_id } },
     },
   ];
 }

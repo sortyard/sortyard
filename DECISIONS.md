@@ -997,7 +997,7 @@ provenance; where they conflict, the amendment wins.
   package-lock.json. pyproject package-data ships `static/`.
 - **Checks (no workflow change):** `tests/test_console_bundle.py` (every run, seconds) holds the
   committed files to MANIFEST.json, `source_digest` to the current console/ tree, and the
-  gzipped total of everything shipped to 400 KiB. `tests/test_console_build.py` runs `scripts/console-ci.sh`,
+  gzipped total of everything shipped to 432 KiB (400 KiB until the catalog renderer shipped: the A2UI runtime, `@a2ui/web_core` MessageProcessor with zod and `@a2ui/react`, is about 110 KiB gzipped and is not tree-shakeable below that). `tests/test_console_build.py` runs `scripts/console-ci.sh`,
   which, only when console/ or static/ differ from the base (merge-base with origin/main, HEAD^
   on main; no base, as in a shallow clone, counts as changed), runs `npm ci`, `npm run build`,
   `npx vitest run`, then compares the rebuild (made in a temporary directory) with both the index and the

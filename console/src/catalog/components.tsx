@@ -2,7 +2,7 @@
 // model-written string is a Text prop rendered through <InertText>; a URL is a Url prop rendered
 // through safeHttpUrl; neither passes through markdown or any raw-HTML sink (SY-DEC-023).
 import { createComponentImplementation } from "@a2ui/react";
-import { CommonSchemas, spec } from "@a2ui/web_core/v1_0";
+import { spec } from "@a2ui/web_core/v1_0";
 import type { ReactNode } from "react";
 import { z } from "zod";
 import { Badge } from "../components/ui/badge";
@@ -31,19 +31,23 @@ const TONE_CLASS: Record<Tone, string> = {
   danger: "",
 };
 
+// The schema's ComponentId (nonempty) and the child list (an array of them, no data-bound template).
+const ChildId = z.string().min(1);
+const ChildList = z.array(ChildId);
+
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);
 
-export const Column = define("Column", z.object({ children: CommonSchemas.ChildList }).strict(),
+export const Column = define("Column", z.object({ children: ChildList }).strict(),
   ({ props, buildChild }) => <div className="flex flex-col gap-3">{ids(props.children).map((c) => buildChild(c))}</div>,
 );
 
-export const Row = define("Row", z.object({ children: CommonSchemas.ChildList }).strict(),
+export const Row = define("Row", z.object({ children: ChildList }).strict(),
   ({ props, buildChild }) => (
     <div className="flex flex-row flex-wrap items-start gap-3">{ids(props.children).map((c) => buildChild(c))}</div>
   ),
 );
 
-export const CardComponent = define("Card", z.object({ child: CommonSchemas.Child }).strict(),
+export const CardComponent = define("Card", z.object({ child: ChildId }).strict(),
   ({ props, buildChild }) => <Card className="p-4">{typeof props.child === "string" ? buildChild(props.child) : null}</Card>,
 );
 
@@ -147,13 +151,17 @@ export const Link = define(
         {label}
       </a>
     );
-    // A url wins over a route; the route and params it leaves unused are shown, not dropped.
-    if (!external || (literal(props.route) === "" && params.length === 0)) return anchor;
+    // A url wins over a route; the route and params it leaves unused are shown, not dropped. An
+    // internal route likewise shows every param its template does not use.
+    const route = literal(props.route);
+    const rest = external ? params : params.filter((p) => !route.includes(`{${p.name}}`));
+    if (!external && rest.length === 0) return anchor;
+    if (external && route === "" && rest.length === 0) return anchor;
     return (
       <span>
         {anchor}
-        <Shown value={props.route} />
-        {params.map((p, i) => (
+        {external ? <Shown value={props.route} /> : null}
+        {rest.map((p, i) => (
           <Shown key={i} value={p.value} />
         ))}
       </span>
