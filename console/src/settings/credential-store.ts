@@ -38,6 +38,7 @@ export interface CredentialState {
 }
 
 let state: CredentialState = { workspaceId: null, kinds: null, loadError: null, pending: new Set(), notices: {} };
+// Bumped on every reset, so a request of a previous workspace or session changes nothing.
 let generation = 0;
 const listeners = new Set<() => void>();
 
@@ -64,6 +65,9 @@ export const who = (actor: Credential["updated_by"]) =>
 /** Forget everything (sign-out, another workspace, tests). */
 export function resetCredentials(workspaceId: string | null = null): void {
   generation++;
+  version = 0;
+  reads = 0;
+  applied = 0;
   state = { workspaceId, kinds: null, loadError: null, pending: new Set(), notices: {} };
   listeners.forEach((fn) => fn());
 }
@@ -75,14 +79,27 @@ function notice(key: string, n: Notice | null): void {
   set({ notices });
 }
 
-/** Read the list; called when Settings › API keys opens, on Retry and after an unknown outcome. */
+// Bumped by every write the API confirmed: a read begun before it holds an older list and is
+// dropped. Reads are numbered, so a read that ends late never replaces a later one.
+let version = 0;
+let reads = 0;
+let applied = 0;
+
+/** Read the list; called when Settings › API keys opens, on Retry and after a write. True when
+ * the list now shows what this read found (or something newer). */
 export async function loadCredentials(workspaceId: string): Promise<boolean> {
   if (state.workspaceId !== workspaceId) resetCredentials(workspaceId);
   const gen = generation;
+  const seen = version;
+  const seq = ++reads;
   set({ loadError: null });
   try {
     const body = await apiGet<{ kinds: CredentialKind[] }>(base(workspaceId));
-    if (gen === generation) set({ kinds: body.kinds, loadError: null });
+    if (gen !== generation) return false;
+    if (seen === version && seq > applied) {
+      applied = seq;
+      set({ kinds: body.kinds, loadError: null });
+    }
     return true;
   } catch (e) {
     if (gen !== generation || e instanceof Unauthorized) return false;
@@ -95,37 +112,57 @@ export async function loadCredentials(workspaceId: string): Promise<boolean> {
   }
 }
 
+/** Put what the API confirmed into the list at once: the added or rotated entry, or the
+ * removal. A read begun before it can no longer replace it. */
+function confirmed(kind: string, name: string, entry: Credential | null): void {
+  version++;
+  const kinds = (state.kinds ?? []).map((k) => {
+    if (k.kind !== kind) return k;
+    const others = k.credentials.filter((c) => c.name !== name);
+    const credentials = entry ? [...others, entry].sort((a, b) => a.name.localeCompare(b.name)) : others;
+    return { ...k, credentials };
+  });
+  set({ kinds });
+}
+
 // `key` is the slot (kind/name) a write holds while pending; its outcome is the kind's notice.
 async function write(
   workspaceId: string,
-  key: string,
-  run: () => Promise<unknown>,
+  kind: string,
+  name: string,
+  run: () => Promise<Credential | null>,
   done: string,
   what: string,
 ): Promise<boolean> {
+  const key = `${kind}/${name}`;
   if (state.pending.has(key)) return false;
   const gen = generation;
-  const kind = key.slice(0, key.lastIndexOf("/"));
   set({ pending: new Set(state.pending).add(key) });
   notice(kind, null);
   try {
-    await run();
+    const entry = await run();
     if (gen !== generation) return false;
+    confirmed(kind, name, entry);
     notice(kind, { kind: "done", text: done });
     await loadCredentials(workspaceId);
     return true;
   } catch (e) {
     if (gen !== generation || e instanceof Unauthorized) return false;
-    if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+    // A definite refusal: a 4xx, or no credential workspace here (checked before any write).
+    if (e instanceof ApiError && ((e.status >= 400 && e.status < 500) || e.reason === "credential_workspace")) {
       notice(kind, { kind: "refused", text: `Not ${what}: ${e.detail ?? `HTTP ${e.status}`}.` });
-    } else {
-      // A timeout, a lost connection or a server error: the write may have happened.
-      await loadCredentials(workspaceId);
-      notice(kind, {
-        kind: "unconfirmed",
-        text: `The change could not be confirmed. The list shows what Sortyard holds now.`,
-      });
+      return false;
     }
+    // A timeout, a lost connection or a server error: the write may have happened.
+    const why = e instanceof ApiError && e.detail ? ` (${e.detail})` : "";
+    const current = await loadCredentials(workspaceId);
+    if (gen !== generation) return false;
+    notice(kind, {
+      kind: "unconfirmed",
+      text: current
+        ? `The change could not be confirmed${why}. The list shows what Sortyard holds now.`
+        : `The change could not be confirmed${why}, and the list could not be read again: it may be out of date. Retry before changing ${name} again.`,
+    });
     return false;
   } finally {
     if (gen === generation) {
@@ -138,11 +175,11 @@ async function write(
 
 /** Add a name or rotate one: the value is sent once and not kept. True when the API took it. */
 export function setCredential(workspaceId: string, kind: string, name: string, files: Record<string, string>) {
-  const key = `${kind}/${name}`;
   return write(
     workspaceId,
-    key,
-    () => apiSend("PUT", path(workspaceId, kind, name), { files }),
+    kind,
+    name,
+    () => apiSend<Credential>("PUT", path(workspaceId, kind, name), { files }),
     `Saved ${name}.`,
     "saved",
   );
@@ -150,6 +187,15 @@ export function setCredential(workspaceId: string, kind: string, name: string, f
 
 /** Remove one named credential. */
 export function removeCredential(workspaceId: string, kind: string, name: string) {
-  const key = `${kind}/${name}`;
-  return write(workspaceId, key, () => apiSend("DELETE", path(workspaceId, kind, name)), `Removed ${name}.`, "removed");
+  return write(
+    workspaceId,
+    kind,
+    name,
+    async () => {
+      await apiSend<undefined>("DELETE", path(workspaceId, kind, name));
+      return null;
+    },
+    `Removed ${name}.`,
+    "removed",
+  );
 }

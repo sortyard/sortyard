@@ -19,11 +19,13 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 
 export class Unauthorized extends Error {}
 
-/** A non-2xx answer other than 401; `detail` is the problem's detail (RFC 9457) when it sent one. */
+/** A non-2xx answer other than 401; `detail` is the problem's detail (RFC 9457) when it sent one,
+ * `reason` its reason_code. */
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly detail: string | null,
+    readonly reason: string | null = null,
   ) {
     super(`HTTP ${status}`);
   }
@@ -93,14 +95,16 @@ async function settle<T>(res: Response, epoch: number, token: string | null): Pr
   }
   if (!res.ok) {
     let detail: string | null = null;
+    let reason: string | null = null;
     try {
-      const problem = (await res.json()) as { detail?: unknown; title?: unknown };
+      const problem = (await res.json()) as { detail?: unknown; title?: unknown; reason_code?: unknown };
       const text = problem.detail ?? problem.title;
       if (typeof text === "string") detail = text;
+      if (typeof problem.reason_code === "string") reason = problem.reason_code;
     } catch {
       // No JSON problem body: the status alone describes it.
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, detail, reason);
   }
   // 204 No Content (a DELETE) has no body to read.
   if (res.status === 204) return undefined as T;

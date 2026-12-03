@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -82,6 +82,22 @@ function KeyRow({
   const [value, setValue] = useState("");
   const { kind, name } = credential;
   const [file] = credential.keys;
+  // Focus follows the confirmation: onto its safe answer when it opens, and back onto the
+  // Remove button when it is answered with Keep it (or Escape).
+  const removeButton = useRef<HTMLButtonElement>(null);
+  const keepButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (mode === "remove") keepButton.current?.focus();
+    else if (mode === "idle" && returnFocus.current) {
+      returnFocus.current = false;
+      removeButton.current?.focus();
+    }
+  }, [mode]);
+  const keep = () => {
+    returnFocus.current = true;
+    setMode("idle");
+  };
 
   function rotate(ev: FormEvent) {
     ev.preventDefault();
@@ -109,7 +125,7 @@ function KeyRow({
           <Button size="sm" variant="outline" disabled={pending} onClick={() => setMode("rotate")}>
             Rotate {name}
           </Button>
-          <Button size="sm" variant="outline" disabled={pending} onClick={() => setMode("remove")}>
+          <Button ref={removeButton} size="sm" variant="outline" disabled={pending} onClick={() => setMode("remove")}>
             Remove {name}
           </Button>
           {pending && <span className="text-sm text-slate-500">Saving…</span>}
@@ -137,7 +153,15 @@ function KeyRow({
         </form>
       )}
       {canEdit && mode === "remove" && (
-        <div role="alertdialog" aria-labelledby={`${ids}-confirm`} className="flex flex-col gap-2">
+        <div
+          role="alertdialog"
+          aria-modal="false"
+          aria-labelledby={`${ids}-confirm`}
+          className="flex flex-col gap-2"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") keep();
+          }}
+        >
           <p id={`${ids}-confirm`} className="text-sm">
             Remove the key {name}? Jobs that use it stop having it; this cannot be undone.
           </p>
@@ -153,7 +177,7 @@ function KeyRow({
             >
               Yes, remove {name}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => setMode("idle")}>
+            <Button ref={keepButton} size="sm" variant="outline" onClick={keep}>
               Keep it
             </Button>
           </div>
@@ -184,10 +208,12 @@ function KindCard({
   const [value, setValue] = useState("");
   const nameOk = NAME.test(name);
   const exists = taken.has(name);
+  // A write for this name still in flight: nothing more is sent for it until it settles.
+  const busy = pending.has(`${kind.kind}/${name}`);
 
   function add(ev: FormEvent) {
     ev.preventDefault();
-    if (!nameOk || exists || !value || !file) return;
+    if (!nameOk || exists || busy || !value || !file) return; // the fields keep what was typed
     const sent = value;
     setValue(""); // cleared at once: the value lives only in the request
     setName("");
@@ -242,8 +268,9 @@ function KindCard({
               <p className="text-sm text-red-600">A name is 1-40 lower-case letters, digits or inner dashes.</p>
             )}
             {exists && <p className="text-sm text-red-600">{name} is set already: use Rotate {name}.</p>}
+            {busy && <p className="text-sm text-slate-500">{name} is being saved.</p>}
             <div>
-              <Button type="submit" size="sm" disabled={!nameOk || exists || !value}>
+              <Button type="submit" size="sm" disabled={!nameOk || exists || busy || !value}>
                 Add {title} key
               </Button>
             </div>

@@ -193,3 +193,102 @@ test("a workspace without the installation's credentials shows the API's reason"
   expect(await screen.findByText(/no workspace is configured/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
 });
+
+test("a read begun before an add cannot hide the added key, so adding it again is refused", async () => {
+  const fn = fakeApi("admin");
+  const real = fn.getMockImplementation()!;
+  const c = within(await openKeys());
+  // The next list read is held, and answers with the list as it was before the add.
+  let release: () => void = () => {};
+  const before = listing();
+  fn.mockImplementationOnce(
+    (url: string) =>
+      new Promise<Response>((resolve) => {
+        release = () => resolve(Response.json(before));
+        void url;
+      }),
+  );
+  const { loadCredentials } = await import("./credential-store");
+  const stale = loadCredentials("ws-1");
+  fn.mockImplementation(real);
+  fireEvent.change(keyField(c, "Anthropic API key"), { target: { value: SECRET } });
+  fireEvent.click(c.getByRole("button", { name: "Add Anthropic key" }));
+  await c.findByText("1 key");
+  release();
+  await stale;
+  expect(c.getByRole("listitem", { name: "default" })).toBeTruthy();
+  fireEvent.change(c.getByLabelText("Name"), { target: { value: "default" } });
+  expect(c.getByText(/default is set already/)).toBeTruthy();
+});
+
+test("a second add of a name still being saved keeps what was typed and sends nothing", async () => {
+  const fn = fakeApi("admin");
+  const real = fn.getMockImplementation()!;
+  let release: () => void = () => {};
+  fn.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PUT")
+      return new Promise<Response>((resolve) => {
+        release = () => void real(url, init).then(resolve);
+      });
+    return real(url, init);
+  });
+  const c = within(await openKeys());
+  fireEvent.change(keyField(c, "Anthropic API key"), { target: { value: SECRET } });
+  fireEvent.click(c.getByRole("button", { name: "Add Anthropic key" }));
+  await waitFor(() => expect(fn.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+  fireEvent.change(c.getByLabelText("Name"), { target: { value: "default" } });
+  expect(c.getByText("default is being saved.")).toBeTruthy();
+  fireEvent.change(keyField(c, "Anthropic API key"), { target: { value: "sk-second" } });
+  const add = c.getByRole("button", { name: "Add Anthropic key" }) as HTMLButtonElement;
+  expect(add.disabled).toBe(true);
+  fireEvent.submit(add.closest("form")!);
+  expect(keyField(c, "Anthropic API key").value).toBe("sk-second"); // kept, not sent
+  expect(fn.mock.calls.filter(([, init]) => init?.method === "PUT").length).toBe(1);
+  release();
+  await c.findByText("1 key");
+});
+
+test("a write refused for want of a credential workspace shows the API's reason", async () => {
+  const fn = fakeApi("admin");
+  const real = fn.getMockImplementation()!;
+  const c = within(await openKeys());
+  fn.mockImplementation(async (url: string, init?: RequestInit) => {
+    if (init?.method === "PUT")
+      return Response.json(
+        { title: "Service Unavailable", status: 503, detail: "no workspace is configured", reason_code: "credential_workspace" },
+        { status: 503 },
+      );
+    return real(url, init);
+  });
+  fireEvent.change(keyField(c, "Anthropic API key"), { target: { value: SECRET } });
+  fireEvent.click(c.getByRole("button", { name: "Add Anthropic key" }));
+  expect((await c.findByRole("alert")).textContent).toContain("Not saved: no workspace is configured.");
+});
+
+test("a lost answer whose list cannot be read again says the list may be out of date", async () => {
+  const fn = fakeApi("admin");
+  const c = within(await openKeys());
+  fn.mockImplementation(async () => {
+    throw new TypeError("network error");
+  });
+  fireEvent.change(keyField(c, "Anthropic API key"), { target: { value: SECRET } });
+  fireEvent.click(c.getByRole("button", { name: "Add Anthropic key" }));
+  const said = await screen.findByText(/could not be read again: it may be out of date/);
+  expect(said.textContent).not.toContain("shows what Sortyard holds now");
+});
+
+test("the remove confirmation takes focus and gives it back when kept", async () => {
+  held = { "byok/anthropic": ["default"] };
+  fakeApi("admin");
+  const c = within(await openKeys());
+  const row = await c.findByRole("listitem", { name: "default" });
+  const remove = within(row).getByRole("button", { name: "Remove default" });
+  remove.focus();
+  fireEvent.click(remove);
+  const keep = within(row).getByRole("button", { name: "Keep it" });
+  await waitFor(() => expect(document.activeElement).toBe(keep));
+  fireEvent.keyDown(keep, { key: "Escape" });
+  await waitFor(() =>
+    expect(document.activeElement).toBe(within(row).getByRole("button", { name: "Remove default" })),
+  );
+});
