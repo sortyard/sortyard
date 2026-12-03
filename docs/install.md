@@ -94,16 +94,39 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 
 `--from-file` keeps the value off the command line and out of your shell history.
 
-### Credential store (groundwork)
+### Model credentials
 
-The release includes the store that the console's Settings screens will keep model credentials
-in (`kernel.credentialStore`, default `kubernetes`). There is nothing to enter yet: the API
-does not offer it until those screens ship, and this section will then say how to use them.
-With the kubernetes store, the workers in the release's cluster and the kernel on (or
-`kernel.credentialStore=kubernetes` set), the chart makes four empty Secrets
-`sortyard-credential-*` in the worker namespace. It also gives the API get, update and patch
-on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
-uninstall leaves them in place.
+The workspace's model credentials (Claude and Codex sign-ins, Anthropic and OpenAI API keys)
+are not Secrets you create. They are written through the API, and the console's Settings
+screens will use the same API. They are kept in the credential store (`kernel.credentialStore`,
+default `kubernetes`). Each kind (`byos/claude`, `byos/codex`, `byok/anthropic`,
+`byok/openai`) holds any number of named credentials.
+
+| Operation | Who | What |
+|---|---|---|
+| `GET /v1/workspaces/{ws}/credentials` | admin, operator, viewer | Each kind's file names and its credentials: name, keys, when and by whom last written, status. Never a value. |
+| `PUT /v1/workspaces/{ws}/credentials/{source}/{provider}/{name}` with `{"files": {...}}` | admin | Adds a name (201) or rotates it (200). `files` carries exactly the kind's file names: `.credentials.json`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. |
+| `DELETE` on the same path | admin | Removes that one credential (204). |
+
+A value goes to the store only: no response, audit entry or log line holds it. The audit
+entry names the credential, its keys and the admin. A body over 64 KiB is refused.
+
+The chart settings:
+
+- `kernel.credentialStore`: empty or `kubernetes` uses the default store. With the kernel on,
+  or with `kubernetes` named explicitly, the chart makes four empty Secrets
+  `sortyard-credential-*` in the worker namespace, when the workers run in the release's
+  cluster. It also lets the API get, update and patch those four and nothing else; it never
+  creates or deletes a Secret. The Secrets carry `helm.sh/resource-policy: keep`, so an upgrade
+  leaves what was written and an uninstall leaves the Secrets. A later install of a release of
+  the same name and namespace takes them back.
+- `kernel.credentialWorkspace`: the store is the installation's, so its credentials belong to one
+  workspace. The API answers the credential operations only there, and any other workspace gets
+  404. Empty means nothing is shared by default, and every credential operation answers 503
+  (reason `credential_workspace`). Set it to the workspace `sortyard-api --bootstrap` made.
+- With the workers in another cluster, or to keep credentials in a vault of your own, register
+  a store under the `sortyard.credential_stores` entry point and name it in
+  `kernel.credentialStore`. The chart then makes none of the Secrets above.
 
 ## Lanes and their checks
 
