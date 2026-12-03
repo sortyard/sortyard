@@ -8,6 +8,7 @@ Actions, so the answer is none (unknown), neither outage nor operational.
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.request
 from typing import Any
@@ -21,6 +22,6 @@ def github_actions_outage(url: str = STATUS, timeout: float = 10.0) -> bool | No
         with urllib.request.urlopen(request, timeout=timeout) as reply:
             parts: list[Any] = json.loads(reply.read())["components"]
         status = [p.get("status") for p in parts if p.get("name") == "Actions"]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
         return None  # no answer, or not the answer a status page gives
     return status[0] != "operational" if status and isinstance(status[0], str) else None

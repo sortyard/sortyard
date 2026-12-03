@@ -60,7 +60,6 @@ from sortyard.lane.github import (
     CI_OWNER,
     DEPENDENCY_WAIT,
     MERGE_OWNER,
-    RERUN_ACTION,
     RETRIGGER_ACTION,
     CiAdapter,
     GitHub,
@@ -170,7 +169,7 @@ def build(
         clock=clock,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target), MergeAdapter(github, target)
+    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
 
     def worked(stay: Payload) -> Payload | None:
         if (reply := launcher.observe(stay)) is not None and reply["outcome"] in PUSHED:
@@ -194,22 +193,14 @@ def build(
     def needed(stay: Payload) -> Payload | None:
         if (stay.get("detail") or {}).get("need") != DEPENDENCY_WAIT["need"]:
             return preflight.wait({**stay, "action": None})
-        # Operational (unknown is not): its checks are asked for again, and checking resumes.
-        if ci_outage() is False:
-            return ci.observe({**stay, "action": RETRIGGER_ACTION}).reply()
-        return None  # nothing says it is up: it keeps waiting
-
-    def checked(stay: Payload) -> Payload | None:  # the provider's outage is read before checks
-        if stay.get("action") == RERUN_ACTION and ci_outage() is True:
-            return Observation("dependency-unavailable", DEPENDENCY_WAIT).reply()
-        return reopened(ci, stay)
+        return reopened(ci, {**stay, "action": RETRIGGER_ACTION})  # it waits unless up
 
     looks: dict[str, Look] = {
         SCHEDULER_OWNER: scheduler,
         NEED_OWNER: needed,
         EXECUTOR_OWNER: worked,
         REVIEWER_OWNER: launcher.observe,
-        CI_OWNER: checked,
+        CI_OWNER: lambda stay: reopened(ci, stay),
         MERGE_OWNER: lambda stay: reopened(merge, stay),
     }
     owners: dict[str, Owner] = {

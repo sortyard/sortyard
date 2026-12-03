@@ -973,3 +973,41 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_a_retrigger_asks_once_for_a_missing_required_check_and_reads_a_fresh_red_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider up: an unrelated green run does not hide a required check that has no run (the
+    checks are asked for), a fresh red after the asking is checking's to read (no second asking),
+    and a reopen whose second request fails once opens the pull request again."""
+    with world() as w:
+        ci = CiAdapter(w.port, w.target_of, lambda: False)
+        retrigger = call("waiting", action="retrigger-checks")
+        w.fake.protect(w.repo, "main", ["test", "lint"])
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "optional")
+        asked = w.calls("pulls/update")
+        assert ci(retrigger) is None  # a required check has no run: asked for, still waiting
+        assert w.calls("pulls/update") == asked + 2
+        reply = ci(retrigger)  # asked already: checked as it stands (pending is checking's)
+        assert reply is not None and reply["outcome"] == "operational"
+        w.fake.check(w.repo, pull.head, "test", "failure")
+        reply = ci(retrigger)  # a fresh red: not asked for again
+        assert reply is not None and reply["outcome"] == "operational"
+        assert w.calls("pulls/update") == asked + 2
+
+        real, failed = HttpGitHub._call, list[str]()
+
+        def flaky(
+            self: Any, method: str, path: str, bearer: str, body: Any = None, **k: Any
+        ) -> Any:
+            if body == {"state": "open"} and not failed:
+                failed.append(path)
+                raise GitHubError(502, method, path, "bad gateway")
+            return real(self, method, path, bearer, body, **k)
+
+        monkeypatch.setattr(HttpGitHub, "_call", flaky)
+        token = w.port.token(REPO, {"pull_requests": "write"})
+        w.port.reopen(token, REPO, pull.number)
+        assert failed and w.port.find_pull(token, REPO, "sortyard/" + ITEM).open  # type: ignore[union-attr]

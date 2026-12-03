@@ -370,10 +370,12 @@ class HttpGitHub:
         self._call("PUT", path, token.value, body={"expected_head_sha": head})
 
     def reopen(self, token: Token, repository: str, number: int) -> None:
-        for state in ("closed", "open"):
-            self._call(
-                "PATCH", f"/repos/{repository}/pulls/{number}", token.value, {"state": state}
-            )
+        path = f"/repos/{repository}/pulls/{number}"
+        self._call("PATCH", path, token.value, {"state": "closed"})
+        try:
+            self._call("PATCH", path, token.value, {"state": "open"})
+        except GitHubError:  # closed, it is opened again once more: it would be stranded closed
+            self._call("PATCH", path, token.value, {"state": "open"})
 
     def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
         def shape(reply: Any) -> str:
@@ -464,10 +466,8 @@ class _Adapter:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
-        token = self._port.token(target.repository, permissions)
-        branch = branch_of(call["item"])
-        pull = self._port.find_pull(token, target.repository, branch)
-        if pull is None:
+        token, branch = self._port.token(target.repository, permissions), branch_of(call["item"])
+        if (pull := self._port.find_pull(token, target.repository, branch)) is None:
             return self._stuck(f"no pull request for branch {branch}")
         seen = {"pull": pull.number, "head": pull.head}
         if pull.base != target.base:
@@ -498,8 +498,7 @@ class _Adapter:
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
         (the failed ones for `red`). The latest run of each name is the one that counts."""
-        names = target.checks
-        if names is None:
+        if (names := target.checks) is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         latest: dict[str, Check] = {}
         runs = self._port.checks(token, target.repository, pull.head)
@@ -519,20 +518,29 @@ class CiAdapter(_Adapter):
 
     PERMISSIONS = WRITES
 
+    def __init__(
+        self, port: GitHub, target_of: TargetLookup, outage: Callable[[], Any] = lambda: None
+    ) -> None:
+        super().__init__(port, target_of)
+        self._outage = outage  # the provider's: true in an outage, false up, none not known
+        self._asked: set[tuple[int, str]] = set()  # the heads whose checks were asked for again
+
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        if call.get("action") == RETRIGGER_ACTION:
+        if call.get("action") == RETRIGGER_ACTION:  # up (unknown is not): asked for again
+            if self._outage() is not False:
+                return _waiting("nothing says the provider is up", **seen)
             return self._retrigger(token, target, pull, seen)
-        state, names = self._checks(token, target, pull)
-        # Checking reached its limit (it is the retry): a head no check ran on is a dependency
-        # to wait on, not a finding to escalate.
-        if call.get("action") == RERUN_ACTION and not self._port.checks(
-            token, target.repository, pull.head
+        # Checking reached its limit (it is the retry): an outage, read before any check run, or
+        # a head no check ran on is a dependency to wait on, not a finding to escalate.
+        if call.get("action") == RERUN_ACTION and (
+            self._outage() is True or not self._port.checks(token, target.repository, pull.head)
         ):
             return Observation("dependency-unavailable", {**seen, **DEPENDENCY_WAIT})
+        state, names = self._checks(token, target, pull)
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
@@ -546,13 +554,17 @@ class CiAdapter(_Adapter):
     def _retrigger(
         self, token: Token, target: Target, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
-        """The provider is up: a head with runs the provider took is checked as it stands; any
-        other is updated from its base, else (up to date) closed and opened again. A head with a
-        red run keeps waiting until that run is not what checking would read: its new head, or
-        its new runs. A head with no run has nothing stale to read: checking resumes at once."""
+        """The provider is up: a head whose runs are all there is checked as it stands. A head
+        with a red run, or a wanted check that has no run, is asked for once (updated from its
+        base, else closed and opened again) and then checked as it stands: what it shows after
+        that is fresh, and a fresh red is checking's to read. A head with no run is asked for
+        and checking resumes at once; a red run waits only until the asking is done."""
         runs = self._port.checks(token, target.repository, pull.head)
-        if runs and self._checks(token, target, pull)[0] != "red":
+        state, names = self._checks(token, target, pull)
+        stale = state == "red" or (state == "pending" and not {r.name for r in runs} >= set(names))
+        if runs and (not stale or (pull.number, pull.head) in self._asked):
             return Observation("operational", seen)
+        self._asked.add((pull.number, pull.head))
         if not self._updated(token, target.repository, pull):
             self._port.reopen(token, target.repository, pull.number)
         return Observation(None if runs else "operational", seen)
@@ -594,8 +606,7 @@ class MergeAdapter(_Adapter):
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
-        repository = target.repository
-        reviewed = (call.get("detail") or {}).get("head")
+        repository, reviewed = target.repository, (call.get("detail") or {}).get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
@@ -655,8 +666,9 @@ class RepositoryProbe:
         self._port, self._prefix, self._unique = port, scratch_prefix, unique
 
     def __call__(self, need: Need, lane: Lane) -> ProbeResult:
-        declared = lane.repositories.get(need.name) if need.kind == REPOSITORY else None
-        if declared is None:
+        if (
+            declared := lane.repositories.get(need.name) if need.kind == REPOSITORY else None
+        ) is None:
             return ProbeResult(False, f"lane {lane.name} declares no repository for {need.text}")
         wanted = permissions_for({"contents": "write"}, declared.workflow_files)
         ref = self._prefix + self._unique()

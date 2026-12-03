@@ -194,8 +194,7 @@ class Preflight:
         sink: ResultSink | None = None,
         resolver: str = PLATFORM_RESOLVER,
     ) -> None:
-        missing = sorted(set(KINDS) - set(probes))
-        if missing:
+        if missing := sorted(set(KINDS) - set(probes)):
             raise ValueError(f"no probe for {missing}")
         self._lookup, self._probes, self._gaps = lookup, dict(probes), gaps
         self._sink, self._resolver = sink, resolver
@@ -252,8 +251,7 @@ class Preflight:
         exactly the gap items this run found.
         """
         tenant, item = str(call["tenant"]), str(call["item"])
-        dispatch = int(call["dispatch"])
-        task = self._task(tenant, item)
+        dispatch, task = int(call["dispatch"]), self._task(tenant, item)
         lane_name, resolver = self._where(task)
         limit: str | None = None
         if isinstance(task, str):
@@ -314,8 +312,7 @@ class Preflight:
         """
         tenant, item = str(call["tenant"]), str(call["item"])
         if call.get("action") == OPEN_GAP_ACTION:
-            task = self._task(tenant, item)
-            output = "the preflight did not finish within its limit"
+            task, output = self._task(tenant, item), "the preflight did not finish within its limit"
             if isinstance(task, str):
                 output = f"{output}; {task}"
             self._open(tenant, item, task, PREFLIGHT_NEED, output)

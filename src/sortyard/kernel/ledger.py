@@ -81,8 +81,7 @@ def _digest(tenant: str, item: str) -> str:
 
 
 def _timestamp(value: str) -> str:
-    moment = datetime.fromisoformat(value)
-    if moment.utcoffset() is None:
+    if (moment := datetime.fromisoformat(value)).utcoffset() is None:
         raise ValueError(f"a transition's entered_at carries its offset: {value!r}")
     return moment.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 

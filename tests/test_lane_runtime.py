@@ -1308,6 +1308,11 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
     assert table.state("waiting").next[DEPENDENCY_WAIT["at_limit"]] == "waiting"
     old = to_record(table)
     old["version"] = 3
+    custom = to_record(table)  # a valid version 3 table that has no checking or waiting state
+    custom["version"] = 3
+    for gone in ("checking", "waiting"):
+        del custom["states"][gone]
+    assert "checking" not in from_record(custom).states
     for name, route in (("checking", "dependency-unavailable"), ("waiting", "unavailable")):
         del old["states"][name]["next"][route]
     del old["states"]["waiting"]["next"]["operational"]
@@ -1316,7 +1321,9 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
     status: list[bool | None] = [None]
     declared = SimpleNamespace(workflow_files=False, checks=None)
     lane: Any = SimpleNamespace(repositories={REPOSITORY: declared})
-    spec = SimpleNamespace(lane="l", repository=REPOSITORY, base="main", needs=(), spec={})
+    spec = SimpleNamespace(
+        lane="l", repository=REPOSITORY, base="main", needs=(), spec={}, item="ITEM-1", title="t"
+    )
     monkeypatch.setattr(
         runtime, "Items", lambda connect: SimpleNamespace(spec=lambda t, i: spec, record_probe=None)
     )
@@ -1354,12 +1361,14 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
         assert looks[waiting["owner"]](waiting) is None  # asked for again, the red one is stale
         assert w.calls("pulls/update-branch") == updates + 1
         assert w.calls("pulls/update") == reopens + 2  # closed and opened again
-        w.fake.push(w.repo, "main")  # the base moves on: the update is taken, the head is new
-        assert looks[waiting["owner"]](waiting) is None  # but this look read the old red run
-        assert w.calls("pulls/update-branch") == updates + 2
-        resumed = looks[waiting["owner"]](waiting)  # the new head has no run: asked for again
-        assert resumed is not None and resumed["outcome"] == "operational"
-        assert w.calls("pulls/update") == reopens + 4
+        fresh = looks[waiting["owner"]](waiting)  # asked once: what the head shows now is fresh,
+        assert (
+            fresh is not None and fresh["outcome"] == "operational"
+        )  # a red is checking's to read
+        assert (w.calls("pulls/update-branch"), w.calls("pulls/update")) == (
+            updates + 1,
+            reopens + 2,
+        )
         w.fake.check(w.repo, pull.head, "test", None)  # runs that are not red: checked as they are
         asked = (w.calls("pulls/update-branch"), w.calls("pulls/update"))
         resumed = looks[waiting["owner"]](waiting)
@@ -1369,7 +1378,9 @@ def test_checking_at_its_limit_waits_on_github_actions_without_a_check_run_or_in
         assert looks[waiting["owner"]](waiting) is None
 
 
-def test_a_status_page_that_does_not_say_is_read_as_none_not_as_an_outage(tmp_path: Any) -> None:
+def test_a_status_page_that_does_not_say_is_read_as_none_not_as_an_outage(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The Actions component not operational is an outage; a page with no answer, no components
     or no status for Actions says nothing (none)."""
     import json
@@ -1384,6 +1395,14 @@ def test_a_status_page_that_does_not_say_is_read_as_none_not_as_an_outage(tmp_pa
     def actions(status: dict[str, Any]) -> dict[str, Any]:
         return {"components": [{"name": "Actions", **status}]}
 
+    import http.client
+
+    def truncated(*_: Any, **__: Any) -> Any:
+        raise http.client.IncompleteRead(b"{")
+
+    monkeypatch.setattr("urllib.request.urlopen", truncated)
+    assert github_actions_outage() is None  # a short read says nothing about Actions
+    monkeypatch.undo()
     assert read(actions({"status": "operational"})) is False
     assert read(actions({"status": "major_outage"})) is True
     odd: Any

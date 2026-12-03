@@ -40,11 +40,9 @@ class StateTableError(ValueError):
 
 def parse_duration(text: str) -> timedelta:
     """`"90s"`, `"10m"`, `"2h"`, `"7d"`: a positive whole number and one unit."""
-    match = _DURATION.match(text)
-    if not match or int(match.group(1)) == 0:
+    if not (match := _DURATION.match(text)) or int(match.group(1)) == 0:
         raise ValueError(f"not a duration: {text!r} (use a positive number and s, m, h or d)")
-    duration = timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})
-    if duration > LONGEST:
+    if (duration := timedelta(**{_UNITS[match.group(2)]: int(match.group(1))})) > LONGEST:
         raise ValueError(f"not a duration: {text!r} is longer than ten years")
     return duration
 
@@ -125,6 +123,11 @@ def _fail(state: str, message: str) -> StateTableError:
     return StateTableError(f"state {state!r}: {message}")
 
 
+def _refuse(broken: Any, name: str, message: str) -> None:
+    if broken:
+        raise _fail(name, message)
+
+
 def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
@@ -200,15 +203,10 @@ def _default(name: str, raw: Any) -> Default:
 def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     if name.strip().lower() in FORBIDDEN_NAMES:
         raise _fail(name, "there is no blocked state; an item waits on a named need or a decision")
-    if not isinstance(raw, Mapping):
-        raise _fail(name, "must be a table")
-    if unknown := set(raw) - _STATE_KEYS:
-        raise _fail(name, f"unknown keys {sorted(unknown)}")
-    reason = raw.get("reason")
-    if not isinstance(reason, str) or not reason:
-        raise _fail(name, "has no reason")
-    if reason not in reasons:
-        raise _fail(name, f"reason {reason!r} is not declared in [reasons]")
+    _refuse(not isinstance(raw, Mapping), name, "must be a table")
+    _refuse(unknown := set(raw) - _STATE_KEYS, name, f"unknown keys {sorted(unknown)}")
+    _refuse(not isinstance(reason := raw.get("reason"), str) or not reason, name, "has no reason")
+    _refuse(reason not in reasons, name, f"reason {reason!r} is not declared in [reasons]")
     flags = {key: raw.get(key, False) for key in ("initial", "queue", "decision", "terminal")}
     if wrong := [key for key, value in flags.items() if not isinstance(value, bool)]:
         raise _fail(name, f"{wrong[0]} must be true or false")
@@ -224,8 +222,9 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, "lifecycle names the lifecycle kind of entering the state")
 
     if flags["terminal"]:
-        extra = sorted(set(raw) & {"owner", "limit", "default", "next", "initial", "queue"})
-        if extra or flags["decision"]:
+        if (
+            extra := sorted(set(raw) & {"owner", "limit", "default", "next", "initial", "queue"})
+        ) or flags["decision"]:
             raise _fail(
                 name, f"a terminal state ends the item and declares no {extra or 'decision'}"
             )
@@ -233,13 +232,9 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
 
     if missing := [key for key in ("owner", "limit", "default") if key not in raw]:
         raise _fail(name, f"has no {missing[0]}")
-    owner = raw["owner"]
-    if not isinstance(owner, str) or not owner.strip():
-        raise _fail(name, "has no owner")
-    limit = _limit(name, raw["limit"])
-    default = _default(name, raw["default"])
-    if not transitions:
-        raise _fail(name, "has no exit: next is empty")
+    _refuse(not isinstance(owner := raw["owner"], str) or not owner.strip(), name, "has no owner")
+    limit, default = _limit(name, raw["limit"]), _default(name, raw["default"])
+    _refuse(not transitions, name, "has no exit: next is empty")
 
     for holds, flag, why in (
         (limit.kind == "none", "queue", 'only a queue state (queue = true) has limit "none"'),
@@ -247,8 +242,7 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         (limit.kind == "same-pass", "decision", 'only a decision state has limit "same-pass"'),
         (default.kind == "answer", "decision", "only a decision state has a default answer"),
     ):
-        if holds != flags[flag]:
-            raise _fail(name, f"{why}, and it must")
+        _refuse(holds != flags[flag], name, f"{why}, and it must")
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
@@ -260,16 +254,8 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):
         raise _fail(name, "a decision state is neither the initial state nor a queue")
-    return State(
-        name,
-        reason,
-        owner=owner,
-        limit=limit,
-        default=default,
-        next=transitions,
-        lifecycle=lifecycle,
-        **flags,  # terminal is False here
-    )
+    # flags holds terminal False here
+    return State(name, reason, owner, limit, default, transitions, lifecycle=lifecycle, **flags)
 
 
 def _targets(state: State) -> set[str]:
@@ -334,8 +320,7 @@ def load(text: str) -> StateTable:
             seen |= more
             todo += more
         for name in states:
-            if name not in seen:
-                raise _fail(name, why)
+            _refuse(name not in seen, name, why)
     return StateTable(version, reasons, states, initial[0], text)
 
 
@@ -390,7 +375,8 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
         more = {"checking": {"dependency-unavailable": "waiting"}}
         more["waiting"] = {"unavailable": "waiting", "operational": "checking"}
         for name, routes in more.items():
-            states[name] = replace(states[name], next={**states[name].next, **routes})
+            if name in states:
+                states[name] = replace(states[name], next={**states[name].next, **routes})
     return StateTable(record["version"], record["reasons"], states, record["initial"], "")
 
 

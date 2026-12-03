@@ -200,8 +200,7 @@ class _WorkflowContext:
         return workflow.now()
 
     async def step(self, name: str, arg: Any = None, limit: timedelta | None = None) -> Any:
-        declared = self._steps.get(name)
-        if declared is None:
+        if (declared := self._steps.get(name)) is None:
             raise LookupError(f"step {name!r} is not registered on this worker")
         running = workflow.start_activity(
             name,
@@ -274,8 +273,7 @@ class _SortyardWorkflow:
     async def run(self, args: Sequence[RawValue]) -> Any:
         info = workflow.info()
         registry = _SERVING[info.task_queue].registry
-        function = registry.workflows.get(info.workflow_type)
-        if function is None:
+        if (function := registry.workflows.get(info.workflow_type)) is None:
             raise LookupError(f"workflow {info.workflow_type!r} is not registered on this worker")
         arg = workflow.payload_converter().from_payload(args[0].payload) if args else None
         try:
@@ -299,8 +297,7 @@ async def _sortyard_step(args: Sequence[RawValue]) -> Any:
     """The one Temporal activity: it runs the registered step its type name selects."""
     info = activity.info()
     serving = _SERVING[info.task_queue]
-    declared = serving.registry.steps.get(info.activity_type)
-    if declared is None:
+    if (declared := serving.registry.steps.get(info.activity_type)) is None:
         raise LookupError(f"step {info.activity_type!r} is not registered on this worker")
     arg = activity.payload_converter().from_payload(args[0].payload) if args else None
     reporting = asyncio.ensure_future(_report_in())
@@ -407,8 +404,7 @@ class Engine:
         defect: str | None = None
         handle = self._client.get_workflow_handle(workflow_id)
         async for event in handle.fetch_history_events():
-            kind = event.event_type
-            if kind in _ENDED:
+            if (kind := event.event_type) in _ENDED:
                 status = _ENDED[kind]
             elif kind == EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
                 pass_due = True
@@ -416,8 +412,7 @@ class Engine:
                 pass_due, defect = False, None
             elif kind == EventType.EVENT_TYPE_WORKFLOW_TASK_FAILED:
                 # The engine retries a failed pass without writing the retries down.
-                pass_due = True
-                defect = event.workflow_task_failed_event_attributes.failure.message
+                pass_due, defect = True, event.workflow_task_failed_event_attributes.failure.message
             elif kind == EventType.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT:
                 pass_due = True
             elif kind == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
