@@ -317,7 +317,8 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        query = {"head": f"{repository.split('/')[0]}:{branch}", "state": "all", "per_page": 100}
+        owner = repository.split("/", 1)[0]
+        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -473,9 +474,7 @@ class _Adapter:
             return self._stuck("pull request is closed unmerged", closed=pull.closed, **seen)
         return self._look({**call, "stop": stop}, target, token, pull, seen)
 
-    def _stuck(self, why: str, **seen: Any) -> Observation:
-        """A wait nothing on GitHub's side will end."""
-        return _waiting(why, **seen)
+    _stuck = staticmethod(_waiting)  # a wait nothing on GitHub's side will end
 
     def _updated(self, token: Token, repository: str, pull: Pull) -> bool:
         """Whether GitHub took a branch update from the base (422: nothing to do, a conflict)."""

@@ -1348,7 +1348,7 @@ def test_a_retained_log_keeps_its_final_lines_when_the_budget_cuts_it() -> None:
         assert all(e["log"].endswith("FINAL ERROR") for e in red["detail"]["output"])
 
 
-def test_a_second_listing_page_that_fails_still_gives_the_first_pages_failures(
+def test_a_second_listing_page_that_fails_is_never_a_verdict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with world() as w:
@@ -1363,9 +1363,13 @@ def test_a_second_listing_page_that_fails_still_gives_the_first_pages_failures(
             return real(self, shape, method, path, *a, **k)
 
         monkeypatch.setattr(CheckOutput, "_read", second_fails)
-        red = CiAdapter(w.port, w.target_of)(call("checking"))
-        assert red is not None and red["outcome"] == "red"
-        assert red["detail"]["output"][0]["summary"] == "s0"
+        with pytest.raises(GitHubError):
+            CiAdapter(w.port, w.target_of)(call("checking"))
+        # the output read for the red the first listing gave says the listing was cut short
+        token = w.port.token(REPO, {"checks": "read"})
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        out = w.port.failed_output(token, REPO, pull.head, [f"c{n:03}" for n in range(100)])
+        assert out[0]["summary"] == "s0" and "incomplete" in out[0]["listing"]
 
 
 def test_514_names_of_65_characters_reach_the_finding_whole() -> None:
@@ -1376,3 +1380,26 @@ def test_514_names_of_65_characters_reach_the_finding_whole() -> None:
             w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "s" * 4000})
         red = CiAdapter(w.port, w.target_of)(call("checking"))
         assert red is not None and red["detail"]["failed"] == names
+
+
+def test_3000_failed_checks_stay_under_the_cap_and_names_do_not_depend_on_output() -> None:
+    from sortyard.services.check_output import BYTES, _fit, _size
+
+    names = sorted(f"{n:04}" + "z" * 66 for n in range(3000))
+    entries = [{"check": n, "output": NOT_FETCHED} for n in names]
+    out = _fit(entries, names)
+    assert _size(out, [e["check"] for e in out]) <= BYTES
+    many = sorted(f"{n:03}" + "q" * 67 for n in range(514))
+    bare = _fit([{"check": n, "output": NOT_FETCHED} for n in many], many)
+    rows = [
+        {
+            "check": n,
+            "conclusion": "failure",
+            "title": "t",
+            "summary": "s" * 4000,
+            "log": "l" * 2000,
+        }
+        for n in many
+    ]
+    full = _fit(rows, many)
+    assert [e["check"] for e in bare] == [e["check"] for e in full]

@@ -48,6 +48,7 @@ FETCHED, BYTES = 5, 149_000  # checks whose output is read; bytes of names and o
 NAME, WHY = 104, 80  # bytes (as JSON) of a check's name, and of why a read failed
 NOT_FETCHED = f"output not fetched (more than {FETCHED} failed checks)"
 CAP = 16_000_000  # bytes of any one reply
+MARK = "truncated: over budget"
 UNREAD = "unavailable: "
 READ = {"actions": "read", "checks": "read"}
 FAILED = (
@@ -113,41 +114,76 @@ def _share(entries: list[dict[str, str]]) -> None:
         room -= len(entry["summary"]) + len(entry.get("tail", ""))
 
 
-def _fit(entries: list[dict[str, str]], names: Sequence[str]) -> list[dict[str, str]]:
-    """The entries as the engine stores them (JSON), with the check names the lane carries twice
-    more (the finding and `failed`), in at most `BYTES` bytes. When the whole is over: the reasons
-    repeated for checks with no output are shortened, then the summaries and logs are cut
-    together, ever shorter (a log keeps its last lines), what still does not fit is replaced by a
-    marker that names its check, and last the names themselves are bounded, ever shorter (each
-    the same on every look, ending in a hash of the whole), with the markers of checks without
-    output cut to a word. `names` are the checks, in the order of `entries`."""
+def _size(entries: list[dict[str, str]], said: Sequence[str]) -> int:
+    """Bytes (as JSON) of the entries plus the names the lane carries twice more (the finding and
+    `failed`)."""
+    both = len(json.dumps(CHECKS_FAILED + ", ".join(said))) + len(json.dumps(said))
+    return len(json.dumps(entries)) + both
 
-    def over() -> bool:
-        said = [entry["check"] for entry in entries]
-        both = len(json.dumps(CHECKS_FAILED + ", ".join(said))) + len(json.dumps(said))
-        return len(json.dumps(entries)) + both > BYTES
+
+def _names(names: Sequence[str]) -> tuple[list[str], int]:
+    """The names as the lane carries them, and how many of `names` they cover. Decided by the
+    names alone (never by what output arrived), so the same checks give the same names on every
+    look: whole when they fit `BYTES` with a marker each, else bounded ever shorter (each ending
+    in a hash of the whole), and last, when even those do not fit, the first ones and a count."""
+    for size in (NAME, 64, 40, 24, 16):
+        said = [_name(name, size) for name in names]
+        if _size([{"check": n, "output": MARK} for n in said], said) <= BYTES:
+            return said, len(said)
+    keep = len(names)
+    while keep:
+        keep = keep * 3 // 4
+        said = [*(_name(name, 16) for name in names[:keep]), f"+{len(names) - keep} more"]
+        if _size([{"check": n, "output": MARK} for n in said], said) <= BYTES:
+            break
+    return said, keep
+
+
+def _fit(entries: list[dict[str, str]], names: Sequence[str]) -> list[dict[str, str]]:
+    """The entries as the engine stores them (JSON), in at most `BYTES` bytes with the check names
+    the lane carries twice more. The names are fixed first (`_names`); when the whole is over: the
+    reasons repeated for checks with no output are shortened, then the summaries and logs are cut
+    together, ever shorter (a log keeps its last lines), what still does not fit is replaced by a
+    marker that names its check, and last the markers are cut to a word. `names` are the checks,
+    in the order of `entries`."""
+    said, kept = _names(names)
+    entries[:] = entries[:kept] + (
+        [{"check": said[-1], "output": MARK}] if kept < len(names) else []
+    )
+    for entry, name in zip(entries, said, strict=True):
+        entry["check"] = name
+    over = _size(entries, said) - BYTES  # bytes over the cap
+
+    def edit(entry: dict[str, str], new: dict[str, str]) -> None:
+        nonlocal over
+        over += len(json.dumps(new)) - len(json.dumps(entry))
+        entry.clear()
+        entry.update(new)
 
     for entry in reversed(entries):
-        if over() and len(entry.get("output", "")) > 48:
-            entry["output"] = "unavailable: reason cut (output budget)"
+        if over > 0 and len(entry.get("output", "")) > 48:
+            edit(entry, {**entry, "output": "unavailable: reason cut (output budget)"})
     texts = [e for e in entries if "summary" in e]
     for limit in (2000, 1000, 500, 250, 100, 40):
-        for entry in texts if over() else ():
-            entry["summary"] = _clean(entry["summary"], limit)
+        for entry in texts if over > 0 else ():
+            new = {**entry, "summary": _clean(entry["summary"], limit)}
             head, mark, body = entry.get("log", "").partition("(data): ")
             if len(body) > limit + 100:
-                entry["log"] = head + mark + _tail(body, limit + 100)
+                new["log"] = head + mark + _tail(body, limit + 100)
+            edit(entry, new)
     for entry in sorted(texts, key=lambda e: -len(json.dumps(e))):
-        if over():
-            name = entry["check"]
-            entry.clear()
-            entry.update(check=name, output="truncated: over budget")
-    for size in (64, 40, 24, 16):
-        for entry, name in zip(entries, names if over() else (), strict=False):
-            entry["check"] = _name(name, size)
-            if "output" in entry:
-                said = entry["output"]
-                entry["output"] = "not fetched (>5)" if said == NOT_FETCHED else said[:20]
+        if over > 0:
+            edit(entry, {"check": entry["check"], "output": MARK})
+    for entry in entries:
+        if over > 0 and "output" in entry:
+            said_why = entry["output"]
+            edit(
+                entry,
+                {
+                    **entry,
+                    "output": "not fetched (>5)" if said_why == NOT_FETCHED else said_why[:20],
+                },
+            )
     return entries
 
 
@@ -229,8 +265,7 @@ class CheckOutput(HttpGitHub):
 
         thread = threading.Thread(target=work, daemon=True)
         thread.start()
-        done.wait(max(stop - time.monotonic(), 0))
-        thread.join(0.5)  # each request ends with the deadline: it is done, or nearly
+        done.wait(max(stop - time.monotonic(), 0))  # nothing waits past the deadline
         # the thread may still be working: copies; a listing it did not finish keeps its pages
         got = [dict(entry) for entry in entries]
         got = got or self._entries(names, dict(runs), "unavailable: not read: time is spent")[0]
@@ -242,14 +277,12 @@ class CheckOutput(HttpGitHub):
         return _fit(got, names)
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
-        """The latest run of each check of the commit. A page that fails is the error, unless the
-        pages before it hold a failure: that is red, and its output is read (`failed_output`)."""
+        """The latest run of each check of the commit. A page that fails (or the deadline) is the
+        error: a listing with pages missing is not a verdict, red or green."""
         runs: dict[str, dict[str, Any]] = {}
-        error: Exception | None = None
-        try:
-            self._runs(token, repository, sha, math.inf, runs)
-        except FAILED as failed:
-            error = failed
+        self._runs(
+            token, repository, sha, time.monotonic() + SECONDS, runs
+        )  # a page lost is the error
         found = tuple(
             Check(
                 str(r["name"]),
@@ -259,8 +292,6 @@ class CheckOutput(HttpGitHub):
             )
             for r in runs.values()
         )
-        if error is not None and not any(check.failed for check in found):
-            raise error  # failures read are the gate's red; no failure read says nothing
         return found
 
     def _entries(
@@ -315,10 +346,14 @@ class CheckOutput(HttpGitHub):
         """Publish the entry of each name in `entries`, then read each log into its entry."""
         try:  # a page that fails keeps the pages read before it (in `runs`)
             self._within(stop)._runs(token, repository, sha, stop, runs)
-            said = "unavailable: GitHub lists no run of that name for the commit"
+            said, lost = "unavailable: GitHub lists no run of that name for the commit", ""
         except FAILED as error:
             said = f"unavailable: {_why(error)}"
+            lost = f"incomplete: the check listing stopped ({_why(error)}); later runs unread"
         made, reads = self._entries(names, runs, said)
+        for entry in made:
+            if lost and "summary" in entry:
+                entry["listing"] = lost
         entries.extend(made)
         logs: Token | Exception | None = None
         client = self._within(stop)

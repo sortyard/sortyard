@@ -212,17 +212,18 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             "checked-out branch. Do not push; the worker pushes."
         ]
     made["text"] = "\n".join(lines) + "\n"
-    if mode == FIX and len(json.dumps(made, ensure_ascii=False).encode()) > 1_000_000:  # ConfigMap
+    size = len(json.dumps(made, ensure_ascii=False).encode())
+    if mode == FIX and size > 1_000_000:  # ConfigMap
         # Too big for a ConfigMap (1 MiB): leave out the output, then the names, one at a time.
         why = "left out: the brief would pass the ConfigMap limit"
         left = {**detail, "output": why} if isinstance(detail.get("output"), list) else {}
         if "output" in detail and not left:  # the marker does not fit either: as without output
             left = {k: v for k, v in detail.items() if k != "output"}
-        if not left and detail.get("failed"):
+        if not left and detail.get("failed") and size > 1_048_576:  # names last, only if over
             left = {"finding": CHECKS_FAILED + f"{len(detail['failed'])} checks", "output": why}
         if left:
             return brief(mode, work, {**call, "detail": left}, config)
-        if len(json.dumps(made, ensure_ascii=False).encode()) > 1_048_576:
+        if size > 1_048_576:
             raise ValueError("nothing of the check output is left to leave out: over 1 MiB")
     return made
 
