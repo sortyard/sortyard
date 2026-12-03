@@ -397,7 +397,9 @@ def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int)
     """Print a bearer token for an operator RoleBinding (the interim operator credential)."""
     try:
         with psycopg.connect(config.conninfo()) as conn:
-            issued = auth.issue_operator_token(conn, role_binding_id, ttl_seconds)
+            issued = auth.issue_operator_token(
+                conn, role_binding_id, min(ttl_seconds, config.token_ttl_seconds)
+            )
     except (ValueError, psycopg.Error) as exc:
         print(f"sortyard-api: {exc}", file=sys.stderr)
         return 1

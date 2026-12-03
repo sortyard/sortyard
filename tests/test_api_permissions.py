@@ -558,7 +558,8 @@ def test_a_renewal_is_audited_and_ledgered(api: Api) -> None:
     assert renewed.status == 201
     with api.db() as conn:
         audited = conn.execute(
-            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'renew'"
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'update'"
+            " AND doc -> 'object' ->> 'kind' = 'api_token'"
             " AND doc -> 'actor' ->> 'id' = 'op-filer-au'"
         ).fetchone()
         ledgered = conn.execute(

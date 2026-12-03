@@ -141,13 +141,15 @@ def _store_token(
     return Issued(token, token_id, role, expires_at, project_id, stage_run_id)
 
 
-def _binding(conn: Conn, role_binding_id: str, workspace_id: str | None = None) -> Doc | None:
+def _binding(
+    conn: Conn, role_binding_id: str, workspace_id: str | None = None, *, lock: bool = False
+) -> Doc | None:
     if workspace_id is None:
         row = conn.execute(
             "SELECT doc FROM sortyard.role_binding WHERE id = %s", [role_binding_id]
         ).fetchone()
         return None if row is None else dict(row[0])
-    return store.get(conn, "role_binding", workspace_id, role_binding_id)
+    return store.get(conn, "role_binding", workspace_id, role_binding_id, lock=lock)
 
 
 def unnamed_project(binding: Doc) -> bool:
@@ -197,13 +199,14 @@ def renew_filer_token(
     if principal.role != "filer":
         raise store.forbidden("only a filer token renews itself", "role")
     row = conn.execute(
-        "SELECT role_binding_id FROM sortyard.api_token WHERE id = %s AND revoked_at IS NULL"
-        " AND expires_at > now() FOR UPDATE",
+        "SELECT workspace_id, role_binding_id FROM sortyard.api_token"
+        " WHERE id = %s AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE",
         [principal.token_id],
     ).fetchone()
     if row is None:
         raise refused
-    binding = _binding(conn, row[0])
+    # Locked, so a concurrent role change commits before this read or waits for our commit.
+    binding = _binding(conn, row[1], row[0], lock=True)
     if (
         binding is None
         or binding.get("role") != "filer"
@@ -223,7 +226,7 @@ def renew_filer_token(
         principal.actor,
         "api_token",
         issued.token_id,
-        action="renew",
+        action="update",
         transition="token_renewed",
         before={"id": principal.token_id, "revoked": False},
         after={**summary, "role_binding_id": binding["id"], "replaces": principal.token_id},
