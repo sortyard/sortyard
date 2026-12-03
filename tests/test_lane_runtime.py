@@ -38,7 +38,7 @@ from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
 from sortyard.lane.github import GitHubError, branch_of
-from sortyard.lane.jobs import ITEM_LABEL
+from sortyard.lane.jobs import BRIEF_KEY, ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
@@ -540,6 +540,20 @@ def slotted(w: World) -> set[str]:
         return {row[0] for row in rows.fetchall()}
 
 
+def fix_launched(w: World, *items: str) -> bool:
+    """Each item is mid-fix with its fix Job launched, not only recorded as fixing: the launch
+    deletes the item's earlier Jobs first, so a test that refuses deletes before the launch is
+    done holds the launch (and the item, withdrawals included) in its retries instead."""
+    if any(w.states().get(item) != "fixing" for item in items):
+        return False
+    briefs = []
+    for name in w.cluster.names("configmap"):
+        data = w.cluster.get("configmap", name).get("data") or {}
+        if BRIEF_KEY in data:
+            briefs.append(json.loads(data[BRIEF_KEY]))
+    return all(any(b["item"] == item and b["mode"] == "fix" for b in briefs) for item in items)
+
+
 @requires_postgres
 def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -558,8 +572,7 @@ def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 assert w.admit("X").status == 201
                 pull = w.repo.pull_of(branch_of("R"))
 
@@ -628,8 +641,7 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"R": "fixing", "M": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "R and M mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "R", "M"), "R and M mid-fix")
                 assert w.admit("X").status == 201
                 w.cluster.refuse[("DELETE", "job")] = 403
                 assert withdraw(w, "R") == 202
@@ -640,10 +652,9 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                     lambda recorded: recorded.status == "completed",
                     "the workflow of R ended",
                 )
-                # Only R's. The cluster refuses every Job delete, M's too: M's fix launch, which
-                # first deletes its earlier Jobs, is refused and retried, and each pass the
-                # observer deletes the per-job secret of M's stay whose Job is not running. Those
-                # are M's, not R's cleanup; counting them made this test fail now and then
+                # Only R's. The cluster refuses every Job delete, M's too: each pass the observer
+                # may delete the per-job secret of M's stay whose Job is not running. Those are
+                # M's, not R's cleanup; counting them made this test fail now and then
                 # (SORTYARD-264, SY-V3-CLEANUP-TEST-SCOPED).
                 asked = deletes(w, "R")
                 for _ in range(5):
