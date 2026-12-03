@@ -232,6 +232,18 @@ echo 'v3.16.3+gcfd0749'""",
     assert proc.returncode != 0 and "GET /healthz failed" in out, out
     calls = log.read_text()
     assert "sortyard.ai/replica=true" in calls
+    # The fake Plane of a replica made before SY-DEC-027 is deleted by name, in its namespace.
+    (retire,) = [line for line in calls.splitlines() if " delete deployment/" in line]
+    assert "--context some-cluster --namespace sortyard-smoke" in retire
+    for name in (
+        "deployment/sortyard-fake-providers",
+        "service/sortyard-fake-providers",
+        "configmap/sortyard-replica-fakes",
+        "configmap/sortyard-replica-lanes",
+        "secret/sortyard-replica-plane-read",
+    ):
+        assert name in retire
+    assert "--ignore-not-found" in retire
     create = calls.index("create -f -")
     assert "kind: Namespace" in calls[create:]
     assert "create secret generic sortyard-replica-github-app" in calls
@@ -507,7 +519,14 @@ def test_up_runs_the_lane_after_the_smoke_test_and_the_lane_checks_both_sides() 
     text = SCRIPT.read_text()
     up = text.split("\nup() {", 1)[1].split("\n}", 1)[0]
     steps = [line.strip() for line in up.splitlines()]
-    wanted = ["build_image", "deploy_fake_github", "deploy_chart", "smoke", "lane"]
+    wanted = [
+        "build_image",
+        "retire_fake_providers",
+        "deploy_fake_github",
+        "deploy_chart",
+        "smoke",
+        "lane",
+    ]
     assert [step for step in steps if step in wanted] == wanted
     lane = text.split("\nlane() {", 1)[1].split("\n}\n", 1)[0]
     # Both items are waited to `merged` in Sortyard, read as merged through the API and checked
@@ -717,7 +736,10 @@ def test_the_smoke_test_checks_the_kernel_and_an_operator_read_through_the_api()
     ]
     at = [smoke.index(step) for step in order]
     assert at == sorted(at)
-    assert "shadow" not in text and "plane" not in text.lower().replace("control-plane", "")
+    # Nothing of the shadow conductor is waited for or checked any more; the script names its
+    # fake providers only to delete them (retire_fake_providers).
+    assert "shadow" not in smoke.lower() and "plane" not in smoke.lower()
+    assert "shadow-conductor" not in text and "fake_plane" not in text
     assert 'deployment/$RELEASE-api" -- python - "$1" "$LANE_BINDING"' in text
     assert '<"$ROOT/replica/read.py"' in text
 

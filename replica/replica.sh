@@ -306,6 +306,15 @@ sys.stdout.write(key.private_bytes(
     k rollout status "deployment/$GITHUB" --timeout="${TIMEOUT}s"
 }
 
+# retire_fake_providers: a replica made before SY-DEC-027 has the fake Plane and pass log,
+# applied with kubectl (not Helm), so an upgrade leaves them running. Delete them by name, in
+# this namespace only; on a replica that never had them this changes nothing.
+retire_fake_providers() {
+    k delete deployment/sortyard-fake-providers service/sortyard-fake-providers \
+        configmap/sortyard-replica-fakes configmap/sortyard-replica-lanes \
+        secret/sortyard-replica-plane-read --ignore-not-found >/dev/null
+}
+
 deploy_chart() {
     say "installing charts/sortyard as release '$RELEASE' (namespace $NAMESPACE)"
     # Helm returns once the post-install/upgrade migration Job has finished.
@@ -607,6 +616,7 @@ up() {
     check_prereqs || exit 1
     ensure_cluster
     build_image
+    retire_fake_providers
     deploy_fake_github
     deploy_chart
     smoke

@@ -25,7 +25,8 @@ Sortyard is a source-available delivery harness: a conductor, a control plane an
 deployed with one Helm chart. The operator gets a UI for everything and agents get APIs for
 everything. The repo is at the **Phase 1 skeleton** stage:
 
-- the §4 services exist as console scripts of one Python package;
+- five §4 services exist as console scripts of one Python package (the conductor's,
+  `sortyard-conductor`, is retired: SY-DEC-027);
 - the API answers `/healthz`, `/readyz` and `/v1/info`, and serves the Phase 1 REST surface
   of `spec/openapi.json` behind bearer tokens and the §7 permission matrix;
 - the chart installs the API, Postgres and a schema migration Job, and can add the workflow
@@ -74,15 +75,16 @@ Services. Each one is a console script in `pyproject.toml` and a module in
 | `sortyard-exit-report` | `src/sortyard/report/exit_report.py` | not a service: the phase 1 exit report (SY-V3-PHASE1-EXIT). For one project and a time window it reads the ledger and the audit log in a read-only session and prints each item that ended, with its admitted and merged times, its transitions by owner and cause, whether any came from a request or an operator action, and the longest run of merged items with neither | no (run where the database is reachable, e.g. in the kernel pod) |
 | `sortyard-backlog` | `src/sortyard/services/backlog.py` | not a service: the backlog's command line (SORTYARD-275, SY-DEC-021). `add`, `list`, `show`, `rank`, `admit` and `drop` call the public API only, with `SORTYARD_URL`, `SORTYARD_WORKSPACE` and `SORTYARD_TOKEN` from the environment; the token is masked in everything it prints and is never sent past a redirect. Exits 0 ok, 1 refused, 2 usage. Tests: `tests/test_backlog_cli.py`, against the API service in-process (README, "Backlog") | no (run anywhere that reaches the API) |
 
-The stubs share `src/sortyard/services/_stub.py`. The registry of all six is
-`src/sortyard/services/__init__.py` (`SERVICES`).
+The stubs share `src/sortyard/services/_stub.py`. The registry of the five §4 services is
+`src/sortyard/services/__init__.py` (`SERVICES`); the conductor's entry point,
+`sortyard-conductor`, is retired with the shadow conductor (SY-DEC-027).
 
 Packages and directories:
 
 | Path | What lives there |
 |---|---|
 | `src/sortyard/` | The one Python package (`__version__` in `src/sortyard/__init__.py`). |
-| `src/sortyard/services/` | The six services (table above). |
+| `src/sortyard/services/` | The five §4 services and the other entry points (table above). |
 | `src/sortyard/api/` | The API service's REST surface (§4, §7). `permissions.py` is the §7 permission matrix in code (`OPERATIONS`, held to the spec's `x-sortyard-roles` by `tests/test_api_contract.py`). `auth.py` holds bearer tokens: service-account issuance (refusing any token set that could both create and claim tasks) and operator tokens. A binding scoped to a project that names none, and a disabled operator, get no token, and a token of either is refused on every request (`tests/test_api_auth.py`). `routing.py` routes, authenticates and authorizes before any read. `handlers.py` has one function per operation, the backlog's among them (entries written, ranked and read before admission, in `sortyard.backlog_entry`, migration `0006_backlog_entries.sql`; SY-DEC-021). `store.py` is the Postgres access, with the AuditLog and ledger writes every mutation makes. `bootstrap.py` is `sortyard-api --bootstrap FILE`: a deployment's workspace, projects, operators and role bindings from one TOML declaration, through `handlers.validate`, in one transaction; it creates what is missing and refuses, without overwriting, what exists with different content (`tests/test_bootstrap.py`; README, "First operator"). |
 | `src/sortyard/engine/` | The durable workflow engine boundary (HARNESS-V3 §3.1): start a workflow, a durable timer, a signal from outside, a retried and recorded step. The **only** package that imports the engine SDK (Temporal; `tests/test_engine_boundary.py` holds this). `testing.py` starts a real engine server for tests. Why Temporal, the versions and the failure-test results: `docs/decisions/workflow-engine.md`. |
 | `src/sortyard/kernel/` | The workflow kernel (HARNESS-V3 §3.1). `item_states.toml` is the item state table: every state names its owner, limit, default and reason, and adding a state is a change to that file only. `states.py` loads it and refuses a state that could stall (a missing field, a blocked state, no exit). `item.py` is the one generic workflow that runs the table on `sortyard.engine`: it records each transition, calls the owner step, starts the limit as a durable timer and applies the declared default when the limit passes; a decision always answers in the same pass. Nothing an owner or a signal sends can stop an item: what is not understood counts as no reply, and the limit still applies. An item ends in one of two terminal states: `merged`, or `withdrawn` (SY-V3-ITEM-WITHDRAW), which is reached only as the decision's answer `withdraw` and never carries the merged lifecycle kind. |
