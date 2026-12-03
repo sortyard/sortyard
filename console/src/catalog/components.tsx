@@ -13,6 +13,8 @@ import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
+import { CodeBlock } from "../components/ui/code-block";
+import { Trace, TraceItem } from "../components/ui/trace";
 import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
@@ -21,6 +23,7 @@ const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
+const STATUSES: string[] = $defs.Timeline.properties.entries.items.properties.status.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
 const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
@@ -32,6 +35,17 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+const Entry = z
+  .object({
+    title: Text,
+    status: z.enum(STATUSES as [string, ...string[]]),
+    started_at: Text.optional(),
+    ended_at: Text.optional(),
+    fields: z.array(z.object({ label: Text, value: Text.optional(), url: Url.optional() }).strict()).optional(),
+    body: Text.optional(),
+  })
+  .strict();
+
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
@@ -41,6 +55,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Timeline: strict({ entries: z.array(Entry) }),
   Link: strict({
     label: Text,
     // A route is checked where it is resolved (text.tsx routeHref): a path may supply it.
@@ -268,4 +283,142 @@ export const Link = define(
     );
   },
   (p) => plain(p),
+);
+
+// --- Timeline: a task's chain on one timeline (DESIGN §6.0). ---
+
+const STATUS_TONE: Record<string, { label: string; variant: "default" | "outline" | "destructive"; cls: string }> = {
+  running: { label: "running", variant: "outline", cls: "border-sky-200 bg-sky-50 text-sky-800" },
+  done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800" },
+  error: { label: "error", variant: "destructive", cls: "" },
+  pending: { label: "pending", variant: "default", cls: "" },
+  absent: { label: "not recorded", variant: "outline", cls: "text-slate-500" },
+};
+
+const NOT_RECORDED = <span className="italic text-slate-500">not recorded</span>;
+
+const asObject = (v: unknown): Resolved => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Resolved) : {});
+
+// "1m 05s" from two timestamps, or null when either is absent or not a time.
+function duration(start: unknown, end: unknown): string | null {
+  const a = Date.parse(literal(start));
+  const b = Date.parse(literal(end));
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return null;
+  const s = Math.round((b - a) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+// A body is plain text; JSON detail (an object or array) is pretty-printed, anything else as sent.
+function bodyText(v: unknown): string {
+  const s = literal(v);
+  if (!/^\s*[[{]/.test(s)) return s;
+  try {
+    const parsed: unknown = JSON.parse(s);
+    return typeof parsed === "object" && parsed !== null ? JSON.stringify(parsed, null, 2) : s;
+  } catch {
+    return s;
+  }
+}
+
+function TimelineField({ field }: { field: Resolved }) {
+  const href = safeHttpUrl(field.url);
+  const hasValue = literal(field.value) !== "";
+  const hasUrl = literal(field.url) !== "";
+  const label = hasValue ? <InertText value={field.value} /> : null;
+  let value: ReactNode;
+  if (href !== null) {
+    value = (
+      <a href={href} className="text-sky-700 underline" target="_blank" rel="noopener noreferrer">
+        {label ?? <InertText value={field.url} />}
+      </a>
+    );
+  } else if (hasValue || hasUrl) {
+    // An unlinkable url is shown as inert text beside the value, never dropped.
+    value = (
+      <>
+        {label}
+        {hasUrl ? <Shown value={field.url} /> : null}
+      </>
+    );
+  } else {
+    value = NOT_RECORDED;
+  }
+  return (
+    <div className="flex gap-2 text-xs">
+      <dt className="text-slate-500">
+        <InertText value={field.label} />
+      </dt>
+      <dd className="break-words">{value}</dd>
+    </div>
+  );
+}
+
+function TimelineEntry({ entry }: { entry: Resolved }) {
+  const status = STATUS_TONE[STATUSES.includes(entry.status) ? entry.status : "absent"];
+  const started = literal(entry.started_at) !== "";
+  const ended = literal(entry.ended_at) !== "";
+  const took = duration(entry.started_at, entry.ended_at);
+  const fields = (Array.isArray(entry.fields) ? entry.fields : []).map(asObject);
+  const hasBody = literal(entry.body) !== "";
+  const header = (
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <Badge variant={status.variant} className={status.cls}>
+        {status.label}
+      </Badge>
+      <span className="break-words font-semibold">
+        <InertText value={entry.title} />
+      </span>
+      {took !== null ? <span className="text-xs text-slate-500">{took}</span> : null}
+    </span>
+  );
+  return (
+    <TraceItem header={header}>
+      <div className="flex flex-wrap gap-x-4 text-xs text-slate-600">
+        <span>
+          started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}
+        </span>
+        <span>
+          ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}
+        </span>
+      </div>
+      {fields.length > 0 ? (
+        <dl className="flex flex-col gap-1">
+          {fields.map((f, i) => (
+            <TimelineField key={i} field={f} />
+          ))}
+        </dl>
+      ) : null}
+      {hasBody ? <CodeBlock>{bodyText(entry.body)}</CodeBlock> : <span className="text-xs">body: {NOT_RECORDED}</span>}
+    </TraceItem>
+  );
+}
+
+// Text typed here so the library resolves a data-model path inside a nested entry; `.catch` keeps
+// a malformed entry from making the processor discard the whole surface.
+const ENTRY_BIND = z.object({
+  title: Text.optional(),
+  status: z.unknown(),
+  started_at: Text.optional(),
+  ended_at: Text.optional(),
+  fields: z.array(z.object({ label: Text.optional(), value: Text.optional(), url: Url.optional() }).passthrough()).optional(),
+  body: Text.optional(),
+});
+
+export const Timeline = define(
+  "Timeline",
+  // Entries are checked against the schema in isValidComponent; binding never rejects.
+  { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
+  (p) => {
+    const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
+    if (entries.length === 0) return <p className="text-sm text-slate-500">No entries</p>;
+    return (
+      <Trace>
+        {entries.map((e, i) => (
+          <TimelineEntry key={i} entry={e} />
+        ))}
+      </Trace>
+    );
+  },
 );

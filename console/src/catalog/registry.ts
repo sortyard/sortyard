@@ -5,7 +5,7 @@
 // new entry is covered by the hostile-string test without editing it.
 import type { ReactComponentImplementation } from "@a2ui/react";
 import { Catalog } from "@a2ui/web_core";
-import { BadgeComponent, CardComponent, Column, Heading, Link, Row, Stat, TextComponent } from "./components";
+import { BadgeComponent, CardComponent, Column, Heading, Link, Row, Stat, TextComponent, Timeline } from "./components";
 
 export const CATALOG_ID = "https://sortyard.ai/spec/console-catalog.schema.json";
 
@@ -27,6 +27,7 @@ export const REGISTRY: RegistryEntry[] = [
   { name: "Stat", base: { label: "Label", value: "1" }, impl: Stat as never },
   { name: "Badge", base: { text: "Badge", tone: "neutral" }, impl: BadgeComponent as never },
   { name: "Link", base: { label: "Link", route: "/overview" }, impl: Link as never },
+  { name: "Timeline", base: { entries: [] }, impl: Timeline as never },
 ];
 
 /** The only catalog the console gives a MessageProcessor. No functions: a surface can call none. */

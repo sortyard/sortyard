@@ -29,6 +29,9 @@
     },
     {
       "$ref": "#/$defs/Link"
+    },
+    {
+      "$ref": "#/$defs/Timeline"
     }
   ],
   "$defs": {
@@ -319,6 +322,80 @@
           "$ref": "#/$defs/PathBinding"
         }
       ]
+    },
+    "Timeline": {
+      "type": "object",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent) is shown as its own 'not recorded' state, never as a failure.",
+      "required": [
+        "id",
+        "component",
+        "entries"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Timeline"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "title",
+              "status"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "title": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "status": {
+                "enum": [
+                  "running",
+                  "done",
+                  "error",
+                  "pending",
+                  "absent"
+                ]
+              },
+              "started_at": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "ended_at": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "label"
+                  ],
+                  "additionalProperties": false,
+                  "description": "A labelled value: Text, linked when a Url is given and is http/https.",
+                  "properties": {
+                    "label": {
+                      "$ref": "#/$defs/TextValue"
+                    },
+                    "value": {
+                      "$ref": "#/$defs/TextValue"
+                    },
+                    "url": {
+                      "$ref": "#/$defs/UrlValue"
+                    }
+                  }
+                }
+              },
+              "body": {
+                "$ref": "#/$defs/TextValue"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "examples": [

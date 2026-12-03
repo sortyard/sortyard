@@ -520,6 +520,103 @@
      "@path": "/constructor\n"
     }
    }
+  },
+  {
+    "valid": true,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": []
+    }
+  },
+  {
+    "valid": true,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": [
+        {
+          "title": "t",
+          "status": "done",
+          "started_at": "2026-01-01T00:00:00Z",
+          "fields": [
+            {
+              "label": "PR",
+              "value": "1",
+              "url": "https://x.y"
+            },
+            {
+              "label": "cost"
+            }
+          ],
+          "body": "{}"
+        }
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "component": {
+      "id": "tl",
+      "component": "Timeline"
+    }
+  },
+  {
+    "valid": false,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": [
+        {
+          "title": "t"
+        }
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": [
+        {
+          "title": "t",
+          "status": "bogus"
+        }
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": [
+        {
+          "title": "t",
+          "status": "done",
+          "extra": 1
+        }
+      ]
+    }
+  },
+  {
+    "valid": false,
+    "component": {
+      "id": "tl",
+      "component": "Timeline",
+      "entries": [
+        {
+          "title": "t",
+          "status": "done",
+          "fields": [
+            {
+              "value": "v"
+            }
+          ]
+        }
+      ]
+    }
   }
  ]
 }
