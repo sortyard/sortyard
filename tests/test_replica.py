@@ -346,7 +346,7 @@ def test_values_override_only_what_the_replica_must() -> None:
     # key Secret, the scripted agent) and nothing else: where its workers run, its Role and its
     # service account are the chart's.
     kernel_values = values["kernel"]
-    assert set(kernel_values) == {"enabled", "observerIntervalSeconds", "worker", "github"}
+    assert set(kernel_values) == {"enabled", "observerIntervalSeconds", "worker", "github", "api"}
     assert set(kernel_values["worker"]) == {"gitUrl", "agents"}
     assert set(kernel_values["github"]) == {"appId", "appKeySecret", "apiUrl"}
     assert "auth" not in values.get("postgres", {})
@@ -562,6 +562,7 @@ def test_the_replicas_kernel_starts_on_what_the_chart_and_the_replica_give_it(
     app_secret = values["github"]["appKeySecret"]
     secrets = {
         app_secret: {"private-key.pem": PEM.decode()},
+        values["api"]["tokenSecret"]: {"token": "replica"},
         "sortyard-postgres": {"password": "pw"},
     }
     deploy = named(docs, "Deployment", "sortyard-kernel")

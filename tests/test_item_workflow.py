@@ -1802,7 +1802,14 @@ def test_a_wait_answer_from_escalated_carries_the_need_and_the_question_into_the
 
 
 def review(*findings: dict[str, Any]) -> dict[str, Any]:
-    return {"outcome": "findings", "detail": {"head": "a" * 40, "findings": list(findings)}}
+    detail = {"head": "a" * 40, "finding": findings[0]["key"], "findings": list(findings)}
+    return {"outcome": "findings", "detail": detail}
+
+
+def noticing(*findings: dict[str, Any]) -> dict[str, Any]:
+    """A verify round's approval, with what else the reviewer noticed."""
+    detail = {"head": "a" * 40, "finding": findings[0]["key"], "findings": list(findings)}
+    return {"outcome": "approved", "detail": detail}
 
 
 def first(key: str) -> dict[str, str]:
@@ -1831,12 +1838,34 @@ def test_a_verify_round_with_every_recorded_finding_fixed_approves() -> None:
 
 
 def test_a_new_finding_of_a_verify_round_is_filed_and_does_not_block() -> None:
-    fakes, result = reviewed([review(first("k1")), review(first("edge"))])
+    fakes, result = reviewed([review(first("k1")), noticing(first("edge"))])
     assert result["state"] == "merged"
     assert fakes.states().count("fixing") == 1 and fakes.states().count("reviewing") == 2
     assert [(f["item"], f["finding"], f["head"]) for f in fakes.filed] == [
         ("ITEM-1", first("edge"), "a" * 40)
     ]
+
+
+def test_a_verify_round_that_answers_findings_never_approves_on_new_ones_alone() -> None:
+    """Only an approval says the recorded findings are fixed and CI is green."""
+    fakes, result = reviewed([review(first("k1")), review(first("edge")), {"outcome": "approved"}])
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 2
+    assert fakes.filed == []
+
+
+def test_a_new_security_finding_is_fixed_though_a_repeated_one_comes_first() -> None:
+    risky = {"key": "leak", "text": "a token is logged", "kind": "security"}
+    fakes, result = reviewed(
+        [review(first("k1")), review(first("k1"), risky), {"outcome": "approved"}]
+    )
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 2
+
+
+def test_a_security_finding_noticed_with_an_approval_blocks() -> None:
+    risky = {"key": "leak", "text": "a token is logged", "kind": "data-loss"}
+    fakes, result = reviewed([review(first("k1")), noticing(risky), {"outcome": "approved"}])
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 2
+    assert fakes.filed == []
 
 
 def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set() -> None:
@@ -1846,7 +1875,7 @@ def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set(
     )
     assert result["state"] == "merged" and fakes.states().count("fixing") == 2
     fix = fakes.calls_for("fixing")[1]["detail"]
-    assert [f["key"] for f in fix["findings"]] == ["k1", "leak"]  # the new edge is not among them
+    assert [f["key"] for f in fix["findings"]] == ["leak", "k1"]  # the new edge is not among them
     assert [f["finding"]["key"] for f in fakes.filed] == ["edge"]
     assert [f["key"] for f in fakes.calls_for("reviewing")[2]["detail"]["recorded"]] == [
         "k1",

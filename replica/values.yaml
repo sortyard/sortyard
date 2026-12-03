@@ -31,6 +31,8 @@ kernel:
       build: ["python", "/opt/sortyard-replica/agent.py", "build", "15"]
       fix: ["python", "/opt/sortyard-replica/agent.py", "fix"]
       review: ["python", "/opt/sortyard-replica/agent.py", "review"]
+  api:
+    tokenSecret: sortyard-replica-api-token
   github:
     appId: "4242"
     appKeySecret: sortyard-replica-github-app

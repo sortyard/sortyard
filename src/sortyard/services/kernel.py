@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import logging
 import os
 import pathlib
@@ -288,7 +289,8 @@ def assemble(settings: Settings) -> Runtime:
 def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str, Any]], None]:
     """The `file` step of the item workflow: one finding of a verify round as a backlog entry of
     the item's project, linked to the item (its id and pull request) in its spec (SY-DEC-024).
-    The entry's id is the item's and the finding's key, so a repeated step files it once."""
+    The entry's id is the item's (cut to 150) and a digest of the item and the finding's key, so a
+    repeated step files it once and no id is an item's own."""
     github = github_apps(settings)
 
     def file(call: Mapping[str, Any]) -> None:
@@ -310,10 +312,11 @@ def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str
             branch_of(item),
         )
         token_file = pathlib.Path(settings.api_token_file)
+        digest = hashlib.sha256(f"{item}\n{found['key']}".encode()).hexdigest()[:16]
         api = KernelApi(settings.api_url, tenant, lambda: token_file.read_text().strip())
         api.create_entry(
             {
-                "id": f"{item}-review-{found['key']}"[:200],
+                "id": f"{item[:150]}-review-{digest}",
                 "project_id": row[0],
                 "title": f"Review of {item}: {found['key']}"[:200],
                 "spec": {

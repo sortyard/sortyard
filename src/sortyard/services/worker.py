@@ -210,8 +210,10 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
                 raise WorkerError(f"the review approves with no {part}: it is not an approval")
             if not all(isinstance(entry, str) and entry.strip() for entry in said):
                 raise WorkerError(f"the review approves with an empty {part}: not an approval")
-        return {"outcome": "approved", "head": head}
-    if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
+        findings = verdict.get("noticed")  # what a verify round saw besides the recorded ones
+        if not findings:
+            return {"outcome": "approved", "head": head}
+    elif verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept: list[dict[str, str]] = []
     for finding in findings:
@@ -224,12 +226,10 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
             raise WorkerError("a review finding has no key or no text")
         kind = {"kind": finding["kind"]} if finding.get("kind") in ("security", "data-loss") else {}
         kept.append({"key": slug, "text": text.strip()[:TEXT_LIMIT], **kind})
-    result: dict[str, Any] = {
-        "outcome": "findings",
-        "head": head,
-        "finding": kept[0]["key"],
-        "findings": kept,
-    }
+    kept.sort(key=lambda found: "kind" not in found)  # a cut below never drops these first
+    outcome = "approved" if verdict.get("verdict") == "approve" else "findings"
+    result: dict[str, Any] = {"outcome": outcome, "head": head}
+    result.update(finding=kept[0]["key"], findings=kept)
 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET

@@ -23,6 +23,7 @@ nothing else.
 {{- $appKeySecret := required "kernel.github.appKeySecret is required when kernel.enabled=true: the name of a Secret holding the GitHub App's private key" $k.github.appKeySecret }}
 {{- $appKeyKey := required "kernel.github.appKeySecretKey is required: the key of the GitHub App's private key in kernel.github.appKeySecret" $k.github.appKeySecretKey }}
 {{- $appId := required "kernel.github.appId is required when kernel.enabled=true: the id of the GitHub App" $k.github.appId }}
+{{- $apiSecret := required "kernel.api.tokenSecret is required when kernel.enabled=true: the name of a Secret holding the API token the kernel files a verify round's findings with (SY-DEC-024)" $k.api.tokenSecret }}
 {{- $dbSecret := include "sortyard.kernel.database.secretName" . }}
 {{- $clusterSecret := "" }}
 {{- if $k.workers.sameCluster }}
@@ -224,6 +225,10 @@ spec:
             - name: SORTYARD_GITHUB_API_URL
               value: {{ . | quote }}
             {{- end }}
+            - name: SORTYARD_API_URL
+              value: {{ printf "http://%s-api:%v" (include "sortyard.fullname" .) .Values.api.service.port | quote }}
+            - name: SORTYARD_API_TOKEN_FILE
+              value: {{ printf "/var/run/sortyard/api/%s" $k.api.tokenSecretKey | quote }}
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ $workerNamespace | quote }}
             {{- if $clusterSecret }}
@@ -260,6 +265,9 @@ spec:
             {{- with $k.github.apps }}
             {{- include "sortyard.github.appMounts" $ | nindent 12 }}
             {{- end }}
+            - name: api-token
+              mountPath: /var/run/sortyard/api
+              readOnly: true
             {{- if $clusterSecret }}
             - name: cluster
               mountPath: /var/run/sortyard/cluster
@@ -280,6 +288,12 @@ spec:
             items:
               - key: {{ $appKeyKey }}
                 path: {{ $appKeyKey }}
+        - name: api-token
+          secret:
+            secretName: {{ $apiSecret }}
+            items:
+              - key: {{ $k.api.tokenSecretKey }}
+                path: {{ $k.api.tokenSecretKey }}
         {{- with $k.github.apps }}
         {{- include "sortyard.github.appVolumes" $ | nindent 8 }}
         {{- end }}

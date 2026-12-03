@@ -439,6 +439,26 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     assert set(result["findings"][0]["text"]) == {"漢"}
 
 
+def test_a_cut_keeps_the_security_findings_and_an_approval_carries_what_it_noticed() -> None:
+    """Findings that are cut are the ordinary ones (security and data loss are kept first), and
+    a verify round's approval carries what it noticed, cut the same way."""
+    many = [{"key": f"o{n}", "text": "x" * 500} for n in range(30)]
+    risky = {"key": "leak", "text": "y" * 500, "kind": "security"}
+    result = entry._verdict(
+        json.dumps({"verdict": "findings", "findings": [*many, risky]}), "a" * 40
+    )
+    assert result["dropped"] > 0 and result["findings"][0]["key"] == "leak"
+    approval = {
+        "verdict": "approve",
+        "checked": ["a"],
+        "evidence": ["b"],
+        "noticed": [*many, risky],
+    }
+    result = entry._verdict(json.dumps(approval), "a" * 40)
+    assert result["outcome"] == "approved" and result["findings"][0]["kind"] == "security"
+    assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
+
+
 def test_any_agent_command_given_as_configuration_runs(tmp_path: pathlib.Path) -> None:
     """The agent is whatever argv the brief carries: here a shell command, not the script."""
     bare = make_remote(tmp_path)

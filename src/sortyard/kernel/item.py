@@ -133,18 +133,21 @@ def register(
 
 
 async def _verified(
-    ctx: Context, who: Payload, recorded: list[dict[str, Any]], detail: Payload
+    ctx: Context, who: Payload, recorded: list[dict[str, Any]], answer: str, detail: Payload
 ) -> tuple[str, dict[str, Any]]:
-    """A verify round's outcome (SY-DEC-024). A finding it repeats from `recorded`, or names
-    security or data-loss, blocks and joins `recorded`; any other is filed and blocks nothing."""
-    blocking = []
-    for found in detail["findings"]:
-        if found["key"] in {r["key"] for r in recorded} or found.get("kind") in BLOCKING:
-            recorded += [found] * all(found["key"] != r["key"] for r in recorded)
-            blocking.append(found)
-        else:
-            with contextlib.suppress(StepFailed, LimitPassed):  # never held for a filing
-                await ctx.step(FILE_STEP, {**who, "finding": found, "head": detail.get("head")})
+    """A verify round (SY-DEC-024): a repeated or security or data-loss finding blocks and joins
+    `recorded`; other findings are filed when it approved (it noticed them), else they block."""
+    listed = detail.get("findings") or []
+    seen = {f["key"] for f in recorded}
+    fresh = [f for f in listed if f["key"] not in seen and f.get("kind") in BLOCKING]
+    blocking = fresh + [f for f in listed if f["key"] in seen]  # a new one leads: not cut short
+    other = [f for f in listed if f not in blocking]
+    recorded += fresh
+    if answer == "findings" and not blocking:
+        blocking, other = other, []
+    for found in other:
+        with contextlib.suppress(StepFailed, LimitPassed):  # never held for a filing
+            await ctx.step(FILE_STEP, {**who, "finding": found, "head": detail.get("head")})
     if blocking:
         return "findings", {**detail, "finding": blocking[0]["key"], "findings": blocking}
     return "approved", {"head": detail.get("head")}
@@ -289,7 +292,7 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
     return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
 
 
-REVIEWING, BLOCKING = "reviewing", ("security", "data-loss")  # SY-DEC-024
+REVIEWING, ANSWERED, BLOCKING = "reviewing", ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
@@ -583,15 +586,11 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
-            if (
-                table.version > 3
-                and state.name == REVIEWING
-                and outcome[0] in ("approved", "findings")
-            ):
+            if table.version > 3 and state.name == REVIEWING and outcome[0] in ANSWERED:
                 if recorded is None:  # the item's first review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
-                elif outcome[0] == "findings" and outcome[1].get("findings"):
-                    outcome = await _verified(ctx, who, recorded, outcome[1])
+                elif outcome[1].get("findings"):
+                    outcome = await _verified(ctx, who, recorded, *outcome)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

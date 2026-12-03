@@ -1026,6 +1026,216 @@ provenance; where they conflict, the amendment wins.
      review findings.
   2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
      `sortyard.lane.worker`) lists the recorded findings and asks only, for each, whether the
+     current head fixes it, and whether CI is green for that head; it answers approved (with the
+     approval's `checked` and `evidence`, which name the CI result) when all are fixed.
+  3. A finding a verify round notices that was not recorded goes in the approval's `noticed`
+     list. The kernel files each as a backlog entry of the item's project (the `file` step:
+     `createBacklogEntry` of the API, through `KernelApi`), with the item's id and pull request
+     in its spec, and it blocks nothing. The one exception is a finding the reviewer names
+     `"kind":"security"` or `"kind":"data-loss"`: it goes to the fix round like a recorded
+     finding and is added to the recorded set. A round that answers `findings` never approves,
+     whatever keys it lists: only an approval carries the evidence that the recorded findings
+     are fixed and CI is green. Its new ordinary findings are filed when a recorded or
+     blocking one goes to the fix round with them, else they are the fix round's findings.
+     The finding key the table's repeat limit sees is a new blocking finding's, when there is
+     one, so an old repeated finding cannot escalate the item before a new security finding is
+     fixed. Findings the worker cuts to fit its termination message are the ordinary ones
+     (security and data-loss ones come first).
+  4. A filing that fails or has no API configured is logged and never holds the item; the
+     finding is then not filed. The chart gives the kernel `SORTYARD_API_URL` and a token file
+     (`kernel.api.tokenSecret`, required with the kernel), so a deployment files. A backlog
+     entry's id is the item's (cut to 150 characters) and a digest of the item and the key.
+- **Not here:** the first review's depth, and the 12-round cap, are unchanged. An item with no
+  keyed finding in a verify round's answer blocks as before.
+- **Size (SY-DEC-010):** the counted packages grow by 48 raw lines (4,951 to 4,999), not
+  net-zero, and the item's requirement of net-zero is not met: the state-table interpretation
+  and the review brief are kernel logic, and a search of `kernel/item.py` and `lane/worker.py`
+  found no duplicated block or dead code to fold without cutting an explanation, joining lines
+  or moving logic out of the count. The size test (under 5,000) passes. The filing client is
+  outside the count, in `sortyard.services`.
+- **To reverse:** set the table back to version 2 (escalated re-arms, keeps its slot); remove
+  the policy rule; `replaces` is optional and changes nothing when not given.
+
+## SY-DEC-020 — The release queue: newest merge wins, the canary stage is dispatched (2026-11-28)
+
+- **Context:** SORTYARD-245 (SY-V3-RELEASE-QUEUE; origin: owner, phase 2 of HARNESS-V3, section
+  3.4 steps 1 and 2), as amended by its 2026-11-28 comment and SY-DEC-018: the release workflow
+  does not build; it dispatches walwarden deploy.yml's canary stage. What SY-DEC-018 left to the
+  build is recorded here.
+- **Choice** (`src/sortyard/release/`):
+  - One release workflow per product on the kernel's engine, id `sortyard-release-<product>`,
+    task queue `sortyard-release`, configured by `products/<product>.toml` (walwarden first).
+    One id per product is one workflow per product, and it makes one release at a time: that is
+    the product's write turn. Before it dispatches, no run of the product's deploy workflow may
+    be queued or in progress (GitHub API), which covers SY-DEC-018's handover and its one
+    concurrency group; a turn not free within `turn-limit-seconds` fails the release.
+  - Merges reach it as signals from a watcher (`service.py`) that reads the head of the branch;
+    the engine keeps the signals that arrive while a release runs, and the workflow releases the
+    last one. The release walks first parents from its commit back to the last release that
+    succeeded, so a merge the watcher never saw, and the superseded ones, are named in it; the
+    commits of failed releases since are carried into it. A release's items are the merged pull
+    requests of those commits (GitHub's pull requests of a commit). The walk reads `walk-page`
+    commits per step (default 100), as many steps as it takes, so a backlog larger than a page
+    still releases and names every merge. Only a hard cap, `walk-cap` commits in all (default
+    1,000), stops it short: the release fails as incomplete, before any dispatch, with the
+    reason recorded, and the last success does not move, so no item drops out of the records.
+    A commit signalled again is dropped from the merges taken; a newer one beside it still
+    releases.
+  - The dispatch is `workflow_dispatch` on the configured ref with `stage` and `sha`, asking for
+    the run's id (`return_run_details`): `ref` must be a branch or a tag, so the candidate goes
+    in the `sha` input. One attempt: a second dispatch would start a second run.
+  - The write turn is free only on a read made before its deadline.
+  - A run names its images in annotations titled `sortyard-release-image` (message: the site, a
+    space, the image reference pinned by digest), read through the run's jobs. A release
+    succeeded only when the run concluded `success` and every configured site named exactly one
+    digest-pinned image, read from every page of the run's jobs and their annotations (more
+    than ten pages fails the read; two references for one site fail the release). Anything else (a step out of attempts, a limit passed, the run not
+    successful, an image missing) fails the release; nothing is retried, and the next merge
+    releases.
+  - The release record (commit, candidates, superseded, carried, items, run, images, outcome,
+    reason, times) is the input of the record step, so it is in the engine's history; the
+    service's recorder also writes it to its log as one JSON line.
+  - `src/sortyard/release` imports `sortyard.engine` (SY-DEC-018: it shares the engine module)
+    and `sortyard.lane.github` (the GitHub App client, rather than a second copy of it). The
+    kernel imports nothing of it; `tests/test_kernel_size.py` holds both.
+- **Gaps from the spec, and why:**
+  - "Since the last live release": nothing is live yet (promote is SORTYARD-246 onwards), so
+    the walk ends at the last release that *succeeded*. When promote lands it should end at the
+    last promoted one.
+  - The first release of a product names only its own commit: there is no earlier release to
+    walk back to.
+  - The workflow never ends, and the engine boundary has no continue-as-new, so its history
+    grows by one release's events per release: 38, measured on the test engine. Temporal's
+    default history limit (51,200 events, a warning from 10,240; server defaults, not checked
+    on the estate's engine) is then about 1,300 releases away. A boundary primitive to roll the
+    history over is a follow-up.
+  - Walwarden's deploy.yml has no `stage` or `sha` input and writes no image annotation today,
+    the GitHub App lacks actions write on walwarden, and nothing deploys the service: follow-ups
+    (SORTYARD-246 and 250 list the walwarden prerequisites).
+- **To reverse:** stop the service and terminate the product's release workflow; deploy.yml
+  keeps deploying on push while `RELEASE_OWNER` is `deploy-yml`.
+
+## SY-DEC-021 — The backlog is its own record, ranked until admission (2026-11-30)
+
+- **Context:** SORTYARD-273 (SY-BACKLOG-ENTRIES; origin: owner, INTENTS I94, 2026-11-30:
+  Sortyard keeps its own backlog, and Plane is at most an optional import). The kernel holds
+  admitted items (`sortyard.item`, `item_spec`, `item_run`); work not yet admitted had no home
+  in Sortyard. Admitting an entry is SORTYARD-274.
+- **Choice** (migration `0006_backlog_entries.sql`; `src/sortyard/api/handlers.py`; six
+  operations in `spec/openapi.json`):
+  1. A backlog entry is its own pre-admission record, `sortyard.backlog_entry`, not the Phase-1
+     Task. Task's claim and execution-binding states belong to the conductor model the kernel
+     replaced, and its `lane_id` names Phase-1 Lane objects, not kernel lane capability files.
+     An entry holds what admission takes (title, spec, lane, repository, base, risk tier,
+     blocked_by) with lane, repository, base and risk tier allowed to be unknown yet; its id is
+     the id its item is admitted under, so it must be one an item can take and not an existing
+     item's. Like items, it has no §3 schema: typed columns, an API-defined response shape
+     (`BacklogEntry`).
+  2. Rank orders only a project's open entries. Links stay the only ordering of admitted items
+     (company/HARNESS-V3.md section 3.2 in noncelogic/meta-harness: "links are the only
+     ordering (owner, Nov 22)"); once admitted, an entry's rank orders nothing. Rank is a
+     number written under a per-project advisory lock (as admitItem locks links): a new entry
+     goes to the bottom, a move takes the midpoint of its new neighbours, and when they are
+     closer than 1e-6 the project's open entries are renumbered in their order first (the
+     ledger Event says how many). Ties, which the lock prevents among open entries, fall to the
+     id, so the order is total.
+  3. Every write is an AuditLog entry and a ledger Event (object kind `backlog_entry`). Admin and
+     operator write within their scope; every reader of items reads; a grooming agent creates
+     in its own project and does not rank, change or drop (the ticket's role rule, narrower
+     than a grooming agent's Task rights); a grooming token confined to no project creates
+     nowhere. Creating an id again is compared with the body the entry was created with (its
+     sha256, stored as `created_hash`), not with the entry as since changed: the same body
+     answers 200 with the entry as it is now, any other body 409. A drop's reason is in the
+     audit entry and in the ledger Event's facts.
+  4. Plane import lives outside this repository (HARNESS-V3 section 4, rule 1: the kernel
+     imports nothing of ours). An imported entry names where it came from in `source` (free
+     text, `plane:WALWARDEN-12`); nothing in `src/` or `charts/` knows Plane.
+- **Not here:** admission from an entry (SORTYARD-274: it builds an `admission.Admission` from
+  the entry and marks it `admitted`; until then nothing sets that state). `blocked_by` is
+  stored as given and resolved at admission, so an import can name entries in any order.
+  The spec is stored as written; admission checks it. An entry has no `needs` or milestone:
+  admission's defaults apply unless SORTYARD-274 adds them.
+- **To reverse:** stop routing the six operations; the table is unread by the kernel and can
+  stay or be dropped by a later migration.
+- **Landed since:** admission from an entry (SORTYARD-274, `admitBacklogEntry`) and the
+  command line `sortyard-backlog` (SORTYARD-275; README, "Backlog").
+
+## SY-DEC-022 — A repository's GitHub calls are made as the App that names it (2026-12-01)
+
+- **Context:** SY-GITHUB-APP-PER-REPO (backlog entry `sy-github-app-per-repo`, project
+  sortyard). The on-prem kernel must act on sortyard/sortyard as the sortyard org's own App
+  (`sortyard-kernel`, installed only there), while the estate lanes keep the conductor App.
+  The kernel had one App.
+- **Choice:**
+  1. `kernel.github.apps` (and `SORTYARD_GITHUB_APPS`, the JSON the chart renders from it)
+     names more Apps, each with the repositories it serves: `owner/name` or `owner/*`. A
+     repository's calls go to the App whose entry matches it, an exact name before `owner/*`
+     (names compare without case, as GitHub's do), else to the default App. Two Apps naming
+     the same entry is refused at render and at start; so is an App without its id or key.
+  2. The router (`sortyard.services.github_apps.Apps`) implements the lane's `GitHub` port and
+     holds one client per App. It lives in `sortyard.services`, not in a counted package
+     (SY-DEC-010): it is deployment wiring, and the lane adapters see only the port.
+  3. The default App's settings and values are unchanged: with no `apps` the chart renders
+     the same manifests and the services behave as before.
+- **Not here:** the release queue (`sortyard-release`) keeps one App.
+- **To reverse:** leave `kernel.github.apps` empty.
+
+## SY-DEC-023 — The console renders A2UI views with shadcn/ui components (2026-12-01)
+
+- **Context:** DESIGN.md §6 (the pane of glass) and MILESTONES.md Phase 2 ("read-only glass")
+  get their first code; owner intent I96 (Sortyard ships its dashboard).
+- **Choice:** Views are A2UI (a2ui-project/a2ui, formerly google/A2UI, Apache-2.0) protocol
+  v1.0, "current" in `specification/versions.json` since 2026-11-06 (v0.9.1 previous, v0.8
+  deprecated), rendered by `@a2ui/react` 0.16.1 with `@a2ui/web_core` 0.16.1 (npm 2026-11-23;
+  they render v0.9, v0.9.1 and v1.0); versions are pinned exactly. json-render
+  (`@json-render/*` 0.23.2, 2026-11-19) is not chosen: its catalog is a Zod (TypeScript) schema,
+  and the Sortyard API, which is Python, must validate a saved view before storing it, whereas
+  A2UI's catalog and messages are JSON Schema, which the API already validates with
+  jsonschema. assistant-ui (`@assistant-ui/react` 0.15.38, 2026-11-22) is a chat runtime, not a
+  view format; MCP Apps (`@modelcontextprotocol/ext-apps` 2.0.4, 2026-10-27) ships HTML into an
+  iframe, which is code, not data. Components are shadcn/ui (CLI shadcn 4.23.1, 2026-11-25)
+  copied into `console/src/components/ui`, styled with Tailwind to the legacy console's Card
+  look (k3s-harness control-plane/console: components/ui/card.tsx, badge.tsx, app-shell.tsx);
+  shadcn's Trace and Code Block (changelog 2026-10-14) and the AI Elements Confirmation pattern
+  are copied in where later entries use them: AI Elements is copy-in patterns with no package,
+  and replaces AI SDK Elements (npm `ai-elements` 1.9.1, 2026-10-14), which shadcn will
+  deprecate. The A2UI basic catalog is never registered (its Text renders markdown).
+- **Toolchain:** `console/` holds the source (Vite, React 19, TypeScript, Tailwind 4, Vitest,
+  `package-lock.json`, exact versions). `npm run build` writes `src/sortyard/console/static/`
+  (index.html and hashed assets, each with a `.gz` sibling) and `MANIFEST.json`: the sha256 of
+  every built file and `source_digest`, the sha256 over the console/ sources and
+  package-lock.json. pyproject package-data ships `static/`.
+- **Checks (no workflow change):** `tests/test_console_bundle.py` (every run, seconds) holds the
+  committed files to MANIFEST.json, `source_digest` to the current console/ tree, and the
+  gzipped total of everything shipped to 400 KiB. `tests/test_console_build.py` runs `scripts/console-ci.sh`,
+  which, only when console/ or static/ differ from the base (merge-base with origin/main, HEAD^
+  on main; no base, as in a shallow clone, counts as changed), runs `npm ci`, `npm run build`,
+  `npx vitest run`, then compares the rebuild (made in a temporary directory) with both the index and the
+  working tree under `static/`, and fails on any file there the index lacks, ignored ones
+  included (an ignored `static/.DS_Store` alone also triggers the rebuild). With npm missing the
+  test skips with the reason; with `CI=true` it fails. Node and npm come from the machine.
+- **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
+  placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
+  limit that keeps `test` near its ~10 minute budget. The shipped gzipped total, counted as the test does (each file at its .gz sibling's size), is 199,524 bytes, about 195 KiB.
+- **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
+  pinned but not yet imported.
+- **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
+
+## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)
+
+- **Context:** The estate's review rule (owner intent I74, the standing rule since) is one Codex
+  review, fix its findings, merge, no re-review. The kernel did otherwise: `reviewing` ran a full
+  review of the whole diff on every round, so each round could find new edges and an item had no
+  end. Evidence, 2026-12-02: sy-console-shell (sortyard/sortyard#114) and
+  sy-fix-brief-check-output-10 (#110) both had green CI and reached the 12-round cap on review
+  findings that were new each round (session edge cases; unbounded sizes and times), and both
+  were narrowed and re-admitted by hand. The coordinator ruled on the review rule the same day.
+- **Choice:** State table version 4 (versions 1 to 3 replay on their own rules; the workflow
+  takes the new path only when `table.version > 3`).
+  1. The item's first reviewing stay is one full review; its findings are recorded as the item's
+     review findings.
+  2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
+     `sortyard.lane.worker`) lists the recorded findings and asks only, for each, whether the
      current head fixes it, and whether CI is green; it answers approved when all are fixed.
   3. A finding a verify round notices that was not recorded is filed as a backlog entry of the
      item's project (the `file` step: `createBacklogEntry` of the API, through `KernelApi`),
