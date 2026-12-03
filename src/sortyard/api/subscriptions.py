@@ -24,16 +24,22 @@ import base64
 import json
 import secrets
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard.api import store
+from sortyard.api import credentials, store
 from sortyard.api.handlers import Reply, Request, closed, handles, workspace_wide
 from sortyard.api.store import ApiError, Doc, conflict, not_found, unprocessable
-from sortyard.api.subscription_ports import CodexError, Credentials, DeviceCodeOff, Grant
-from sortyard.secrets import CredentialStoreError, slots
+from sortyard.api.subscription_ports import (
+    ClaudeChannel,
+    CodexError,
+    CodexIssuer,
+    DeviceCodeOff,
+    Grant,
+)
+from sortyard.secrets import CredentialStore, CredentialStoreError, slots
 
 FLOW_MINUTES = 15
 #: A Codex access token this close to its expiry, not refreshed for as long, is expiring (the
@@ -53,27 +59,27 @@ _FLOW = (
 ENDED_KEPT = "1 hour"
 
 
-def _credentials(req: Request) -> Credentials:
-    """The store and the issuers, for the installation's credential workspace only: the store
-    is the installation's (one per release), so it answers for one workspace and no other."""
-    if req.credentials is None:
+class _Ports(NamedTuple):
+    store: CredentialStore
+    codex: CodexIssuer
+    claude: ClaudeChannel | None
+
+
+def _credentials(req: Request) -> _Ports:
+    """The store and the issuer, reached as the credential operations reach the store
+    (credentials.py): in the installation's credential workspace only (unset: 503
+    credential_workspace; another workspace: 404), the store opened once (else 503
+    credential_store)."""
+    access = credentials.credential_access(req)
+    store_ = credentials.open_store(access)
+    if access.codex is None:
         raise ApiError(
             503,
             "Service Unavailable",
-            "no credential store is configured for this deployment (kernel.credentialStore)",
+            "this API service has no Codex issuer configured",
             "credential_store",
         )
-    if req.credentials.workspace is None:
-        raise ApiError(
-            503,
-            "Service Unavailable",
-            "no credential workspace is configured for this deployment "
-            "(kernel.credentialWorkspace): credentials are shared with no workspace",
-            "credential_workspace",
-        )
-    if req.credentials.workspace != req.workspace_id:
-        raise not_found("credential store", req.workspace_id)
-    return req.credentials
+    return _Ports(store_, access.codex, access.claude)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -313,7 +319,7 @@ _CLAUDE_PENDING = {
 }
 
 
-def _channel(req: Request) -> Any:
+def _channel(req: Request) -> ClaudeChannel:
     creds = _credentials(req)
     if creds.claude is None:
         raise ApiError(
@@ -573,10 +579,10 @@ def list_subscriptions(req: Request) -> Reply:
             listed = creds.store.list(kind)
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
-        credentials = [
+        named = [
             _subscription(kind, found, rows.get(f"{kind}/{found['name']}"), now) for found in listed
         ]
-        items.append({"provider": provider, "kind": kind, "credentials": credentials})
+        items.append({"provider": provider, "kind": kind, "credentials": named})
     body: Doc = {"items": items}
     # A pending sign-in can be resumed by whoever may finish it: its user code signs the
     # workspace in, so only a workspace-wide admin sees it.

@@ -231,10 +231,6 @@ spec:
             - name: SORTYARD_CREDENTIAL_STORE
               value: {{ . | quote }}
             {{- end }}
-            {{- with $k.credentialWorkspace }}
-            - name: SORTYARD_CREDENTIAL_WORKSPACE
-              value: {{ . | quote }}
-            {{- end }}
             {{- if and $k.signIn.image $k.workers.sameCluster (eq ($k.credentialStore | default "kubernetes") "kubernetes") }}
             # Claude sign-in (src/sortyard/services/sign_in_launcher.py): the Job's image and
             # its own service account (made beside the API's, templates/api.yaml).

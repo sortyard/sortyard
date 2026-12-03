@@ -12,9 +12,9 @@ import pytest
 
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets import CredentialStoreError, open_store, resolve
-from sortyard.secrets.kubernetes import LABEL, STAMP, KubernetesCredentialStore
-from sortyard.secrets.slots import KINDS, default_name, secret_name, secret_names, split
-from tests.fake_jobs import FakeCluster
+from sortyard.secrets.kubernetes import LABEL, STAMP, STATUS, KubernetesCredentialStore
+from sortyard.secrets.slots import KINDS, default_name, secret_name, split
+from tests.fake_jobs import FakeCluster, add_credential_secrets
 
 
 class Mine:
@@ -22,18 +22,12 @@ class Mine:
 
 
 CLAUDE = {"CLAUDE_CODE_OAUTH_TOKEN": b'{"token": "s3cret-value"}'}
-UNSET = {"set": False, "keys": [], "updated_at": None}
+UNSET = {"set": False, "keys": [], "updated_at": None, "status": None}
 CLAUDE_SECRET = "sortyard-credential-byos-claude"
 
 
 def chart_secrets(cluster: FakeCluster, annotations: dict[str, str] | None = None) -> None:
-    """The four Secrets as the chart makes them: empty, Opaque, labelled."""
-    for name in secret_names():
-        cluster.add_secret(name, {})
-        made = cluster.objects[("secret", name)]["metadata"]
-        made["labels"] = {LABEL: "true"}
-        if annotations:
-            made["annotations"] = dict(annotations)
+    add_credential_secrets(cluster, annotations)
 
 
 @pytest.fixture
@@ -54,7 +48,7 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     store = store_for(cluster)
     assert store.describe("byos/claude/default") == UNSET
     assert store.list("byos/claude") == []
-    store.put("byos/claude/default", CLAUDE)
+    written = store.put("byos/claude/default", CLAUDE)
     made = cluster.get("secret", CLAUDE_SECRET)
     assert made["metadata"]["labels"][LABEL] == "true"
     assert "annotations" not in made["metadata"]
@@ -65,7 +59,10 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
         "set": True,
         "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],
         "updated_at": "2026-01-01T00:00:00Z",
+        "status": None,
     }
+    # The write answers what describe answers after it, from the write's own answer.
+    assert written == described
     assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
     # A rotate replaces the value: same Secret, still no annotation.
     store.put("byos/claude/default", {"CLAUDE_CODE_OAUTH_TOKEN": b"second"})
@@ -224,3 +221,28 @@ def test_nothing_on_the_api_side_reads_a_credential() -> None:
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.Attribute) and node.attr == "read":
                 assert "store" not in ast.unparse(node.value).lower(), path
+
+
+def test_a_keepers_status_is_reported_and_a_new_value_clears_it(cluster: FakeCluster) -> None:
+    store = store_for(cluster)
+    store.put("byos/codex/work", {"auth.json": b"{}"})
+    labels = cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]["labels"]
+    labels[STATUS + "work"] = "expired"  # as a keeper would report it
+    assert store.describe("byos/codex/work")["status"] == "expired"
+    assert [c["status"] for c in store.list("byos/codex")] == ["expired"]
+    assert store.put("byos/codex/work", {"auth.json": b"{}"})["status"] is None
+    assert store.describe("byos/codex/work")["status"] is None
+    store.put("byos/codex/work", {"auth.json": b"{}"})
+    labels = cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]["labels"]
+    labels[STATUS + "work"] = "valid"
+    store.remove("byos/codex/work")
+    assert set(cluster.get("secret", "sortyard-credential-byos-codex")["metadata"]["labels"]) == {
+        LABEL
+    }
+
+
+def test_outside_a_pod_the_kubernetes_store_fails_as_a_store_error() -> None:
+    with pytest.raises(CredentialStoreError, match="service account"):
+        KubernetesCredentialStore(environ={})
+    with pytest.raises(CredentialStoreError, match="service account"):
+        open_store({"KUBERNETES_SERVICE_HOST": "10.0.0.1", "KUBERNETES_SERVICE_PORT": "443"})

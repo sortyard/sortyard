@@ -17935,6 +17935,304 @@
         ]
       }
     },
+    "/v1/workspaces/{workspace_id}/credentials": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listCredentials",
+        "summary": "The model credentials of each kind, without their values",
+        "tags": [
+          "Admin"
+        ],
+        "description": "One entry per kind (byos/claude, byos/codex, byok/anthropic, byok/openai) with the file names a credential of it holds, and each named credential of the kind that is set: when and by whom it was last written and its status. Never a value: the API cannot read one back. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. `status` is what a keeper last reported of a credential, or null.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "kinds"
+                  ],
+                  "properties": {
+                    "kinds": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "keys",
+                          "credentials"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "enum": [
+                              "byos/claude",
+                              "byos/codex",
+                              "byok/anthropic",
+                              "byok/openai"
+                            ]
+                          },
+                          "keys": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "credentials": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "#/components/schemas/Credential"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "source",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "byos",
+              "byok"
+            ]
+          },
+          "description": "byos: a subscription sign-in; byok: an API key."
+        },
+        {
+          "name": "provider",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "anthropic",
+              "openai"
+            ]
+          },
+          "description": "With byos: claude or codex; with byok: anthropic or openai."
+        },
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          },
+          "description": "The credential's name within its kind: 1-40 lower-case letters, digits or inner dashes."
+        }
+      ],
+      "put": {
+        "operationId": "setCredential",
+        "summary": "Add a named credential, or rotate one",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, and refused (403) to a token confined to a project: credentials are workspace-wide. `files` carries exactly the file names of the kind (byos/claude: `CLAUDE_CODE_OAUTH_TOKEN`; byos/codex: `auth.json`; byok/anthropic: `ANTHROPIC_API_KEY`; byok/openai: `OPENAI_API_KEY`), each a non-empty string. A name not yet set is added (201); a set one is rotated (200). The value goes to the credential store only: no response, audit entry, event, problem or log line holds it; the audit entry names the credential, its keys and the actor. A body over 64 KiB is refused unread (413). The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. Writes to one credential are serialized: of concurrent adds of a new name one answers 201 and the rest 200, audited in the order they were written.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "files"
+                ],
+                "properties": {
+                  "files": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Credential"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Credential"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "413": {
+            "description": "The body is over 64 KiB; it was not read.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      },
+      "delete": {
+        "operationId": "removeCredential",
+        "summary": "Remove a named credential",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Admin only, and refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin"
+        ]
+      }
+    },
     "/v1/workspaces/{workspace_id}/subscriptions": {
       "parameters": [
         {
@@ -19541,6 +19839,65 @@
           }
         },
         "description": "An item as admitted: admitItem's and admitBacklogEntry's answer."
+      },
+      "Credential": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "name",
+          "set",
+          "keys",
+          "updated_at",
+          "updated_by",
+          "status"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "byos/claude",
+              "byos/codex",
+              "byok/anthropic",
+              "byok/openai"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+          },
+          "set": {
+            "type": "boolean"
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The file names the credential holds; never their values."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "updated_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The actor of the last add or rotate recorded in this workspace's audit log; null when there is none."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a keeper last reported of the credential (for example whether it still signs in); null until a keeper reports one."
+          }
+        }
       }
     },
     "responses": {

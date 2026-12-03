@@ -14,7 +14,6 @@ no Job rights and never reads a Secret's data; the token goes from the Job to th
 
 from __future__ import annotations
 
-import contextlib
 import json
 import sys
 import threading
@@ -24,14 +23,13 @@ from typing import Any
 
 import pytest
 
-from sortyard.api.subscription_ports import Credentials
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import claude_signin
 from sortyard.services.claude_signin import CHANNEL, PREFIX, ApiChannel, Channel
 from sortyard.services.sign_in_launcher import SignInLauncher, job_name
 from tests import fake_claude_cli
-from tests.api_harness import WS, Api, credential_fakes, running_api
+from tests.api_harness import Api, running_api
 from tests.fake_jobs import FakeCluster
 from tests.pg import requires_postgres
 
@@ -208,11 +206,9 @@ def test_the_api_side_of_the_channel_never_reads_its_data() -> None:
 @requires_postgres
 def test_without_a_sign_in_image_start_answers_503() -> None:
     """A deployment whose chart names no kernel.signIn.image opens no channel."""
-    with contextlib.ExitStack() as stack:
-        creds, _, _ = credential_fakes(stack)
-        for handle in running_api(credentials=Credentials(creds.store, creds.codex, WS)):
-            r = handle.ws("POST", START, "admin", {})
-            assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
+    for handle in running_api(claude=False):
+        r = handle.ws("POST", START, "admin", {})
+        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
 
 
 def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it() -> None:

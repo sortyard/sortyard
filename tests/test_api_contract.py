@@ -179,6 +179,9 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "backlog_entry_id": "bl-contract",
         "stage": "build",
         "flow_id": "flow-contract",
+        "source": "byok",
+        "provider": "anthropic",
+        "name": "contract",
     }
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
@@ -217,6 +220,7 @@ BODIES: dict[str, Any] = {
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
     "startCodexSignIn": {"name": "contract"},
+    "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "startClaudeSignIn": {"name": "contract"},
     "submitClaudeSignIn": {"code": "good-code"},
     "updateBacklogEntry": {"title": "A renamed backlog entry", "lane": None},
@@ -331,6 +335,9 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("startCodexSignIn", "admin", 201),
     ("pollCodexSignIn", "admin", 200),  # run after the loop, on the flow started in it
     ("cancelCodexSignIn", "admin", 200),  # likewise
+    ("setCredential", "admin", 201),
+    ("listCredentials", "viewer", 200),
+    ("removeCredential", "admin", 204),
     ("startClaudeSignIn", "admin", 201),
     ("pollClaudeSignIn", "admin", 200),  # run after the loop, on the flow started in it
     ("submitClaudeSignIn", "admin", 200),  # likewise, once the Job waits for the code

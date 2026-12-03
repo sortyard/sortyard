@@ -3,16 +3,17 @@
 `replica/replica.sh up` must
 - check its prerequisites (tools and minimum versions) before it changes anything;
 - deploy the chart itself, so topology, routing (Services) and auth shape (the Postgres
-  password Secret, the shadow's read-only Plane API key Secret) are the deployment's own;
-- fake only the outside third-party providers (Plane, the production conductor's pass log),
-  and fake them faithfully enough that the real adapter (`PlaneSource`) reads them unchanged.
+  password Secret, the kernel's GitHub App key Secret and Role) are the deployment's own;
+- smoke-test what it deployed: the API's health and readiness, the migrations, the engine
+  answering the API pod, the kernel rolled out, and an operator made by the bootstrap command
+  reading through the API's own door.
 
 Acceptance (SY-V3-CHART-KERNEL): the replica boots the engine on Postgres and the kernel, admits
 one item against the fake GitHub and a Job that runs a scripted agent, and sees it merged; then
-deletes the kernel pod mid-item and sees the next item merged. GitHub is the one more outside
-provider faked for that (`replica/fakes/fake_github_host.py`: the tests' strict fake of the API,
-and git over HTTP on a bare repository), faithfully enough that the real GitHub client and the
-real worker entry point use it unchanged.
+deletes the kernel pod mid-item and sees the next item merged; the API reports each merged.
+GitHub is the one outside provider faked for that (`replica/fakes/fake_github_host.py`: the
+tests' strict fake of the API, and git over HTTP on a bare repository), faithfully enough that
+the real GitHub client and the real worker entry point use it unchanged.
 
 The full boot runs in CI (`slow.yml`, `replica` job, nightly) on a kind cluster, and the one
 test that needs that cluster (`SORTYARD_REPLICA_CLUSTER` names it) runs there; the other tests
@@ -45,7 +46,6 @@ from sortyard.services import api as api_service
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
-from sortyard.shadow import evaluate, sources
 from tests.api_harness import running_api
 from tests.chart_mounts import as_started, container_of, named
 from tests.fake_github import APP_ID, KEY, PEM
@@ -212,6 +212,9 @@ case "$*" in
   *"create -f -"*) cat >> {log}; touch {tmp_path}/made ;;
   *"get namespace"*jsonpath*) [ -e {tmp_path}/made ] && echo true ;;
   *"get namespace"*|*"get secret"*) exit 1 ;;
+  # Whatever is piped in (a key, a manifest) is read to its end, as kubectl does; otherwise
+  # the writer can meet a closed pipe and the script dies of SIGPIPE before the smoke test.
+  *"create secret"*|*" apply "*) cat > /dev/null ;;
   *"label --local"*) cat ;;
   *"create namespace"*) printf 'apiVersion: v1\\nkind: Namespace\\n' ;;
   *port-forward*) echo "Forwarding from 127.0.0.1:9 -> 8080"; exec sleep 30 ;;
@@ -229,6 +232,18 @@ echo 'v3.16.3+gcfd0749'""",
     assert proc.returncode != 0 and "GET /healthz failed" in out, out
     calls = log.read_text()
     assert "sortyard.ai/replica=true" in calls
+    # The fake Plane of a replica made before SY-DEC-027 is deleted by name, in its namespace.
+    (retire,) = [line for line in calls.splitlines() if " delete deployment/" in line]
+    assert "--context some-cluster --namespace sortyard-smoke" in retire
+    for name in (
+        "deployment/sortyard-fake-providers",
+        "service/sortyard-fake-providers",
+        "configmap/sortyard-replica-fakes",
+        "configmap/sortyard-replica-lanes",
+        "secret/sortyard-replica-plane-read",
+    ):
+        assert name in retire
+    assert "--ignore-not-found" in retire
     create = calls.index("create -f -")
     assert "kind: Namespace" in calls[create:]
     assert "create secret generic sortyard-replica-github-app" in calls
@@ -331,15 +346,11 @@ def replica_values() -> dict[str, Any]:
     return data
 
 
-def fakes_manifests() -> list[dict[str, Any]]:
-    return [d for d in yaml.safe_load_all((REPLICA / "fakes.yaml").read_text()) if d]
-
-
 def test_values_override_only_what_the_replica_must() -> None:
     """Routing and auth stay the chart's: no Service type, no Postgres password, no image
     repository is overridden."""
     values = replica_values()
-    assert set(values) <= {"shadow", "postgres", "image", "engine", "kernel"}
+    assert set(values) <= {"postgres", "image", "engine", "kernel"}
     # The engine is switched on and nothing else: its images, store and settings are the chart's.
     assert values.get("engine", {"enabled": True}) == {"enabled": True}
     # The kernel is switched on and pointed at the replica's outside (the fake GitHub, the App
@@ -352,27 +363,6 @@ def test_values_override_only_what_the_replica_must() -> None:
     assert "auth" not in values.get("postgres", {})
     assert "repository" not in values.get("image", {})
     assert "api" not in values
-
-
-def test_the_shadow_reads_the_fakes_the_way_production_reads_plane() -> None:
-    shadow = replica_values()["shadow"]
-    assert shadow["enabled"] is True
-    assert shadow["source"] == "plane"
-    plane = shadow["plane"]
-    services = {d["metadata"]["name"]: d for d in fakes_manifests() if d["kind"] == "Service"}
-    configmaps = {d["metadata"]["name"]: d for d in fakes_manifests() if d["kind"] == "ConfigMap"}
-    (fake,) = services
-    assert plane["url"] == f"http://{fake}:8080"
-    assert plane["passes"].startswith(f"http://{fake}:8080/")
-    assert shadow["lanes"]["configMap"] in configmaps
-    # The read-only key: a Secret the script creates and the fake checks.
-    text = SCRIPT.read_text()
-    assert f"API_KEY_SECRET={plane['apiKeySecret']}" in text
-    (deploy,) = [d for d in fakes_manifests() if d["kind"] == "Deployment"]
-    (container,) = deploy["spec"]["template"]["spec"]["containers"]
-    env = {e["name"]: e for e in container["env"]}
-    ref = env["FAKE_PLANE_API_KEY"]["valueFrom"]["secretKeyRef"]
-    assert ref == {"name": plane["apiKeySecret"], "key": "api-key"}
 
 
 def helm_render(*args: str) -> list[dict[str, Any]]:
@@ -407,7 +397,7 @@ def replica_render(tmp_path: pathlib.Path) -> list[dict[str, Any]]:
 
 
 @requires_helm
-def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_the_kernel(
+def test_replica_renders_the_deployment_topology_plus_the_engine_and_the_kernel(
     tmp_path: pathlib.Path,
 ) -> None:
     default = {(d["kind"], d["metadata"]["name"]): d for d in helm_render()}
@@ -416,7 +406,6 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
     added = set(replica) - set(default)
     (schema_job,) = [name for kind, name in added if kind == "Job"]
     assert added == {
-        ("Deployment", "sortyard-shadow-conductor"),
         ("Deployment", "sortyard-engine"),
         ("Service", "sortyard-engine"),
         ("ConfigMap", "sortyard-engine"),
@@ -466,92 +455,6 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
     assert replica[("Service", "sortyard-api")] == default[("Service", "sortyard-api")]
     # The worker Jobs run in the release's own namespace, under the chart's Role.
     assert replica[("Role", "sortyard-kernel")]["metadata"]["namespace"] == "sortyard"
-
-
-# --- the fake providers -----------------------------------------------------------------------
-
-
-def load_fake() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("fake_plane", REPLICA / "fakes" / "fake_plane.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["fake_plane"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-class Running:
-    def __init__(self, url: str, server: Any) -> None:
-        self.url = url
-        self.server = server
-
-    def audit(self) -> dict[str, int]:
-        with urllib.request.urlopen(f"{self.url}/_fake/audit") as resp:
-            data: dict[str, int] = json.load(resp)
-        return data
-
-
-@pytest.fixture
-def fake() -> Iterator[Running]:
-    module = load_fake()
-    fixtures = module.load_fixtures(REPLICA / "fakes" / "fixtures.json")
-    server = module.make_server("127.0.0.1", 0, fixtures, api_key="replica-read-key")
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield Running(f"http://127.0.0.1:{server.server_address[1]}", server)
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
-def lanes_file(tmp_path: pathlib.Path) -> str:
-    name = replica_values()["shadow"]["lanes"]["configMap"]
-    key = replica_values()["shadow"]["lanes"].get("key", "products.json")
-    (cm,) = [d for d in fakes_manifests() if d["metadata"]["name"] == name]
-    path = tmp_path / key
-    path.write_text(cm["data"][key])
-    return str(path)
-
-
-def plane_source(fake: Running, tmp_path: pathlib.Path, api_key: str) -> sources.PlaneSource:
-    plane = replica_values()["shadow"]["plane"]
-    return sources.PlaneSource(
-        base_url=fake.url,
-        workspace_slug=plane["workspace"],
-        project_ids=plane["projects"],
-        api_key=api_key,
-        lanes_path=lanes_file(tmp_path),
-        passes=plane["passes"].replace(plane["url"], fake.url),
-    )
-
-
-def test_the_real_adapter_reads_the_fakes_unchanged(fake: Running, tmp_path: pathlib.Path) -> None:
-    pending = plane_source(fake, tmp_path, "replica-read-key").pending(lambda _pid: False)
-    ids = [s.production_pass_id for s in pending.snapshots]
-    assert len(ids) >= 2, "the fake pass log retains more than one pass (replay + live)"
-    for snap in pending.snapshots:
-        decisions = evaluate.evaluate(snap, evaluate.ClaimPolicy())
-        assert any(d.claimed for d in decisions)
-        assert any(not d.claimed for d in decisions)
-    audit = fake.audit()
-    assert audit["reads"] > 0
-    assert audit["writes"] == 0
-    assert audit["unauthorized"] == 0
-
-
-def test_the_fake_plane_enforces_the_api_key(fake: Running, tmp_path: pathlib.Path) -> None:
-    with pytest.raises(sources.SourceError, match="401"):
-        plane_source(fake, tmp_path, "wrong-key").pending(lambda _pid: False)
-    assert fake.audit()["unauthorized"] >= 1
-
-
-def test_the_fake_refuses_and_counts_writes(fake: Running) -> None:
-    req = urllib.request.Request(f"{fake.url}/api/v1/workspaces/x/", data=b"{}", method="POST")
-    with pytest.raises(urllib.error.HTTPError) as err:
-        urllib.request.urlopen(req)
-    assert err.value.code == 405
-    assert err.value.headers["Allow"] == "GET"
-    assert fake.audit()["writes"] == 1
 
 
 # --- the kernel half: the lane, the worker image and the fake GitHub -------------------------
@@ -629,20 +532,30 @@ def test_up_runs_the_lane_after_the_smoke_test_and_the_lane_checks_both_sides() 
     text = SCRIPT.read_text()
     up = text.split("\nup() {", 1)[1].split("\n}", 1)[0]
     steps = [line.strip() for line in up.splitlines()]
-    wanted = ["build_image", "deploy_fakes", "deploy_fake_github", "deploy_chart", "smoke", "lane"]
+    wanted = [
+        "build_image",
+        "retire_fake_providers",
+        "deploy_fake_github",
+        "deploy_chart",
+        "smoke",
+        "lane",
+    ]
     assert [step for step in steps if step in wanted] == wanted
     lane = text.split("\nlane() {", 1)[1].split("\n}\n", 1)[0]
-    # Both items are waited to `merged` in Sortyard and checked as merged on GitHub; between
-    # the second's admission and its merge, the kernel pod is deleted.
+    # Both items are waited to `merged` in Sortyard, read as merged through the API and checked
+    # as merged on GitHub; between the second's admission and its merge, the kernel pod is
+    # deleted.
     order = [
         'admit "$first"',
         'wait_item "$first" merged',
+        'merged_via_api "$first"',
         'merged_on_github "$first"',
         'admit "$second"',
         # Mid-item is checked, not assumed: in `building` with a worker Job running, or fail.
         "[[ $state == building ]] && ((active > 0)) ||",
         'k delete "$pod"',
         'wait_item "$second" merged',
+        'merged_via_api "$second"',
         'merged_on_github "$second"',
     ]
     at = [lane.index(step) for step in order]
@@ -806,6 +719,42 @@ def test_the_replicas_admit_script_admits_an_item_through_the_api(
     assert admit("replica-1-c", "no-such-lane") == 1
     assert capsys.readouterr().out.rsplit("\n", 2)[-2].startswith("422 ")
     assert stored("replica-1-c") == []
+    # replica/read.py reads through the same door, as the same operator: the item it admitted,
+    # and a refusal for one that is not there.
+    reader = load_module("replica_read", REPLICA / "read.py")
+    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-a", binding]) == 0
+    status, reply = capsys.readouterr().out.split(" ", 1)
+    assert status == "200" and json.loads(reply)["id"] == "replica-1-a"
+    assert '"state": ' in reply  # the shape replica.sh's merged_via_api matches
+    assert reader.main(["read.py", f"/v1/workspaces/{workspace}/items/replica-1-c", binding]) == 1
+    assert capsys.readouterr().out.startswith("404 ")
+
+
+def test_the_smoke_test_checks_the_kernel_and_an_operator_read_through_the_api() -> None:
+    """With the shadow conductor gone (SY-DEC-027) the smoke test proves what runs: the API's
+    health, readiness and services, the migrations, the engine answering the API pod, the
+    kernel rolled out with a replica available, and an operator made by the bootstrap command
+    reading through the API."""
+    text = SCRIPT.read_text()
+    smoke = text.split("\nsmoke() {", 1)[1].split("\n}\n", 1)[0]
+    order = [
+        'curl -fsS "$api/healthz"',
+        'curl -fsS "$api/readyz"',
+        "sortyard.schema_migration",
+        "engine at {target} answered",
+        'k rollout status "deployment/$RELEASE-kernel"',
+        "availableReplicas",
+        "\n    bootstrap\n",
+        'api_read "/v1/workspaces/$LANE_WORKSPACE/item-projects"',
+    ]
+    at = [smoke.index(step) for step in order]
+    assert at == sorted(at)
+    # Nothing of the shadow conductor is waited for or checked any more; the script names its
+    # fake providers only to delete them (retire_fake_providers).
+    assert "shadow" not in smoke.lower() and "plane" not in smoke.lower()
+    assert "shadow-conductor" not in text and "fake_plane" not in text
+    assert 'deployment/$RELEASE-api" -- python - "$1" "$LANE_BINDING"' in text
+    assert '<"$ROOT/replica/read.py"' in text
 
 
 def test_the_replica_gets_its_operator_from_the_bootstrap_command() -> None:

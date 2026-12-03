@@ -2,8 +2,9 @@
 
 Secret `sortyard-credential-<kind with / as ->` (e.g. `sortyard-credential-byok-anthropic`)
 holds every named credential of its kind: the files of credential `<name>` under the keys
-`<name>.<file>`, and its last write as the label `updated-at.sortyard.io/<name>` (epoch
-seconds), so the names and their stamps are read from metadata without the data. A worker
+`<name>.<file>`, its last write as the label `updated-at.sortyard.io/<name>` (epoch seconds) and
+what a keeper last reported of it as `status.sortyard.io/<name>`, so the names, stamps and
+statuses are read from metadata without the data. A worker
 mounts one credential by its keys (a projected item renames `<name>.<file>` to `<file>`).
 
 The chart creates the four Secrets, empty, and keeps them (`helm.sh/resource-policy: keep`,
@@ -25,7 +26,6 @@ from __future__ import annotations
 
 import base64
 import os
-import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -36,8 +36,11 @@ from sortyard.secrets.store import CredentialStoreError
 
 LABEL = "sortyard.io/credential"
 STAMP = "updated-at.sortyard.io/"
-# The writer's revision of a credential, when it gave one (a sign-in's flow id): what a status
-# recorded about that write is bound to. A write without one clears it.
+# What a keeper last reported of a credential (e.g. `valid`, `expired`), as a label value; a
+# write of a new value clears it.
+STATUS = "status.sortyard.io/"
+# The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
+# sign-in recorded about that write is bound to. A write without one clears it.
 REVISION = "revision.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
@@ -50,9 +53,17 @@ class KubernetesCredentialStore:
         clock: Callable[[], float] = time.time,
         environ: Mapping[str, str] = os.environ,
     ) -> None:
-        self._client = client or KubeJobs.in_cluster(namespace_of(environ), environ=environ)
-        #: The cluster client, for the sign-in channel beside the credential Secrets.
-        self.client = self._client
+        if client is None:
+            try:
+                client = KubeJobs.in_cluster(namespace_of(environ), environ=environ)
+            except (KeyError, OSError, ValueError) as error:
+                # Outside a pod, or without its service account: a configuration error, which
+                # the API answers 503, never an unhandled exception.
+                raise CredentialStoreError(
+                    "the kubernetes credential store needs a pod's service account "
+                    f"(in-cluster configuration missing: {type(error).__name__})"
+                ) from None
+        self._client = client
         self._clock = clock
         self._path = f"{self._client._core}/secrets"
 
@@ -68,25 +79,33 @@ class KubernetesCredentialStore:
             "PATCH", path, patch, absent=404, accept=METADATA_ONLY, content=MERGE_PATCH
         )
 
-    def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> None:
+    def put(
+        self, slot: str, files: dict[str, bytes], revision: str | None = None
+    ) -> dict[str, Any]:
         kind, name = split(slot)
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
-        if revision is not None and not _LABEL_VALUE.fullmatch(revision):
-            raise ValueError("a revision is 1-63 letters, digits, dashes, dots or underscores")
         data = {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
-        stamp = {STAMP + name: str(int(self._clock())), REVISION + name: revision}
-        if self._patch(kind, {"metadata": {"labels": stamp}, "data": data}) is None:
+        # A new value has no status yet: what a keeper said of the old one is cleared.
+        labels = {
+            STAMP + name: str(int(self._clock())),
+            STATUS + name: None,
+            REVISION + name: revision,
+        }
+        answer = self._patch(kind, {"metadata": {"labels": labels}, "data": data})
+        if answer is None:
             raise CredentialStoreError(
                 f"credential Secret {secret_name(kind)} does not exist: the chart creates it "
                 "(a helm upgrade of the release puts it back)"
             )
+        # Described from the write's own answer (metadata only): no second call can fail after it.
+        return _described(kind, name, (answer.get("metadata") or {}).get("labels") or {})
 
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
         data = {data_key(name, key): None for key in keys_of(kind)}
-        labels = {STAMP + name: None, REVISION + name: None}
+        labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
     def list(self, kind: str) -> list[dict[str, Any]]:
@@ -94,28 +113,16 @@ class KubernetesCredentialStore:
             "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
         )
         labels = ((found or {}).get("metadata") or {}).get("labels") or {}
-        listed = []
-        for label, stamp in sorted(labels.items()):
-            name = label.removeprefix(STAMP)
-            updated = _iso(stamp) if label.startswith(STAMP) else None
-            if updated is not None:
-                keys = sorted(keys_of(kind))
-                found = {"name": name, "set": True, "keys": keys, "updated_at": updated}
-                if labels.get(REVISION + name):
-                    found["revision"] = labels[REVISION + name]
-                listed.append(found)
-        return listed
+        names = sorted(label.removeprefix(STAMP) for label in labels if label.startswith(STAMP))
+        described = [{"name": name, **_described(kind, name, labels)} for name in names]
+        return [entry for entry in described if entry["set"]]
 
     def describe(self, slot: str) -> dict[str, Any]:
         kind, name = split(slot)
-        for found in self.list(kind):
-            if found["name"] == name:
-                return {
-                    key: found[key]
-                    for key in ("set", "keys", "updated_at", "revision")
-                    if key in found
-                }
-        return {"set": False, "keys": [], "updated_at": None}
+        found = self._call(
+            "GET", f"{self._path}/{secret_name(kind)}", absent=404, accept=METADATA_ONLY
+        )
+        return _described(kind, name, ((found or {}).get("metadata") or {}).get("labels") or {})
 
     def read(self, slot: str) -> dict[str, bytes]:
         kind, name = (slot, "") if slot in _kinds() else split(slot)
@@ -131,13 +138,23 @@ class KubernetesCredentialStore:
         return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
 
 
-_LABEL_VALUE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
-
-
 def namespace_of(environ: Mapping[str, str]) -> str | None:
     """The worker namespace: SORTYARD_JOBS_NAMESPACE, the variable the kernel's jobs port reads
     too (the chart sets it on the API and the kernel alike), else the pod's own namespace."""
     return environ.get(NAMESPACE_ENV) or None
+
+
+def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
+    """One credential as its Secret's labels tell it: set, keys, updated_at and status, and
+    `revision` when its last write gave one."""
+    updated = _iso(labels.get(STAMP + name))
+    if updated is None:
+        return {"set": False, "keys": [], "updated_at": None, "status": None}
+    status = labels.get(STATUS + name) or None
+    found = {"set": True, "keys": sorted(keys_of(kind)), "updated_at": updated, "status": status}
+    if labels.get(REVISION + name):
+        found["revision"] = labels[REVISION + name]
+    return found
 
 
 def _kinds() -> tuple[str, ...]:
