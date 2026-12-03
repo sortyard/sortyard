@@ -25,13 +25,13 @@ Sortyard is a source-available delivery harness: a conductor, a control plane an
 deployed with one Helm chart. The operator gets a UI for everything and agents get APIs for
 everything. The repo is at the **Phase 1 skeleton** stage:
 
-- the six services exist as console scripts of one Python package;
+- five §4 services exist as console scripts of one Python package (the conductor's,
+  `sortyard-conductor`, is retired: SY-DEC-027);
 - the API answers `/healthz`, `/readyz` and `/v1/info`, and serves the Phase 1 REST surface
   of `spec/openapi.json` behind bearer tokens and the §7 permission matrix;
-- the chart installs the API, Postgres and a schema migration Job, and can add the conductor
-  in **shadow mode** (it reads the production conductor's inputs read-only and records what it
-  would claim), the workflow engine server on Postgres (`engine.enabled`) and the **kernel
-  service** that takes an item from admitted to merged (`kernel.enabled`).
+- the chart installs the API, Postgres and a schema migration Job, and can add the workflow
+  engine server on Postgres (`engine.enabled`) and the **kernel service** that takes an item
+  from admitted to merged (`kernel.enabled`).
 
 Stack (decided, `DECISIONS.md` SY-DEC-001): Python 3.11+ backend, one package. TypeScript +
 React console (not started). Postgres only. Models generated from the JSON Schemas in
@@ -45,9 +45,6 @@ How it fits together. Arrows show who calls whom.
 operator / agents ──HTTP──▶ sortyard-api ──▶ Postgres (schema "sortyard": §3 tables + event ledger)
                                                 ▲
                      migration Job (migrate.sh) ┘   applies charts/sortyard/migrations/*.sql
-                                                ▲
-sortyard-conductor --shadow ──GET only──▶ Plane / pass feed / lane registry (outside providers)
-           └──writes DecisionLog + ledger events─┘
 
 With kernel.enabled (it needs engine.enabled):
 
@@ -68,7 +65,6 @@ Services. Each one is a console script in `pyproject.toml` and a module in
 | Console script | Module | State today | Deployed by the chart |
 |---|---|---|---|
 | `sortyard-api` | `src/sortyard/services/api.py` | health, readiness (Postgres reachable), info, and the Phase 1 REST surface (`src/sortyard/api/`) | always (`charts/sortyard/templates/api.yaml`) |
-| `sortyard-conductor` | `src/sortyard/services/conductor.py` | `--shadow` works; without it, a stub | `shadow.enabled=true` (`charts/sortyard/templates/shadow-conductor.yaml`) |
 | `sortyard-context-assembler` | `src/sortyard/services/context_assembler.py` | stub | no |
 | `sortyard-eval-runner` | `src/sortyard/services/eval_runner.py` | stub | no |
 | `sortyard-sensor-runner` | `src/sortyard/services/sensor_runner.py` | stub | no |
@@ -77,18 +73,18 @@ Services. Each one is a console script in `pyproject.toml` and a module in
 | `sortyard-worker` | `src/sortyard/services/worker.py` | not a service: what the three containers of a worker Job run. `clone` (holds the token) clones the item's repository; `agent` (no token, no secret volume) runs the configured agent command, told the seconds the Job has in `SORTYARD_LIMIT_SECONDS`, takes a review's answer from what the command's own process wrote to its standard output (a socket whose reader the kernel tells each writer), kills every process the command left, and then seals the exit status and the answer in the sentinel `agent-done` with a digest keyed by a per-Job secret that `clone` made and the command cannot read (SY-DEC-012); `push` (holds the token) acts only on a sentinel with that digest, pushes `sortyard/<item id>` from a clone the agent never touched, or reads the review verdict, and reports one result as its termination message. An agent command may rely on: the brief on standard input, the clone as its working directory, what its own process writes to standard output being a review's answer (output of programs it runs is not), code it runs being unable to change that answer or the sentinel by writing files, nothing it starts outliving it, and no run at all in a container holding CAP_SYS_PTRACE, CAP_SYS_ADMIN or CAP_DAC_READ_SEARCH, or any capability as a user who is not root. A wrapper that relays a program's answer is attested only as far as its own channel to that program: it `exec`s the program or reads it through `AttestedOutput` (never a file or a pipe), and loads no code from its working directory (README, "What an agent command may rely on") | no (the worker launcher creates its Jobs, in the lane's worker image: the Sortyard image, which has `sortyard-worker` and `git`, plus the lane's agent; README "Worker image") |
 | `sortyard-red-main` | `src/sortyard/services/red_main.py` | the red-main observer (SY-V3-RED-MAIN-OWNED, SY-DEC-014): for every repository of a watched lane it reads, as the GitHub App, the newest finished run on the default branch (push, schedule or by hand) of each live workflow; a red one newer than the lane's `since` with no open triage item for that repository and workflow is answered by one triage item admitted through the API (`admitItem`); a later red run is recorded on that item as evidence (a `requestItemChange` with the answer `resume`); a green run before it merges withdraws it as moot. The dedup key (repository, workflow) is the item spec's `incident`, read back through the API; an item's id is fixed by the run it answers. It is an API client outside the counted kernel packages; it issues itself short-lived operator tokens for each watched lane's role binding from the database. Tests: `tests/test_red_main.py`, against the strict fake GitHub and the strict fake API (`tests/fake_kernel_api.py`, held to `spec/openapi.json`) | `redMain.enabled=true` (`charts/sortyard/templates/red-main.yaml`; needs `kernel.enabled=true`) |
 | `sortyard-exit-report` | `src/sortyard/report/exit_report.py` | not a service: the phase 1 exit report (SY-V3-PHASE1-EXIT). For one project and a time window it reads the ledger and the audit log in a read-only session and prints each item that ended, with its admitted and merged times, its transitions by owner and cause, whether any came from a request or an operator action, and the longest run of merged items with neither | no (run where the database is reachable, e.g. in the kernel pod) |
-| `sortyard-release` | `src/sortyard/release/cli.py` | the release side's command line (SY-DEC-018). `probe` is the independent prober (SY-V3-RELEASE-PROBER): it checks a product's sites against its contract (`src/sortyard/release/contracts/<product>.toml`), at their live URLs or one site at a base-URL override (`--site`, `--base-url`: a Container Apps revision label URL), for a named candidate (`--commit`, the full sha) that every site must serve; it prints one JSON result and exits 0 only on `pass` (`fail` and `fail-empty` exit 1). `queue` is the release queue (SY-V3-RELEASE-QUEUE, SY-DEC-020, `src/sortyard/release/service.py`): the engine worker of the release workflow (`src/sortyard/release/queue.py`, task queue `sortyard-release`, one workflow per product, `sortyard-release-<product>`) and the watcher that signals each product's branch head to it. A release takes the newest merge, names the merges and merged pull requests since the last release that succeeded (superseded ones included, a failed release's carried), takes the product's write turn (no run of its deploy workflow queued or in progress), dispatches the product's canary stage (`workflow_dispatch` with `stage` and `sha`; it does not build), reads the run and the image each site's job named in an annotation, and records it succeeded or failed; the next merge releases either way. Configured per product as data (`src/sortyard/release/products/<product>.toml`; walwarden first). It is not the item workflow: an item ends at merge. Tests: `tests/test_release_queue.py`, on a real engine against the strict fake GitHub | no (`probe` runs anywhere that reaches the sites, and the release workflow does not call it yet; `queue` is not deployed yet: both are follow-ups) |
 | `sortyard-backlog` | `src/sortyard/services/backlog.py` | not a service: the backlog's command line (SORTYARD-275, SY-DEC-021). `add`, `list`, `show`, `rank`, `admit` and `drop` call the public API only, with `SORTYARD_URL`, `SORTYARD_WORKSPACE` and `SORTYARD_TOKEN` from the environment; the token is masked in everything it prints and is never sent past a redirect. Exits 0 ok, 1 refused, 2 usage. Tests: `tests/test_backlog_cli.py`, against the API service in-process (README, "Backlog") | no (run anywhere that reaches the API) |
 
-The stubs share `src/sortyard/services/_stub.py`. The registry of all six is
-`src/sortyard/services/__init__.py` (`SERVICES`).
+The stubs share `src/sortyard/services/_stub.py`. The registry of the five §4 services is
+`src/sortyard/services/__init__.py` (`SERVICES`); the conductor's entry point,
+`sortyard-conductor`, is retired with the shadow conductor (SY-DEC-027).
 
 Packages and directories:
 
 | Path | What lives there |
 |---|---|
 | `src/sortyard/` | The one Python package (`__version__` in `src/sortyard/__init__.py`). |
-| `src/sortyard/services/` | The six services (table above). |
+| `src/sortyard/services/` | The five §4 services and the other entry points (table above). |
 | `src/sortyard/secrets/` | Credential custody (owner intents I96, I98, I106). `slots.py` fixes the four kinds (byos/claude, byos/codex, byok/anthropic, byok/openai) and the files each consumer mounts; a kind holds any number of named credentials, addressed as the slot `<kind>/<name>` (name: 1-40 lower-case letters, digits, inner dashes), and `default_name` is the one a one-credential read takes (the only one, else `default`, else the first by name; choosing among several is a later change). `store.py` is the `CredentialStore` port: `put(slot, files)` (add or rotate), `remove(slot)`, `describe(slot)` and `list(kind)` → `{set, keys, updated_at, status}` (never a value; `put` answers the same from its own write), and `read(slot)` (a bare kind reads its default), which only kernel-side code (the Codex keeper) may call: the API never does. `kubernetes.py` is the default store: one Secret per kind, `sortyard-credential-<kind with / as ->`, in the worker namespace (`SORTYARD_JOBS_NAMESPACE`), a credential's files under `<name>.<file>` and its write stamp as the label `updated-at.sortyard.io/<name>`; it only gets (metadata only, except `read`) and merge-patches (no create, delete, apply or annotation, so no last-applied copy of a value), and a patch asks for metadata back, so the API never receives a value. The chart makes the four Secrets (ordinary, Opaque, no `data`, `helm.sh/resource-policy: keep`) and gives the API a service account and a Role on exactly those names (get, update, patch), when the workers run in the release's cluster and the store is kubernetes, with the kernel on or `kubernetes` named explicitly; the kernel gets the same `SORTYARD_CREDENTIAL_STORE` and `SORTYARD_JOBS_NAMESPACE`, so a kernel-side read opens the store the API writes. Merge patch rather than get-and-replace because named credentials of a kind share one Secret (I106) and a replace would need sibling values the API may not read. Another store plugs in through the `sortyard.credential_stores` entry point named by `SORTYARD_CREDENTIAL_STORE` (`kernel.credentialStore`, default `kubernetes`); `sortyard-api` refuses to start (exit 2) on an unknown name. Tests: `tests/test_secret_store.py` on `tests/fake_jobs.py`. |
 | `src/sortyard/api/` | The API service's REST surface (§4, §7). `permissions.py` is the §7 permission matrix in code (`OPERATIONS`, held to the spec's `x-sortyard-roles` by `tests/test_api_contract.py`). `auth.py` holds bearer tokens: service-account issuance (refusing any token set that could both create and claim tasks) and operator tokens. A binding scoped to a project that names none, and a disabled operator, get no token, and a token of either is refused on every request (`tests/test_api_auth.py`). `routing.py` routes, authenticates and authorizes before any read. `handlers.py` has one function per operation, the backlog's among them (entries written, ranked and read before admission, in `sortyard.backlog_entry`, migration `0006_backlog_entries.sql`; SY-DEC-021). `store.py` is the Postgres access, with the AuditLog and ledger writes every mutation makes. `credentials.py` is the workspace's model credentials, write-only (I96, I106): `listCredentials` (each kind's file names and its set named credentials, with updated_at, updated_by from the audit log, and status; never a value), `setCredential` (PUT `/credentials/{source}/{provider}/{name}` with `{files}`: adds, 201, or rotates, 200) and `removeCredential` (204), the writes admin's alone and refused to a project-confined token; a value goes to the `sortyard.secrets` store only (the audit entry names slot, keys and actor), a body over 64 KiB is refused unread (413), and a store that cannot be opened answers 503. The store is the installation's, so the operations answer only in its credential workspace (`SORTYARD_CREDENTIAL_WORKSPACE`, chart `kernel.credentialWorkspace`; unset: every credential operation answers 503, reason `credential_workspace`), and 404 elsewhere. A write to a slot holds a transaction-scoped advisory lock from before its existence check, so 201/200 and the audit follow write order; the store's `put` answers the metadata the response needs, so no store call follows the write. `status` is what a keeper reported (the store's `status.sortyard.io/<name>` label), else null (`tests/test_api_credentials.py`). `bootstrap.py` is `sortyard-api --bootstrap FILE`: a deployment's workspace, projects, operators and role bindings from one TOML declaration, through `handlers.validate`, in one transaction; it creates what is missing and refuses, without overwriting, what exists with different content (`tests/test_bootstrap.py`; README, "First operator"). |
 | `src/sortyard/engine/` | The durable workflow engine boundary (HARNESS-V3 §3.1): start a workflow, a durable timer, a signal from outside, a retried and recorded step. The **only** package that imports the engine SDK (Temporal; `tests/test_engine_boundary.py` holds this). `testing.py` starts a real engine server for tests. Why Temporal, the versions and the failure-test results: `docs/decisions/workflow-engine.md`. |
@@ -100,15 +96,13 @@ Packages and directories:
 | `src/sortyard/lane/` | Lane adapters: the ports a lane's work runs on (HARNESS-V3 §3.1, §3.3). `github.py` is the GitHub port (`GitHub`, a Protocol; `HttpGitHub`, the real client as a GitHub App; the kernel runs `sortyard.services.check_output.CheckOutput`, the same client plus `failed_output`, which puts the failed checks' output (bounded, marked as data) in a red verdict for the fix brief; a client without it, `HttpGitHub` alone, gives a red verdict whose output says it was not read) and what runs on it: `CiAdapter` (owner `ci-adapter` of `checking`), `MergeAdapter` (owner `merge-adapter` of `merging`) and `RepositoryProbe` (the preflight probe of a `repository` need). There is no webhook receiver: an owner answers at once when GitHub already knows, else leaves the stay open, and `observe` is the same look for a poller. Checking writes one thing: a red head's branch is updated from its base (`update-branch`) and the stay waits for the new head's checks; GitHub refusing (422: nothing to update, a conflict) answers red, so a check whose cause is already fixed on the base runs again rather than going to a fix (SY-V3-RED-FIXED-ON-BASE). Merging never waits on what cannot clear by itself: a branch behind its base is updated at once, merges of the base on top of the reviewed commit need no new review, any other new commit answers `moved` (back to `checking`), and what only a change to the pull request can clear answers `conflict` with a stable finding. The pull request of an item is found by its branch, `sortyard/<item id>` (`branch_of`, which the worker launcher uses too); `permissions_for` is the one rule for when a token asks for the workflows permission. Tests run the real client against `tests/fake_github.py` over HTTP; the fake and the client are held to GitHub's published API description, vendored in `tests/contracts/github/` (`tests/test_github_contract.py`). |
 | `src/sortyard/lane/jobs.py`, `src/sortyard/lane/worker.py` | The worker launcher. `jobs.py` is the jobs port (`Jobs`) and its Kubernetes client on the standard library (`KubeJobs`): launch a Job with its brief (a ConfigMap) and its per-job secret, read its phase and termination message, refresh the secret's token, delete a Job with what it created, and delete an item's earlier dispatches by label. `worker.py` is the `executor` and `reviewer` owners (`Launcher`): one Job per dispatch under a name derived from tenant, item and dispatch, so a repeated call launches none and nothing is kept in memory; a launch first deletes the item's earlier Jobs; the Job's deadline is the stay's limit (`limit_seconds` of the owner call), and the brief (`limit_seconds`) and the agent container (`SORTYARD_LIMIT_SECONDS`) carry the same figure. `Launcher.observe` turns a finished Job into the state's outcome, replaces an ageing token while the Job runs and deletes the per-job secret when it ends; `probes` gives the preflight its `secret`, `service` and `worker-image` probes. The fake Kubernetes API server for tests is `tests/fake_jobs.py`, held to the OpenAPI fragment in `tests/contracts/kubernetes/`. |
 | `src/sortyard/report/` | Reports read from the kernel's ledger; nothing in it writes. Not kernel, so not counted by SY-DEC-010. `exit_report.py` is `sortyard-exit-report` (table above). |
-| `src/sortyard/release/` | The release side (HARNESS-V3 §3.4; DECISIONS.md SY-DEC-018). Not kernel, so not counted by SY-DEC-010: no counted package imports it, and of them it imports only `sortyard.engine` (it shares the engine, SY-DEC-018) and `sortyard.lane` (the GitHub App client), as the red-main observer does (SY-DEC-020; `tests/test_kernel_size.py`). `contract.py` loads a product's contract (`src/sortyard/release/contracts/walwarden.toml` is the first and shows the format: per site, its live URL, its checks, each a path, a status and the substrings, ordered lines and headers its answer must hold, marked `always`, `live` or `override`, and the plain-text path where the site serves its full commit sha, compared whole) and refuses one that would check less than it says. `prober.py` is the prober: every request, status, marker, line, header and the commit served is one assertion; a target that does not answer fails; a target with no check to apply, or no assertion at all, is `fail-empty`, never a pass. `web.py` is its read-only HTTP port (`HttpSite`: GET only, no redirect followed). Tests: `tests/test_release_prober.py` and `tests/test_release_contract.py`, against `tests/fake_site.py` (a strict fake site over real HTTP) serving the snapshot of what walwarden's sites served, vendored in `tests/contracts/walwarden/`. The release queue (SY-V3-RELEASE-QUEUE, SY-DEC-020): `config.py` loads a product's release configuration (`src/sortyard/release/products/walwarden.toml` is the first); `github.py` is its GitHub port (`ReleaseGitHub`; `HttpReleaseGitHub`, held with the fake GitHub to the vendored GitHub description like the lane's port); `queue.py` is the release workflow and its steps; `service.py` is `sortyard-release queue`. Tests: `tests/test_release_queue.py`, on a real engine against `tests/fake_github.py`. |
 | `src/sortyard/console/` | The console's built bundle (SY-DEC-023): `static/` (index.html, hashed assets with `.gz` siblings) and `MANIFEST.json`, written by `npm run build` in `console/`; never edit by hand. Shipped as package data. Tests: `tests/test_console_bundle.py`, `tests/test_console_build.py` (runs `scripts/console-ci.sh`). |
 | `console/` | The console source: Vite, React 19, TypeScript, Tailwind 4, Vitest, exact versions in `package-lock.json`. `npm run build` rebuilds the bundle. |
-| `src/sortyard/shadow/` | The shadow conductor. `sources.py` holds the read-only input adapters (`SnapshotSource`, `PlaneSource`; every HTTP call goes through `ReadOnlyHttp`, which allows GET only). `board.py` holds the queue snapshot model. `evaluate.py` holds the claim decision, a pure function. `ledger.py` writes the DecisionLog. |
 | `src/sortyard/models/` | The §3 domain models. `_generated.py` is generated by `codegen.py` from `spec/*.schema.json`; **never edit it by hand**. `_runtime.py` is the base `Model` (`from_dict`/`to_dict`). |
 | `spec/` | The frozen contract: one JSON Schema per §3 object, plus `spec/openapi.json`. Their tests are `spec/test_schemas.py` and `spec/test_openapi.py`. Conventions are in `spec/NOTES.md`; the §7 permission matrix, summarised, is `spec/PERMISSIONS.md`. |
-| `charts/sortyard/` | The Helm chart. It has **one** values file, `charts/sortyard/values.yaml`. Templates: API, Postgres (StatefulSet + Secret), the migration Job, the shadow conductor, and with `engine.enabled=true` the workflow engine server on Postgres (`charts/sortyard/templates/engine.yaml`: Deployment, Service and a schema Job running `charts/sortyard/engine/setup.sh`). `replica/engine_server.py` runs that rendered server with docker for `tests/test_engine_server.py` (the four failure tests against the server on Postgres; skipped unless `SORTYARD_ENGINE_SERVER_TARGET` is set, required in `slow.yml`). With `kernel.enabled=true` (which needs the engine) `charts/sortyard/templates/kernel.yaml` adds the kernel service: one Deployment (one replica; its init container runs `charts/sortyard/kernel/wait_engine.py` until the engine answers), its ServiceAccount, two ConfigMaps of files rendered from values (the lane capability files, which the API mounts too, and the worker configuration and decision policy), and a Role and RoleBinding in the worker namespace that grant exactly what the jobs port calls (`tests/test_chart.py` runs the port against the fake API server and compares). With `kernel.workers.sameCluster=false` the worker Jobs run in another cluster, reached through a Secret (`server`, `token`, `ca.crt`), and no Role is rendered. With `redMain.enabled=true` (which needs the kernel) `charts/sortyard/templates/red-main.yaml` adds the red-main observer: one Deployment with no service-account token and its watch file. Every credential is a required Secret reference: the render fails without it. With `image.digest` set (`sha256:` plus 64 hex characters, or the render fails) every Sortyard container is named `repository@sha256:...` and no tag is rendered. |
+| `charts/sortyard/` | The Helm chart. It has **one** values file, `charts/sortyard/values.yaml`. Templates: API, Postgres (StatefulSet + Secret), the migration Job, and with `engine.enabled=true` the workflow engine server on Postgres (`charts/sortyard/templates/engine.yaml`: Deployment, Service and a schema Job running `charts/sortyard/engine/setup.sh`). `replica/engine_server.py` runs that rendered server with docker for `tests/test_engine_server.py` (the four failure tests against the server on Postgres; skipped unless `SORTYARD_ENGINE_SERVER_TARGET` is set, required in `slow.yml`). With `kernel.enabled=true` (which needs the engine) `charts/sortyard/templates/kernel.yaml` adds the kernel service: one Deployment (one replica; its init container runs `charts/sortyard/kernel/wait_engine.py` until the engine answers), its ServiceAccount, two ConfigMaps of files rendered from values (the lane capability files, which the API mounts too, and the worker configuration and decision policy), and a Role and RoleBinding in the worker namespace that grant exactly what the jobs port calls (`tests/test_chart.py` runs the port against the fake API server and compares). With `kernel.workers.sameCluster=false` the worker Jobs run in another cluster, reached through a Secret (`server`, `token`, `ca.crt`), and no Role is rendered. With `redMain.enabled=true` (which needs the kernel) `charts/sortyard/templates/red-main.yaml` adds the red-main observer: one Deployment with no service-account token and its watch file. Every credential is a required Secret reference: the render fails without it. With `image.digest` set (`sha256:` plus 64 hex characters, or the render fails) every Sortyard container is named `repository@sha256:...` and no tag is rendered. |
 | `charts/sortyard/migrations/` | Numbered SQL migrations plus `migrate.sh`, their runner (the Job's command, and what the tests run). |
-| `replica/` | The one-command local replica (see [Local replica](#local-replica)): `replica/replica.sh`, the kind config, replica values, and fake outside providers in `replica/fakes/` (Plane and the pass log: `replica/fakes.yaml`; GitHub's API and git hosting: `replica/fakes/fake_github_host.py`, `replica/fake-github.yaml`). For the kernel: the lane capability file `replica/lane.toml`, the worker image `replica/worker/` (the Sortyard image plus a scripted agent) `replica/bootstrap.toml`, the declaration `sortyard-api --bootstrap` makes the replica's workspace, project and operator from, and `replica/admit.py`, which gets a token for the declared binding and admits an item through the API from inside the API pod. |
+| `replica/` | The one-command local replica (see [Local replica](#local-replica)): `replica/replica.sh`, the kind config, replica values, and the fake outside provider in `replica/fakes/` (GitHub's API and git hosting: `replica/fakes/fake_github_host.py`, `replica/fake-github.yaml`). For the kernel: the lane capability file `replica/lane.toml`, the worker image `replica/worker/` (the Sortyard image plus a scripted agent) `replica/bootstrap.toml`, the declaration `sortyard-api --bootstrap` makes the replica's workspace, project and operator from, `replica/admit.py`, which gets a token for the declared binding and admits an item through the API from inside the API pod, and `replica/read.py`, which reads one API path the same way (the smoke test's operator read, and each merged item as the API reports it). |
 | `tests/` | Tests for the package, chart, CI, replica, docs and this brief. `tests/pg.py` gives tests a throwaway Postgres. |
 | `docs/` | Reports and findings. `docs/goldfish/` holds zero-context install runs; `docs/findings/` holds friction found building the repo itself. |
 | `.github/` | CI. `.github/workflows/ci.yml` runs one job, `test`, on every pull request to main and every push to main: lint, typecheck, tests (with a real Postgres and helm), spec tests, chart lint/render and the image build. `.github/workflows/slow.yml` boots the replica nightly and on demand, outside the merge gate. `.github/workflows/publish.yml` pushes the image for every commit on main (and on demand) to the deployer's registry and reports its digest; it never runs for a pull request. |
@@ -124,8 +118,6 @@ Data flow worth knowing before you touch it:
   refuses UPDATE/DELETE/TRUNCATE. Append through `SELECT sortyard.append_event(doc)`.
 - **Migrations are immutable once released.** Add `charts/sortyard/migrations/NNNN_name.sql`.
   Never edit an applied file: `migrate.sh` refuses one whose sha256 changed.
-- **The shadow never writes outside its own database.** It holds no write credential and no
-  Kubernetes token. Keep it that way: tests assert GET-only.
 
 ## Build loop
 
@@ -151,7 +143,7 @@ use from `temporal.download` and caches them in the system temporary directory
 The worker tests (`tests/test_worker_entry.py`, `tests/test_lane_worker.py`) run `git` against
 repositories they create on disk; they need `git` on PATH and no network.
 
-Database tests (`tests/test_migrations.py`, parts of `tests/test_shadow.py`) are skipped unless
+Database tests (`tests/test_migrations.py`, `tests/test_bootstrap.py` and others marked `requires_postgres`) are skipped unless
 `psql` is on PATH and `PGHOST` points at a Postgres where you may create databases. Each run
 creates and drops its own database. They need a host `psql` client (`postgresql-client` on
 Debian/Ubuntu, `libpq` on Homebrew):
@@ -202,25 +194,21 @@ links, and changes nothing. Then `up`:
 2. builds the one image and tags it by content, so a re-run rolls out your change, and the
    replica's worker image on top of it (`replica/worker/`: the image plus a scripted agent),
    and loads both; the lane file names the worker image by the digest the node holds it under;
-3. deploys the **fake outside providers** from `replica/fakes.yaml`:
-   `replica/fakes/fake_plane.py` serves Plane's REST API and the production conductor's pass
-   log from `replica/fakes/fixtures.json`. It also adds the lane registry ConfigMap and a
-   random read-only Plane API key Secret, which the fake enforces;
-   and **GitHub**, from `replica/fake-github.yaml`: `replica/fakes/fake_github_host.py` serves
+3. deploys the **fake outside provider**, **GitHub**, from `replica/fake-github.yaml`: `replica/fakes/fake_github_host.py` serves
    GitHub's REST API with the tests' strict fake (`tests/fake_github.py`) and git over HTTP
    on a bare repository, behind a GitHub App key Secret made for the cluster;
 4. installs **`charts/sortyard` itself**, with `replica/values.yaml` layered on top. That file
-   only enables the shadow (pointed at the fakes), the engine and the kernel (pointed at the
-   fake GitHub, with the scripted agent's commands) and shrinks the volume. Topology, Services,
+   only enables the engine and the kernel (pointed at the fake GitHub, with the scripted agent's commands) and shrinks the volume. Topology, Services,
    Secrets and the kernel's Role are the chart's own;
 5. smoke-tests the result: `/healthz`, `/readyz` and `/v1/info` through the API Service;
-   migrations recorded; the engine answers; the shadow records both fixture passes in the
-   DecisionLog; the fake saw zero writes and zero unauthenticated reads;
+   migrations recorded; the engine answers the API pod; the kernel is rolled out with its
+   replica available; and an operator made by `sortyard-api --bootstrap` (from
+   `replica/bootstrap.toml`) reads through the API's own door (`replica/read.py`);
 6. runs the **lane**: makes the workspace, project and operator with `sortyard-api --bootstrap`
    (from `replica/bootstrap.toml`), admits an item through the API and waits until it is merged, in Sortyard
    and as a pull request on the fake GitHub of the commit a real worker Job pushed; then admits
    a second item, deletes the kernel pod while its build Job runs, and waits until that one is
-   merged too.
+   merged too. Each item is also read through the API, which must report it merged.
 
 Other commands:
 
@@ -228,7 +216,7 @@ Other commands:
 ./replica/replica.sh smoke     # re-run the smoke test
 ./replica/replica.sh lane      # run the lane again: two more items, one kernel pod deleted
 ./replica/replica.sh forward   # API on http://localhost:8080 (foreground: use a second terminal)
-./replica/replica.sh logs api  # follow a component (default: shadow-conductor)
+./replica/replica.sh logs api  # follow a component (default: kernel)
 ./replica/replica.sh status    # pods, jobs, Helm release
 ./replica/replica.sh down      # delete the cluster
 ```
@@ -251,8 +239,8 @@ kind; the context is pinned the same way.
 
 The replica follows the chart. When the chart gains a component, the replica gets it for
 free. When a component gains a new **outside** dependency (a git host, model provider or
-object store), add a fake for it under `replica/fakes/` and wire it in
-`replica/fakes.yaml`. Never stub out Sortyard's own components.
+object store), add a fake for it under `replica/fakes/` and a manifest that deploys it, as
+`replica/fake-github.yaml` does for GitHub. Never stub out Sortyard's own components.
 
 ## Making a change
 
@@ -313,7 +301,7 @@ Read these before you trust a green run.
   OIDC sessions land, and so is the way a deployment gets its first operator
   (`sortyard-api --bootstrap`). The bootstrap creates and never changes or removes: an object
   that differs from the file is refused, and is changed through the API.
-- The chart deploys the API, the shadow conductor, the engine server and the kernel service.
+- The chart deploys the API, the engine server, the kernel service and the red-main observer.
   The four other services are stubs with no Deployment.
 - The kernel's Role cannot limit a Secret read to metadata, which is all the jobs port asks
   for: Kubernetes RBAC grants `get` on a Secret whole. It is limited to the worker namespace.
@@ -323,11 +311,6 @@ Read these before you trust a green run.
   so every replica item builds on the seed commit; and the replica's lane runs no checks
   (`checks = []`), so `checking` passes at once there. Fix and red-check paths are covered by
   `tests/test_lane_runtime.py`, not by the replica.
-- walwarden serves no `/commit.txt` yet (WALWARDEN-248), so the release prober cannot show which
-  revision answers and every walwarden probe fails its commit assertion until it does
-  (`src/sortyard/release/contracts/walwarden.toml`). The walwarden contract copies the
-  robots.txt lines verifyLiveSites derives from walwarden's seoRoutes; it is held to a snapshot,
-  so a change on the walwarden side shows only when the probe fails.
 - Friction found building the replica and this brief:
   `docs/findings/contributor-foundation.md`. The goldfish install run:
   `docs/goldfish/phase-1-install-smoke.md`.
