@@ -155,6 +155,131 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
     assert api.ws("GET", "/items/NO-SUCH/timeline", "viewer").status == 404
 
 
+#: Words a key of a recorded detail would carry if it named a credential.
+CREDENTIAL_WORDS = re.compile(r"token|secret|password|credential|api[_-]?key", re.IGNORECASE)
+
+
+def _keys(value: Any) -> Iterator[str]:
+    """Every key of a JSON value, at any depth."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from _keys(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _keys(inner)
+
+
+@requires_postgres
+def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attempt_and_detail(
+    api: Api,
+) -> None:
+    """listItemRuns: each stay of an item from sortyard.item_run, in sequence order, with the
+    detail as the lane runtime recorded it; scoped as the item is."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="An item with stays")
+    ledger.create_item(tenant=WS, item="R-ELSEWHERE", project="proj-b", title="Elsewhere")
+    ledger.create_item(tenant=OTHER_WS, item="R-THEIRS", project="proj-a", title="Theirs")
+    now = datetime.now(UTC)
+    deadline = now + timedelta(hours=1)
+    pull = {"number": 7, "url": "https://github.com/sortyard/sortyard/pull/7"}
+    enter(ledger, "R", 1, "admitted", now - timedelta(hours=2))
+    building = shipped().state("building")
+    ledger.record(
+        {
+            "item": "R",
+            "tenant": WS,
+            "sequence": 2,
+            "state": "building",
+            "state_kind": building.kind,
+            "lifecycle": building.lifecycle,
+            "owner": building.owner,
+            "limit": building.limit.text if building.limit else None,
+            "reason": building.reason,
+            "entered_at": (now - timedelta(hours=1)).isoformat(),
+            "from_state": "admitted",
+            "from_kind": "queue",
+            "cause": "outcome",
+            "dispatch": 2,
+            "attempt": 3,
+            "action": "build",
+            "deadline": deadline.isoformat(),
+            "detail": {"branch": "sortyard/r"},
+        }
+    )
+    reviewing = shipped().state("reviewing")
+    ledger.record(
+        {
+            "item": "R",
+            "tenant": WS,
+            "sequence": 3,
+            "state": "reviewing",
+            "state_kind": reviewing.kind,
+            "lifecycle": reviewing.lifecycle,
+            "owner": reviewing.owner,
+            "limit": reviewing.limit.text if reviewing.limit else None,
+            "reason": reviewing.reason,
+            "entered_at": now.isoformat(),
+            "from_state": "building",
+            "from_kind": building.kind,
+            "cause": "outcome",
+            "detail": {"pull_request": pull, "checks": {"ci": "success"}},
+            # What the building stay is left with: recorded on that stay, not this one.
+            "left_detail": {"pull_request": pull},
+        }
+    )
+
+    reply = api.ws("GET", "/items/R/runs", "viewer")
+    assert reply.status == 200, reply.body
+    runs = reply.body["items"]
+    assert [run["sequence"] for run in runs] == [1, 2, 3]
+    assert [(r["state"], r["from_state"], r["cause"]) for r in runs] == [
+        ("admitted", None, "start"),
+        ("building", "admitted", "outcome"),
+        ("reviewing", "building", "outcome"),
+    ]
+    first, second, third = runs
+    assert set(first) == {
+        "sequence", "state", "state_kind", "owner", "limit", "reason", "from_state", "cause",
+        "entered_at", "left_at", "dispatch", "attempt", "action", "deadline", "detail",
+    }  # fmt: skip
+    assert (first["owner"], first["limit"], first["state_kind"]) == ("scheduler", "none", "queue")
+    assert (second["owner"], second["limit"], second["reason"]) == (
+        "executor",
+        "by risk tier: low 30m, medium 1h, high 2h",
+        "build-in-progress",
+    )
+    # Dispatch and attempt as the owner was called; the kernel's defaults where none was given.
+    assert (first["dispatch"], first["attempt"], first["action"]) == (1, 1, None)
+    assert (second["dispatch"], second["attempt"], second["action"]) == (2, 3, "build")
+    assert datetime.fromisoformat(second["deadline"]) == deadline
+    assert first["deadline"] is None
+    # Each stay left when the next was entered; the current one has not been left.
+    assert first["left_at"] == second["entered_at"]
+    assert second["left_at"] == third["entered_at"]
+    assert third["left_at"] is None
+    # The detail as stored: what the stay entered with, and what it was left with.
+    assert first["detail"] == {}
+    assert second["detail"] == {"branch": "sortyard/r", "pull_request": pull}
+    assert third["detail"] == {"pull_request": pull, "checks": {"ci": "success"}}
+    # Never a credential: no key of a recorded detail names one.
+    with psycopg.connect(api.conninfo) as conn:
+        stored = [row[0] for row in conn.execute("SELECT detail FROM sortyard.item_run")]
+    for detail in [*stored, *(run["detail"] for run in runs)]:
+        assert not [key for key in _keys(detail) if CREDENTIAL_WORDS.search(key)], detail
+
+    # Scope as the item: every role that reads the timeline reads the runs; another project's
+    # token is refused, and another tenant's item or none at all is not found.
+    for role in ("admin", "operator", "filer", "conductor", "grooming-agent"):
+        assert api.ws("GET", "/items/R/runs", role).status == 200, role
+    assert api.ws("GET", "/items/R-ELSEWHERE/runs", "grooming-agent").status == 403
+    assert api.ws("GET", "/items/R-ELSEWHERE/runs", "viewer").status == 200
+    assert api.ws("GET", "/items/R-THEIRS/runs", "viewer").status == 404
+    assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
+    # An item not yet started has no stays.
+    assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
+
+
 def item_state(api: Api) -> tuple[Any, ...]:
     with psycopg.connect(api.conninfo) as conn:
         row = conn.execute(
@@ -307,6 +432,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "listItemRuns": "GET",
         "requestItemChange": "POST",
         "admitItem": "POST",
     }

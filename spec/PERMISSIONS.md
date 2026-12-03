@@ -213,6 +213,7 @@ claim tasks (§7).
 | `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `listItemRuns` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/runs` | `list_item_runs` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | `create_backlog_entry` | ✓ | ✓ |  | ✓ |  |  |  | ✓ |
 | `getBacklogEntry` | GET | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | `get_backlog_entry` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
 | `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
