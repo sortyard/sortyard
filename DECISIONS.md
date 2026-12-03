@@ -1081,3 +1081,36 @@ provenance; where they conflict, the amendment wins.
   - No item spec or review asks for net-zero lines or a line budget; the review brief says line
     counts are not findings.
 
+## SY-DEC-027 — The shadow conductor and the release side are removed (2026-12-03)
+
+- **Context:** neither runs anywhere. On the estate's install (pegasus, namespace `sortyard`)
+  there is no shadow-conductor or release Deployment, CronJob or pod; the estate's values for it
+  (estate-gitops `sortyard-onprem/values.yaml`) never enable `shadow`; the release side has only
+  its command line, `sortyard-release`, and its one product, Walwarden, has its deploys on hold.
+  Code that does not run still has to be read, kept green and carried through every change, and
+  it is not proven by anything that runs. The coordinator decided the removal on 2026-12-03.
+- **Choice:** removed, each part whole:
+  - the shadow conductor: `src/sortyard/shadow/`, `src/sortyard/services/conductor.py` and the
+    `sortyard-conductor` entry point (and so the `conductor` entry of the service registry and
+    of `/v1/info`), the chart's `templates/shadow-conductor.yaml` and `shadow:` values, and the
+    replica's fake Plane and pass log (`replica/fakes/fake_plane.py`, `fixtures.json`,
+    `fakes.yaml`, the replica's `shadow:` values);
+  - the release side: `src/sortyard/release/` (the prober, its contracts, the release queue and
+    its products), the `sortyard-release` entry point and its package data, and its tests and
+    fixtures (`tests/fake_site.py`, `tests/contracts/walwarden/`), with the five GitHub
+    operations only its port called cut from the vendored GitHub fragment and the fake.
+  What is still used moved, unchanged: `provisional_installation`, which the bootstrap command
+  uses, is in `src/sortyard/services/api.py`, and keeps the name text it was first stored with
+  (the bootstrap compares an existing installation field by field). The replica's smoke test now
+  proves what runs: the API's health, readiness and services, the migrations, the engine
+  answering the API pod, the kernel rolled out with a replica available, and an operator made by
+  `sortyard-api --bootstrap` reading through the API (`replica/read.py`); the lane then reads
+  each merged item back through the API.
+- **Supersedes:** the shadow conductor of design §8 Phase 1 (SORTYARD-8; no record of its own);
+  SY-DEC-018's release code (the release workflow in `src/sortyard/release` and the prober; its
+  design for a Walwarden canary on Container Apps revisions stays the record to start from);
+  SY-DEC-020 (the release queue). The database keeps its tables and ledger rows: the migrations
+  that made `sortyard.decision_log` and the `shadow_*` events are released and immutable.
+- **To reverse:** git history keeps all of it; restore the paths above from the commit before
+  this one. The legacy estate deployment `sortyard-shadow` (estate-gitops `sortyard/`) is a
+  render of chart commit `41f0ff1` with `shadow.enabled: false` and does not follow this chart.

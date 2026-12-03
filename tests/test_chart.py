@@ -151,11 +151,10 @@ def images(docs: list[dict[str, Any]]) -> dict[tuple[str, str, str], str]:
 def test_with_a_digest_every_sortyard_container_is_named_by_it_and_none_by_tag(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Every workload the chart can render (API, shadow conductor, engine, kernel) is on; the
+    """Every workload the chart can render (API, engine, kernel) is on; the
     Sortyard containers are the ones the render without a digest gives the Sortyard image."""
     everything = (
         *kernel_values(tmp_path),
-        *SHADOW_SNAPSHOT,
         "--set",
         f"image.repository={IMAGE_REPOSITORY}",
         "--set",
@@ -168,7 +167,6 @@ def test_with_a_digest_every_sortyard_container_is_named_by_it_and_none_by_tag(
         ("sy-sortyard-api", "api"),
         ("sy-sortyard-kernel", "kernel"),
         ("sy-sortyard-kernel", "wait-engine"),
-        ("sy-sortyard-shadow-conductor", "shadow-conductor"),
     }
 
     by_digest = images(render(*everything, "--set", f"image.digest={IMAGE_DIGEST}"))
@@ -208,7 +206,7 @@ def test_an_image_digest_that_is_not_a_string_fails_the_render_and_never_means_n
 def test_an_empty_image_digest_renders_the_image_by_tag_as_before(tmp_path: pathlib.Path) -> None:
     assert HELM is not None
     assert yaml.safe_load((CHART / "values.yaml").read_text())["image"]["digest"] == ""
-    everything = (*kernel_values(tmp_path), *SHADOW_SNAPSHOT)
+    everything = kernel_values(tmp_path)
 
     def text(*args: str) -> str:
         argv = [HELM, "template", "sy", str(CHART), *everything, *args]
@@ -218,7 +216,7 @@ def test_an_empty_image_digest_renders_the_image_by_tag_as_before(tmp_path: path
     assert text("--set", "image.digest=") == plain
     app_version = yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"]
     ours = [image for image in images(render(*everything)).values() if "sortyard" in image]
-    assert len(ours) >= 4 and set(ours) == {f"ghcr.io/sortyard/sortyard:{app_version}"}
+    assert len(ours) >= 3 and set(ours) == {f"ghcr.io/sortyard/sortyard:{app_version}"}
 
 
 def test_app_version_matches_the_package() -> None:
@@ -266,83 +264,9 @@ def test_the_job_ships_every_migration_verbatim() -> None:
     assert cm["data"] == files
 
 
-SHADOW_SNAPSHOT = ("--set", "shadow.enabled=true", "--set", "shadow.snapshot=http://cp/board.json")
-
-
-def shadow_deployment(docs: list[dict[str, Any]]) -> dict[str, Any]:
-    (deploy,) = [d for d in by_kind(docs, "Deployment") if "shadow" in d["metadata"]["name"]]
-    return deploy
-
-
-def test_shadow_conductor_is_off_by_default() -> None:
+def test_the_default_render_runs_only_the_api_deployment() -> None:
     names = [d["metadata"]["name"] for d in by_kind(render(), "Deployment")]
     assert names == ["sy-sortyard-api"]
-
-
-def test_shadow_conductor_runs_one_read_only_replica() -> None:
-    deploy = shadow_deployment(render(*SHADOW_SNAPSHOT))
-    assert deploy["metadata"]["name"] == "sy-sortyard-shadow-conductor"
-    assert deploy["spec"]["replicas"] == 1
-    assert deploy["spec"]["strategy"]["type"] == "Recreate"
-    pod = deploy["spec"]["template"]["spec"]
-    # No Kubernetes credentials: it touches nothing in the cluster.
-    assert pod["automountServiceAccountToken"] is False
-    (container,) = pod["containers"]
-    assert container["command"] == ["sortyard-conductor", "--shadow", "--interval", "300"]
-    env = {e["name"]: e for e in container["env"]}
-    assert env["SORTYARD_SHADOW_SOURCE"]["value"] == "snapshot"
-    assert env["SORTYARD_SHADOW_SNAPSHOT"]["value"] == "http://cp/board.json"
-    assert env["SORTYARD_DATABASE_HOST"]["value"] == "sy-sortyard-postgres"
-    assert "secretKeyRef" in env["SORTYARD_DATABASE_PASSWORD"]["valueFrom"]
-
-
-def test_shadow_conductor_reads_plane_with_a_read_only_key_and_mounted_lanes() -> None:
-    deploy = shadow_deployment(
-        render(
-            "--set",
-            "shadow.enabled=true",
-            "--set",
-            "shadow.source=plane",
-            "--set",
-            "shadow.plane.url=https://plane.example",
-            "--set",
-            "shadow.plane.workspace=noncelogic",
-            "--set",
-            "shadow.plane.projects={p1,p2}",
-            "--set",
-            "shadow.plane.apiKeySecret=plane-read",
-            "--set",
-            "shadow.lanes.configMap=conductor-config",
-            "--set",
-            "shadow.plane.passes=http://cp/passes.json",
-        )
-    )
-    pod = deploy["spec"]["template"]["spec"]
-    (container,) = pod["containers"]
-    env = {e["name"]: e for e in container["env"]}
-    assert env["SORTYARD_SHADOW_PLANE_PROJECTS"]["value"] == "p1,p2"
-    assert env["SORTYARD_SHADOW_PLANE_API_KEY"]["valueFrom"]["secretKeyRef"] == {
-        "name": "plane-read",
-        "key": "api-key",
-    }
-    assert env["SORTYARD_SHADOW_LANES"]["value"] == "/lanes/products.json"
-    # Plane reads are triggered by the production conductor's pass log.
-    assert env["SORTYARD_SHADOW_PASSES"]["value"] == "http://cp/passes.json"
-    (mount,) = container["volumeMounts"]
-    assert mount == {"name": "lanes", "mountPath": "/lanes", "readOnly": True}
-    (volume,) = pod["volumes"]
-    assert volume["configMap"]["name"] == "conductor-config"
-
-
-def test_shadow_conductor_refuses_to_render_without_an_input_path() -> None:
-    assert HELM is not None
-    proc = subprocess.run(
-        [HELM, "template", "sy", str(CHART), "--set", "shadow.enabled=true"],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode != 0
-    assert "shadow.snapshot is required" in proc.stderr
 
 
 # --- the workflow engine server (SY-V3-CHART-ENGINE) -------------------------------------------
@@ -870,7 +794,7 @@ def kernel_values(tmp_path: pathlib.Path, **over: Any) -> tuple[str, ...]:
     """The arguments of a render with the kernel on: the engine, one lane, the agent commands
     and the GitHub App, with `over` laid on top of the kernel's values (or, for a key that is
     not the kernel's, on the chart's)."""
-    top = {key: over.pop(key) for key in list(over) if key in ("postgres", "engine", "shadow")}
+    top = {key: over.pop(key) for key in list(over) if key in ("postgres", "engine")}
     values = {
         "engine": {"enabled": True},
         "kernel": merged(
@@ -1347,7 +1271,7 @@ def test_kernel_enabled_false_renders_the_same_manifests_as_before(tmp_path: pat
     del values["engine"]
     off = tmp_path / "off.yaml"
     off.write_text(yaml.safe_dump(values))
-    for others in ((), ENGINE, SHADOW_SNAPSHOT):
+    for others in ((), ENGINE):
         assert text(*others, "-f", str(off)) == text(*others), others
     # ... and nothing of the kernel's is in it: no object of its own, and the API as it was.
     for others in ((), ENGINE):

@@ -27,7 +27,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from sortyard.lane.github import GitHubError, HttpGitHub, Token
-from sortyard.release.github import ANNOTATION, HttpReleaseGitHub
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.red_main import READ, ActionsGitHub
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
@@ -136,24 +135,6 @@ def test_every_fake_response_matches_the_published_github_schema_for_its_endpoin
         assert run is not None and run.red and run.workflow == live
         assert port.workflow_files(reads, REPO, "no-such-branch") == frozenset()  # a 404
         assert refused(lambda: port.live_workflows(narrow, REPO, "main")) == 404
-        # The release queue's port (src/sortyard/release/github.py), with actions write.
-        fake.granted["walwarden"]["actions"] = "write"
-        release = HttpReleaseGitHub(APP_ID, PEM, base_url=fake.url)
-        number, merged = fake.merged_pull(repo, "feature")
-        assert release.head(REPO, "main") == merged
-        assert release.first_parent(REPO, merged) == repo.commits[merged][0]
-        assert release.pulls(REPO, merged) == (number,)
-        deploy = fake.workflow(repo, ".github/workflows/deploy.yml", dispatch=("stage", "sha"))
-        assert release.unfinished_runs(REPO, "deploy.yml") == ()
-        started = release.dispatch(REPO, "deploy.yml", "main", {"stage": "canary", "sha": merged})
-        assert release.unfinished_runs(REPO, "deploy.yml") == (started.id,)
-        assert release.run(REPO, started.id).status == "queued"
-        reference = "walwarden.azurecr.io/walwarden-web@sha256:" + "a" * 64
-        fake.finish_run(repo, started.id, "success", ((ANNOTATION, f"web {reference}"),))
-        assert release.run(REPO, started.id).conclusion == "success"
-        assert release.images(REPO, started.id) == {"web": [reference]}
-        assert refused(lambda: release.run(REPO, 1)) == 404
-        assert deploy["path"] == ".github/workflows/deploy.yml"
     fake.verify()
     # Every operation of the vendored fragment was served, and each reply matches its schema
     # (checked here again, apart from the fake's own check).
@@ -431,29 +412,3 @@ def test_a_pull_request_is_opened_only_by_a_token_that_reads_contents() -> None:
         opened = port.open_pull(enough, REPO, branch="sortyard/ITEM-1", base="main", title="ITEM-1")
         assert [pull.number for pull in repo.pulls] == [opened.number]
         fake.verify()
-
-
-def test_the_fake_flags_a_dispatch_the_workflow_does_not_declare() -> None:
-    """A workflow_dispatch with an input the workflow's trigger does not declare, of a workflow
-    without the trigger, or on a ref that is no branch is a violation: GitHub refuses each and
-    documents no status for it."""
-    with github() as (fake, _):
-        fake.repo(REPO, {"actions": "write", "contents": "read"})
-        release = HttpReleaseGitHub(APP_ID, PEM, base_url=fake.url)
-        repo = fake.repos[REPO]
-        fake.workflow(repo, ".github/workflows/deploy.yml", dispatch=("stage", "sha"))
-        fake.workflow(repo, ".github/workflows/ci.yml")
-        for workflow, ref, inputs in (
-            ("deploy.yml", "main", {"stage": "canary", "extra": "x"}),
-            ("ci.yml", "main", {}),
-            ("deploy.yml", "no-such-branch", {"stage": "canary"}),
-        ):
-            with pytest.raises(GitHubError) as caught:
-                release.dispatch(REPO, workflow, ref, inputs)
-            assert caught.value.status == 422
-        assert repo.dispatched == []
-    assert [violation.split(": ", 1)[1] for violation in fake.violations[::2]] == [
-        "inputs the trigger does not declare: ['extra']",
-        "the workflow has no workflow_dispatch trigger",
-        "no branch no-such-branch",
-    ]

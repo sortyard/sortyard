@@ -22,8 +22,7 @@ One Helm release in one namespace (`charts/sortyard`, every setting in its `valu
 | Worker Jobs | Made by the kernel, one per build, fix or review, in the worker namespace | `kernel.worker.*`, `kernel.workers.*` |
 | Red-main observer (optional) | Deployment | `redMain.*` |
 
-Every object is namespaced; nothing is cluster-wide. The shadow conductor (`shadow.*`) is a
-migration tool for the legacy driver and stays off.
+Every object is namespaced; nothing is cluster-wide.
 
 ## Prerequisites
 
@@ -205,7 +204,10 @@ export SORTYARD_REPLICA_WORKER_IMAGE=ghcr.io/sortyard/sortyard-replica-worker@sh
 ./replica/replica.sh down
 ```
 
-It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
+Before the items it smoke-tests the install: `/healthz`, `/readyz` and `/v1/info` through the
+API Service, the migrations recorded, the engine answering the API pod, the kernel rolled out
+with its replica available, and an operator made by `sortyard-api --bootstrap` reading through
+the API. Each merged item is read back through the API too. It ends with `lane: two items merged, the second across a kernel pod deletion`. Each item went
 `admitted`, `preflight`, `building`, `checking`, `reviewing`, `merging`, `merged`: the review is
 a real worker Job running the agent's `review`.
 

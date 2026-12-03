@@ -8,7 +8,7 @@
 #                                  kernel pod deleted mid-item) against a running replica
 #   ./replica/replica.sh forward   expose the API on localhost:8080 (foreground; Ctrl-C stops)
 #   ./replica/replica.sh status    pods, jobs and the Helm release
-#   ./replica/replica.sh logs [C]  follow a component's logs (default shadow-conductor; api)
+#   ./replica/replica.sh logs [C]  follow a component's logs (default kernel; api, engine)
 #   ./replica/replica.sh down      delete the cluster and everything in it
 #   ./replica/replica.sh check     only check the prerequisites
 #
@@ -26,11 +26,9 @@
 #
 # What it deploys is charts/sortyard itself (with replica/values.yaml layered on): the API
 # Deployment + Service, Postgres StatefulSet + Service + password Secret, the migration Job,
-# the shadow conductor, the workflow engine server and the kernel service with its Role. Only
-# outside third-party providers are faked: Plane's REST API and the production conductor's
-# pass log (replica/fakes.yaml, behind the same read-only API key Secret shape production
-# uses), and GitHub, its API and its git hosting (replica/fake-github.yaml, behind a GitHub App
-# key Secret made for the cluster). The lane's worker Jobs are real Jobs in the cluster, running
+# the workflow engine server and the kernel service with its Role. Only the outside
+# third-party provider is faked: GitHub, its API and its git hosting
+# (replica/fake-github.yaml, behind a GitHub App key Secret made for the cluster). The lane's worker Jobs are real Jobs in the cluster, running
 # the worker image: the Sortyard image plus a scripted agent (replica/worker/). Re-running `up`
 # rebuilds the images and rolls out the change.
 #
@@ -61,9 +59,6 @@ OWNED_LABEL=sortyard.ai/replica
 TIMEOUT=${SORTYARD_REPLICA_TIMEOUT:-300}
 RELEASE=sortyard
 IMAGE_REPO=ghcr.io/sortyard/sortyard
-API_KEY_SECRET=sortyard-replica-plane-read
-FAKES_CONFIGMAP=sortyard-replica-fakes
-FAKES=sortyard-fake-providers
 # The lane half: the worker image, the fake GitHub and what an item is admitted against.
 WORKER_REPO=ghcr.io/sortyard/sortyard-replica-worker
 GITHUB_APP_SECRET=sortyard-replica-github-app
@@ -311,25 +306,6 @@ sys.stdout.write(key.private_bytes(
     k rollout status "deployment/$GITHUB" --timeout="${TIMEOUT}s"
 }
 
-deploy_fakes() {
-    say "deploying the fake providers (Plane, production pass log)"
-    if ! k get secret "$API_KEY_SECRET" >/dev/null 2>&1; then
-        local key
-        key=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
-        k create secret generic "$API_KEY_SECRET" --from-literal=api-key="$key" >/dev/null
-    fi
-    k create configmap "$FAKES_CONFIGMAP" \
-        --from-file="$ROOT/replica/fakes/fake_plane.py" \
-        --from-file="$ROOT/replica/fakes/fixtures.json" \
-        --dry-run=client -o yaml | k apply -f - >/dev/null
-    local sha
-    sha=$(cat "$ROOT/replica/fakes/fake_plane.py" "$ROOT/replica/fakes/fixtures.json" |
-        od -An -tx1 | cksum | cut -d ' ' -f 1)
-    sed -e "s|__IMAGE__|$IMAGE|" -e "s|__FAKES_SHA__|$sha|" "$ROOT/replica/fakes.yaml" |
-        k apply -f - >/dev/null
-    k rollout status "deployment/$FAKES" --timeout="${TIMEOUT}s"
-}
-
 deploy_chart() {
     say "installing charts/sortyard as release '$RELEASE' (namespace $NAMESPACE)"
     # Helm returns once the post-install/upgrade migration Job has finished.
@@ -351,7 +327,6 @@ deploy_chart() {
     rm -f "$lane_file"
     k rollout status "statefulset/$RELEASE-postgres" --timeout="${TIMEOUT}s"
     k rollout status "deployment/$RELEASE-api" --timeout="${TIMEOUT}s"
-    k rollout status "deployment/$RELEASE-shadow-conductor" --timeout="${TIMEOUT}s"
     # The engine server starts once its schema Job has made the databases ready; the Job ends
     # once the server answers and the namespace exists.
     k rollout status "deployment/$RELEASE-engine" --timeout="${TIMEOUT}s"
@@ -398,7 +373,7 @@ smoke() {
     ready=$(curl -fsS "$api/readyz") || die "GET /readyz is not ready"
     [[ $ready == *'"database": "ok"'* ]] || die "GET /readyz: $ready"
     info=$(curl -fsS "$api/v1/info") || die "GET /v1/info failed"
-    for service in api conductor context-assembler eval-runner integrator sensor-runner; do
+    for service in api context-assembler eval-runner integrator sensor-runner; do
         [[ $info == *"\"$service\""* ]] || die "GET /v1/info does not list $service: $info"
     done
     stop_forward
@@ -437,33 +412,18 @@ PY
     [[ $engine == *answered ]] || die "the engine server did not answer as expected: $engine"
     echo "    $engine; schema ready for server $schema_for"
 
-    say "smoke: the shadow conductor records every pass of the (fake) production pass log"
-    # replica/fakes/fixtures.json's pass log holds two passes: one replayed from its retained
-    # inputs, one (the newest) read live.
-    local want=2 passes=0 _
-    for _ in $(seq 1 $((TIMEOUT / 5))); do
-        passes=$(psql_value "SELECT count(DISTINCT doc->'facts'->>'production_pass_id')
-            FROM sortyard.event WHERE transition = 'shadow_pass'")
-        ((passes >= want)) && break
-        sleep 5
-    done
-    if ((passes < want)); then
-        k logs "deployment/$RELEASE-shadow-conductor" --tail=40 >&2 || true
-        die "the shadow recorded $passes of $want passes within ${TIMEOUT}s"
-    fi
-    psql_value "SELECT conductor_pass_id, task_id, decision FROM sortyard.decision_log
-        ORDER BY recorded_at, (doc->'inputs'->>'preview_position')::int" | sed 's/^/    /'
+    say "smoke: the kernel is rolled out and running on the engine"
+    k rollout status "deployment/$RELEASE-kernel" --timeout="${TIMEOUT}s"
+    local served
+    served=$(k get deployment "$RELEASE-kernel" -o jsonpath='{.status.availableReplicas}')
+    [[ $served == 1 ]] || die "the kernel has ${served:-0} available replica(s), not 1"
+    echo "    kernel: $served available replica"
 
-    say "smoke: the shadow stayed read-only and authenticated against the fakes"
-    start_forward "$FAKES" 8080
-    trap stop_forward EXIT
-    local audit
-    audit=$(curl -fsS "http://127.0.0.1:$FORWARD_PORT/_fake/audit") || die "fake audit failed"
-    stop_forward
-    trap - EXIT
-    [[ $audit == *'"writes": 0'* ]] || die "the shadow attempted writes: $audit"
-    [[ $audit == *'"unauthorized": 0'* ]] || die "unauthenticated reads reached Plane: $audit"
-    echo "    $audit"
+    say "smoke: an operator made by sortyard-api --bootstrap reads through the API's own door"
+    bootstrap
+    local read
+    read=$(api_read "/v1/workspaces/$LANE_WORKSPACE/item-projects")
+    echo "    $read"
     say "replica is up and smoke-tested"
 }
 
@@ -521,6 +481,23 @@ admit() {
         <"$ROOT/replica/admit.py" 2>&1) || die "the API did not admit item $1: $out"
 }
 
+# api_read PATH: GET PATH through the API as the bootstrap's operator (replica/read.py), from
+# the API pod; prints "200 <reply>", or fails.
+api_read() {
+    local out
+    out=$(k exec -i "deployment/$RELEASE-api" -- python - "$1" "$LANE_BINDING" \
+        <"$ROOT/replica/read.py" 2>&1) || die "the API did not answer GET $1: $out"
+    printf '%s' "$out"
+}
+
+# merged_via_api ITEM: the API reports the item merged, as an operator reads it.
+merged_via_api() {
+    local item
+    item=$(api_read "/v1/workspaces/$LANE_WORKSPACE/items/$1")
+    [[ $item == *'"state": "merged"'* ]] || die "the API does not report $1 merged: $item"
+    echo "    $1 merged through the API"
+}
+
 # github_get PATH: a GET of the fake GitHub's own report (no credential), through its Service.
 github_get() {
     local out
@@ -561,6 +538,7 @@ lane() {
     say "lane: admit $first through the API and see it merged"
     admit "$first"
     wait_item "$first" merged
+    merged_via_api "$first"
     merged_on_github "$first"
 
     say "lane: admit $second, delete the kernel pod while its build Job runs, see it merged"
@@ -589,6 +567,7 @@ lane() {
     [[ $(k get pods --selector app.kubernetes.io/component=kernel -o name) != "$pod" ]] ||
         die "the kernel pod was not replaced"
     wait_item "$second" merged
+    merged_via_api "$second"
     merged_on_github "$second"
 
     say "lane: both items ran as workflows the engine stored in Postgres"
@@ -617,7 +596,7 @@ forward() {
     k port-forward "svc/$RELEASE-api" 8080:8080
 }
 
-logs() { k logs -f "deployment/$RELEASE-${1:-shadow-conductor}"; }
+logs() { k logs -f "deployment/$RELEASE-${1:-kernel}" --all-containers; }
 
 status() {
     h status "$RELEASE" || true
@@ -628,7 +607,6 @@ up() {
     check_prereqs || exit 1
     ensure_cluster
     build_image
-    deploy_fakes
     deploy_fake_github
     deploy_chart
     smoke
@@ -637,7 +615,7 @@ up() {
 
 Next:
   ./replica/replica.sh forward                       # API on http://localhost:8080
-  ./replica/replica.sh logs                          # follow the shadow conductor
+  ./replica/replica.sh logs                          # follow the kernel
   ./replica/replica.sh up                            # after a change: rebuild + roll out
   ./replica/replica.sh down                          # delete the cluster
 EOF
