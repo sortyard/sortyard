@@ -13,6 +13,8 @@ import asyncio
 import functools
 import pathlib
 import re
+import secrets
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,13 +22,14 @@ from typing import Any
 import psycopg
 import pytest
 
-from sortyard.api import handlers, permissions
+from sortyard.api import auth, handlers, permissions
 from sortyard.engine import Engine, Registry
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.states import shipped
+from sortyard.services import check_output
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, running_api
 from tests.kernel_harness import DEADLINE, SILENT, Owners, until
 from tests.pg import requires_postgres
@@ -153,6 +156,399 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
     ] == [(None, "admitted", "scheduler"), ("admitted", "building", "executor")]
     assert api.ws("GET", "/items/THEIRS/timeline", "viewer").status == 404
     assert api.ws("GET", "/items/NO-SUCH/timeline", "viewer").status == 404
+
+
+#: Words a key of a recorded detail would carry if it named a credential.
+CREDENTIAL_WORDS = re.compile(r"token|secret|password|credential|api[_-]?key", re.IGNORECASE)
+
+
+def _keys(value: Any) -> Iterator[str]:
+    """Every key of a JSON value, at any depth."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from _keys(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from _keys(inner)
+
+
+@requires_postgres
+def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attempt_and_detail(
+    api: Api,
+) -> None:
+    """listItemRuns: each stay of an item from sortyard.item_run, in sequence order, with the
+    detail as the lane runtime recorded it; scoped as the item is."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="An item with stays")
+    ledger.create_item(tenant=WS, item="R-ELSEWHERE", project="proj-b", title="Elsewhere")
+    ledger.create_item(tenant=OTHER_WS, item="R-THEIRS", project="proj-a", title="Theirs")
+    now = datetime.now(UTC)
+    deadline = now + timedelta(hours=1)
+    pull = {"number": 7, "url": "https://github.com/sortyard/sortyard/pull/7"}
+    enter(ledger, "R", 1, "admitted", now - timedelta(hours=2))
+    building = shipped().state("building")
+    ledger.record(
+        {
+            "item": "R",
+            "tenant": WS,
+            "sequence": 2,
+            "state": "building",
+            "state_kind": building.kind,
+            "lifecycle": building.lifecycle,
+            "owner": building.owner,
+            "limit": building.limit.text if building.limit else None,
+            "reason": building.reason,
+            "entered_at": (now - timedelta(hours=1)).isoformat(),
+            "from_state": "admitted",
+            "from_kind": "queue",
+            "cause": "outcome",
+            "dispatch": 2,
+            "attempt": 3,
+            "action": "build",
+            "deadline": deadline.isoformat(),
+            "detail": {"branch": "sortyard/r"},
+        }
+    )
+    reviewing = shipped().state("reviewing")
+    ledger.record(
+        {
+            "item": "R",
+            "tenant": WS,
+            "sequence": 3,
+            "state": "reviewing",
+            "state_kind": reviewing.kind,
+            "lifecycle": reviewing.lifecycle,
+            "owner": reviewing.owner,
+            "limit": reviewing.limit.text if reviewing.limit else None,
+            "reason": reviewing.reason,
+            "entered_at": now.isoformat(),
+            "from_state": "building",
+            "from_kind": building.kind,
+            "cause": "outcome",
+            "detail": {"pull_request": pull, "checks": {"ci": "success"}},
+            # What the building stay is left with: recorded on that stay, not this one.
+            "left_detail": {"pull_request": pull},
+        }
+    )
+
+    reply = api.ws("GET", "/items/R/runs", "viewer")
+    assert reply.status == 200, reply.body
+    runs = reply.body["items"]
+    assert [run["sequence"] for run in runs] == [1, 2, 3]
+    assert [(r["state"], r["from_state"], r["cause"]) for r in runs] == [
+        ("admitted", None, "start"),
+        ("building", "admitted", "outcome"),
+        ("reviewing", "building", "outcome"),
+    ]
+    first, second, third = runs
+    assert set(first) == {
+        "sequence", "state", "state_kind", "owner", "limit", "reason", "from_state", "cause",
+        "entered_at", "left_at", "dispatch", "attempt", "action", "deadline", "detail",
+    }  # fmt: skip
+    assert (first["owner"], first["limit"], first["state_kind"]) == ("scheduler", "none", "queue")
+    assert (second["owner"], second["limit"], second["reason"]) == (
+        "executor",
+        "by risk tier: low 30m, medium 1h, high 2h",
+        "build-in-progress",
+    )
+    # Dispatch and attempt as the owner was called; the kernel's defaults where none was given.
+    assert (first["dispatch"], first["attempt"], first["action"]) == (1, 1, None)
+    assert (second["dispatch"], second["attempt"], second["action"]) == (2, 3, "build")
+    assert datetime.fromisoformat(second["deadline"]) == deadline
+    assert first["deadline"] is None
+    # Each stay left when the next was entered; the current one has not been left.
+    assert first["left_at"] == second["entered_at"]
+    assert second["left_at"] == third["entered_at"]
+    assert third["left_at"] is None
+    # The detail as stored: what the stay entered with, and what it was left with.
+    assert first["detail"] == {}
+    assert second["detail"] == {"branch": "sortyard/r", "pull_request": pull}
+    assert third["detail"] == {"pull_request": pull, "checks": {"ci": "success"}}
+    # Never a credential: no key of a recorded detail names one.
+    with psycopg.connect(api.conninfo) as conn:
+        stored = [row[0] for row in conn.execute("SELECT detail FROM sortyard.item_run")]
+    for detail in [*stored, *(run["detail"] for run in runs)]:
+        assert not [key for key in _keys(detail) if CREDENTIAL_WORDS.search(key)], detail
+
+    # Scope as the item: every role that reads the timeline reads the runs; another project's
+    # token is refused, and another tenant's item or none at all is not found.
+    for role in ("admin", "operator", "filer", "conductor", "grooming-agent"):
+        assert api.ws("GET", "/items/R/runs", role).status == 200, role
+    assert api.ws("GET", "/items/R-ELSEWHERE/runs", "grooming-agent").status == 403
+    assert api.ws("GET", "/items/R-ELSEWHERE/runs", "viewer").status == 200
+    assert api.ws("GET", "/items/R-THEIRS/runs", "viewer").status == 404
+    assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
+    # An item not yet started has no stays.
+    assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
+
+
+#: Credentials as a CI job might print them, in the forms `_CREDENTIAL_PASSES` know.
+PRINTED = (
+    "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+    "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop",
+    "sk-ant-oat01-" + "abcdefghijklmnopqrstuvwxyz012345",
+    "AKIA" + "IOSFODNN7EXAMPLE",
+    "hunter2-but-longer",
+)
+
+
+@requires_postgres
+def test_an_items_runs_withhold_failed_check_output_and_mask_credential_shaped_text(
+    api: Api,
+) -> None:
+    """A failed check's title, summary and log tail are the repository's CI text, recorded
+    unredacted (services.check_output); a past stay's runs do not answer them to any reader, and
+    text shaped like a credential anywhere else in a detail is masked."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="F", project="proj-a", title="An item that went red")
+    now = datetime.now(UTC)
+    enter(ledger, "F", 1, "admitted", now - timedelta(hours=2))
+    log = "\n".join(
+        [
+            f"export GITHUB_TOKEN={PRINTED[0]}",
+            f"curl -H 'Authorization: Bearer {PRINTED[1]}' https://api.github.com",
+            f"key {PRINTED[2]} and {PRINTED[3]}",
+            f"DB_PASSWORD={PRINTED[4]}",
+            "FAILED tests/test_x.py::test_y",
+        ]
+    )
+    said = check_output.field(
+        [
+            check_output.entry("test", 0, {"conclusion": "failure", "output": {
+                "title": f"leaked {PRINTED[0]}", "summary": f"password: {PRINTED[4]}"}}, log),
+        ],
+        0,
+    )  # fmt: skip
+    building = shipped().state("building")
+    ledger.record(
+        {
+            "item": "F",
+            "tenant": WS,
+            "sequence": 2,
+            "state": "building",
+            "state_kind": building.kind,
+            "lifecycle": building.lifecycle,
+            "owner": building.owner,
+            "limit": building.limit.text if building.limit else None,
+            "reason": building.reason,
+            "entered_at": (now - timedelta(hours=1)).isoformat(),
+            "from_state": "admitted",
+            "from_kind": "queue",
+            "cause": "outcome",
+            "detail": {
+                "branch": "sortyard/f",
+                "finding": "checks failed: test",
+                "failed": ["test"],
+                "output": said,
+                "note": f"clone https://x-access-token:{PRINTED[0]}@github.com/o/r.git",
+            },
+        }
+    )
+    enter(ledger, "F", 3, "building", now)
+    with psycopg.connect(api.conninfo) as conn:
+        stored = conn.execute(
+            "SELECT detail FROM sortyard.item_run WHERE item_id = 'F' AND sequence = 2"
+        ).fetchone()
+    assert stored is not None and PRINTED[0] in str(stored[0])  # it is there as recorded
+
+    for role in ("viewer", "filer"):
+        reply = api.ws("GET", "/items/F/runs", role)
+        assert reply.status == 200, reply.body
+        answered = str(reply.body)
+        assert not [secret for secret in PRINTED if secret in answered], (role, answered)
+        red = reply.body["items"][1]["detail"]
+        withheld = handlers.NAME_WITHHELD
+        assert red["output"] == {
+            "checks": [{"index": 0, "check": withheld, "conclusion": "failure"}],
+            "withheld": handlers.OUTPUT_WITHHELD,
+        }
+        assert (red["branch"], red["finding"], red["failed"]) == (
+            "sortyard/f",
+            "checks failed: " + handlers.NAMES_WITHHELD,
+            [withheld],
+        )
+        assert red["note"] == "clone https://x-access-token:[masked]@github.com/o/r.git"
+
+
+def test_credential_shaped_text_is_masked_and_other_text_is_kept() -> None:
+    """The masking keeps ordinary text: names, URLs, SHAs, finding words."""
+    kept = [
+        "checks failed: test, lint",
+        "https://github.com/sortyard/sortyard/pull/7",
+        "0123456789abcdef0123456789abcdef01234567",
+        "sortyard/sy-api-item-runs-23",
+        "the token was not read",
+        "the token value expired before the password prompt",
+    ]
+    assert handlers._masked(kept) == kept
+    for secret in PRINTED[:4]:
+        assert handlers._masked({"a": [f"x {secret} y"]}) == {"a": [f"x {handlers.MASK} y"]}
+    assert handlers._masked("api_key = 'abcd1234efgh'") == f"api_key = '{handlers.MASK}'"
+    bearer = "Authorization: Bearer abc.def-123456"
+    assert handlers._masked(bearer) == f"Authorization: Bearer {handlers.MASK}"
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("token: Bearer abcdefgh12345678 x", "token: Bearer "),
+        ('password="Basic dXNlcjpwYXNz"', 'password="Basic '),
+        (
+            "secret: -----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+            "secret: ",
+        ),
+        ("api-key: abcd1234efgh", "api-key: "),
+        ("X-Api-Key=zzzz9999", "X-Api-Key="),
+        ("--password=hunter22", "--password="),
+    ],
+)
+def test_a_labelled_credential_is_masked_whole(text: str, kept: str) -> None:
+    """A label's match neither stops at a `Bearer ` word or a PEM key's BEGIN line, leaving the
+    credential after it unmasked, nor misses a label with hyphens in it."""
+    masked = handlers._masked(text)
+    assert masked.startswith(kept + handlers.MASK)
+    assert not any(
+        secret in masked for secret in ("abcdefgh", "dXNl", "MII", "abcd1234", "zzzz", "hunter")
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets"),
+    [
+        (f"https://{PRINTED[0]}:x-oauth-basic@github.com/o/r", (PRINTED[0], "x-oauth-basic")),
+        (f"https://{PRINTED[1]}@github.com/o/r", (PRINTED[1],)),
+        (f"git://{PRINTED[2]}:pw12@host/r", (PRINTED[2], "pw12")),
+    ],
+)
+def test_a_token_in_a_urls_user_is_masked(text: str, secrets: tuple[str, ...]) -> None:
+    """A URL's user stays where it names a password, but a token shaped as one is masked in it."""
+    masked = handlers._masked(text)
+    assert not [secret for secret in secrets if secret in masked], masked
+
+
+@pytest.mark.parametrize(
+    ("text", "secrets"),
+    [
+        (
+            "password=abc-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----",
+            ("MIIabc",),
+        ),
+        ("password=x-----BEGIN PRIVATE KEY-----\nMIIEvQ", ("MIIEvQ",)),
+        ("token=x;Bearer abcdefgh12345678", ("abcdefgh12345678",)),
+        (f"secret_key=a{PRINTED[0]}", (PRINTED[0][4:],)),
+        ("api_key: 'Bearer' Bearer abcdefgh12345678", ("abcdefgh12345678",)),
+    ],
+)
+def test_a_labels_match_does_not_shadow_another_credential(
+    text: str, secrets: tuple[str, ...]
+) -> None:
+    """A label's match that starts before a PEM key or a `Bearer ` value does not leave the rest
+    of it unmasked by taking in its BEGIN line or scheme word."""
+    masked = handlers._masked(text)
+    assert not [secret for secret in secrets if secret in masked], masked
+
+
+def test_a_sortyard_token_is_masked_wherever_it_stands() -> None:
+    """Sortyard's own session and service tokens (auth.TOKEN_PREFIX) are masked."""
+    token = auth.TOKEN_PREFIX + secrets.token_urlsafe(32)
+    for text in (f"finding: the log printed {token} here", f"https://{token}@host/r", token):
+        masked = handlers._masked(text)
+        assert token[3:] not in masked and handlers.MASK in masked, masked
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ('{"api_token": "opaque value with spaces"}', '{"api_token": "'),
+        ("{'client_secret': 'two words'}", "{'client_secret': '"),
+        ('"password" = "a b\\" c d"', '"password" = "'),
+        ('"token": "Bearer opaque value here"', '"token": "Bearer '),
+    ],
+)
+def test_a_quoted_credential_is_masked_to_its_closing_quote(text: str, kept: str) -> None:
+    """A quoted label (a JSON field name) is read, and its quoted value is masked whole, past
+    any whitespace in it, up to its closing quote."""
+    masked = handlers._masked(text)
+    assert masked.startswith(kept + handlers.MASK), masked
+    assert not [
+        word for word in ("opaque", "value", "spaces", "two", "words", "c d") if word in masked
+    ]
+
+
+def test_a_check_name_is_withheld_wherever_the_name_is_recorded() -> None:
+    """A check name is the repository's text, and lane/github.py records it in `failed`,
+    `checks`, `finding` and the failed output's `check`: a credential in one need not have any
+    shape a pattern finds, so every name is withheld there and the count and places are kept."""
+    names = [
+        "deploy (wJalrXUtnFEMI2K7MDENGbPxRfiCYEXAMPLEKEY)",
+        "deploy (hunter2-correct-horse)",
+        "test",
+        "build (ubuntu-latest, 3.12)",
+    ]
+    detail = handlers._run_detail(
+        {
+            "finding": "checks failed: " + ", ".join(names),
+            "failed": names,
+            "checks": names,
+            "output": {"checks": [{"index": 1, "check": names[1], "conclusion": "failure"}]},
+            "branch": "sortyard/f",
+        }
+    )
+    for name in names:
+        assert name not in str(detail), detail
+    assert "hunter2" not in str(detail), detail
+    withheld = [handlers.NAME_WITHHELD] * len(names)
+    assert detail["failed"] == detail["checks"] == withheld
+    assert detail["finding"] == "checks failed: " + handlers.NAMES_WITHHELD
+    assert detail["output"]["checks"] == [
+        {"index": 1, "check": handlers.NAME_WITHHELD, "conclusion": "failure"}
+    ]
+    assert detail["branch"] == "sortyard/f"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFHDBOBgkqhkiG",
+    ],
+)
+def test_a_pem_private_key_is_masked_whole(key: str) -> None:
+    """A PEM private key, with or without its end line, is masked from its BEGIN line on."""
+    assert handlers._masked(f"key: {key} done") in (
+        f"key: {handlers.MASK} done",
+        f"key: {handlers.MASK}",
+    )
+    assert "MII" not in handlers._masked(key) and "b3Bl" not in handlers._masked(key)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a" * 40_000,
+        "a1" * 20_000,
+        "token" * 8_000,
+        "token_" * 7_000,
+        "a:" * 20_000,
+        "eyJ-" * 10_000,
+        "sk-" * 13_000,
+        "://a:" * 8_000,
+        "Bearer " * 6_000,
+        "-----BEGIN RSA PRIVATE KEY-----" * 1_300,
+        "x-api-key" * 4_500,
+        "token: Bearer " * 3_000,
+        "secret: -----BEGIN " * 2_000,
+    ],
+)
+def test_masking_a_long_string_takes_linear_time(text: str) -> None:
+    """No pattern is retried from each character of a long string: a 40,000-character value is
+    masked in well under a second, where a quadratic scan of it takes minutes."""
+    started = time.monotonic()
+    handlers._run_detail({"note": text, "failed": [text], "finding": "checks failed: " + text})
+    assert time.monotonic() - started < 0.5
 
 
 def item_state(api: Api) -> tuple[Any, ...]:
@@ -300,6 +696,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "listItemRuns": "GET",
         "requestItemChange": "POST",
         "admitItem": "POST",
     }

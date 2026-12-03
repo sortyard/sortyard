@@ -33,6 +33,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.lane.github import CHECKS_FAILED
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1287,6 +1288,145 @@ def load_item(req: Request) -> str:
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
     return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+
+
+_ITEM_RUNS = (
+    "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+#: What a failed check's output entry keeps here: which check it was and how it ended. Its title,
+#: summary and log tail are the repository's CI text, copied unredacted (services.check_output);
+#: a credential a job printed stays in them, so a past stay does not serve them to every reader.
+_OUTPUT_KEPT = ("index", "check", "conclusion")
+OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
+#: A label that names a credential, with its assignment: a word with its hyphens, quoted or not
+#: (a JSON field name is `"api_token":`), then `:` or `=`.
+_LABEL = (
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd|credential"
+    r"|api[_-]?key))[A-Za-z0-9_-]++[\"']?+[ \t]*+[:=][ \t]*+"
+)
+#: The scheme word a labelled value may start with; it stays.
+_SCHEME = r"(?:(?i:bearer|basic|token)[ \t]++)?+"
+#: Text shaped like a credential, in any string of a detail: masked where it stands, in passes,
+#: so that no pattern's match can stand over the start of another's and leave it unmasked. First
+#: a PEM private key, from its BEGIN line on; then a credential with a shape of its own (a
+#: Sortyard session or service token, auth.TOKEN_PREFIX's; a GitHub, Anthropic, AWS or Slack
+#: token, a JWT, a `Bearer ` scheme's value), wherever it stands, a URL's user and a label's
+#: value included; last what a name tells: a URL's password and a label's value, which, quoted,
+#: is masked whole to its closing quote, spaces and all. What names a credential (`Bearer `,
+#: `password=`, `"api_token": "`, a URL's user, once a token in it is masked) is a named group,
+#: and stays. A label is a word with its hyphens (`x-api-key`), quoted or not, and its group
+#: takes in a `Bearer ` after it. Every repeat that a failed match could give back is possessive
+#: and every open-ended run starts at a word's start, so a long string is scanned in linear
+#: time, never retried from each of its characters.
+_CREDENTIAL_PASSES = (
+    re.compile(
+        r"-----BEGIN [A-Z ]*?PRIVATE KEY-----.*?(?:-----END [A-Z ]*?PRIVATE KEY-----|\Z)",
+        re.DOTALL,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(auth.TOKEN_PREFIX)}[A-Za-z0-9_-]{{32,}}+"
+        r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
+        r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
+        r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
+        r"|(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}+"
+        r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++"
+        r"|(?P<scheme>(?i:(?<![A-Za-z0-9_])(?:bearer|basic|token)[ \t]++))"
+        r"[A-Za-z0-9._~+/=-]{12,}+"
+    ),
+    re.compile(
+        r"(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
+        rf"|(?P<double>{_LABEL}\"{_SCHEME})(?:[^\"\\\n]|\\.){{4,}}+"
+        rf"|(?P<single>{_LABEL}'{_SCHEME})(?:[^'\\\n]|\\.){{4,}}+"
+        rf"|(?P<named>{_LABEL}{_SCHEME})[^\s\"',;]{{4,}}+"
+    ),
+)
+#: What a check name becomes here. A check name is the repository's text (a workflow's job name,
+#: or any app's check run), and lane/github.py records it in `failed`, `checks`, `finding` and the
+#: output's `check`: a credential put in one has no shape a pattern can be sure to find, so a
+#: past stay keeps how many checks there were and where each stands, never their names.
+NAME_WITHHELD = "[check name withheld]"
+NAMES_WITHHELD = "check names withheld from the stays of an item: they are the repository's text"
+MASK = "[masked]"
+
+
+def _mask(found: re.Match[str]) -> str:
+    """A credential found in text, masked; what names it stays."""
+    return "".join(kept or "" for kept in found.groupdict().values()) + MASK
+
+
+def _masked(value: Any) -> Any:
+    """`value`, a JSON value, with credential-shaped text in its strings masked."""
+    if isinstance(value, str):
+        for credential in _CREDENTIAL_PASSES:
+            value = credential.sub(_mask, value)
+        return value
+    if isinstance(value, dict):
+        return {key: _masked(inner) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [_masked(inner) for inner in value]
+    return value
+
+
+def _check_name(name: Any) -> Any:
+    """A check name as a past stay answers it: withheld."""
+    return NAME_WITHHELD if isinstance(name, str) else name
+
+
+def _run_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
+    """A stay's detail as listItemRuns answers it: as stored, but for the failed checks' output
+    text (each check's place and conclusion are kept), the checks' names and any
+    credential-shaped text."""
+    detail = dict(detail or {})
+    if "output" in detail:
+        said = detail["output"]
+        if isinstance(said, dict):
+            checks = said.get("checks")
+            kept = [
+                {key: entry[key] for key in _OUTPUT_KEPT if key in entry}
+                for entry in (checks if isinstance(checks, list) else [])
+                if isinstance(entry, dict)
+            ]
+            detail["output"] = {"checks": kept, "withheld": OUTPUT_WITHHELD}
+        else:
+            detail["output"] = {"checks": [], "withheld": OUTPUT_WITHHELD}
+    # The names of the checks, where lane/github.py records them.
+    for key in ("failed", "checks"):
+        if isinstance(detail.get(key), list):
+            detail[key] = [_check_name(name) for name in detail[key]]
+    if isinstance(detail.get("finding"), str) and detail["finding"].startswith(CHECKS_FAILED):
+        detail["finding"] = CHECKS_FAILED + NAMES_WITHHELD
+    if isinstance(detail.get("output"), dict):
+        for entry in detail["output"]["checks"]:
+            if "check" in entry:
+                entry["check"] = _check_name(entry["check"])
+    masked: dict[str, Any] = _masked(detail)
+    return masked
+
+
+@handles("listItemRuns")
+def list_item_runs(req: Request) -> Reply:
+    """Every stay of one item, in sequence order: the state, who owned it under what limit, how
+    it was entered and left, the dispatch and attempt, and the detail the lane runtime recorded
+    for it, as stored but for what `_run_detail` keeps back: the failed checks' output text and
+    the checks' names, which are the repository's text and may carry a credential, and any
+    credential-shaped text."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    stamps = ("entered_at", "left_at", "deadline")
+    items = [
+        {
+            **row,
+            **{key: row[key].isoformat() if row[key] else None for key in stamps},
+            "detail": _run_detail(row["detail"]),
+        }
+        for row in rows
+    ]
+    return Reply(200, {"items": items})
 
 
 _ITEM = (

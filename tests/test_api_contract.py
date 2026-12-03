@@ -360,6 +360,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
+    ("listItemRuns", "filer", 200),
     ("requestItemChange", "operator", 202),
     ("admitItem", "grooming-agent", 201),
     ("createBacklogEntry", "grooming-agent", 201),
