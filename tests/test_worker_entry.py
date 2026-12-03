@@ -1433,3 +1433,38 @@ def test_the_redactor_takes_out_each_secret_as_text_and_as_json_carries_it() -> 
     cleaned = entry.redact(answer, values)
     assert "secret" not in cleaned.replace(entry.HIDDEN, "")
     assert json.loads(cleaned) == {"evidence": [entry.HIDDEN, f"x {entry.HIDDEN} y"]}
+
+
+def test_a_token_taken_out_of_a_login_file_or_cut_into_pieces_never_reaches_the_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reviewer that copies one token out of its mounted login file, encodes a key, or
+    splits it across its evidence: none of it is left in the answer it gives."""
+    login = tmp_path / "auth.json"
+    access, refresh = "eyJ-access-token-0123456789abcdef", "rt-refresh-token-fedcba9876543210"
+    login.write_text(json.dumps({"tokens": {"access_token": access, "refresh_token": refresh}}))
+    key = "sk-model-key-0123456789-abcdefghij"
+    monkeypatch.setenv("MODEL_API_KEY", key)
+    monkeypatch.setenv(
+        entry.SECRETS_ENV, json.dumps({"env": ["MODEL_API_KEY"], "files": [str(login)]})
+    )
+    values = entry._secret_values()
+    assert access in values and refresh in values and key in values
+    said = {
+        "verdict": "approve",
+        "checked": [access, f"the refresh is {refresh[:20]}", "the access_token field"],
+        "evidence": [
+            key[:17],
+            key[17:],
+            base64.b64encode(key.encode()).decode(),
+            key.encode().hex(),
+        ],
+    }
+    cleaned = entry.redact(json.dumps(said), values)
+    for secret in (access, refresh, key):
+        for at in range(len(secret) - entry.SECRET_FRAGMENT + 1):
+            assert secret[at : at + entry.SECRET_FRAGMENT] not in cleaned
+    assert base64.b64encode(key.encode()).decode() not in cleaned
+    assert key.encode().hex() not in cleaned
+    # The login file's own keys are words a review may use: they are not taken out.
+    assert "the access_token field" in json.loads(cleaned)["checked"]

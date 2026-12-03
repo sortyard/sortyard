@@ -124,6 +124,9 @@ LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 # item and shown) never carries a lane or model credential. A value shorter than `SECRET_MIN`
 # is not a credential and is left: replacing it would cut ordinary words out of the answer.
 SECRETS_ENV, SECRET_MIN, HIDDEN = "SORTYARD_SECRETS", 8, "[secret]"
+# A run of this many characters of a secret is taken out of the answer wherever it stands, so
+# that a secret split across entries, or cut short, still leaves none of it.
+SECRET_FRAGMENT = 16
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -184,7 +187,9 @@ def scrub(text: str, token: str) -> str:
 
 
 def _secret_values() -> list[str]:
-    """The values of the agent container's secrets (`SECRETS_ENV`), longest first."""
+    """The values of the agent container's secrets (`SECRETS_ENV`), longest first: each
+    variable's and mounted file's whole value, its lines, and, when it is JSON (a login file),
+    each text in it, so that a token copied out of a credential file is known by itself."""
     try:
         named = json.loads(os.environ.get(SECRETS_ENV) or "{}")
     except ValueError:
@@ -194,18 +199,77 @@ def _secret_values() -> list[str]:
     for path in named.get("files") or ():
         with contextlib.suppress(OSError, UnicodeDecodeError):
             values.append(pathlib.Path(str(path)).read_text())
-    found = {part for value in values for part in (value, value.strip()) if part}
+    found: set[str] = set()
+    for value in values:
+        parts = [value, *value.splitlines()]
+        with contextlib.suppress(ValueError, RecursionError):
+            parts += _json_texts(json.loads(value))
+        found.update(part for whole in parts for part in (whole, whole.strip()) if part)
     return sorted((v for v in found if len(v) >= SECRET_MIN), key=len, reverse=True)
 
 
+def _json_texts(value: Any) -> list[str]:
+    """Each text (string or number) in a decoded JSON document."""
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _json_texts(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _json_texts(item)]
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return [str(value)]
+    return []
+
+
+def _forms(value: str) -> list[str]:
+    """`value` as an answer may carry it: plain, as a JSON string holds it, base64 (standard
+    and URL-safe, padded or not) and hex encoded."""
+    raw = value.encode()
+    encoded = [base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()]
+    return list(
+        dict.fromkeys(
+            (
+                value,
+                json.dumps(value)[1:-1],
+                json.dumps(value, ensure_ascii=False)[1:-1],
+                *encoded,
+                *(form.rstrip("=") for form in encoded),
+                raw.hex(),
+                raw.hex().upper(),
+            )
+        )
+    )
+
+
 def redact(text: str, values: Sequence[str]) -> str:
-    """`text` without any of `values`, plain or as a JSON string carries it."""
+    """`text` without any of `values`, plain, as a JSON string carries it, or base64 or hex
+    encoded; and without any run of `SECRET_FRAGMENT` characters of one, so that a secret cut
+    into pieces (or cut short) leaves none of its pieces. A JSON document's runs are not
+    sought (they would be its keys and punctuation): its texts are values of their own."""
     for value in values:
-        for form in dict.fromkeys(
-            (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
-        ):
+        for form in _forms(value):
             text = text.replace(form, HIDDEN)
-    return text
+    width = SECRET_FRAGMENT
+    pieces = {
+        form[at : at + width]
+        for value in values
+        if not value.lstrip().startswith(("{", "["))
+        for form in {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+        for at in range(len(form) - width + 1)
+    }
+    if not pieces:
+        return text
+    hidden = [False] * len(text)
+    for at in range(len(text) - width + 1):
+        if text[at : at + width] in pieces:
+            hidden[at : at + width] = [True] * width
+    kept: list[str] = []
+    for at, char in enumerate(text):
+        if not hidden[at]:
+            kept.append(char)
+        elif at == 0 or not hidden[at - 1]:
+            kept.append(HIDDEN)
+    return "".join(kept)
 
 
 def _without_token() -> dict[str, str]:
