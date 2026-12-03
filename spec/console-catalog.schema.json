@@ -55,9 +55,9 @@
       ]
     },
     "ComponentId": {
-      "description": "A component id: the ASCII subset of the identifier rule the A2UI message processor applies (UAX #31: a letter or underscore, then letters, digits or underscores).",
+      "description": "A component id: the identifier rule the A2UI message processor applies (UAX #31, the pattern of its common_types.json), unicode letters included; x-sortyard-ecma-pattern is that ECMA 262 pattern, compiled with the u flag (not `pattern`: Python's re cannot read \\p).",
       "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      "x-sortyard-ecma-pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
     },
     "Tone": {
       "description": "A state tone for a Badge.",

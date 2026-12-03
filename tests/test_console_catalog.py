@@ -92,15 +92,39 @@ def test_the_basic_catalog_is_never_registered() -> None:
 
 _SINKS = re.compile(
     r"dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|document\s*\.\s*write"
-    r"|setHTMLUnsafe|parseHTMLUnsafe|createContextualFragment|DOMParser|\bsrcdoc\b"
+    r"|setHTMLUnsafe|parseHTMLUnsafe|createContextualFragment|DOMParser|\bsrcdoc\b",
+    re.I,
 )
+_ESCAPE = re.compile(r"\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_JOIN = re.compile(r"""(["'`])\s*\+\s*(["'`])""")
+# Ways to build a property name at run time, and the name fragments a sink is assembled from.
+_DYNAMIC = re.compile(
+    r"(?<=[\w)\]])\s*\??\.?\s*\[[^\]\n]*(?:\+|\$\{)"  # a computed member key being concatenated
+    r"|fromCharCode|fromCodePoint|\batob\b|Reflect\s*\.\s*get|getOwnPropertyDescriptor"
+    r"|\beval\s*\(|new\s+Function"
+)
+_FRAGMENT = re.compile(r"""["'`](?:inner|outer|html|insertadjacent|adjacenthtml)["'`]""", re.I)
+
+
+def _normalized(text: str) -> str:
+    """Source with unicode/hex escapes decoded and adjacent string literals joined, so
+    `el.inner\\u0048TML` and `el["inner" + "HTML"]` read as the sink they resolve to."""
+    text = _ESCAPE.sub(lambda m: chr(int(next(g for g in m.groups() if g), 16)), text)
+    while (joined := _JOIN.sub("", text)) != text:
+        text = joined
+    return text
+
+
+def _sink_in(text: str) -> bool:
+    text = _normalized(text)
+    return bool(_SINKS.search(text) or _DYNAMIC.search(text) or _FRAGMENT.search(text))
 
 
 def test_no_raw_html_sink_in_console_src() -> None:
     hits = [
         str(p.relative_to(ROOT))
         for p in sorted(SRC.rglob("*"))
-        if p.is_file() and _SINKS.search(p.read_text(errors="replace"))
+        if p.is_file() and _sink_in(p.read_text(errors="replace"))
     ]
     assert hits == [], f"raw-HTML sink in {hits}"
 
@@ -115,15 +139,55 @@ def test_the_sink_scan_sees_every_access_form() -> None:
         "el.insertAdjacentHTML(p, x)",
         "const { innerHTML } = el",
         "dangerouslySetInnerHTML={{ __html: x }}",
+        r"el.inner\u0048TML = x",
+        r"el.\u{69}nnerHTML = x",
+        r"el['inner\x48TML'] = x",
+        r"el.\u0069nnerHTML = x",
+        'el["inner" + "HTML"] = x',
+        "el[`inner${'HTML'}`] = x",
+        "el[a + b] = x",
+        "const k = ['inner', 'HTML'].join(''); el[k] = x",
+        "el[String.fromCharCode(105)] = x",
+        "const k = 'inner'; el[k + 'HTML']",
+        "Reflect.get(el, k)",
+        "el.INNERHTML = x",
     ):
-        assert _SINKS.search(form), form
-    assert not _SINKS.search("el.textContent = x")
+        assert _sink_in(form), form
+    for fine in ("el.textContent = x", "a[i] = x", "a[0]", "m['key']", "x[-1]"):
+        assert not _sink_in(fine), fine
+
+
+_XID = {r"^[\p{XID_Start}_][\p{XID_Continue}]*$"}
+
+
+def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
+    """`pattern` as ECMA 262 reads it (the dialect JSON Schema names, which the console's
+    JavaScript uses): `$` ends the string only, never before a trailing newline as Python's does."""
+    if isinstance(instance, str):
+        assert pattern.endswith("$") and not pattern.endswith("\\$"), pattern
+        if re.search(pattern[:-1] + r"\Z", instance) is None:
+            yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+def _ecma_unicode_pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
+    """`x-sortyard-ecma-pattern`: a pattern with \\p{...} classes (the u flag), which Python's `re`
+    and the metaschema's `regex` format reject, so it is not a `pattern`. The one rule used is the
+    message processor's, which is str.isidentifier (XID_Start or `_`, then XID_Continue)."""
+    assert pattern in _XID, pattern
+    if isinstance(instance, str) and not instance.isidentifier():
+        yield jsonschema.ValidationError(f"{instance!r} is not an identifier")
+
+
+_Validator = jsonschema.validators.extend(
+    jsonschema.Draft202012Validator,
+    {"pattern": _pattern, "x-sortyard-ecma-pattern": _ecma_unicode_pattern},
+)
 
 
 def _schema_accepts(component: dict[str, Any]) -> bool:
     """The schema's verdict on one component, with the one rule JSON Schema cannot state: a list
     marked `x-sortyard-unique-by` has no two items with the same value of that key."""
-    if not jsonschema.Draft202012Validator(_schema()).is_valid(component):
+    if not _Validator(_schema()).is_valid(component):
         return False
     defs: dict[str, Any] = _schema()["$defs"]  # type: ignore[assignment]
     for prop, spec in defs[component["component"]]["properties"].items():
@@ -149,14 +213,14 @@ def test_the_cases_table_runs_through_the_schema() -> None:
 
 
 def test_component_ids_follow_the_message_processors_identifier_rule() -> None:
-    """The processor's rule is UAX #31 (XID_Start or _, then XID_Continue); the schema's pattern is
-    its ASCII subset, so nothing the schema accepts is refused by the processor."""
+    """The schema's pattern is the processor's own (UAX #31: XID_Start or _, then XID_Continue)."""
     defs: dict[str, dict[str, str]] = _schema()["$defs"]  # type: ignore[assignment]
-    pattern = re.compile(defs["ComponentId"]["pattern"])
-    for ok in ("root", "_a", "a1", "A_b"):
-        assert pattern.search(ok)
-    for bad in ("", "1a", "a-b", "a b", "a.b", "é", "<x>"):
-        assert not pattern.search(bad), bad
+    assert defs["ComponentId"]["x-sortyard-ecma-pattern"] in _XID
+    check = _Validator(defs["ComponentId"])
+    for ok in ("root", "_a", "a1", "A_b", "é", "ñ_1"):
+        assert check.is_valid(ok), ok
+    for bad in ("", "1a", "a-b", "a b", "a.b", "<x>", "a\n", "a\n\n", "\na"):
+        assert not check.is_valid(bad), bad
 
 
 def test_link_routes_are_the_routes_the_shell_resolves() -> None:

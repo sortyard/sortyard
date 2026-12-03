@@ -15,16 +15,24 @@ function initialTheme(): "light" | "dark" {
 }
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
-function routeFromHash(): string {
+// A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
+// recognised prefix (`#/overview/%`) does not open a view.
+interface Route {
+  path: string;
+  bad: boolean;
+}
+function routeFromHash(): Route {
   const raw = window.location.hash.replace(/^#/, "");
   let decoded = raw;
+  let bad = false;
   try {
     decoded = decodeURIComponent(raw);
   } catch {
-    // A malformed percent escape is shown as typed, not a crash.
+    bad = true;
   }
-  return decoded.replace(/^\/+/, "");
+  return { path: decoded.replace(/^\/+/, ""), bad };
 }
+const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.path.split("/")[0]));
 
 export function Shell({
   session,
@@ -49,7 +57,7 @@ export function Shell({
     const onHash = () => {
       const r = routeFromHash();
       setRoute(r);
-      const view = NAV_ITEMS.find((n) => n.id === r.split("/")[0]);
+      const view = viewOf(r);
       if (view) setActive(view.id);
     };
     window.addEventListener("hashchange", onHash);
@@ -152,9 +160,9 @@ export function Shell({
           )}
         </header>
         <main className="flex-1 p-3 md:p-6">
-          {route !== "" && !NAV_ITEMS.some((n) => n.id === route.split("/")[0]) && (
+          {route.path !== "" && !viewOf(route) && (
             <p role="status" className="mb-3 text-sm text-slate-600 dark:text-slate-300">
-              No view at <span>{"/" + route}</span>.
+              No view at <span>{"/" + route.path}</span>.
             </p>
           )}
           <section

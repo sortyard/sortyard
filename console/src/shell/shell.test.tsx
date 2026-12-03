@@ -293,3 +293,13 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
   expect(screen.getByRole("navigation")).toBeTruthy();
   window.location.hash = "";
 });
+
+test("a malformed fragment behind a recognised view prefix still shows the no-view state", async () => {
+  mockApi();
+  window.location.hash = "#/overview/%";
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  expect((await screen.findByRole("status")).textContent).toContain("No view at");
+  window.location.hash = "";
+});

@@ -35,18 +35,22 @@ function textPaths(node: Json, prefix: string[] = []): string[][] {
     .flatMap(([k, v]) => textPaths(v, [...prefix, k]));
 }
 
-/** A value for `node` with `leaf` at `path`, every other required part filled with a valid stand-in. */
-function build(node: Json, path: string[], leaf: unknown): unknown {
-  if (node.$ref && TEXTISH.has(node.$ref)) return path.length === 0 ? leaf : "x";
+/**
+ * A value for `node` with `leaf` at `path` and a benign stand-in ("x") everywhere else. `path` is
+ * null off the selected path: the hostile string is injected into the selected prop only, so a
+ * sibling that still renders cannot make the selected prop's assertion pass.
+ */
+function build(node: Json, path: string[] | null, leaf: unknown): unknown {
+  if (node.$ref && TEXTISH.has(node.$ref)) return path !== null && path.length === 0 ? leaf : "x";
   if (node.$ref) return build(defs[node.$ref.replace("#/$defs/", "")], path, leaf);
-  if (node.type === "array") return path.length === 0 ? [] : [build(node.items, path.slice(1), leaf)];
+  if (node.type === "array") return path === null || path.length === 0 ? [] : [build(node.items, path.slice(1), leaf)];
   if (node.type === "object") {
     const out: Json = {};
     for (const k of node.required ?? []) {
       if (k === "id" || k === "component") continue;
-      out[k] = build(node.properties[k], path[0] === k ? path.slice(1) : [], leaf);
+      out[k] = build(node.properties[k], path !== null && path[0] === k ? path.slice(1) : null, leaf);
     }
-    if (path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf);
+    if (path !== null && path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf);
     return out;
   }
   return "p";
@@ -180,7 +184,7 @@ describe.each(REGISTRY)("$name", (entry) => {
   }
 
   test("renders with benign props", () => {
-    const { container } = render(<Surfaces messages={SHAPES["top-level"](component(entry, build(defs[entry.name], [], "ok") as Json), {})} />);
+    const { container } = render(<Surfaces messages={SHAPES["top-level"](component(entry, build(defs[entry.name], null, "ok") as Json), {})} />);
     expect(container.querySelector("a2ui-surface, div")).not.toBeNull();
     expect(container.querySelector("script")).toBeNull();
   });
@@ -223,6 +227,14 @@ describe("hostile values the console does not link", () => {
       { label: "go", route: "/overview", params: [{ name: "bad-name", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "\ud800" }] },
       { label: "go", route: "javascript:alert(1)" },
+      // An http url beside an invalid route or param is no link either.
+      { label: "go", url: "https://example.com", route: "/overview", params: [{ name: "id", value: "x" }] },
+      { label: "go", url: "https://example.com", route: "/overview", params: [{ name: "id", value: "\ud800" }] },
+      { label: "go", url: "https://example.com", route: "/nowhere" },
+      { label: "go", url: "https://example.com", params: [{ name: "id", value: "x" }] },
+      { label: "go", url: "https://example.com", route: "/overview", params: [{ name: 5, value: "x" }] },
+      { label: "go", route: "/overview", params: [{ name: 5, value: "x" }] },
+      { label: "go", route: "/overview", params: [{ name: null, value: "x" }] },
     ];
     for (const props of cases) {
       const r = render(<Surfaces messages={surfaceOf(props)} />);
@@ -231,6 +243,17 @@ describe("hostile values the console does not link", () => {
       r.unmount();
     }
   });
+});
+
+test("an http url beside a data-bound unknown route is text, not a link", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  const messages = SHAPES["top-level"](
+    component(link, { label: "go", url: "https://example.com", route: { "@path": "/r" } }),
+    { r: "/nowhere" },
+  );
+  const r = render(<Surfaces messages={messages} />);
+  expect(r.container.querySelector("a, [href]")).toBeNull();
+  expect(r.container.textContent).toContain("/nowhere");
 });
 
 describe("the shipped App", () => {

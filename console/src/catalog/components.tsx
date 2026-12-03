@@ -17,7 +17,7 @@ import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
-const ID = new RegExp($defs.ComponentId.pattern);
+const ID = new RegExp($defs.ComponentId["x-sortyard-ecma-pattern"], "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
@@ -201,7 +201,9 @@ function plain(p: Resolved, skip: { url?: boolean; route?: boolean } = {}) {
 const LINK_BIND = {
   label: Text,
   route: Text.optional(),
-  params: z.array(z.object({ name: z.string(), value: Text })).optional(),
+  // `name` is checked in routeHref, not here: a non-string name must reach the literal fallback,
+  // not make the processor discard the whole surface.
+  params: z.array(z.object({ name: z.unknown(), value: Text })).optional(),
   url: Url.optional(),
 };
 
@@ -210,8 +212,14 @@ export const Link = define(
   LINK_BIND,
   (p) => {
     const label = <InertText value={p.label} />;
-    if (literal(p.url) !== "") {
-      // A url wins; the route and params it leaves unused are shown, not dropped.
+    const hasUrl = literal(p.url) !== "";
+    const hasRoute = literal(p.route) !== "" || paramList(p.params).length > 0;
+    // An internal route with its params is checked first, whether or not a url comes with it: a
+    // route or param that is unknown, unused, repeated or unencodable leaves no link at all.
+    const internal = hasRoute ? routeHref(p.route, paramList(p.params)) : null;
+    if (hasRoute && internal === null) return plain(p);
+    if (hasUrl) {
+      // A url wins; the valid route and params it leaves unused are shown, not dropped.
       const href = safeHttpUrl(p.url);
       if (href === null) return plain(p);
       const anchor = (
@@ -219,7 +227,7 @@ export const Link = define(
           {label}
         </a>
       );
-      return literal(p.route) === "" && paramList(p.params).length === 0 ? anchor : (
+      return !hasRoute ? anchor : (
         <span>
           {anchor}
           <Shown value={p.route} />
@@ -230,11 +238,8 @@ export const Link = define(
       );
     }
     if (literal(p.route) === "") return plain(p);
-    const href = routeHref(p.route, paramList(p.params));
-    return href === null ? (
-      plain(p)
-    ) : (
-      <a href={href} className="text-sky-700 underline">
+    return (
+      <a href={internal!} className="text-sky-700 underline">
         {label}
       </a>
     );
