@@ -48,15 +48,19 @@ export async function apiGet<T>(path: string, token: string | null = getToken())
   // A request that never answers ends as a network error (unavailable), not a hang.
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
-  let res: Response;
   try {
-    res = await fetch(path, {
+    const res = await fetch(path, {
       headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
       signal: ctl.signal,
     });
+    return await settle<T>(res, epoch, token);
   } finally {
+    // The deadline covers the body too: it is cleared only once the body has been read.
     clearTimeout(timer);
   }
+}
+
+async function settle<T>(res: Response, epoch: number, token: string | null): Promise<T> {
   if (res.status === 401) {
     // Only clear if no sign-in or sign-out happened since the request was issued: a late
     // 401 from a previous session must not erase a newer one, even with the same token.

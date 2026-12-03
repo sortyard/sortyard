@@ -24,10 +24,13 @@ export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [phase, setPhase] = useState<Phase>(() => (getToken() !== null ? "checking" : "out"));
   const [attempt, setAttempt] = useState(0);
+  // A token typed into the sign-in form, held here (not stored) until GET /v1/session accepts it.
+  const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const signOut = useCallback(() => {
     clearSession();
+    setPending(null);
     setSession(null);
     setError(null);
     setPhase("out");
@@ -45,23 +48,34 @@ export function App() {
   // live and the token it was sent with is still the stored one.
   useEffect(() => {
     if (phase !== "checking") return;
-    const token = getToken();
+    const token = pending ?? getToken();
     if (!token) {
       setPhase("out");
       return;
     }
     let live = true;
-    const current = () => live && getToken() === token;
+    const current = () => live && (pending !== null || getToken() === token);
     fetchSession(token).then(
       (s) => {
         if (!current()) return;
+        if (pending !== null) {
+          setToken(pending);
+          setPending(null);
+        }
         setSession(s);
         setPhase("in");
       },
       (e) => {
         // A 401 for the current token already cleared it and signed out (rejected); a stale
         // 401 changes nothing.
-        if (e instanceof Unauthorized || !current()) return;
+        if (!current()) return;
+        if (pending !== null && e instanceof Unauthorized) {
+          setPending(null);
+          setError("That token was not accepted.");
+          setPhase("out");
+          return;
+        }
+        if (e instanceof Unauthorized) return;
         setPhase("unavailable");
       },
     );
@@ -77,14 +91,9 @@ export function App() {
 
   async function signIn(token: string) {
     setError(null);
-    try {
-      const s = await fetchSession(token);
-      setToken(token);
-      setSession(s);
-      setPhase("in");
-    } catch (e) {
-      setError(e instanceof Unauthorized ? "That token was not accepted." : "Sortyard is unavailable.");
-    }
+    setPending(token);
+    setAttempt((n) => n + 1);
+    setPhase("checking");
   }
 
   if (phase === "checking") return <Unavailable loading onRetry={retry} onSignOut={signOut} />;

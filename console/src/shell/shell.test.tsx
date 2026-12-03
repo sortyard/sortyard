@@ -175,3 +175,70 @@ test("a stalled session check: Sign out at once, Retry after 10 s", async () => 
     vi.useRealTimers();
   }
 });
+
+test("a fresh sign-in whose session check stalls shows Sign out and, after 10 s, Retry", async () => {
+  vi.useFakeTimers();
+  try {
+    slow();
+    render(<App />);
+    await signIn();
+    expect(screen.getByText("Sign out")).toBeTruthy();
+    expect(screen.queryByText("Retry")).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(10_100));
+    expect(screen.getByText("Retry")).toBeTruthy();
+    fireEvent.click(screen.getByText("Sign out"));
+    expect(screen.getByText("Sign in to Sortyard")).toBeTruthy();
+    expect(sessionStorage.getItem("sortyard.token")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a fresh sign-in answered 503 shows unavailable with Retry and Sign out", async () => {
+  mockApi(503);
+  render(<App />);
+  await signIn();
+  await screen.findByText("Sortyard is unavailable");
+  expect(screen.getByText("Retry")).toBeTruthy();
+  expect(screen.getByText("Sign out")).toBeTruthy();
+  mockApi();
+  fireEvent.click(screen.getByText("Retry"));
+  await screen.findByText("operator");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+});
+
+test("a session body that stalls after the headers ends as unavailable", async () => {
+  vi.useFakeTimers();
+  try {
+    sessionStorage.setItem("sortyard.token", "sy_secret");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: string, init?: RequestInit) => ({
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_r, rej) =>
+            init?.signal?.addEventListener("abort", () => rej(new TypeError("aborted"))),
+          ),
+      })),
+    );
+    render(<App />);
+    await act(() => vi.advanceTimersByTimeAsync(31_000));
+    expect(screen.getByText("Sortyard is unavailable")).toBeTruthy();
+    expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed project list shows unavailable with Retry, keeping the token", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  mockApi(200, 503);
+  render(<App />);
+  await screen.findByText("Sortyard is unavailable.");
+  expect(sessionStorage.getItem("sortyard.token")).toBe("sy_secret");
+  mockApi();
+  fireEvent.click(screen.getByText("Retry"));
+  await waitFor(() => expect(screen.queryByText("Sortyard is unavailable.")).toBeNull());
+  expect(screen.getByText("p1")).toBeTruthy();
+});

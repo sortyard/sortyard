@@ -35,6 +35,7 @@ export function Shell({
     localStorage.setItem(THEME_KEY, theme);
   }, [theme]);
 
+  const [projectsAttempt, setProjectsAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     setProjectsFailed(false);
@@ -54,7 +55,7 @@ export function Shell({
     return () => {
       live = false;
     };
-  }, [session.workspace_id]);
+  }, [session.workspace_id, projectsAttempt]);
 
   function pick(id: string) {
     setProject(id);
@@ -114,8 +115,13 @@ export function Shell({
           </select>
           {projectsFailed && (
             <span role="alert" className="text-sm text-red-600 dark:text-red-400">
-              Could not load the project list.
+              Sortyard is unavailable.
             </span>
+          )}
+          {projectsFailed && (
+            <button onClick={() => setProjectsAttempt((n) => n + 1)} className="rounded border px-2 py-1 text-sm">
+              Retry
+            </button>
           )}
         </header>
         <main className="flex-1 p-3 md:p-6">
