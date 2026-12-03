@@ -9,11 +9,11 @@ about 3 minutes.
 
 | | Before (main, c812290) | After (this PR) |
 |---|---|---|
-| CI `test` job wall time | 12m15s | AFTER_JOB |
-| pytest (`tests/`) | 11m02s (662 s), serial | AFTER_PYTEST, 4 workers |
+| CI `test` job wall time | 12m15s | 2m52s |
+| pytest (`tests/`) | 11m02s (662 s), serial | 1m36s (95.9 s), 4 workers |
 | Tests collected (`tests/`) | 1,078 | 890 |
 
-The after column is CI run AFTER_RUN.
+The after column is CI run 47213390658 (head e54d3de).
 
 ## Deleted
 
@@ -46,6 +46,8 @@ One line per deleted test id: why it goes, and what still proves the behaviour.
 - tests/test_worker_entry.py::test_any_agent_command_given_as_configuration_runs: every worker test already runs the agent as the argv the brief carries (tests/worker_harness.py agent_command), and test_worker_entry.py checks the brief arrives on stdin.
 
 ## Rewritten (kept, without the real wait or the repeated work)
+
+- CI: the container image builds in the background from the start of the job, while the other checks run; "Container image build" waits for it and fails on its failure. The migrated template database is made once (tests/conftest.py) before the parallel workers start, instead of by each worker's first database test at the same time.
 
 - Every test HTTP server (fake GitHub, fake Postgres, console static, the API harness, and others) serves with a 10 ms poll: `shutdown()` waited out the default 0.5 s poll for every server a test stopped.
 - tests/api_harness.py: the API service's connections are kept open between requests (no handler keeps session state).
