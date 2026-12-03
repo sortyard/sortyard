@@ -1663,3 +1663,62 @@ def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     assert "SORTYARD_CREDENTIAL_WORKSPACE" not in api_env()
     env = api_env("--set", "kernel.credentialWorkspace=ws-estate")
     assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
+
+
+SIGN_IN_IMAGE = "registry.test/worker@sha256:" + "c" * 64
+
+
+def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_rights(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With kernel.signIn.image: the channel Secret, the sign-in Job's service account whose
+    Role reaches only the channel (get, patch) and the Claude credential (patch), the API's
+    Role on the channel too (and still no Job rights), and the kernel told the image and the
+    account. Without it: none of that."""
+    for namespace in ("", "lanes"):
+        where = namespace or NAMESPACE
+        over: dict[str, Any] = {"signIn": {"image": SIGN_IN_IMAGE}}
+        if namespace:
+            over["workers"] = {"namespace": namespace}
+        on = keyed(render(*kernel_values(tmp_path, **over)))
+        channel = on[("Secret", "sortyard-sign-in-claude")]
+        assert channel["metadata"]["namespace"] == where and "data" not in channel
+        account = on[("ServiceAccount", "sy-sortyard-sign-in")]
+        assert account["metadata"]["namespace"] == where
+        role = on[("Role", "sy-sortyard-sign-in")]
+        assert role["metadata"]["namespace"] == where
+        assert role["rules"] == [
+            {
+                "apiGroups": [""],
+                "resources": ["secrets"],
+                "resourceNames": ["sortyard-sign-in-claude"],
+                "verbs": ["get", "patch"],
+            },
+            {
+                "apiGroups": [""],
+                "resources": ["secrets"],
+                "resourceNames": ["sortyard-credential-byos-claude"],
+                "verbs": ["patch"],
+            },
+        ]
+        binding = on[("RoleBinding", "sy-sortyard-sign-in")]
+        assert binding["subjects"] == [
+            {"kind": "ServiceAccount", "name": "sy-sortyard-sign-in", "namespace": where}
+        ]
+        (api_rule,) = on[("Role", "sy-sortyard-api")]["rules"]
+        assert api_rule["resources"] == ["secrets"]
+        assert api_rule["resourceNames"] == [*secret_names(), "sortyard-sign-in-claude"]
+        api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+        assert api_env["SORTYARD_CLAUDE_SIGN_IN"]["value"] == "true"
+        kernel_env = env_of(container_of(on[("Deployment", "sy-sortyard-kernel")], "kernel"))
+        assert kernel_env["SORTYARD_SIGN_IN_IMAGE"]["value"] == SIGN_IN_IMAGE
+        assert kernel_env["SORTYARD_SIGN_IN_SERVICE_ACCOUNT"]["value"] == "sy-sortyard-sign-in"
+    off = keyed(render(*kernel_values(tmp_path)))
+    assert ("Secret", "sortyard-sign-in-claude") not in off
+    assert ("ServiceAccount", "sy-sortyard-sign-in") not in off
+    assert "SORTYARD_CLAUDE_SIGN_IN" not in env_of(
+        container_of(off[("Deployment", "sy-sortyard-api")], "api")
+    )
+    assert "SORTYARD_SIGN_IN_IMAGE" not in env_of(
+        container_of(off[("Deployment", "sy-sortyard-kernel")], "kernel")
+    )

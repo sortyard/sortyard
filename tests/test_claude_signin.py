@@ -1,0 +1,313 @@
+"""Acceptance (sy-claude-signin): Claude Code sign-in from the API, by authorize URL and code.
+
+- start reports the authorize URL from a fake CLI, submit completes and the token lands in the
+  store and in no API answer;
+- a wrong code fails with a fixed reason (never the CLI's text, which quotes the code), a second
+  start while one runs is 409, and cancel deletes the Job;
+- a cancelled flow's Job writes nothing more, and a new start waits until it is stopped;
+- the URL and the token are read whole when the terminal delivers them in pieces;
+- a token stored in time completes the flow even when polled after its deadline.
+
+Every part is the real one: the API (over Postgres), the kernel service's launcher, and the
+sign-in Job's code (`sortyard-worker sign-in claude`, run here in a thread with
+`tests/fake_claude_cli.py` as `claude setup-token` under a real pseudo-terminal), all talking to
+the strict Kubernetes fake: the channel Secret, the credential Secret and the Job. The API holds
+no Job rights and never reads a Secret's data; the token goes from the Job to the store.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard.lane.jobs import KubeJobs
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.services import claude_signin
+from sortyard.services.claude_signin import CHANNEL, PREFIX, ApiChannel, Channel, notes_of, swap
+from sortyard.services.sign_in_launcher import SignInLauncher, job_name
+from tests import fake_claude_cli
+from tests.api_harness import Api, running_api
+from tests.fake_jobs import FakeCluster, add_credential_secrets
+from tests.pg import requires_postgres
+
+START = "/credentials/byos/claude/sign-in"
+CLAUDE_SECRET = "sortyard-credential-byos-claude"
+KEY = "CLAUDE_CODE_OAUTH_TOKEN"
+IMAGE = "registry.test/worker@sha256:" + "c" * 64
+
+
+@pytest.fixture(scope="module")
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def cluster_of(api: Api) -> FakeCluster:
+    assert api.cluster is not None
+    return api.cluster
+
+
+def client(cluster: FakeCluster) -> KubeJobs:
+    return KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+
+
+def launcher(cluster: FakeCluster) -> SignInLauncher:
+    return SignInLauncher(client(cluster), IMAGE, "sy-sortyard-sign-in")
+
+
+def run_job(
+    cluster: FakeCluster, flow: str, name: str, **env: str
+) -> tuple[threading.Thread, list[Any]]:
+    """What the sign-in Job runs (claude_signin.run), against the fake CLI: in a thread, as the
+    pod would. `ended` gets its exit code."""
+    ended: list[Any] = []
+    jobs = client(cluster)
+
+    def job() -> None:
+        ended.append(
+            claude_signin.run(
+                Channel(jobs, flow),
+                KubernetesCredentialStore(jobs),
+                name,
+                [sys.executable, fake_claude_cli.__file__, "setup-token"],
+                claude_signin.cli_env(
+                    {"PATH": "/usr/bin:/bin", "CLAUDE_CODE_OAUTH_TOKEN": "x", **env}, "/tmp"
+                ),
+                poll_seconds=0.1,
+            )
+        )
+
+    thread = threading.Thread(target=job, daemon=True)
+    thread.start()
+    return thread, ended
+
+
+def until(check: Callable[[], Any], seconds: float = 30) -> Any:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        found = check()
+        if found:
+            return found
+        time.sleep(0.1)
+    raise AssertionError("timed out")
+
+
+def poll(api: Api, flow: str) -> Any:
+    r = api.ws("GET", f"{START}/{flow}", "admin")
+    assert r.status == 200, r.body
+    return r.body
+
+
+@requires_postgres
+def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_answer(
+    api: Api,
+) -> None:
+    cluster = cluster_of(api)
+    started = api.ws("POST", START, "admin", {"name": "team"})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    assert started.body["state"] == "pending" and started.body["provider"] == "claude"
+    # The kernel service starts the Job, from the configured image under its own account.
+    launcher(cluster).pass_once()
+    job = cluster.get("job", job_name(flow))
+    pod = job["spec"]["template"]["spec"]
+    assert pod["serviceAccountName"] == "sy-sortyard-sign-in"
+    (container,) = pod["containers"]
+    assert container["image"] == IMAGE
+    assert container["command"] == ["sortyard-worker", "sign-in", "claude"]
+    env = {e["name"]: e["value"] for e in container["env"]}
+    assert env["SORTYARD_SIGN_IN_FLOW"] == flow and env["SORTYARD_SIGN_IN_NAME"] == "team"
+    thread, ended = run_job(cluster, flow, "team")
+    shown = until(lambda: (b := poll(api, flow)).get("authorize_url") and b)
+    assert shown["authorize_url"] == fake_claude_cli.URL
+    submitted = api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"})
+    assert submitted.status == 200, submitted.body
+    thread.join(timeout=30)
+    assert ended == [0]
+    done = poll(api, flow)
+    assert done["state"] == "complete", done
+    stored = cluster.secret_value(CLAUDE_SECRET, f"team.{KEY}")
+    assert stored == fake_claude_cli.TOKEN
+    # The code was taken and cleared; neither the code nor the token is in the channel, any
+    # API answer or the listing.
+    channel = cluster.get("secret", CHANNEL)
+    assert "code" not in (channel.get("data") or {})
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    for text in (json.dumps(channel), json.dumps([started.body, shown, submitted.body, done])):
+        assert fake_claude_cli.TOKEN not in text
+    assert fake_claude_cli.TOKEN not in json.dumps(listed)
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    (credential,) = claude["credentials"]
+    assert credential["name"] == "team" and credential["state"] == "valid"
+    assert credential["access_expires_at"]
+    assert not cluster.violations
+
+
+@requires_postgres
+def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_stops_the_job(
+    api: Api,
+) -> None:
+    cluster = cluster_of(api)
+    started = api.ws("POST", START, "admin", {})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    again = api.ws("POST", START, "admin", {"name": "other"})
+    assert again.status == 409 and again.body["reason_code"] == "sign_in_pending", again.body
+    # Not waiting for a code yet: a submit is refused.
+    early = api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"})
+    assert early.status == 409 and early.body["reason_code"] == "not_awaiting_code"
+    launcher(cluster).pass_once()
+    thread, _ = run_job(cluster, flow, "default")
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "wrong-code"}).status == 200
+    thread.join(timeout=30)
+    failed = poll(api, flow)
+    assert failed["state"] == "failed", failed
+    assert failed["reason"].startswith("Claude refused the code"), failed
+    # The CLI quoted the code back; neither the reason nor the channel passes it on.
+    assert "wrong-code" not in json.dumps([failed, cluster.get("secret", CHANNEL)["metadata"]])
+    assert "default.CLAUDE_CODE_OAUTH_TOKEN" not in (
+        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
+    )
+    # A new one can start; cancelled, the kernel service deletes its Job.
+    fresh = api.ws("POST", START, "admin", {"name": "spare"})
+    assert fresh.status == 201, fresh.body
+    launcher(cluster).pass_once()
+    assert job_name(fresh.body["flow_id"]) in cluster.names("job")
+    cancelled = api.ws("DELETE", f"{START}/{fresh.body['flow_id']}", "admin")
+    assert cancelled.status == 200 and cancelled.body["state"] == "failed", cancelled.body
+    assert cancelled.body["reason"].startswith("cancelled by ")
+    # Until the kernel service has stopped that Job, no new sign-in takes the channel.
+    held = api.ws("POST", START, "admin", {})
+    assert held.status == 409 and held.body["reason_code"] == "sign_in_pending", held.body
+    launcher(cluster).pass_once()
+    assert job_name(fresh.body["flow_id"]) not in cluster.names("job")
+    after = api.ws("POST", START, "admin", {})
+    assert after.status == 201, after.body
+    assert api.ws("DELETE", f"{START}/{after.body['flow_id']}", "admin").status == 200
+    launcher(cluster).pass_once()
+
+
+@requires_postgres
+def test_a_cancelled_flows_job_writes_nothing_more(api: Api) -> None:
+    cluster = cluster_of(api)
+    started = api.ws("POST", START, "admin", {"name": "late"})
+    assert started.status == 201, started.body
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    thread, ended = run_job(cluster, flow, "late")
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("DELETE", f"{START}/{flow}", "admin").status == 200
+    # The Job, still waiting for a code, finds its flow cancelled and stops, writing nothing:
+    # no credential, and the channel still says cancelled for the kernel service.
+    thread.join(timeout=30)
+    assert ended == [1]
+    assert "late.CLAUDE_CODE_OAUTH_TOKEN" not in (
+        cluster.get("secret", CLAUDE_SECRET).get("data") or {}
+    )
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "cancelled"
+    # A submit for it is refused, and its body is never quoted back.
+    wrong = api.ws("POST", f"{START}/{flow}", "admin", {"good-code": "x"})
+    assert wrong.status == 422 and "good-code" not in json.dumps(wrong.body), wrong.body
+    launcher(cluster).pass_once()
+    assert notes_of(cluster.get("secret", CHANNEL))["state"] == "stopped"
+
+
+@requires_postgres
+def test_a_token_stored_in_time_completes_the_flow_after_its_deadline(api: Api) -> None:
+    cluster = cluster_of(api)
+    started = api.ws("POST", START, "admin", {"name": "slow"})
+    flow = started.body["flow_id"]
+    launcher(cluster).pass_once()
+    thread, ended = run_job(cluster, flow, "slow")
+    until(lambda: poll(api, flow).get("authorize_url"))
+    assert api.ws("POST", f"{START}/{flow}", "admin", {"code": "good-code"}).status == 200
+    thread.join(timeout=30)
+    assert ended == [0]
+    # The Job's own report is lost, and the next poll comes after the flow's deadline.
+    swap(client(cluster), lambda n: True, {"state": "storing"})
+    with psycopg.connect(api.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE sortyard.sign_in_flow SET expires_at = now() - interval '1 minute'"
+            " WHERE flow_id = %s",
+            (flow,),
+        )
+    done = poll(api, flow)
+    assert done["state"] == "complete", done
+    stamp = cluster.get("secret", CLAUDE_SECRET)["metadata"]["labels"][
+        "updated-at.sortyard.io/slow"
+    ]
+    listed = api.ws("GET", "/subscriptions", "admin").body
+    (claude,) = [i for i in listed["items"] if i["provider"] == "claude"]
+    (slow,) = [c for c in claude["credentials"] if c["name"] == "slow"]
+    expires = datetime.fromisoformat(slow["access_expires_at"].replace("Z", "+00:00"))
+    assert expires == datetime.fromtimestamp(int(stamp), UTC) + timedelta(days=365)
+    assert slow["state"] == "valid"
+
+
+def test_the_url_and_the_token_are_read_whole_when_they_arrive_in_pieces() -> None:
+    with FakeCluster() as cluster:
+        add_credential_secrets(cluster)
+        cluster.add_secret(CHANNEL, {})
+        api_side = ApiChannel(client(cluster))
+        assert api_side.request("claude-split", "default")
+        thread, ended = run_job(cluster, "claude-split", "default", FAKE_CLAUDE_SPLIT="1")
+        notes = until(
+            lambda: (n := api_side.notes()).get("state") == "awaiting_code" and n, seconds=30
+        )
+        assert notes["authorize-url"] == fake_claude_cli.URL
+        assert api_side.send_code("claude-split", "good-code")
+        thread.join(timeout=30)
+        assert ended == [0]
+        stored = cluster.secret_value(CLAUDE_SECRET, f"default.{KEY}")
+        assert stored == fake_claude_cli.TOKEN
+        assert api_side.notes()["state"] == "complete"
+        assert not cluster.violations
+
+
+def test_the_api_side_of_the_channel_never_reads_its_data() -> None:
+    with FakeCluster() as cluster:
+        cluster.add_secret(CHANNEL, {})
+        channel = ApiChannel(client(cluster))
+        assert channel.request("claude-1", "default")
+        assert channel.notes()["state"] == "requested"
+        # Not waiting for a code: refused; nor does a second flow take the channel.
+        assert not channel.send_code("claude-1", "a-code")
+        assert not channel.request("claude-2", "default")
+        swap(client(cluster), lambda n: True, {"state": "awaiting_code"})
+        assert channel.send_code("claude-1", "a-code")
+        assert channel.cancel("claude-1")
+        assert channel.notes() == {"flow": "claude-1", "name": "default", "state": "cancelled"}
+        # Once the Job is storing the credential, it is too late to cancel.
+        swap(client(cluster), lambda n: True, {"state": "storing"})
+        assert not channel.cancel("claude-1")
+        assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
+        assert PREFIX + "state" in cluster.get("secret", CHANNEL)["metadata"]["annotations"]
+
+
+@requires_postgres
+def test_without_a_sign_in_image_start_answers_503() -> None:
+    """A deployment whose chart names no kernel.signIn.image opens no channel."""
+    for handle in running_api(claude=False, credentials=False):
+        # Even with no credential store to open: the sign-in is what is missing.
+        r = handle.ws("POST", START, "admin", {})
+        assert r.status == 503 and r.body["reason_code"] == "sign_in_unavailable", r.body
+
+
+def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it() -> None:
+    with FakeCluster() as cluster:
+        jobs = client(cluster)
+        assert SignInLauncher.from_env(jobs, {}) is None
+        assert SignInLauncher.from_env(jobs, {"SORTYARD_SIGN_IN_IMAGE": IMAGE}) is None
+        both = {"SORTYARD_SIGN_IN_IMAGE": IMAGE, "SORTYARD_SIGN_IN_SERVICE_ACCOUNT": "sa"}
+        assert SignInLauncher.from_env(jobs, both) is not None
+        # No channel (a chart without sign-in): a pass does nothing.
+        SignInLauncher(jobs, IMAGE, "sa").pass_once()
+        assert cluster.names("job") == []

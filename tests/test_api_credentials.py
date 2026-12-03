@@ -111,7 +111,7 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     kinds = listed(api)
     assert list(kinds) == ["byos/claude", "byos/codex", "byok/anthropic", "byok/openai"]
     assert kinds["byok/anthropic"]["keys"] == ["ANTHROPIC_API_KEY"]
-    assert kinds["byos/claude"]["keys"] == [".credentials.json"]
+    assert kinds["byos/claude"]["keys"] == ["CLAUDE_CODE_OAUTH_TOKEN"]
 
     added = call(
         "PUT", "/credentials/byok/anthropic/team", {"files": {"ANTHROPIC_API_KEY": SECRET}}
@@ -122,7 +122,9 @@ def test_an_admin_adds_rotates_and_removes_and_no_value_is_ever_answered_stored_
     assert added.body["updated_by"]["id"] and added.body["status"] is None
     spare = call("PUT", "/credentials/byok/anthropic/spare", {"files": {"ANTHROPIC_API_KEY": "x"}})
     assert spare.status == 201
-    login = call("PUT", "/credentials/byos/claude/default", {"files": {".credentials.json": LOGIN}})
+    login = call(
+        "PUT", "/credentials/byos/claude/default", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": LOGIN}}
+    )
     assert login.status == 201, login.body
     got = names(api, "byok/anthropic")
     assert sorted(got) == ["spare", "team"]

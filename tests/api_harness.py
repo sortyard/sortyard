@@ -31,6 +31,7 @@ from sortyard.kernel.ledger import Ledger
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
+from sortyard.services.claude_signin import CHANNEL, ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster, add_credential_secrets
@@ -412,6 +413,7 @@ def running_api(
     kernel: handlers.Kernel | bool | None = True,
     credentials: bool = True,
     credential_workspace: str | None = WS,
+    claude: bool = True,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -421,7 +423,9 @@ def running_api(
     that runs without one. `credentials`: the credential store is the Kubernetes store on the
     fake cluster; False leaves the service to open its own (it cannot, outside a pod).
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
-    The Codex issuer is its strict fake (`Api.codex`).
+    The Codex issuer is its strict fake (`Api.codex`). `claude`: the Claude sign-in channel
+    Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
+    sign-in image is configured.
     """
     for database in fresh_database():
         proc = database.migrate()
@@ -453,6 +457,8 @@ def running_api(
             cluster.url, cluster.namespace, token=functools.partial(str, cluster.token)
         )
         codex = FakeCodex().__enter__()
+        if claude:
+            cluster.add_secret(CHANNEL, {})
         server = api.make_server(
             config,
             connect=connect,
@@ -460,6 +466,7 @@ def running_api(
             kernel=door,
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
+            claude=ApiChannel(client) if claude else None,
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         handle = Api(

@@ -673,7 +673,12 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    step = (sys.argv[1:] if argv is None else list(argv))[:1]
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
+        from sortyard.services import claude_signin
+
+        return claude_signin.main(args[1:])
+    step = args[:1]
     result: dict[str, Any]
     try:
         if step not in (["clone"], ["agent"], ["push"]):

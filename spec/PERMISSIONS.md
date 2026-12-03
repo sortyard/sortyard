@@ -229,3 +229,7 @@ claim tasks (§7).
 | `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` |  | ✓ |  |  |  |  |  |  |  |
 | `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
 | `cancelCodexSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
+| `startClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in` |  | ✓ |  |  |  |  |  |  |  |
+| `pollClaudeSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
+| `submitClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
+| `cancelClaudeSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
