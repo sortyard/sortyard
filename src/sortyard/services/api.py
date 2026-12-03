@@ -54,7 +54,9 @@ from sortyard.engine.blocking import BlockingEngine
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import start_item
 from sortyard.kernel.states import StateTable, shipped, with_checking_limit
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import SERVICES
+from sortyard.services.claude_signin import ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from sortyard.services.conductor import provisional_installation
 
@@ -408,7 +410,12 @@ def open_credentials(environ: Mapping[str, str] = os.environ) -> Credentials | N
         log.warning("no credential store: %s", type(error).__name__)
         return None
     workspace = environ.get("SORTYARD_CREDENTIAL_WORKSPACE") or None
-    return Credentials(store, HttpCodexIssuer.from_env(environ), workspace)
+    # Claude sign-in runs in a Job the kernel service starts; the chart says it is configured
+    # (kernel.signIn.image) and the channel is in the kubernetes store's namespace.
+    claude = None
+    if environ.get("SORTYARD_CLAUDE_SIGN_IN") and isinstance(store, KubernetesCredentialStore):
+        claude = ApiChannel(store.client)
+    return Credentials(store, HttpCodexIssuer.from_env(environ), workspace, claude)
 
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:

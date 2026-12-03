@@ -293,6 +293,197 @@ def cancel_codex_sign_in(req: Request) -> Reply:
     return Reply(200, _view(row, creds.codex.verification_url))
 
 
+# --- Claude Code by authorize URL and code ----------------------------------------------------
+#
+# Claude Code has no device code: `claude setup-token` prints an authorize URL, the person signs
+# in and pastes back a code, and the CLI prints a long-lived token. The CLI is not in the API's
+# image, and the API holds no rights on Jobs: the API records the flow and asks for it on the
+# channel Secret, the kernel service starts the sign-in Job (services/sign_in_launcher.py), and
+# the Job (services/claude_signin.py) reports the URL there, takes the code from there, and
+# writes the token to the credential store itself. The token never passes through the API. One
+# Claude flow at a time in a release, since there is one channel.
+
+#: A setup-token is valid for a year (the legacy record of what the CLI mints).
+CLAUDE_TOKEN_LIFETIME = timedelta(days=365)
+_CLAUDE_PENDING = {
+    "requested": "starting the sign-in",
+    "starting": "starting the sign-in",
+    "awaiting_code": "open the authorize link, sign in, and paste the code shown",
+    "verifying": "verifying the code with Claude",
+}
+
+
+def _channel(req: Request) -> Any:
+    creds = _credentials(req)
+    if creds.claude is None:
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            "Claude sign-in is not configured for this deployment (kernel.signIn.image names "
+            "the image that holds the claude CLI)",
+            "sign_in_unavailable",
+        )
+    return creds.claude
+
+
+def _store_unavailable(error: Exception) -> ApiError:
+    return ApiError(503, "Service Unavailable", str(error), "credential_store")
+
+
+def _claude_view(row: Doc, notes: dict[str, str] | None = None) -> Doc:
+    view = _view(row, "")
+    if row["state"] == "pending" and notes and notes.get("flow") == row["flow_id"]:
+        view["reason"] = _CLAUDE_PENDING.get(notes.get("state", ""), view["reason"])
+        if notes.get("state") == "awaiting_code" and notes.get("authorize-url"):
+            view["authorize_url"] = notes["authorize-url"]
+    return view
+
+
+@handles("startClaudeSignIn")
+def start_claude_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    channel = _channel(req)
+    body = req.body if req.body is not None else {}
+    if not isinstance(body, dict):
+        raise unprocessable("the body must be a JSON object")
+    closed(body, {"name"})
+    name = body.get("name", slots.DEFAULT)
+    if not isinstance(name, str) or not slots.NAME.fullmatch(name):
+        raise unprocessable("name must be 1-40 lower-case letters, digits or inner dashes")
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
+    req.conn.execute(
+        "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"
+        " ended_at = clock_timestamp() WHERE provider = 'claude' AND state = 'pending'"
+        " AND expires_at <= clock_timestamp()",
+        (_EXPIRED,),
+    )
+    live = req.conn.execute(
+        "SELECT workspace_id, flow_id FROM sortyard.sign_in_flow"
+        " WHERE provider = 'claude' AND state = 'pending'"
+    ).fetchone()
+    if live is not None:
+        mine = live[0] == req.workspace_id
+        raise conflict(
+            f"a Claude sign-in is pending{f' (flow {live[1]})' if mine else ''}: one runs at a "
+            "time; finish or cancel it first",
+            "sign_in_pending",
+        )
+    flow_id = "claude-" + secrets.token_hex(12)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+            " reason, expires_at, created_by) VALUES (%s, %s, 'claude', %s, 'pending', %s,"
+            " clock_timestamp() + make_interval(mins => %s), %s)",
+            (
+                req.workspace_id,
+                flow_id,
+                name,
+                _CLAUDE_PENDING["requested"],
+                FLOW_MINUTES,
+                Jsonb(req.actor),
+            ),
+        )
+        row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
+    assert row is not None
+    try:
+        channel.request(flow_id, name)
+    except CredentialStoreError as error:
+        raise _store_unavailable(error) from None
+    return Reply(201, _claude_view(row))
+
+
+@handles("pollClaudeSignIn")
+def poll_claude_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    channel = _channel(req)
+    row = _locked_flow(req, "claude")
+    if row["state"] != "pending":
+        return Reply(200, _claude_view(row))
+    try:
+        if row["lapsed"]:
+            channel.cancel(row["flow_id"])
+            return Reply(200, _claude_view(_end(req, row["flow_id"], "expired", _EXPIRED)))
+        notes = channel.notes()
+    except CredentialStoreError as error:
+        raise _store_unavailable(error) from None
+    if notes.get("flow") != row["flow_id"]:
+        reason = "the sign-in channel serves another sign-in now"
+        return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+    state = notes.get("state", "")
+    if state in _CLAUDE_PENDING:
+        return Reply(200, _claude_view(row, notes))
+    if state != "complete":
+        reason = notes.get("reason") or ("cancelled" if state == "cancelled" else "it ended")
+        return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
+    slot = f"byos/claude/{row['name']}"
+    now = req.conn.execute("SELECT clock_timestamp()").fetchone()
+    assert now is not None
+    record_status(
+        req,
+        slot,
+        revision=row["flow_id"],
+        signed_in_as=None,
+        access_expires_at=now[0] + CLAUDE_TOKEN_LIFETIME,
+    )
+    store.record(
+        req.conn,
+        req.workspace_id,
+        req.actor,
+        "credential",
+        slot,
+        action="update",
+        transition="sign_in",
+        before=None,
+        after={"slot": slot, "keys": ["CLAUDE_CODE_OAUTH_TOKEN"], "by": "claude sign-in"},
+    )
+    reason = "signed in: the token is stored, valid for about a year"
+    return Reply(200, _claude_view(_end(req, row["flow_id"], "complete", reason)))
+
+
+@handles("submitClaudeSignIn")
+def submit_claude_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    channel = _channel(req)
+    body = req.body
+    if not isinstance(body, dict):
+        raise unprocessable("the body must be a JSON object")
+    closed(body, {"code"}, ("code",))
+    code = body["code"].strip() if isinstance(body["code"], str) else ""
+    if not 4 <= len(code) <= 512 or any(ord(c) < 33 or ord(c) == 127 for c in code):
+        raise unprocessable("code must be the authorize code Claude showed, 4-512 characters")
+    row = _locked_flow(req, "claude")
+    try:
+        notes = channel.notes()
+        waiting = row["state"] == "pending" and not row["lapsed"]
+        if not waiting or notes.get("flow") != row["flow_id"]:
+            raise conflict("this sign-in is not waiting for a code", "not_awaiting_code")
+        if notes.get("state") != "awaiting_code":
+            raise conflict(
+                "this sign-in is not waiting for a code now"
+                f" ({_CLAUDE_PENDING.get(notes.get('state', ''), 'it has ended')})",
+                "not_awaiting_code",
+            )
+        channel.send_code(row["flow_id"], code)
+    except CredentialStoreError as error:
+        raise _store_unavailable(error) from None
+    return Reply(200, _claude_view(row, {**notes, "state": "verifying"}))
+
+
+@handles("cancelClaudeSignIn")
+def cancel_claude_sign_in(req: Request) -> Reply:
+    workspace_wide(req.principal, "the workspace's subscriptions")
+    channel = _channel(req)
+    row = _locked_flow(req, "claude")
+    if row["state"] == "pending":
+        try:
+            channel.cancel(row["flow_id"])
+        except CredentialStoreError as error:
+            raise _store_unavailable(error) from None
+        who = req.actor.get("id") or "an admin"
+        row = _end(req, row["flow_id"], "failed", f"cancelled by {who}")
+    return Reply(200, _claude_view(row))
+
+
 def codex_auth_json(tokens: Doc) -> tuple[bytes, Doc]:
     """The Codex CLI's auth.json for these tokens, and what the API may keep of them: the
     signed-in e-mail, the ChatGPT account id and the access token's expiry (never a token)."""
@@ -395,7 +586,10 @@ def list_subscriptions(req: Request) -> Reply:
             pending = cursor.execute(
                 _FLOW + " AND state = 'pending' ORDER BY created_at", (req.workspace_id,)
             ).fetchall()
-        body["pending_sign_ins"] = [_view(r, creds.codex.verification_url) for r in pending]
+        body["pending_sign_ins"] = [
+            _view(r, creds.codex.verification_url) if r["provider"] == "codex" else _claude_view(r)
+            for r in pending
+        ]
     return Reply(200, body)
 
 

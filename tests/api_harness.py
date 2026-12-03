@@ -34,6 +34,7 @@ from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import LABEL, KubernetesCredentialStore
 from sortyard.secrets.slots import secret_names
 from sortyard.services import api
+from sortyard.services.claude_signin import CHANNEL, ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 from tests.fake_codex import FakeCodex
 from tests.fake_jobs import FakeCluster
@@ -407,18 +408,16 @@ class Api:
 
 def credential_fakes(stack: contextlib.ExitStack) -> tuple[Credentials, FakeCluster, FakeCodex]:
     """The credential store over the strict Kubernetes fake, with the four Secrets the chart
-    makes, and the Codex issuer over its strict fake."""
+    makes and the Claude sign-in channel, and the Codex issuer over its strict fake."""
     cluster = stack.enter_context(FakeCluster())
     for name in secret_names():
         cluster.add_secret(name, {})
         cluster.objects[("secret", name)]["metadata"]["labels"] = {LABEL: "true"}
+    cluster.add_secret(CHANNEL, {})  # the Claude sign-in channel, as the chart makes it
     codex = stack.enter_context(FakeCodex())
     client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
-    return (
-        Credentials(KubernetesCredentialStore(client), HttpCodexIssuer(codex.url), WS),
-        cluster,
-        codex,
-    )
+    store = KubernetesCredentialStore(client)
+    return Credentials(store, HttpCodexIssuer(codex.url), WS, ApiChannel(client)), cluster, codex
 
 
 def running_api(

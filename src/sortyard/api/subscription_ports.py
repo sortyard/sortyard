@@ -59,6 +59,23 @@ class CodexIssuer(Protocol):
         `refresh_token`)."""
 
 
+class ClaudeChannel(Protocol):
+    """The API's side of the channel Secret to the Claude sign-in Job (one flow at a time).
+    It reads the channel's metadata only and writes the person's code without reading it."""
+
+    def request(self, flow: str, name: str) -> None:
+        """Ask the kernel service for a sign-in Job for `flow`, writing credential `name`."""
+
+    def notes(self) -> dict[str, str]:
+        """What the Job reported: `flow`, `state`, `authorize-url`, `reason`."""
+
+    def send_code(self, flow: str, code: str) -> None:
+        """Hand the person's code to the Job of `flow`."""
+
+    def cancel(self, flow: str) -> None:
+        """Ask the kernel service to stop the Job of `flow`."""
+
+
 @dataclass(frozen=True)
 class Credentials:
     store: CredentialStore
@@ -66,3 +83,5 @@ class Credentials:
     #: The one workspace the installation's credentials belong to (kernel.credentialWorkspace,
     #: SORTYARD_CREDENTIAL_WORKSPACE). None: they belong to none, and the operations answer 503.
     workspace: str | None = None
+    #: None when no sign-in image is configured (kernel.signIn.image): Claude sign-in is off.
+    claude: ClaudeChannel | None = None

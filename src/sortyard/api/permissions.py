@@ -116,6 +116,10 @@ _OPERATIONS = [
     _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin"),
     _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
     _op("cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
+    _op("startClaudeSignIn", "POST", "/credentials/byos/claude/sign-in", "admin"),
+    _op("pollClaudeSignIn", "GET", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
+    _op("submitClaudeSignIn", "POST", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
+    _op("cancelClaudeSignIn", "DELETE", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

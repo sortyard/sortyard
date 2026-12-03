@@ -116,8 +116,21 @@ The first thing the API writes there is a Codex (ChatGPT) sign-in by device code
 `auth.json` as the named credential `byos/codex/<name>`. The API calls the issuer at
 `https://auth.openai.com` (`SORTYARD_CODEX_ISSUER` overrides it), so its pod needs egress there,
 and the ChatGPT account needs "Allow device code login" turned on (ChatGPT, Settings,
-Security). Worker Jobs do not read the store yet; the console's Settings > Subscriptions page
-will start and show these sign-ins.
+Security).
+
+Claude Code signs in by authorize link and code (`startClaudeSignIn`, `pollClaudeSignIn` until it
+shows `authorize_url`, `submitClaudeSignIn` with the code Claude shows, `pollClaudeSignIn` until
+complete). It needs `kernel.signIn.image`: an image that holds both `sortyard-worker` and the
+claude CLI, such as a lane's worker image, by digest. The kernel starts a short Job from it that
+runs `claude setup-token` and writes the token to `byos/claude/<name>` (as
+`CLAUDE_CODE_OAUTH_TOKEN`) itself, so the token never passes through the API; the Job needs
+egress to claude.ai and console.anthropic.com. The chart then makes the channel Secret
+`sortyard-sign-in-claude` and the Job's service account `<release>-sign-in`, which may get and
+patch that Secret and patch `sortyard-credential-byos-claude`, nothing else; the API gets the
+channel added to its Role, and no Job rights. One Claude sign-in runs at a time.
+
+Worker Jobs do not read the store yet; the console's Settings > Subscriptions page will start and
+show these sign-ins.
 
 ## Lanes and their checks
 

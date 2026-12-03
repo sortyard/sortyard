@@ -51,6 +51,8 @@ class KubernetesCredentialStore:
         environ: Mapping[str, str] = os.environ,
     ) -> None:
         self._client = client or KubeJobs.in_cluster(namespace_of(environ), environ=environ)
+        #: The cluster client, for the sign-in channel beside the credential Secrets.
+        self.client = self._client
         self._clock = clock
         self._path = f"{self._client._core}/secrets"
 

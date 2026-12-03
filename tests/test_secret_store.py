@@ -21,7 +21,7 @@ class Mine:
     """A store an estate would register."""
 
 
-CLAUDE = {".credentials.json": b'{"token": "s3cret-value"}'}
+CLAUDE = {"CLAUDE_CODE_OAUTH_TOKEN": b'{"token": "s3cret-value"}'}
 UNSET = {"set": False, "keys": [], "updated_at": None}
 CLAUDE_SECRET = "sortyard-credential-byos-claude"
 
@@ -58,22 +58,22 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     made = cluster.get("secret", CLAUDE_SECRET)
     assert made["metadata"]["labels"][LABEL] == "true"
     assert "annotations" not in made["metadata"]
-    stored = base64.b64decode(made["data"]["default..credentials.json"])
-    assert stored == CLAUDE[".credentials.json"]
+    stored = base64.b64decode(made["data"]["default.CLAUDE_CODE_OAUTH_TOKEN"])
+    assert stored == CLAUDE["CLAUDE_CODE_OAUTH_TOKEN"]
     described = store.describe("byos/claude/default")
     assert described == {
         "set": True,
-        "keys": [".credentials.json"],
+        "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],
         "updated_at": "2026-01-01T00:00:00Z",
     }
     assert "s3cret-value" not in repr(described) + repr(store.list("byos/claude"))
     # A rotate replaces the value: same Secret, still no annotation.
-    store.put("byos/claude/default", {".credentials.json": b"second"})
-    assert cluster.secret_value(CLAUDE_SECRET, "default..credentials.json") == "second"
+    store.put("byos/claude/default", {"CLAUDE_CODE_OAUTH_TOKEN": b"second"})
+    assert cluster.secret_value(CLAUDE_SECRET, "default.CLAUDE_CODE_OAUTH_TOKEN") == "second"
     assert "annotations" not in cluster.get("secret", CLAUDE_SECRET)["metadata"]
     # Nothing the API side calls (put, list, describe, remove) ever received a value.
     assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
-    assert store.read("byos/claude/default") == {".credentials.json": b"second"}
+    assert store.read("byos/claude/default") == {"CLAUDE_CODE_OAUTH_TOKEN": b"second"}
     store.remove("byos/claude/default")
     store.remove("byos/claude/default")  # not set: not an error
     assert store.describe("byos/claude/default") == UNSET

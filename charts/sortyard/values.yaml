@@ -165,6 +165,17 @@ kernel:
   # belong to none, and every credential, subscription and sign-in operation answers 503; a
   # workspace other than this one gets 404.
   credentialWorkspace: ""
+  # Claude Code sign-in from the console (Settings > Subscriptions). Claude Code has no device
+  # code: a short Job runs `claude setup-token`, shows its authorize link and takes back the
+  # code the person pastes, and writes the token to the credential store itself. The kernel
+  # starts that Job (the API holds no Job rights), from `image`: an image that holds both
+  # `sortyard-worker` and the claude CLI, such as a lane's worker image (by digest). Empty: off,
+  # and starting a Claude sign-in answers 503. Needs the kernel on and the kubernetes store with
+  # the workers in this cluster; the chart then makes the channel Secret
+  # sortyard-sign-in-claude and the Job's service account <release>-sign-in, which may get and
+  # patch that Secret and patch sortyard-credential-byos-claude, nothing else.
+  signIn:
+    image: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
