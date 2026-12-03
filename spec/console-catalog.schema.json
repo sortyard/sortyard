@@ -296,7 +296,9 @@
       "additionalProperties": false,
       "properties": {
         "@path": {
-          "type": "string"
+          "type": "string",
+          "description": "A data-model path; a segment the data model refuses (__proto__, constructor, prototype) is not a binding.",
+          "pattern": "^(?![\\s\\S]*(?:^|/)(?:__proto__|constructor|prototype)(?:/|$))[\\s\\S]*$"
         }
       }
     },

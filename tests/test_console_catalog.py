@@ -110,6 +110,8 @@ def _normalized(text: str) -> str:
     names assembled at run time are out of scope (the inert DOM test covers what is rendered)."""
     text = re.sub(r"\\(?:\r\n|[\n\r\u2028\u2029])", "", text)  # a line continuation inside a string
     text = _ESCAPE.sub(lambda m: chr(int(next(g for g in m.groups() if g), 16)), text)
+    # A legacy octal escape (`inner\110TML`) in a non-strict file.
+    text = re.sub(r"\\([0-3][0-7]{0,2}|[4-7][0-7]?)", lambda m: chr(int(m.group(1), 8)), text)
     text = re.sub(r"\\([^\\nrtbfv0-9xu])", r"\1", text)  # `inn\erHTML`: an identity escape
     return text
 
@@ -147,6 +149,9 @@ def test_the_sink_scan_sees_every_access_form() -> None:
         'el["outer\\\r\nHTML"]',
         "el[`insertAdjacent\\\nHTML`](p, x)",
         "el['inn\\erHTML'] = x",
+        r"el['inner\110TML'] = x",
+        r"el['inner\x48TML']",
+        r"el['\151nnerHTML']",
     ):
         assert _sink_in(form), form
     for fine in (

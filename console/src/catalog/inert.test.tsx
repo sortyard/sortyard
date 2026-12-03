@@ -440,3 +440,59 @@ describe("a malformed Link params container does not blank the surface", () => {
     });
   }
 });
+
+test("a normalized update to an existing Link without `component` keeps the fallback and siblings", () => {
+  const base = [
+    { id: "root", component: "Column", children: ["t", "l"] },
+    { id: "t", component: "Text", text: "sibling" },
+    { id: "l", component: "Link", label: "go", route: "/overview" },
+  ];
+  const messages = [
+    { type: "createSurface", surfaceId: "s", catalogId: CATALOG_ID },
+    { type: "updateComponents", surfaceId: "s", components: base },
+    { type: "updateComponents", surfaceId: "s", components: [{ id: "l", label: "go", route: "/overview", params: [{ name: "id", value: { "@bogus": 1 } }] }] },
+  ];
+  const r = render(<Surfaces messages={messages} />);
+  expect(r.container.textContent).toContain("sibling");
+  expect(r.container.textContent).toContain("go");
+  expect(r.container.querySelector("a, [href]")).toBeNull();
+  r.unmount();
+});
+
+test("a Link beyond the walk's depth, in nested batches, keeps the fallback and siblings", () => {
+  let inner: unknown = {
+    version: V,
+    updateComponents: {
+      surfaceId: "s",
+      components: [
+        { id: "root", component: "Column", children: ["t", "l"] },
+        { id: "t", component: "Text", text: "sibling" },
+        { id: "l", component: "Link", label: "go", route: "/overview", params: [{ name: "id", value: { "@bogus": 1 } }] },
+      ],
+    },
+  };
+  for (let i = 0; i < 100; i++) inner = { version: V, messages: [inner] };
+  const messages = [{ version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } }, inner];
+  const r = render(<Surfaces messages={messages} />);
+  expect(r.container.textContent).toContain("sibling");
+  r.unmount();
+});
+
+test("a binding to /constructor renders nothing from it and keeps every sibling, in every shape", () => {
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    const messages = shape(
+      [
+        { id: "root", component: "Column", children: ["t", "u", "l"] },
+        { id: "t", component: "Text", text: "sibling" },
+        { id: "u", component: "Text", text: { "@path": "/constructor" }, "@accessibility": { label: { "@path": "/constructor" } } },
+        { id: "l", component: "Link", label: "go", route: { "@path": "/constructor" } },
+      ],
+      {},
+    );
+    const r = render(<Surfaces messages={messages} />);
+    expect(r.container.textContent, shapeName).toContain("sibling");
+    expect(r.container.textContent, shapeName).toContain("go");
+    expect(r.container.querySelector("a, [href], [aria-label]"), shapeName).toBeNull();
+    r.unmount();
+  }
+});

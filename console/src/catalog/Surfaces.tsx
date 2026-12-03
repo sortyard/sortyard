@@ -19,11 +19,17 @@ const DATA_KEYS = new Set(["value", "dataModel"]);
 const own = (o: object, k: string, v: unknown) =>
   Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
 function defang(v: unknown, depth: number): unknown {
-  if (depth > DEPTH || typeof v !== "object" || v === null) return v;
+  // No depth limit here: the processor accepts nested batches of any depth, so a Link in one must be
+  // found too (a stack overflow on absurd nesting is caught in process() like any malformed set).
+  if (typeof v !== "object" || v === null) return v;
   if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1));
   const o = v as Record<string, unknown>;
-  const isLink = o.component === "Link" && typeof o.id === "string";
+  // Any object with an id is a component, whether or not an update to an existing one repeats its
+  // `component`, so its params are held to the Link rule.
+  const isLink = typeof o.id === "string";
   const out: Record<string, unknown> = {};
+  // A binding the data model refuses (it throws resolving it) is replaced by an empty string.
+  if (Object.keys(o).length === 1 && typeof o["@path"] === "string" && !allowed(o["@path"])) return "";
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
     else own(out, k, DATA_KEYS.has(k) && !isLink ? x : defang(x, depth + 1));
@@ -32,10 +38,12 @@ function defang(v: unknown, depth: number): unknown {
 }
 // The data model refuses these path segments by throwing while the surface is set up.
 const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
+const allowed = (path: string) =>
+  !path.split("/").some((seg) => FORBIDDEN.has(seg.replace(/~([01])/g, (_, g) => (g === "1" ? "/" : "~"))));
 const isBinding = (v: unknown) => {
   if (typeof v !== "object" || v === null || Array.isArray(v) || Object.keys(v).length !== 1) return false;
   const path = (v as Record<string, unknown>)["@path"];
-  return typeof path === "string" && !path.split("/").some((seg) => FORBIDDEN.has(seg.replace(/~([01])/g, (_, g) => (g === "1" ? "/" : "~"))));
+  return typeof path === "string" && allowed(path);
 };
 function params(v: unknown): unknown {
   if (!Array.isArray(v)) return neutralize(v, 0);

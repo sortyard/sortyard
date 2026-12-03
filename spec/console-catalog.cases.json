@@ -424,7 +424,7 @@
   {
    "valid": true,
    "component": {
-    "id": "é",
+    "id": "\u00e9",
     "component": "Text",
     "text": "x"
    }
@@ -461,7 +461,7 @@
     "id": "root",
     "component": "Column",
     "children": [
-     "é"
+     "\u00e9"
     ]
    }
   },
@@ -478,6 +478,37 @@
       "value": "v"
      }
     ]
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructor"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "l",
+    "component": "Link",
+    "label": "x",
+    "route": {
+     "@path": "/a/__proto__/b"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Text",
+    "text": {
+     "@path": "/constructors/x"
+    }
    }
   }
  ]

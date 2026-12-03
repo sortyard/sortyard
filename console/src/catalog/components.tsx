@@ -22,7 +22,8 @@ const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name
 export const TONES = $defs.Tone.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
 
-const path = z.object({ "@path": z.string() }).strict();
+const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
+const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
 const Text = z.union([z.string(), path]);
 const Url = Text;
 const ChildId = z.string().regex(ID);
