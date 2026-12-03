@@ -23,16 +23,19 @@ import http.client
 import io
 import json
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
+from sortyard.kernel.item import STEP_TIMEOUT
 from sortyard.lane.github import API_VERSION, Check, GitHubError, HttpGitHub, Token, _NoRedirect
 
-CAP, ENTRIES, WRAP = 100_000, 5, 1_500  # bytes of the field (under the 150,000 of an observation)
+CAP, ENTRIES, WRAP, TOTAL = 100_000, 5, 1_500, 150_000  # bytes of the field; of an observation
 ENTRY = (CAP - WRAP) // ENTRIES  # bytes of one entry, as JSON
 CONCLUSION, TITLE, SUMMARY, LOG = 60, 300, 3_500, 15_000  # bytes (as JSON) of each text
 LINES, KEEP, REPLY = 200, 65_536, 65_536  # log lines kept, bytes of a log kept, bytes per read
@@ -74,11 +77,48 @@ def _opener(deadline: float) -> urllib.request.OpenerDirector:
             self.fp.close()
             self.fp = io.BufferedReader(_Clocked(sock, deadline))
 
+    def dial(address: tuple[str, int], timeout: float, *_: Any) -> socket.socket:
+        """A connection whose name lookup (which has no timeout of its own) is also held to
+        `deadline`: it runs in a thread that is joined for the time left and not waited for."""
+        found: list[Any] = []
+
+        def look() -> None:
+            try:
+                found.append(socket.getaddrinfo(*address, type=socket.SOCK_STREAM))
+            except OSError as error:
+                found.append(error)
+
+        thread = threading.Thread(target=look, daemon=True)
+        thread.start()
+        thread.join(max(deadline - time.monotonic(), 0))
+        if not found:
+            raise TimeoutError("no time left")
+        if isinstance(found[0], OSError):
+            raise found[0]
+        error: OSError = OSError("no address")
+        for *_rest, where in found[0]:
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("no time left")
+                return socket.create_connection(where[:2], min(timeout, left))
+            except OSError as failed:
+                error = failed
+        raise error
+
     class Plain(http.client.HTTPConnection):
         response_class = Reply
 
+        def __init__(self, *more: Any, **kw: Any) -> None:
+            super().__init__(*more, **kw)
+            self._create_connection = dial
+
     class Secure(http.client.HTTPSConnection):
         response_class = Reply
+
+        def __init__(self, *more: Any, **kw: Any) -> None:
+            super().__init__(*more, **kw)
+            self._create_connection = dial
 
     class Http(urllib.request.HTTPHandler):
         def http_open(self, req: Any) -> Any:
@@ -121,19 +161,23 @@ def _said(said: dict[str, Any], key: str) -> object:
     return UNAVAILABLE + f"GitHub gave no {key}" if said.get(key) is None else said[key]
 
 
-def entry(name: str, at: int, run: dict[str, Any], log: str) -> dict[str, Any]:
-    """One check's entry, within `ENTRY` bytes whatever the texts are: `log` is the log text
-    or the reason it is not there."""
+def entry(name: str, at: int, run: dict[str, Any], log: str, room: int = ENTRY) -> dict[str, Any]:
+    """One check's entry, within `room` (at most `ENTRY`) bytes whatever the texts are: `log` is
+    the log text or the reason it is not there."""
+
+    def share(limit: int) -> int:
+        return limit * room // ENTRY
+
     said = run.get("output")
     if not isinstance(said, dict):
         said = {"title": UNAVAILABLE + "the check run has no output", "summary": ""}
     return {
         "index": at,  # the check's place in `failed`: a clipped name may not tell two apart
-        "check": clip(name, TITLE),
-        "conclusion": clip(run.get("conclusion"), CONCLUSION),
-        "title": clip(_said(said, "title"), TITLE),
-        "summary": clip(_said(said, "summary"), SUMMARY),
-        "log": clip(log, LOG, tail=True),
+        "check": clip(name, share(TITLE)),
+        "conclusion": clip(run.get("conclusion"), share(CONCLUSION)),
+        "title": clip(_said(said, "title"), share(TITLE)),
+        "summary": clip(_said(said, "summary"), share(SUMMARY)),
+        "log": clip(log, share(LOG), tail=True),
     }
 
 
@@ -145,19 +189,31 @@ def field(entries: list[dict[str, Any]], more: int) -> dict[str, Any]:
 
 class CheckOutput(HttpGitHub):
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], deadline: float
+        self, token: Token, repository: str, sha: str, names: Sequence[str], by: Any, begun: float
     ) -> dict[str, Any]:
-        """The output of the first `ENTRIES` of the failed checks `names` of a commit."""
+        """The output of the first `ENTRIES` of the failed checks `names` of a commit, read
+        before `by`, the stay's absolute deadline (a datetime, its ISO text, or none: a retried
+        step and a poller's stay both bring the same one), and `begun` plus the step's timeout
+        less 10 s (`begun`: the monotonic time the look started)."""
+        by = datetime.fromisoformat(by) if isinstance(by, str) else by
+        left = 1e9 if by is None else (by - datetime.now(by.tzinfo)).total_seconds()
+        deadline = min(time.monotonic() + left, begun + STEP_TIMEOUT.seconds - 10)
         runs, lost = self._latest(token, repository, sha, deadline)
         failed = set(names)
         chosen = [name for name in runs if name in failed][:ENTRIES]
         chosen += [n for n in names if n not in runs][: ENTRIES - len(chosen)]
+        # The names (and the finding that repeats them) are the lane's and whole: what they and
+        # the rest of the detail take comes off what the observation leaves the field.
+        room = (min(CAP, TOTAL - 2 * len(json.dumps(list(names))) - 2_000) - WRAP) // ENTRIES
+        chosen = chosen if room >= 1_000 else []
         entries = []
         for name in chosen:
             run = runs.get(name)
             if run is None:
                 run = {"output": {"title": UNAVAILABLE + "not listed", "summary": lost}}
-                entries.append(entry(name, names.index(name), run, UNAVAILABLE + "not listed"))
+                entries.append(
+                    entry(name, names.index(name), run, UNAVAILABLE + "not listed", room)
+                )
                 continue
             try:
                 if run["id"] is None:
@@ -170,7 +226,7 @@ class CheckOutput(HttpGitHub):
                 text = why(error)
                 if not run.get("failed") or run["id"] is None:  # none of it is the failure's
                     run = {"output": {"title": text, "summary": ""}}
-            entries.append(entry(name, names.index(name), run, text))
+            entries.append(entry(name, names.index(name), run, text, room))
         return field(entries, len(names) - len(entries))
 
     def _left(self, deadline: float) -> float:
@@ -216,11 +272,13 @@ class CheckOutput(HttpGitHub):
             for run in got:
                 if not isinstance(run, dict):
                     continue
-                name = str(run.get("name"))
+                name, at = (
+                    str(run.get("name")),
+                    str(run.get("completed_at") or run.get("started_at")),
+                )
+                if name in runs and at < runs[name]["at"]:
+                    continue
                 try:
-                    at = str(run.get("completed_at") or run["started_at"])
-                    if name in runs and at < runs[name]["at"]:
-                        continue
                     said = run.get("output") if isinstance(run.get("output"), dict) else None
                     if said:  # as much as an entry keeps, so a long listing holds little
                         said = {
@@ -231,7 +289,7 @@ class CheckOutput(HttpGitHub):
                     keep = {"id": int(run["id"]), "failed": done.failed, "output": said}
                     item = {**keep, "conclusion": run.get("conclusion"), "at": at}
                 except FAILED:  # a run that cannot be read: it stands for the name, unread
-                    item = {"at": "", "id": None, "output": None}
+                    item = {"at": at, "id": None, "output": None}
                 runs.pop(name, None)  # the latest run keeps the place it was listed at
                 runs[name] = item
             if not got or page * 100 >= total:
@@ -276,7 +334,13 @@ class CheckOutput(HttpGitHub):
                 return chunks, total
         except urllib.error.HTTPError as error:
             where = error.headers.get("Location") if error.code == 302 and redirect else None
-            if not where or not where.startswith(("https://", "http://")):
+            try:  # its body is read too: a reply that ends early is no answer
+                while error.read1(REPLY):
+                    self._left(deadline)
+                short = bool(error.length)
+            except (OSError, ValueError, http.client.HTTPException):
+                short = True
+            if short or not where or not where.startswith(("https://", "http://")):
                 raise GitHubError(error.code, "GET", "", "no reply to read") from None
             return where.encode(), -1
         except (OSError, ValueError, http.client.HTTPException) as error:

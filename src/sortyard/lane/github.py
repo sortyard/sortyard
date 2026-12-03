@@ -55,7 +55,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import STEP_TIMEOUT, Payload
+from sortyard.kernel.item import Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -162,8 +162,9 @@ class GitHub(Protocol):
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
     def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], deadline: float
-    ) -> dict[str, Any]: ...
+        self, token: Token, repository: str, sha: str, names: Sequence[str], by: Any, begun: float
+    ) -> dict[str, Any]:
+        """What the failed checks said, read by `by` (the stay's deadline) and `begun` + 50 s."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -520,9 +521,8 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            lim = call.get("limit_seconds")  # the owner call's time: its step timeout, less 10 s
-            stop = call["begun"] + min(1e9 if lim is None else lim, STEP_TIMEOUT.seconds - 10)
-            output = self._port.failed_output(token, target.repository, pull.head, names, stop)
+            args = (target.repository, pull.head, names, call.get("deadline"), call["begun"])
+            output = self._port.failed_output(token, *args)
             finding = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **finding, "output": output})
         if state == "pending":

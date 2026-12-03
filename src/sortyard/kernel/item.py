@@ -342,7 +342,6 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
     item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
     who = {"item": item, "tenant": tenant}
-    item_default: Any = arg.get("decision_default")
 
     state = table.state(table.initial)
     origin: State | None = None
@@ -426,7 +425,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 reply = None
             candidates: list[tuple[str, Any]] = [
                 ("policy", reply),
-                ("item", item_default),
+                ("item", arg.get("decision_default")),
                 # The loader checked that the table's own default qualifies.
                 ("table", {"answer": default.answer, "reverse": default.reverse}),
             ]
@@ -522,6 +521,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "detail": detail,
                 # What is left of the stay's limit: work the owner starts need not outlive it.
                 "limit_seconds": None if left is None else left.total_seconds(),
+                "deadline": None if deadline is None else deadline.isoformat(),
             }
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)

@@ -19,6 +19,7 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -1086,7 +1087,7 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         # No time left in the owner call: no output request is made, and the verdict stands.
         listed = w.calls("checks/list-for-ref")
         logs = w.calls("actions/download-job-logs-for-workflow-run")
-        spent = ci(call("checking") | {"limit_seconds": 0})
+        spent = ci(call("checking") | {"deadline": datetime.now(UTC).isoformat()})
         assert spent is not None and spent["outcome"] == "red"
         assert w.calls("checks/list-for-ref") == listed + 6  # the verdict's own listing only
         assert w.calls("actions/download-job-logs-for-workflow-run") == logs
@@ -1156,7 +1157,7 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
             return json.dumps(odd).encode(), 0
 
     out = Odd("1", PEM, base_url="http://x").failed_output(
-        Token("t", "", {}), "o/r", "sha", ["test"], time.monotonic() + 5
+        Token("t", "", {}), "o/r", "sha", ["test"], None, time.monotonic()
     )
     assert out["checks"][0]["log"].startswith("output unavailable: ")
 
@@ -1241,3 +1242,80 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
     )
     assert (list(runs), lost) == (list("BCDEZA"), "")
     assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
+
+
+def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
+    """with 514 failed checks the observation stays under 150,000 bytes and names every check:
+    the names and the finding are whole, and the field takes what they leave"""
+    names = [f"check-{n:03d}-" + "n" * 57 for n in range(514)]
+    heavy = {"output": {"title": "T", "summary": "é\n" * BIG}, "log": b"\xf0\x9f\x98\x80\n" * BIG}
+    with world() as w:
+        ci, _ = red_world(w, names, **heavy)
+        red = ci(call("checking"))
+        assert red is not None
+        detail = red["detail"]
+        assert len(json.dumps(detail)) < 150_000
+        assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
+        assert len(detail["output"]["checks"]) == 5
+
+
+def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
+    """collection never outlives the owner activity's deadline: a poller's stay carries a
+    datetime and a retried step an ISO text, both absolute"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"])
+        for gone in (datetime.now(UTC), datetime.now(UTC).isoformat()):
+            logs = w.calls("actions/download-job-logs-for-workflow-run")
+            spent = ci(call("checking") | {"deadline": gone})
+            assert spent is not None and spent["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == logs
+
+
+def test_a_name_lookup_that_hangs_does_not_outlast_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """a request is held to the deadline while its host name is resolved"""
+    import socket
+
+    def slow(*args: Any, **more: Any) -> Any:
+        time.sleep(0.5)
+        raise OSError("slow")
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    client = CheckOutput("1", PEM, base_url="http://slow.invalid:1")
+    begun = time.monotonic()
+    with pytest.raises(GitHubError):
+        client._get("/x", Token("t", "", {}), begun + 0.05, 1000)
+    assert time.monotonic() - begun < 0.2
+
+
+def test_an_older_run_does_not_replace_a_newer_run_that_cannot_be_read() -> None:
+    """a newer run without an id still stands for the name, whatever is listed after it"""
+    run = {"status": "completed", "started_at": "1", "completed_at": "1", "name": "A"}
+    listing = [
+        {**run, "completed_at": "3", "conclusion": "failure"},  # no id
+        {**run, "id": 5, "conclusion": "failure"},  # older
+    ]
+
+    class Listed(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps({"total_count": 2, "check_runs": listing}).encode(), 0
+
+    runs, _ = Listed("1", PEM, base_url="http://x")._latest(
+        Token("t", "", {}), "o/r", "sha", time.monotonic() + 5
+    )
+    assert runs["A"]["id"] is None
+
+
+def test_a_redirect_that_ends_early_is_not_readable_output() -> None:
+    """a truncated redirect is an unreadable log, not a readable one"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"], log=b"one\ntwo\n")
+
+        def cut(seen: Any) -> None:
+            w.fake.truncate = seen.operation == "actions/download-job-logs-for-workflow-run"
+
+        w.fake.arriving = cut
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["output"]["checks"][0]["log"].startswith("output unavailable: ")
