@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { Settings } from "../settings/Settings";
 import { NAV_ITEMS } from "./nav-items";
 import {
   PROJECT_KEY,
@@ -131,7 +132,7 @@ export function Shell({
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {children}
+            {active === "settings" ? <Settings session={session} /> : children}
           </section>
         </main>
       </div>

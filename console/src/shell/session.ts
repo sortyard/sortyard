@@ -19,6 +19,16 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 
 export class Unauthorized extends Error {}
 
+/** A non-2xx answer other than 401; `detail` is the problem's detail (RFC 9457) when it sent one. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: string | null,
+  ) {
+    super(`HTTP ${status}`);
+  }
+}
+
 // Screens share apiGet; a 401 on any call reaches the app through these listeners.
 const unauthorizedListeners = new Set<() => void>();
 export function onSessionRejected(fn: () => void): () => void {
@@ -43,14 +53,25 @@ export function clearSession(): void {
 }
 
 /** GET an API path with the bearer token; a 401 clears the session and throws Unauthorized. */
-export async function apiGet<T>(path: string, token: string | null = getToken()): Promise<T> {
+export const apiGet = <T>(path: string, token: string | null = getToken()): Promise<T> =>
+  apiRequest<T>("GET", path, undefined, token);
+
+/** PUT, POST, PATCH or DELETE a JSON body, under the same rules as apiGet. */
+export const apiSend = <T>(method: "PUT" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> =>
+  apiRequest<T>(method, path, body, getToken());
+
+async function apiRequest<T>(method: string, path: string, body: unknown, token: string | null): Promise<T> {
   const epoch = sessionEpoch;
   // A request that never answers ends as a network error (unavailable), not a hang.
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  const headers: Record<string, string> = { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   try {
     const res = await fetch(path, {
-      headers: { Authorization: `Bearer ${token ?? ""}`, Accept: "application/json" },
+      ...(method === "GET" ? {} : { method }),
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: ctl.signal,
     });
     return await settle<T>(res, epoch, token);
@@ -70,7 +91,17 @@ async function settle<T>(res: Response, epoch: number, token: string | null): Pr
     }
     throw new Unauthorized("401");
   }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    let detail: string | null = null;
+    try {
+      const problem = (await res.json()) as { detail?: unknown; title?: unknown };
+      const text = problem.detail ?? problem.title;
+      if (typeof text === "string") detail = text;
+    } catch {
+      // No JSON problem body: the status alone describes it.
+    }
+    throw new ApiError(res.status, detail);
+  }
   return (await res.json()) as T;
 }
 
