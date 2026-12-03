@@ -360,15 +360,14 @@ class HttpGitHub:
             return int(reply["total_count"]), runs
 
         found: list[Check] = []
-        page = 1
+        path = f"/repos/{repository}/commits/{sha}/check-runs"
+        query = {"per_page": 100, "page": 1}
         while True:
-            path = f"/repos/{repository}/commits/{sha}/check-runs"
-            query = {"per_page": 100, "page": page}
             total, runs = self._read(shape, "GET", path, token, query=query)
             found += runs
             if not runs or len(found) >= total:
                 return tuple(found)
-            page += 1
+            query["page"] += 1
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
@@ -461,6 +460,7 @@ class _Adapter:
 
     def observe(self, call: Payload) -> Observation:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
+        stop = time.monotonic() + STEP_TIMEOUT.total_seconds() - 10  # the owner step's deadline
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
@@ -473,7 +473,6 @@ class _Adapter:
             return self._stuck(f"pull request targets {pull.base}, not {target.base}", **seen)
         if not pull.open and not pull.merged:
             return self._stuck("pull request is closed unmerged", closed=pull.closed, **seen)
-        stop = time.monotonic() + STEP_TIMEOUT.total_seconds() - 10  # the owner step's deadline
         return self._look({**call, "stop": stop}, target, token, pull, seen)
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
@@ -523,6 +522,7 @@ class CiAdapter(_Adapter):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
             out = self._port.failed_output(token, target.repository, pull.head, names, call["stop"])
+            names = [entry["check"] for entry in out]  # as bounded: no NUL, within the budget
             found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **found, "output": out})
         if state == "pending":

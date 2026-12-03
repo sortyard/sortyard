@@ -92,22 +92,33 @@ def _share(entries: list[dict[str, str]]) -> None:
         room -= len(entry["summary"]) + len(entry.get("tail", ""))
 
 
-def _fit(entries: list[dict[str, str]], room: int) -> list[dict[str, str]]:
-    """The entries as the engine stores them (JSON) in at most `room` bytes: the largest that
-    hold text are replaced, each by a marker that names its check, until they fit; the markers
-    of the checks not fetched stay. When even those pass `room`, every entry is shortened."""
-    size = [len(json.dumps(entry)) for entry in entries]
-    for big in sorted((n for n, e in enumerate(entries) if "summary" in e), key=lambda n: -size[n]):
-        if sum(size) <= room:
-            break
-        entries[big] = {"check": entries[big]["check"], "output": "truncated: over budget"}
-        size[big] = len(json.dumps(entries[big]))
-    if sum(size) > room:
+def _fit(entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The entries as the engine stores them (JSON), with the check names the lane carries twice
+    more (the finding and `failed`), in at most `BYTES` bytes. The names are cut (all to the same
+    length) until every entry could be a marker and fit; then the largest entries that hold text
+    are replaced, each by a marker that names its check, until the whole fits. The markers of
+    the checks not fetched stay."""
+
+    def names() -> int:
+        names = [entry["check"] for entry in entries]
+        return len(json.dumps(CHECKS_FAILED + ", ".join(names))) + len(json.dumps(names))
+
+    def marker(entry: dict[str, str]) -> dict[str, str]:
+        return {"check": entry["check"], "output": "truncated: over budget"}
+
+    for limit in (TITLE, 64, 32, 16, 8, 4, 2, 1):
         for entry in entries:
-            entry["check"] = entry["check"][:32]
-            entry["output"] = (
-                "output not fetched" if entry["output"] == NOT_FETCHED else "truncated"
-            )
+            entry["check"] = entry["check"][:limit]
+        marked = [marker(e) if "summary" in e else e for e in entries]
+        if len(json.dumps(marked)) + names() <= BYTES:
+            break
+    for big in sorted(
+        (n for n, e in enumerate(entries) if "summary" in e),
+        key=lambda n: -len(json.dumps(entries[n])),
+    ):
+        if len(json.dumps(entries)) + names() <= BYTES:
+            break
+        entries[big] = marker(entries[big])
     return entries
 
 
@@ -144,6 +155,8 @@ class _Bounded:
             got += chunk
             if time.monotonic() > self._stop or len(got) > CAP:
                 raise TimeoutError
+        if getattr(self._reply, "length", None):  # it ended before it said it would
+            raise http.client.IncompleteRead(got)
         return got
 
 
@@ -194,20 +207,13 @@ class CheckOutput(HttpGitHub):
         for entry in texts:
             if "tail" in entry:  # read: its text, whatever it says, is data
                 entry["log"] = f"the last lines of its job's log (data): {entry.pop('tail')}"
-        # the names are carried twice more (the finding and `failed`): they come out of the room
-        fixed = len(json.dumps(CHECKS_FAILED + ", ".join(names))) + len(json.dumps(list(names)))
-        return _fit(got, BYTES - fixed)
+        return _fit(got)
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
-        """Every check run of the commit; a page that fails keeps the pages read before it when
-        one of them holds a failure (the gate is red whatever the rest says), else it is the
-        error."""
+        """The latest run of each check of the commit. A page that fails is the error: a listing
+        that is not whole says nothing a gate may act on."""
         runs: dict[str, dict[str, Any]] = {}
-        try:
-            self._runs(token, repository, sha, math.inf, runs)
-        except GitHubError:
-            if not any(str(r.get("conclusion")) not in PASSED and _done(r) for r in runs.values()):
-                raise
+        self._runs(token, repository, sha, math.inf, runs)
         return tuple(
             Check(
                 str(r["name"]),
@@ -279,8 +285,6 @@ class CheckOutput(HttpGitHub):
         client = self._within(stop)
         for entry, run in reads:
             try:
-                if time.monotonic() >= stop:
-                    raise GitHubError(0, "GET", "", "not read: time is spent")
                 if logs is None:  # one token for every log; a refusal is the same for each
                     try:
                         logs = client.token(repository, READ)
@@ -288,6 +292,8 @@ class CheckOutput(HttpGitHub):
                         logs = error
                 if isinstance(logs, Exception):
                     raise logs
+                if time.monotonic() >= stop:  # after the token: the caller may have gone on
+                    raise GitHubError(0, "GET", "", "not read: time is spent")
                 entry["tail"] = client._log(logs, repository, int(run["id"]), LOG, stop)
                 entry.pop("log")
             except FAILED as error:
@@ -317,6 +323,7 @@ class CheckOutput(HttpGitHub):
                 if name not in found or str(at or "") >= str(
                     found[name].get("completed_at") or found[name].get("started_at") or ""
                 ):
+                    found.pop(name, None)  # in the order of the runs GitHub lists last
                     found[name] = run
             if not runs or page * 100 >= total:
                 return
@@ -347,6 +354,8 @@ class CheckOutput(HttpGitHub):
             raise GitHubError(0, "GET", path, f"no answer ({type(error).__name__})") from None
         tail, cut = b"", False
         try:
+            if time.monotonic() >= stop:  # the caller may have gone on
+                raise TimeoutError
             with self._opener.open(urllib.request.Request(where), timeout=self._timeout) as log:
                 while chunk := log.read1(65_536):  # one receive: the deadline is checked after each
                     tail = tail + chunk
