@@ -1114,3 +1114,138 @@ provenance; where they conflict, the amendment wins.
 - **To reverse:** git history keeps all of it; restore the paths above from the commit before
   this one. The legacy estate deployment `sortyard-shadow` (estate-gitops `sortyard/`) is a
   render of chart commit `41f0ff1` with `shadow.enabled: false` and does not follow this chart.
+
+## SY-DEC-028 — Onboarding: install, connect a repository, one starter item to a merge (2026-12-03)
+
+- **Context:** sy-onboard-design-33 (owner intent I99, Sortyard's next capabilities). A new user
+  has `docs/install.md` and the replica, then hand-made Apps, hand-written subscription and
+  repository settings and a first item they must invent. Seven build entries follow
+  (`sy-onboard-status-api`, `sy-onboard-github-app-manifest`, `sy-onboard-connect-repo`,
+  `sy-onboard-first-item`, `sy-console-onboarding`, `sy-onboard-quickstart-doc`,
+  `sy-onboard-goldfish`); this record settles what they share so they do not each decide it.
+  Origin of the 15-minute figure: the harness (the build coordinator's default), not the owner's
+  words; it is kept unless evidence changes it. This record is design only and adds no kernel lines.
+- **Choice:**
+  1. **The path and its bar.** The path is four steps: install (`docs/install.md`, or the
+     replica); connect a repository; add a subscription (or a model key); watch one starter item
+     reach a merged pull request. The bar is wall time from `helm install` returning to the merge
+     of the starter item's pull request, cluster creation excluded: **15 minutes, provisional**,
+     the build team's number until the goldfish run (point 5) measures it; the run's figure then
+     replaces it in a later record, whichever way it falls. Wall time, not step count, because
+     waiting is what a newcomer feels. The clock excludes image pulls only if the doc says to
+     pre-pull; it does not otherwise. *Rejected:* a bar from cluster creation (cloud and
+     hardware speed, not ours to bound); a bar of "N steps" (hides a slow step); no bar until
+     measured (nothing to build the starter item's size against).
+  2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow: the console
+     posts a manifest (name, the permissions the lane needs, the API's callback URL) to
+     GitHub, GitHub redirects back with a `code`, and the API exchanges it
+     (`POST /app-manifests/{code}/conversions`) for the user's own App: id, private key, webhook
+     secret. The id and key are written to the credential store (SY-SECRET-STORE; new slot kind
+     `github`, name `app`, so `github/app`, with the id as a file next to the key, never read
+     back by the API). The per-repository router of SY-DEC-022 (`sortyard.services.github_apps.Apps`)
+     reads Apps from the store as well as from `kernel.github.apps`; an App is bound to a
+     repository when the user installs it on it, and an entry in `kernel.github.apps` that
+     names the same repository wins (the operator's file over the console), so SY-DEC-022's
+     refusal of two Apps for one entry stays as it is. **The extension boundary** stays the
+     lane's `GitHub` port (`sortyard.lane.github.GitHub`); the router remains an
+     implementation of it in `sortyard.services` (SY-DEC-010), so no counted package learns
+     where an App came from. **Port signature:** one added method,
+     `convert_manifest(code: str) -> AppCredentials`, where `AppCredentials` is
+     `(app_id: int, slug: str, pem: bytes, webhook_secret: str, html_url: str)` with `pem` and
+     `webhook_secret` kept out of `repr` as `Token.value` is. The call needs no installation
+     token (the `code` is the credential), so it takes none. **Strict fake:**
+     `tests/contracts/github` extended with that one operation (`OPERATIONS` in `extract.py`,
+     the fragment re-cut), and `tests/fake_github.py` answers it only for a code it issued once
+     and within an hour, and refuses any other call the fragment does not document (the fake's
+     existing rule); the contract test holds fake and client to the fragment as for every other
+     call. *Rejected:* a hand-made App from a doc (the step users abandon on; it is what this
+     removes); a Sortyard-owned shared App (the product would hold every user's installation
+     authority and private repositories' reach: against the credential custody rule of
+     SY-SECRET-STORE and SY-DEC-022, where each repository's calls are made as the App that
+     names it); a personal access token (long-lived, user-wide, not per repository); storing
+     the key in the database (credentials live only in the store).
+  3. **The first item.** A starter item whose spec changes one file the repository does not have,
+     `SORTYARD.md` (a short note on what Sortyard did and how to remove it). Its build is one new
+     file, its checks are the repository's own (and cannot fail on a file they do not read, so
+     the item cannot break the repository), and its review is a one-file diff and so short
+     (SY-DEC-024: one full review, then verifying). It is admitted from a backlog entry made by
+     the connect step (SY-DEC-021), at the repository's lowest risk tier, with a body that
+     names the one path and says to change nothing else. *Rejected:* a README edit (the file
+     exists, so the edit can conflict and review has content to argue about); a tiny
+     code change (needs the repository's language and can fail its tests); a dry-run with no
+     pull request (proves nothing about merge rights, which is what the user is checking); an
+     item the user writes (that is the invention step this removes).
+  4. **Onboarding state is computed, never stored.** A read, `GET /v1/onboarding`, answers
+     a checklist from existing records: (a) repository connected (an App for it in the store or
+     in `kernel.github.apps`); (b) the App reaches it (a token for that one repository can be
+     made now, by the port's `token`); (c) a subscription or key set (the credential store's
+     `describe`/`list` for the model kinds: whether set, never a value); (d) a lane exists
+     (the kernel's lane capability files); (e) the first item admitted (an item or its backlog
+     entry in state `admitted`); (f) the first item merged (that item's pull request merged, from
+     its `item_run`). Each line is `{id, done, detail}`, where `detail` never carries a
+     credential value; a line that cannot be read (GitHub down) is `done: null`, not false.
+     The console renders the list and holds none of it. Because nothing is stored, nothing
+     can be out of step with what the user did by hand. *Rejected:* an `onboarding` table or
+     flags (a second copy that drifts when a user connects by file or deletes an item); the
+     console's own local state (lost on reload and invisible to the command line).
+  5. **The goldfish bar.** A zero-context agent follows only the public docs (README,
+     `docs/install.md` and the quickstart), with no repository checkout beyond what the docs
+     tell it to clone, no access to this record or the build team's notes, and records the
+     time per step, the wall time against point 1's bar, and each place it stopped, guessed or
+     needed something the doc did not say (friction). The run happens on a fresh cluster and a
+     fresh test repository, and its record is written to `docs/goldfish/` (as
+     `phase-1-install-smoke.md` is). A step the agent could not do from the docs is a defect
+     of the docs, fixed before the bar is stated as met. *Rejected:* a build-team member
+     following the docs (carries context the docs omit); a scripted smoke test alone (the
+     replica's smoke test already proves the install; it cannot find a missing sentence).
+- **Agrees with:** SY-DEC-022 (the router and its refusal rule are unchanged; it gains a second
+  source of Apps); SY-DEC-021 (the starter item is admitted from a backlog entry); SY-DEC-024
+  (a one-file diff keeps the item's review short); SY-DEC-010 and SY-DEC-026 (the router stays
+  outside the counted packages, and no line budget applies); SY-DEC-027 (the replica's smoke
+  test stays the proof of install).
+- **Not here:** the console's screens, the wording of the quickstart, and the starter
+  item's exact text (each its build entry's); GitHub Enterprise Server hosts (the manifest
+  flow is the same there but is not on this path).
+- **To reverse:** a repository can still be connected by hand with `kernel.github.apps`; remove
+  the manifest route and the store source of Apps and nothing else changes.
+
+### Build entries
+
+Spec amendments each entry needs before it is admitted (the build lead applies them after this
+record merges). Detail an entry settles itself is listed as an open point.
+
+- **sy-onboard-status-api:** amend its spec to point 4: `GET /v1/onboarding`, the six lines
+  (`repository`, `app_reaches`, `credential`, `lane`, `first_item_admitted`, `first_item_merged`),
+  `done` true, false or null, computed from existing records, no new table. Add the operation to
+  `spec/openapi.json`. Open: the exact `detail` text and the `item_run` field that says merged;
+  how one repository is chosen when several are connected (proposed: the newest).
+- **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
+  method and `AppCredentials`; the fragment's new operation in `OPERATIONS` and the fake; the
+  store slot `github/app` (kind `github` registered in `sortyard.secrets.slots`, files `id`
+  and `key`, `webhook_secret`); the router reading the store as well as `kernel.github.apps`,
+  the file winning on a tie. It depends on sy-secret-store (merged, #127). Open: the manifest's
+  permission list, the callback route and its state parameter (CSRF), when the router re-reads
+  the store (per call or on change), the error codes when the code is expired or reused.
+- **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
+  App's installation on the repository (GitHub's own install page, the link the console shows),
+  and then check (b) of point 4; it also makes the starter backlog entry of point 3 only
+  when the repository is connected. Drop any wording about a hand-made App or a personal access
+  token. Open: the repository's base branch and risk-tier defaults, the lane the entry names,
+  how a repository with branch protection that requires a review is handled.
+- **sy-onboard-first-item:** amend its spec to point 3: the item adds `SORTYARD.md` and changes
+  nothing else; its checks are the repository's own; it is admitted from a backlog entry
+  (SY-DEC-021) at the lowest risk tier. Open: the file's text, the item id scheme, what happens
+  if `SORTYARD.md` already exists (proposed: the entry is not made and the checklist's line
+  says why).
+- **sy-console-onboarding:** amend its spec: it renders `GET /v1/onboarding` and starts the
+  manifest flow (a form post to GitHub), holds no onboarding state, and handles `done: null` as
+  "cannot tell". It depends on sy-onboard-status-api and sy-onboard-github-app-manifest, and
+  on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
+- **sy-onboard-quickstart-doc:** amend its spec: one page, written to point 1's four steps and
+  stating the 15-minute bar as provisional until sy-onboard-goldfish; it links `docs/install.md`
+  and does not repeat it. Open: whether to say to pre-pull images.
+- **sy-onboard-goldfish:** amend its spec to point 5: the run follows only the public docs,
+  records per-step time, total wall time against the bar and friction, and writes
+  `docs/goldfish/onboarding.md`; it is the last of the seven and depends on all the others
+  merged. Its finding states the measured figure, and the bar is replaced by it in a
+  follow-on record. Open: which agent and model, the cluster to use.
