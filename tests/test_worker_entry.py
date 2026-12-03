@@ -1468,3 +1468,28 @@ def test_a_token_taken_out_of_a_login_file_or_cut_into_pieces_never_reaches_the_
     assert key.encode().hex() not in cleaned
     # The login file's own keys are words a review may use: they are not taken out.
     assert "the access_token field" in json.loads(cleaned)["checked"]
+
+
+def test_redaction_never_changes_the_verdicts_protocol_only_its_texts() -> None:
+    """A secret that matches a protocol word, or a piece of the verdict line's syntax, leaves
+    the verdict, its fields, a finding's kind and the recorded keys as they were: only the
+    texts of the parsed verdict are redacted."""
+    # A value equal to a kind and one that is a run of the line's own syntax.
+    values = ["security", '{"verdict": "findings", "findings": [{"key": "a"', "secret-in-the-text"]
+    said = {
+        "verdict": "findings",
+        "findings": [{"key": "a", "text": "leaks secret-in-the-text here", "kind": "security"}],
+    }
+    answer = "thinking about secret-in-the-text\n" + json.dumps(said) + "\n"
+    cleaned = entry.redact_answer(answer, values)
+    assert "secret-in-the-text" not in cleaned
+    result = entry._verdict(cleaned, "a" * 40)
+    assert result["outcome"] == "findings"
+    assert result["findings"] == [
+        {"key": "a", "text": f"leaks {entry.HIDDEN} here", "kind": "security"}
+    ]
+    # A verify round: a recorded key that a secret matches is still the key answered fixed.
+    recorded = ["redaction-alters-verdict"]
+    verify = {"verdict": "verify", "fixed": {recorded[0]: True}, "new": [], "evidence": ["ran"]}
+    cleaned = entry.redact_answer(json.dumps(verify), ["redaction-alters-verdict"], recorded)
+    assert entry._verdict(cleaned, "a" * 40, recorded)["outcome"] == "approved"

@@ -272,6 +272,67 @@ def redact(text: str, values: Sequence[str]) -> str:
     return "".join(kept)
 
 
+# The words of the verdict protocol (its fields, verdicts, kinds and the capacity line's): an
+# answer's text that is exactly one of them is never taken out, so that a secret's match can
+# change no verdict, field, finding's kind or recorded key (`redact_answer`).
+PROTOCOL = frozenset(
+    {
+        "verdict",
+        "approve",
+        "findings",
+        "verify",
+        "checked",
+        "evidence",
+        "key",
+        "text",
+        "kind",
+        "fixed",
+        "new",
+        "capacity",
+        "reset",
+        *BLOCKING,
+    }
+)
+
+
+def redact_answer(answer: str, values: Sequence[str], kept: Sequence[str] = ()) -> str:
+    """`answer` without `values` (`redact`), its verdict line read as JSON first: only the
+    texts in that document are redacted, each by itself, and one that is a protocol word or
+    one of `kept` (the recorded finding keys) is left, so that redaction never changes the
+    verdict's structure, a finding's kind, or which recorded finding is fixed. The lines
+    before it, and a last line that is not JSON, are redacted as text."""
+    if not values:
+        return answer
+    lines = answer.splitlines(keepends=True)
+    last = max((at for at, line in enumerate(lines) if line.strip()), default=None)
+    if last is None:
+        return redact(answer, values)
+    try:
+        said = json.loads(lines[last])
+    except (ValueError, RecursionError):
+        return redact(answer, values)
+    left = PROTOCOL | {key for key in kept if isinstance(key, str)}
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return value if value in left else redact(value, values)
+        if isinstance(value, Mapping):
+            return {clean(str(key)): clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, int | float) and not isinstance(value, bool):
+            plain = json.dumps(value)
+            return value if redact(plain, values) == plain else HIDDEN
+        return value
+
+    try:
+        verdict = json.dumps(clean(said), ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return redact(answer, values)
+    before = redact("".join(lines[:last]), values)
+    return before + verdict + "\n" + redact("".join(lines[last + 1 :]), values)
+
+
 def _without_token() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, TOKEN_FILE_ENV)}
 
@@ -728,6 +789,12 @@ def _run(argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str])
     return child.wait(), answer.decode(errors="replace")
 
 
+def _recorded(brief: Mapping[str, Any]) -> list[str]:
+    """The recorded finding keys a verify round's brief names, else none."""
+    recorded = brief.get("recorded")
+    return [str(key) for key in recorded] if isinstance(recorded, list) else []
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel."""
@@ -748,7 +815,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "")
         code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief))
-        answer = redact(answer, _secret_values())
+        answer = redact_answer(answer, _secret_values(), _recorded(brief))
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
