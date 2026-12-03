@@ -174,12 +174,13 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
     ]
     if mode == FIX:
         made["finding"] = detail
+        no_run = str(detail.get("finding", "")).startswith(NO_RUN)
         lines += [
             "Fix each finding listed in findings, and nothing else; if one is not caused by this "
             "change, say so for that finding and fix the others:"
             if detail.get("findings")
             else "Fix this finding and nothing else; if the change does not cause it, commit "
-            "nothing:",
+            "nothing" + (", unless it says no check ran:" if no_run else ":"),
             json.dumps(detail, indent=2, sort_keys=True),
         ]
         # Failed checks reach the brief by name only (from checking, or as merging's finding).
@@ -189,10 +190,10 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
                 "order, and read the output."
             )
-        if str(detail.get("finding", "")).startswith(NO_RUN):
+        if no_run:
             lines.append(
-                f"No check ran: a pushed new commit starts CI. Rebase on {work.base}, or make an "
-                "empty commit when it is up to date; the worker pushes it."
+                "No check ran, whatever caused that: a pushed new commit starts CI. Rebase on "
+                f"{work.base}, or make an empty commit when it is up to date; the worker pushes it."
             )
     if mode == REVIEW:
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)

@@ -286,8 +286,8 @@ def test_a_limit_that_passes_applies_the_declared_default_and_records_it() -> No
             one_timer(await k.idle_in(identifier, "checking"), ten_minutes)
             await k.clock.advance(ten_minutes)
             # The final limit is final-check's stay, which reads the provider once more.
-            one_timer(await k.idle_in(identifier, "final-check"), timedelta(minutes=1))
-            await k.clock.advance(timedelta(minutes=1))
+            one_timer(await k.idle_in(identifier, "final-check"), ten_minutes)
+            await k.clock.advance(ten_minutes)
             # The decision (table default: resume) sends it back to final-check, which is green.
             return await k.result(identifier)
 

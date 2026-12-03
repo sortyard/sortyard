@@ -1340,26 +1340,35 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         down = look(retry)
         assert down is not None and down["outcome"] == "dependency-unavailable"
         assert down["detail"]["need"] == DEPENDENCY
-        status[0] = False  # operational and no check run for the head: red, to push
-        red = look(retry)
+        status[0] = False  # operational: the retry's read waits on; no check run is red at the end
+        assert look(retry) is None
+        final = call("final-check")
+        red = look(final)
         assert red is not None and red["outcome"] == "red"
         assert red["detail"]["finding"] == NO_RUN + pull.head
         assert look(plain) is None  # only a limit's dispatch reads the status
+        status[0] = None  # unread in the final-check: no outcome, and no red for a runless head
+        assert look(final) is None
         config = WorkerConfig(agents={m: ["agent"] for m in ("build", "fix", "review")})
         work = Work(lane, REPOSITORY, {}, "main")
         text = brief("fix", work, {**retry, "detail": red["detail"]}, config)["text"]
         assert "starts CI" in text and "empty commit" in text and NO_RUN + pull.head in text
+        status[0] = False
         resumed = wait(waiting)  # operational: the wait ends and checking is read afresh
         assert resumed == {"outcome": "operational", "detail": {}}
         w.fake.check(w.repo, pull.head, "test", None)
-        assert look(retry) is None  # a head with a run is read the ordinary way
+        assert look(final) is None  # a head with a run is read the ordinary way
         # The final limit is a stay of its own, read like the retry: never a decision first.
         retries, last = table.state("checking").default, table.state("final-check").default
         assert retries and retries.to == "final-check" and last and last.to == "decision"
         assert table.state("final-check").next == table.state("checking").next
         status[0] = True
-        with monkeypatch.context() as unreadable:  # the checks cannot be read: outage found first
-            unreadable.setattr(w.port, "checks", MagicMock(side_effect=RuntimeError("no checks")))
-            down = look(retry)
-        assert down is not None and down["outcome"] == "dependency-unavailable"
+        with (
+            monkeypatch.context() as unreadable
+        ):  # GitHub cannot be read: the outage is found first
+            for port in ("checks", "token", "find_pull"):
+                unreadable.setattr(w.port, port, MagicMock(side_effect=RuntimeError(port)))
+            for stay in (retry, final):
+                down = look(stay)
+                assert down is not None and down["outcome"] == "dependency-unavailable"
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))

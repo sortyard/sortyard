@@ -71,7 +71,8 @@ SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
 DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Actions is down
-RERUN = "rerun-checks"  # the action of a checking limit's dispatch: the provider is read then
+RERUN = "rerun-checks"  # the action of the retry's dispatch: the provider is read then
+FINAL = "final-check"  # the stay of the final limit: the provider is read in every one of its looks
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # How many merges of the base on top of the reviewed commit are followed before giving up.
@@ -521,16 +522,20 @@ class CiAdapter(_Adapter):
 
     PERMISSIONS = WRITES
 
+    def observe(self, call: Payload) -> Observation:
+        # At a checking limit the provider's status is read before any GitHub call, whatever
+        # they would say; a status that was not read is never operational. No write restarts CI.
+        final = call.get("state") == FINAL
+        down = self._outage() if final or call.get("action") == RERUN else None
+        if down:
+            return Observation("dependency-unavailable", {"need": DEPENDENCY})
+        return super().observe({**call, "runless": down is False and final})
+
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        # At a checking limit the provider's status is read first, whatever the checks say; a
-        # status that was not read is never operational. No write here restarts CI.
-        down = self._outage() if call.get("action") == RERUN else None
-        if down:
-            return Observation("dependency-unavailable", {**seen, "need": DEPENDENCY})
         state, names = self._checks(token, target, pull)
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
@@ -539,7 +544,7 @@ class CiAdapter(_Adapter):
                 "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             )
         if state == "pending":
-            if down is False and not self._port.checks(token, target.repository, pull.head):
+            if call["runless"] and not self._port.checks(token, target.repository, pull.head):
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})

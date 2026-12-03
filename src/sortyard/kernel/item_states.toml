@@ -103,9 +103,12 @@
 #
 # dependency:github-actions (checking, final-check): at each checking limit the lane reads the CI
 # provider's status first; the final limit goes to final-check, a stay that reads it once more
-# before the decision. Not operational: the observation is dependency-unavailable, and the item
-# waits on that need. Operational and no check run for the head: red, and the fix pushes a new
-# commit. A status that cannot be read is never operational: the limit does what it did. The
+# before the decision. It has checking's limit and reads the status in every look, a decision's
+# resume included, so with the status unread the item is escalated after 40 minutes, as on main.
+# Not operational: the observation is dependency-unavailable, and the item waits on that need.
+# Operational and no check run for the head: red (in final-check only, so a table before version
+# 4 never has it), and the fix pushes a new commit. A status that cannot be read is never
+# operational: the limit does what it did. The
 # wait is polled and ends `operational` with a fresh checking stay; no GitHub write restarts CI
 # (SY-DEC-022). An item keeps the table it started on: one from before version 4 has no such
 # outcome, so its limits go as they did (an observation it lacks waits out the limit).
@@ -118,7 +121,8 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit; version 4 the first with final-check and the CI outage wait. An item keeps the rules of the version it started on.
+# back and ends at its limit; version 4 the first with final-check and the CI outage wait. An item
+# keeps the rules of the version it started on.
 version = 4
 
 [reasons]
@@ -167,7 +171,7 @@ next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting"
 
 [states.final-check]
 owner = "ci-adapter"
-limit = "1m"
+limit = "10m"
 default = { to = "decision" }
 reason = "checks-running"
 next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
