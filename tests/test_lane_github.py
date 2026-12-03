@@ -32,13 +32,13 @@ from sortyard.lane.github import (
     CiAdapter,
     GitHub,
     GitHubError,
-    HttpGitHub,
     MergeAdapter,
     RepositoryProbe,
     Target,
     Token,
     branch_of,
 )
+from sortyard.services.check_output import ROOM, CheckOutput
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
 
@@ -71,7 +71,7 @@ workflow-files = true
 @dataclass
 class World:
     fake: FakeGitHub
-    port: HttpGitHub
+    port: CheckOutput
     repo: FakeRepo
     checks: tuple[str, ...] | None = None  # the checks the lane names for the repository
 
@@ -94,7 +94,7 @@ class World:
 def world() -> Iterator[World]:
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        yield World(fake, HttpGitHub(APP_ID, PEM, base_url=url), fake.repo(REPO))
+        yield World(fake, CheckOutput(APP_ID, PEM, base_url=url), fake.repo(REPO))
     fake.verify()
 
 
@@ -113,6 +113,87 @@ def call(
         "action": action,
         "detail": detail,
     }
+
+
+def test_a_red_answer_carries_the_failed_checks_output_bounded_and_marked() -> None:
+    """Each failed check's conclusion, title, summary and the tail of its job's log are read
+    through the port; an unreadable log, a missing run and too many checks each say so, and the
+    finding string stays the same however the reading went."""
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        lines = b"".join(b"line %d\0\n" % n for n in range(1000))
+        output = {"title": "Lint", "summary": "S" * 5000}
+        w.fake.check(w.repo, pull.head, "lint", "failure", output=output, log=lines)
+        w.fake.check(w.repo, pull.head, "test", "failure", output={"title": "T"}, log=None)
+        w.fake.check(w.repo, pull.head, "docs", "failure")
+        ci = CiAdapter(w.port, w.target_of)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        docs, lint, test = red["detail"]["output"]
+        assert (lint["check"], lint["conclusion"], lint["title"]) == ("lint", "failure", "Lint")
+        assert lint["summary"] == "S" * 4000 + " [cut]"
+        tail = lint["log"].split("): ", 1)[1].split("\n")
+        assert tail[-1] == "line 999" and len(tail) == 200 and "\0" not in lint["log"]
+        assert len(lint["log"]) < 20_100
+        assert docs["summary"] == "(none given)" and docs["log"].startswith("unavailable")
+        assert test["summary"] == "(none given)" and test["log"].startswith("unavailable")
+        # The finding names the checks and nothing of what was read.
+        assert red["detail"]["finding"] == "checks failed: docs, lint, test"
+        # A run that is not listed says so; every failed check, however many, has its entry
+        # and its share of the output.
+        token = w.port.token(REPO, {"checks": "read"})
+        names = [f"c{n}" for n in range(205)]
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
+        many = w.port.failed_output(token, REPO, pull.head, [*names, "ghost"])
+        assert [e["check"] for e in many] == [*names, "ghost"]
+        assert (
+            sum(len(e.get("summary", "")) + len(e.get("log", "")) for e in many) < ROOM + 206 * 150
+        )
+        assert all(e["summary"].endswith("[cut]") for e in many[:-1])  # each had its share
+        ghost = w.port.failed_output(token, REPO, pull.head, ["ghost"])
+        assert ghost == [{"check": "ghost", "output": ghost[0]["output"]}]
+        assert "no run" in ghost[0]["output"]
+
+
+def test_checks_share_the_output_budget_and_a_cut_line_says_so() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "a", "failure", output={"summary": "A"}, log=b"x" * 25_000)
+        w.fake.check(w.repo, pull.head, "b", "failure", output={"summary": "B"}, log=b"short\n")
+        token = w.port.token(REPO, {"checks": "read"})
+        a, b = w.port.failed_output(token, REPO, pull.head, ["a", "b"])
+        assert a["log"].split("): ")[1].startswith("[cut] x") and a["summary"] == "A"
+        assert b["summary"] == "B" and b["log"].endswith("): short")
+        # A run that passed on a later look is not reported as the failure.
+        w.fake.check(w.repo, pull.head, "a", "success")
+        (again,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert "passed" in again["output"]
+
+
+def test_a_red_answer_with_many_long_failed_names_stays_under_the_configmap_limit() -> None:
+    with world() as w:
+        pull = w.open()
+        for n in range(256):
+            w.fake.check(w.repo, pull.head, f"{n:03}" + "\U0001f600" * 61, "failure")
+        red = CiAdapter(w.port, w.target_of)(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        sent = json.dumps(red["detail"], ensure_ascii=False).encode()
+        assert len(sent) < 400_000 and len(red["detail"]["output"]) == 256
+        assert len(red["detail"]["failed"]) == 256  # every name stays whole, for the repeat key
+
+
+def test_a_log_that_ends_early_is_unavailable_not_read() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test", "failure", log=b"x" * 100)
+        w.fake.short_logs = True
+        token = w.port.token(REPO, {"checks": "read"})
+        (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"])
+        assert entry["log"].startswith("unavailable: log not read")
 
 
 def test_the_ci_adapter_answers_green_red_and_nothing_while_pending() -> None:
@@ -733,7 +814,7 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        port = HttpGitHub(APP_ID, PEM, base_url=url)
+        port = CheckOutput(APP_ID, PEM, base_url=url)
         repo = fake.repo(REPO)
         fake.repo("walwarden/deploy")
         token = port.token(REPO, {"contents": "read", "pull_requests": "read"})
@@ -973,3 +1054,157 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+def test_fitting_output_is_not_cut_and_a_cut_log_is_marked() -> None:
+    from sortyard.services import check_output as co
+
+    mine = [
+        {"summary": "s" * 4000, "tail": "l" * 15_000},
+        {"summary": "s" * 4000, "tail": "l" * 5},
+    ]
+    co._share(mine)
+    assert len(mine[0]["tail"]) == 15_000 and len(mine[0]["summary"]) == 4000
+    big = [{"summary": "s", "tail": "l" * 20_000} for _ in range(5)]
+    co._share(big)
+    assert all(e["tail"].startswith("[cut] ") for e in big)
+    assert sum(len(e["summary"]) + len(e["tail"]) for e in big) <= ROOM + 30
+
+
+def test_a_log_tail_keeps_blank_lines_a_null_title_is_marked_and_names_stay_whole() -> None:
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        log = b"old\n" + b"\n" * 200
+        w.fake.check(w.repo, pull.head, "a", "failure", output={"title": None}, log=log)
+        for n in range(51):
+            w.fake.check(w.repo, pull.head, f"c{n}", "failure", output={"summary": "x"})
+        token = w.port.token(REPO, {"checks": "read"})
+        (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert a["title"] == "(none given)" and "old" not in a["log"]
+        assert a["log"].split("): ")[1] == "\n" * 199
+        names = [f"c{n}" for n in range(51)]
+        entries = w.port.failed_output(token, REPO, pull.head, names)
+        assert [e["check"] for e in entries] == names  # the last one's output is read too
+        assert entries[-1]["summary"] == "x"
+
+
+def test_the_deadline_holds_when_a_read_never_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        release = threading.Event()
+        monkeypatch.setattr(check_output, "SECONDS", 0.3)
+        real = check_output.CheckOutput._gather
+
+        def stuck(self: Any, *args: Any) -> Any:
+            if args[-2] > 0:
+                release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_gather", stuck)
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test", "failure")
+        token = w.port.token(REPO, {"checks": "read"})
+        began = time.monotonic()
+        (entry,) = w.port.failed_output(token, REPO, pull.head, ["test"])
+        release.set()
+        assert time.monotonic() - began < 2 and "not read" in entry["output"]
+
+
+def test_a_deadline_keeps_what_was_read_and_marks_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        release, reads = threading.Event(), []
+        monkeypatch.setattr(check_output, "SECONDS", 0.5)
+        real = check_output.CheckOutput._log
+
+        def second_stalls(self: Any, *args: Any) -> Any:
+            reads.append(args)
+            if len(reads) == 2:
+                release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_log", second_stalls)
+        pull = w.open()
+        for name in ("a", "b", "c"):
+            w.fake.check(w.repo, pull.head, name, "failure", output={"title": name}, log=b"seen\n")
+        token = w.port.token(REPO, {"checks": "read"})
+        a, b, c = w.port.failed_output(token, REPO, pull.head, ["a", "b", "c"])
+        release.set()
+        assert a["log"].endswith("): seen") and a["title"] == "a"
+        assert b["title"] == "b" and b["log"].startswith("unavailable: not read")
+        assert c["title"] == "c" and c["log"].startswith("unavailable: not read")
+
+
+def test_a_refused_log_token_is_asked_for_once_and_not_cut_as_log_text() -> None:
+    with world() as w:  # the installation grants no Actions permission
+        pull = w.open()
+        names = [f"c{n}" for n in range(20)]
+        for name in names:
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": "x" * 4000})
+        token = w.port.token(REPO, {"checks": "read"})
+        before = len(w.fake.minted())
+        entries = w.port.failed_output(token, REPO, pull.head, names)
+        assert len(w.fake.minted()) - before <= 1
+        logs = {e["log"] for e in entries}
+        assert len(logs) == 1 and logs.pop().startswith("unavailable: ")
+
+
+def test_a_log_that_needs_little_leaves_the_summary_its_room() -> None:
+    from sortyard.services import check_output as co
+
+    mine = [{"summary": "s" * 4000, "tail": "l"} for _ in range(6)]
+    co._share(mine)
+    assert all(len(e["summary"]) >= 3990 and e["tail"] == "l" for e in mine)
+    assert sum(len(e["summary"]) + len(e["tail"]) for e in mine) <= ROOM
+
+
+def test_the_budget_never_underflows_and_a_log_that_says_unavailable_is_still_log_text() -> None:
+    from sortyard.services import check_output as co
+
+    many = [{"summary": "s" * 4000} for _ in range(5000)]
+    co._share(many)
+    assert sum(len(e["summary"]) for e in many) < 5000 * 20
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "a", "failure", log=b"unavailable: " + b"x" * 30_000)
+        token = w.port.token(REPO, {"checks": "read"})
+        (a,) = w.port.failed_output(token, REPO, pull.head, ["a"])
+        assert "(data): " in a["log"] and len(a["log"]) < ROOM + 200
+
+
+def test_a_stalled_log_costs_no_check_its_conclusion_or_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from sortyard.services import check_output
+
+    with world() as w:
+        w.fake.granted[REPO.split("/")[0]]["actions"] = "read"
+        release = threading.Event()
+        monkeypatch.setattr(check_output, "SECONDS", 0.5)
+        real = check_output.CheckOutput._log
+
+        def stalls(self: Any, *args: Any) -> Any:
+            release.wait(10)
+            return real(self, *args)
+
+        monkeypatch.setattr(check_output.CheckOutput, "_log", stalls)
+        pull = w.open()
+        for name in ("a", "b", "c"):
+            w.fake.check(w.repo, pull.head, name, "failure", output={"summary": name + "!"})
+        token = w.port.token(REPO, {"checks": "read"})
+        entries = w.port.failed_output(token, REPO, pull.head, ["a", "b", "c"])
+        release.set()
+        assert [e["summary"] for e in entries] == ["a!", "b!", "c!"]
+        assert all(e["conclusion"] == "failure" for e in entries)

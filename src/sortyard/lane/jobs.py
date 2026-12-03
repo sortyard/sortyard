@@ -37,11 +37,7 @@ from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
 # Labels: a Job's pods carry its name; a Job and what it created carry the item and dispatch.
-JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (
-    "sortyard.dev/job",
-    "sortyard.dev/item",
-    "sortyard.dev/dispatch",
-)
+JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (f"sortyard.dev/{k}" for k in ("job", "item", "dispatch"))
 # The annotation of a per-job secret that says when its token was minted.
 MINTED = "sortyard.dev/token-minted-at"
 # The container whose termination message is the Job's result.
@@ -211,9 +207,8 @@ class KubeJobs:
         if job is None:
             return None
         phase = _phase(job)
-        if phase == RUNNING:
-            return JobStatus(RUNNING)
-        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+        pods = self._labelled(f"{self._core}/pods", JOB_LABEL, name) if phase != RUNNING else ()
+        for pod in pods:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:

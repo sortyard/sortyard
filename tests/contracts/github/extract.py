@@ -27,6 +27,7 @@ OPERATIONS = (
     ("get", "/repos/{owner}/{repo}/pulls/{pull_number}"),
     ("get", "/repos/{owner}/{repo}/branches/{branch}"),
     ("get", "/repos/{owner}/{repo}/commits/{ref}/check-runs"),
+    ("get", "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/update-branch"),
     ("put", "/repos/{owner}/{repo}/pulls/{pull_number}/merge"),
     ("get", "/repos/{owner}/{repo}/git/matching-refs/{ref}"),

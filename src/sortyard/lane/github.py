@@ -161,6 +161,8 @@ class GitHub(Protocol):
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
 
+    def failed_output(self, token: Token, repository: str, sha: str, names: list[str]) -> Any: ...
+
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
 
@@ -315,8 +317,7 @@ class HttpGitHub:
             raise
 
     def find_pull(self, token: Token, repository: str, branch: str) -> Pull | None:
-        owner = repository.split("/", 1)[0]
-        query = {"head": f"{owner}:{branch}", "state": "all", "per_page": 100}
+        query = {"head": f"{repository.split('/', 1)[0]}:{branch}", "state": "all", "per_page": 100}
 
         def newest(reply: Any) -> tuple[int | None, int]:
             numbers = sorted((each["state"] == "open", int(each["number"])) for each in reply)
@@ -344,7 +345,7 @@ class HttpGitHub:
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]:
         def shape(reply: Any) -> tuple[int, list[Check]]:
-            runs = [
+            return int(reply["total_count"]), [
                 Check(
                     str(run["name"]),
                     str(run["status"]),
@@ -353,14 +354,14 @@ class HttpGitHub:
                 )
                 for run in reply["check_runs"]
             ]
-            return int(reply["total_count"]), runs
 
         found: list[Check] = []
         page = 1
         while True:
-            query = {"per_page": 100, "page": page}
             path = f"/repos/{repository}/commits/{sha}/check-runs"
-            total, runs = self._read(shape, "GET", path, token, query=query)
+            total, runs = self._read(
+                shape, "GET", path, token, query={"per_page": 100, "page": page}
+            )
             found += runs
             if not runs or len(found) >= total:
                 return tuple(found)
@@ -485,10 +486,7 @@ class _Adapter:
             return False
         return True
 
-    def _look(
-        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
-    ) -> Observation:
-        raise NotImplementedError
+    _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
@@ -496,10 +494,8 @@ class _Adapter:
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
-        latest: dict[str, Check] = {}
         runs = self._port.checks(token, target.repository, pull.head)
-        for run in sorted(runs, key=lambda run: run.at):
-            latest[run.name] = run
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
@@ -524,9 +520,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            return Observation(
-                "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            )
+            output = self._port.failed_output(token, target.repository, pull.head, names)
+            found = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
+            return Observation("red", {**seen, **found, "output": output})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
@@ -557,12 +553,10 @@ class MergeAdapter(_Adapter):
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
+            pair = self._port.parents(token, repository, sha)
+            if len(pair) != 2 or not self._port.on_branch(token, repository, pull.base, pair[1]):
                 return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            sha = parents[0]
+            sha = pair[0]
         return bool(sha == reviewed)
 
     def _look(
