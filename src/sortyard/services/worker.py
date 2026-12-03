@@ -223,13 +223,11 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         return _verified(verdict, head, recorded)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
-        _evidenced(verdict, APPROVAL_EVIDENCE)
+        said = {part: _texts(verdict.get(part)) for part in APPROVAL_EVIDENCE}
+        _evidenced(said, APPROVAL_EVIDENCE)
         return _fitted(
             {"outcome": "approved", "head": head}
-            | {
-                part: [str(entry)[:TEXT_LIMIT] for entry in verdict[part]]
-                for part in APPROVAL_EVIDENCE
-            }
+            | {part: [entry[:TEXT_LIMIT] for entry in said[part]] for part in APPROVAL_EVIDENCE}
         )
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
@@ -273,6 +271,24 @@ def _fitted(result: dict[str, Any]) -> dict[str, Any]:
             break
         result[part][at] = entry[: len(entry) * 9 // 10]
     return result
+
+
+# A surrogate code point: in a str (JSON decoding joins a valid pair) it is always unpaired.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def storable(text: str) -> str:
+    """`text` as the ledger can store it in a JSON document: without NUL, which PostgreSQL's
+    jsonb refuses, and with each unpaired surrogate, which UTF-8 cannot encode, replaced."""
+    return _SURROGATE.sub("\ufffd", text.replace("\x00", ""))
+
+
+def _texts(said: Any) -> Any:
+    """`said`, when it is a list, with each text entry made storable and stripped of its
+    padding, so that cutting it to a length never leaves only whitespace; else `said`."""
+    if not isinstance(said, list):
+        return said
+    return [storable(entry).strip() if isinstance(entry, str) else entry for entry in said]
 
 
 def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:

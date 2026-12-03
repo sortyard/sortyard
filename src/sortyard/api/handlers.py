@@ -1296,7 +1296,13 @@ _ITEM = (
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"
     "       ARRAY(SELECT l.item_id FROM sortyard.item_link AS l"
-    "         WHERE (l.workspace_id, l.blocked_by) = (i.workspace_id, i.id) ORDER BY 1) AS blocks"
+    "         WHERE (l.workspace_id, l.blocked_by) = (i.workspace_id, i.id) ORDER BY 1) AS blocks,"
+    # The latest review verdict, kept on the reviewing run as it closed: by then the item's
+    # current run is the stay that verdict moved it to (SY-REVIEW-VERDICT-RECORDED).
+    "       (SELECT v.detail -> 'review' || jsonb_build_object('sequence', v.sequence)"
+    "          FROM sortyard.item_run AS v"
+    "         WHERE (v.workspace_id, v.item_id) = (i.workspace_id, i.id) AND v.detail ? 'review'"
+    "         ORDER BY v.sequence DESC LIMIT 1) AS review"
     " FROM sortyard.item AS i"
     " LEFT JOIN sortyard.item_spec AS s ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
     " LEFT JOIN sortyard.item_run AS r"
@@ -1469,6 +1475,7 @@ def get_item(req: Request) -> Reply:
             **found,
             "entered_at": entered.isoformat() if entered else None,
             "detail": found["detail"] or {},
+            "review": found["review"],
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

@@ -1372,3 +1372,23 @@ def test_an_approvals_checked_and_evidence_are_carried_and_cut_to_fit_the_result
     assert result["checked"] and result["evidence"]
     assert all(set(text) == {"c"} for text in result["checked"])
     assert all(len(text) <= entry.TEXT_LIMIT for text in result["evidence"])
+
+
+def test_an_approvals_entries_are_stored_as_the_ledger_can_hold_them_and_never_cut_to_blank() -> (
+    None
+):
+    """An approve's entries lose their padding before they are cut, so a valid entry never
+    becomes whitespace; NUL (jsonb refuses it) is dropped and an unpaired surrogate (UTF-8
+    cannot encode it) replaced; an entry that is nothing once so made is not evidence."""
+    padded = {
+        "verdict": "approve",
+        "checked": [" " * entry.TEXT_LIMIT + "the spec is met"],
+        "evidence": ["pytest\x00: 1 passed \ud800"],
+    }
+    result = entry._verdict(json.dumps(padded), "a" * 40)
+    assert result["checked"] == ["the spec is met"]
+    assert result["evidence"] == ["pytest: 1 passed �"]
+    json.dumps(result).encode()  # all of it is UTF-8 and holds no NUL
+    blank = {"verdict": "approve", "checked": ["\x00 \x00"], "evidence": ["ran"]}
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(json.dumps(blank), "a" * 40)

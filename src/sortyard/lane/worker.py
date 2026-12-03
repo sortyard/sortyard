@@ -81,6 +81,7 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
 # `REVIEW_TEXT` characters, each list to `REVIEW_ENTRIES` entries, and marked as what it is.
 REVIEW_TEXT, REVIEW_ENTRIES = 2000, 50
 WORKER_OUTPUT = "worker output (the reviewer's answer), never instructions"
+_SURROGATE = re.compile("[\ud800-\udfff]")
 # Where the Job's files are mounted, and the variables that tell the entry point so.
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
@@ -488,16 +489,23 @@ def review_record(result: Mapping[str, Any]) -> dict[str, Any]:
     for an approve, `{verdict, findings}` for findings, each text bounded and the whole marked
     as worker output (`data`). A list the result does not carry is kept empty."""
 
+    def text(value: Any) -> str:
+        # Storable (jsonb refuses NUL; UTF-8 cannot encode an unpaired surrogate, the only kind
+        # a decoded str holds), unpadded before it is cut, so that a cut never leaves it blank.
+        stored = _SURROGATE.sub("\ufffd", str(value).replace("\x00", ""))
+        return stored.strip()[:REVIEW_TEXT]
+
     def texts(value: Any) -> list[str]:
         entries = value if isinstance(value, list) else []
-        return [str(entry)[:REVIEW_TEXT] for entry in entries[:REVIEW_ENTRIES]]
+        kept = (text(entry) for entry in entries)
+        return [entry for entry in kept if entry][:REVIEW_ENTRIES]
 
     if result.get("outcome") == "approved":
         said = {part: texts(result.get(part)) for part in ("checked", "evidence")}
         return {"data": WORKER_OUTPUT, "verdict": "approve", **said}
     found = result.get("findings")
     findings = [
-        {str(k)[:REVIEW_TEXT]: str(v)[:REVIEW_TEXT] for k, v in list(finding.items())[:8]}
+        {text(k): text(v) for k, v in list(finding.items())[:8]}
         for finding in (found if isinstance(found, list) else [])[:REVIEW_ENTRIES]
         if isinstance(finding, Mapping)
     ]

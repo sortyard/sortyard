@@ -600,6 +600,26 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
         assert observed is None or "review" not in observed["detail"]
 
 
+def test_a_review_record_holds_only_text_the_ledger_can_store_and_no_entry_cut_to_blank() -> None:
+    """The record drops NUL (PostgreSQL's jsonb refuses it) and replaces an unpaired surrogate
+    (UTF-8 cannot encode it), so the transition that keeps it is not refused; and an entry
+    loses its padding before it is cut, so it never ends up whitespace."""
+    approved = review_record(
+        {
+            "outcome": "approved",
+            "checked": [" " * REVIEW_TEXT + "no secret reaches the log", "\x00 "],
+            "evidence": ["pytest\x00: 12 passed \ud800"],
+        }
+    )
+    assert approved["checked"] == ["no secret reaches the log"]
+    assert approved["evidence"] == ["pytest: 12 passed \ufffd"]
+    found = review_record(
+        {"outcome": "findings", "findings": [{"key": "k\x00", "text": "\udc00" + " " * 3000}]}
+    )
+    assert found["findings"] == [{"key": "k", "text": "\ufffd"}]
+    json.dumps([approved, found]).encode()  # all of it is UTF-8
+
+
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
     None
 ):

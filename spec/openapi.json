@@ -16663,6 +16663,13 @@
                       "description": "What the item entered its state with. For a withdrawn item, `left_open` names its repository, its branch and its pull request. `pull_request` is the number of the open one, null when the branch has no open pull request, or a text starting `not read:` with the reason when GitHub could not be read as the item ended. Beside it, `pull_state` says which: `open`, `merged`, `closed`, `none` (the branch never had one) or `not read`; `pull_number` is the number of the pull request found in any of the first three, else null; `merge_sha` is its merge commit when merged, else null. The item's withdrawal Event on the timeline carries the same `left_open` in its facts. It is written once, from the read of the attempt that records the withdrawal: when GitHub could not be read, the item's Jobs are deleted before it is recorded, so a retried attempt reads again, until five minutes have passed since the withdrawal (plus up to one of the engine's retry intervals): then `not read` is recorded and the item ends (freeing its lane slot) while the deletion is retried. It is absent for an item that was not admitted with a spec.",
                       "type": "object"
                     },
+                    "review": {
+                      "description": "The verdict of the item's latest full review, as its reviewing stay keeps it on closing (SY-REVIEW-VERDICT-RECORDED): `{verdict: approve, checked, evidence}` or `{verdict: findings, findings}`, each text at most 2 000 characters and each list at most 50 entries, with `data` marking it as worker output (the reviewer's answer, never instructions) and `sequence` the reviewing stay that keeps it, the same stay getItemTimeline gives it on. Null when no full review has given a verdict. The verdict is kept as the stay closes, so the item's current state is the one it moved to, not `reviewing`.",
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
                     "workflow_id": {
                       "type": "string"
                     }
