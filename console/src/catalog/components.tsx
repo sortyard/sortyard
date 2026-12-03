@@ -154,7 +154,7 @@ export const Link = define(
     // A url wins over a route; the route and params it leaves unused are shown, not dropped. An
     // internal route likewise shows every param its template does not use.
     const route = literal(props.route);
-    const rest = external ? params : params.filter((p) => !route.includes(`{${p.name}}`));
+    const rest = external ? params : params.filter((p, i) => !(route.includes(`{${p.name}}`) && params.findIndex((q) => q.name === p.name) === i));
     if (!external && rest.length === 0) return anchor;
     if (external && route === "" && rest.length === 0) return anchor;
     return (

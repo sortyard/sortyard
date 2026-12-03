@@ -16,7 +16,14 @@ function initialTheme(): "light" | "dark" {
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
 function routeFromHash(): string {
-  return decodeURIComponent(window.location.hash.replace(/^#/, "")).replace(/^\/+/, "");
+  const raw = window.location.hash.replace(/^#/, "");
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // A malformed percent escape is shown as typed, not a crash.
+  }
+  return decoded.replace(/^\/+/, "");
 }
 
 export function Shell({

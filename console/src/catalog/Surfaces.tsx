@@ -8,8 +8,9 @@ import { catalog } from "./registry";
 // aria-label) that the catalog schema rejects, and they would bypass text.tsx. A component carrying
 // any key outside the schema's own is refused before the processor sees it.
 function refuseUndeclaredProps(messages: unknown[]) {
-  for (const m of messages as { updateComponents?: { components?: Record<string, unknown>[] } }[]) {
-    for (const c of m?.updateComponents?.components ?? []) {
+  type Msg = { updateComponents?: { components?: Record<string, unknown>[] }; createSurface?: { components?: Record<string, unknown>[] } };
+  for (const m of messages as Msg[]) {
+    for (const c of [...(m?.updateComponents?.components ?? []), ...(m?.createSurface?.components ?? [])]) {
       const impl = catalog.components.get(String(c?.component));
       if (!impl) continue;
       const allowed = new Set(["id", "component", ...Object.keys((impl.schema as unknown as { shape: object }).shape)]);

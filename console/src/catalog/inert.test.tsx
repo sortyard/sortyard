@@ -40,12 +40,19 @@ function surface(entry: RegistryEntry, props: Record<string, unknown>, data?: Re
 const BENIGN_HREF = "#/p/x1";
 const ALLOWED_TAGS = new Set(["div", "span", "p", "h2", "h3", "h4", "a"]);
 
-// Tags other than span/a (which may carry fallback text) must match the same surface rendered
-// with a benign value in place of the hostile one: the hostile string adds no element.
+// Every element, with every attribute and value, must match the same surface rendered with a
+// benign value in place of the hostile one: the hostile string adds no element or attribute.
 function shape(container: HTMLElement): string[] {
-  return Array.from(container.querySelectorAll("*"))
-    .map((el) => el.tagName.toLowerCase())
-    .filter((t) => t !== "span" && t !== "a");
+  return Array.from(container.querySelectorAll("*")).map(
+    (el) =>
+      el.tagName.toLowerCase() +
+      "[" +
+      Array.from(el.attributes)
+        .map((a) => `${a.name}=${a.value}`)
+        .sort()
+        .join(";") +
+      "]",
+  );
 }
 
 function assertInert(container: HTMLElement, hostile: string, baseline: string[], allowLink = false) {
@@ -102,7 +109,11 @@ describe.each(REGISTRY)("$name", (entry) => {
     for (const via of ["literal", "path"] as const) {
       test.each(HOSTILE)(`params.${prop} (${via}) %s`, (h) => {
         const value = via === "literal" ? h : { "@path": "/h" };
-        const baseline = baselineShape(entry, entry.base, { h });
+        const baseline = baselineShape(
+          entry,
+          { ...entry.base, params: [{ name: "id", [prop]: "not a segment" }] },
+          { h },
+        );
         const { container } = render(
           <Surfaces messages={surface(entry, { ...entry.base, params: [{ name: "id", [prop]: value }] }, { h })} />,
         );
@@ -223,5 +234,30 @@ describe("the shipped App", () => {
     const { container } = render(<Overview session={{ workspace_id: "<b>w</b>@here", role: "operator", project_id: null, expires_at: "" }} />);
     expect(container.textContent).toContain("<b>w</b>@here");
     expect(container.querySelector("b")).toBeNull();
+  });
+});
+
+describe("findings (round 2)", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  test("@accessibility inline in createSurface is refused", () => {
+    const msgs = surface(REGISTRY.find((e) => e.name === "Text")!, {});
+    (msgs[0] as any).createSurface.components = [{ id: "root", component: "Text", text: "a", "@accessibility": { label: "@here" } }]; // eslint-disable-line @typescript-eslint/no-explicit-any
+    expect(() => render(<Surfaces messages={msgs} />)).toThrow(/@accessibility/);
+  });
+  test("a repeated route param keeps the shadowed value as text", () => {
+    const { container } = render(
+      <Surfaces messages={surface(link, { label: "go", route: "/p/{id}", params: [{ name: "id", value: "@here" }, { name: "id", value: "x1" }] })} />,
+    );
+    expect(container.textContent).toContain("@here");
+  });
+  test("a lone surrogate param does not throw", () => {
+    expect(routeHref("/p/{id}", [{ name: "id", value: "\ud800" }])).toBeNull();
+  });
+  test("a malformed hash does not crash the shell", async () => {
+    const { Shell } = await import("../shell/Shell");
+    window.location.hash = "#/%";
+    const { container } = render(<Shell session={{ workspace_id: "w", role: "operator", project_id: null, expires_at: "" }} onSignOut={() => {}} />);
+    expect(container.textContent).toContain("Sortyard");
+    window.location.hash = "";
   });
 });

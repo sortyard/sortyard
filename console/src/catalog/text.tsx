@@ -36,12 +36,18 @@ const PARAM = /^[A-Za-z0-9._~-]+$/;
 export function routeHref(template: unknown, params: { name: string; value: unknown }[]): string | null {
   const t = literal(template);
   if (!ROUTE.test(t) || t.includes("//") || t.split("/").some((seg) => seg === "." || seg === "..")) return null;
-  const byName = new Map(params.map((p) => [p.name, literal(p.value)]));
+  // A repeated name uses its first value; Link shows the later ones as text.
+  const byName = new Map<string, string>();
+  for (const p of params) if (!byName.has(p.name)) byName.set(p.name, literal(p.value));
   let ok = true;
   const path = t.replace(/\{([A-Za-z][A-Za-z0-9_]*)\}/g, (_m, name: string) => {
     const v = byName.get(name);
-    if (v === undefined || !PARAM.test(v) || v === "." || v === "..") ok = false;
-    return encodeURIComponent(v ?? "");
+    if (v === undefined || !PARAM.test(v) || v === "." || v === "..") {
+      ok = false;
+      return "";
+    }
+    // PARAM admits only unreserved characters, so encoding is the identity; it cannot throw here.
+    return encodeURIComponent(v);
   });
   if (!ok || /[{}]/.test(path)) return null;
   return `#${path}`;
