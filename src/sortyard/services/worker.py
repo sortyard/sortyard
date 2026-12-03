@@ -119,6 +119,11 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# What holds the agent container's secrets (JSON `{"env": [names], "files": [paths]}`): their
+# values are taken out of the answer before it is sealed, so a reviewer's verdict (kept on the
+# item and shown) never carries a lane or model credential. A value shorter than `SECRET_MIN`
+# is not a credential and is left: replacing it would cut ordinary words out of the answer.
+SECRETS_ENV, SECRET_MIN, HIDDEN = "SORTYARD_SECRETS", 8, "[secret]"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -175,6 +180,31 @@ def scrub(text: str, token: str) -> str:
     """`text` without the token, plain or as git sends it."""
     for hidden in (token, _basic(token)) if token else ():
         text = text.replace(hidden, "***")
+    return text
+
+
+def _secret_values() -> list[str]:
+    """The values of the agent container's secrets (`SECRETS_ENV`), longest first."""
+    try:
+        named = json.loads(os.environ.get(SECRETS_ENV) or "{}")
+    except ValueError:
+        named = {}
+    named = named if isinstance(named, Mapping) else {}
+    values = [os.environ.get(str(name), "") for name in named.get("env") or ()]
+    for path in named.get("files") or ():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            values.append(pathlib.Path(str(path)).read_text())
+    found = {part for value in values for part in (value, value.strip()) if part}
+    return sorted((v for v in found if len(v) >= SECRET_MIN), key=len, reverse=True)
+
+
+def redact(text: str, values: Sequence[str]) -> str:
+    """`text` without any of `values`, plain or as a JSON string carries it."""
+    for value in values:
+        for form in dict.fromkeys(
+            (value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1])
+        ):
+            text = text.replace(form, HIDDEN)
     return text
 
 
@@ -654,6 +684,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "")
         code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief))
+        answer = redact(answer, _secret_values())
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)

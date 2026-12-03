@@ -1392,3 +1392,44 @@ def test_an_approvals_entries_are_stored_as_the_ledger_can_hold_them_and_never_c
     blank = {"verdict": "approve", "checked": ["\x00 \x00"], "evidence": ["ran"]}
     with pytest.raises(entry.WorkerError):
         entry._verdict(json.dumps(blank), "a" * 40)
+
+
+def test_the_lane_and_model_credentials_the_reviewer_holds_never_reach_its_verdict(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A reviewer that copies the secrets it was given (a variable, a mounted login file) into
+    its approval's evidence and a finding: the result holds neither value, plain or escaped."""
+    bare = make_remote(tmp_path)
+    push_branch(tmp_path, bare, "fix.txt")
+    login = tmp_path / "auth.json"
+    login.write_text('{"tokens": "LOGIN-VALUE-1234"}\n')
+    script = tmp_path / "leak.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "key = os.environ['MODEL_API_KEY']\n"
+        f"login = open({str(login)!r}).read()\n"
+        "said = {'verdict': sys.argv[1], 'checked': ['env: ' + key], 'evidence': [login],\n"
+        "        'findings': [{'key': 'leak', 'text': key + ' ' + login}]}\n"
+        "if sys.argv[1] == 'approve':\n"
+        "    del said['findings']\n"
+        "print('the key is', key)\n"
+        "print(json.dumps(said))\n"
+    )
+    told = {"SORTYARD_SECRETS": json.dumps({"env": ["MODEL_API_KEY"], "files": [str(login)]})}
+    for verdict in ("approve", "findings"):
+        review = brief(bare, "review", [sys.executable, str(script), verdict])
+        status, text = run_worker(tmp_path / f"job-{verdict}", review, agent_env=told)
+        assert status == 0
+        result = json.loads(text)
+        assert result["outcome"] == ("approved" if verdict == "approve" else "findings")
+        for value in ("model-key-for-the-agent", "LOGIN-VALUE-1234"):
+            assert value not in text, verdict
+        assert entry.HIDDEN in text
+
+
+def test_the_redactor_takes_out_each_secret_as_text_and_as_json_carries_it() -> None:
+    values = ['a "quoted"\nsecret', "plain-secret-value"]
+    answer = json.dumps({"evidence": [values[0], "x plain-secret-value y"]})
+    cleaned = entry.redact(answer, values)
+    assert "secret" not in cleaned.replace(entry.HIDDEN, "")
+    assert json.loads(cleaned) == {"evidence": [entry.HIDDEN, f"x {entry.HIDDEN} y"]}

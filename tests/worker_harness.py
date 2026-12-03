@@ -174,7 +174,12 @@ def seen(root: pathlib.Path, name: str = "seen") -> dict[str, Any]:
 
 
 def run_worker(
-    root: pathlib.Path, brief: dict[str, Any], token: str = TOKEN, *, token_in: str = "file"
+    root: pathlib.Path,
+    brief: dict[str, Any],
+    token: str = TOKEN,
+    *,
+    token_in: str = "file",
+    agent_env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -183,9 +188,10 @@ def run_worker(
     failed init container ends the pod.
 
     With `token_in="env"` the token is instead put in the environment of all three, the agent
-    step included: the worst a deployment could do.
+    step included: the worst a deployment could do. `agent_env` is added to the agent's.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
+    untrusted.update(agent_env or {})
     status, text = 0, ""
     for step in ("clone", "agent", "push"):
         done = subprocess.run(

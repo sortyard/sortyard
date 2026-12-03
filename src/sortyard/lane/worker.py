@@ -88,6 +88,10 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The agent container's list of what holds a secret (JSON: the names of its secret variables,
+# the paths of its mounted credential files; never a value), so that its entry point can take
+# their values out of the answer before it is sealed, kept, and shown.
+SECRETS_ENV = "SORTYARD_SECRETS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -410,6 +414,11 @@ def manifest(
         for _ in mounted
     ]
 
+    hidden = {
+        "env": [entry["name"] for entry in lane_secrets],
+        "files": [mount["mountPath"] for mount in mounted],
+    }
+
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
         return {
             "name": step,
@@ -426,7 +435,15 @@ def manifest(
         "automountServiceAccountToken": False,
         "initContainers": [container(CLONE, holds_token, trusted)],
         "containers": [
-            container(AGENT, [*lane_secrets, {"name": LIMIT_ENV, "value": str(deadline)}], mounted),
+            container(
+                AGENT,
+                [
+                    *lane_secrets,
+                    {"name": LIMIT_ENV, "value": str(deadline)},
+                    {"name": SECRETS_ENV, "value": json.dumps(hidden)},
+                ],
+                mounted,
+            ),
             container(RESULT_CONTAINER, holds_token, trusted),
         ],
         "volumes": [

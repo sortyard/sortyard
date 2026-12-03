@@ -1479,6 +1479,10 @@ def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_chang
         )
         assert "sk-STORED-VALUE" not in held
         assert base64.b64encode(b"sk-STORED-VALUE").decode() not in held
+        # The agent's entry point is told which variables hold a secret (names, never values),
+        # so it can take their values out of the answer a reviewer gives.
+        hidden = json.loads(spec["env"]["SORTYARD_SECRETS"]["value"])
+        assert "ANTHROPIC_API_KEY" in hidden["env"] and hidden["files"] == []
 
 
 @requires_postgres
@@ -1502,6 +1506,8 @@ def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: 
         }
         assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
         assert "LOGIN-VALUE" not in json.dumps(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        hidden = json.loads(spec["env"]["SORTYARD_SECRETS"]["value"])
+        assert hidden["files"] == ["/home/worker/.codex/auth.json"]
 
 
 def _slot_of(w: World, name: str) -> str:
