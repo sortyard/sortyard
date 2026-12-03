@@ -13,6 +13,7 @@ import asyncio
 import functools
 import pathlib
 import re
+import secrets
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -21,7 +22,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from sortyard.api import handlers, permissions
+from sortyard.api import auth, handlers, permissions
 from sortyard.engine import Engine, Registry
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import time_skipping_engine
@@ -446,6 +447,33 @@ def test_a_labels_match_does_not_shadow_another_credential(
     of it unmasked by taking in its BEGIN line or scheme word."""
     masked = handlers._masked(text)
     assert not [secret for secret in secrets if secret in masked], masked
+
+
+def test_a_sortyard_token_is_masked_wherever_it_stands() -> None:
+    """Sortyard's own session and service tokens (auth.TOKEN_PREFIX) are masked."""
+    token = auth.TOKEN_PREFIX + secrets.token_urlsafe(32)
+    for text in (f"finding: the log printed {token} here", f"https://{token}@host/r", token):
+        masked = handlers._masked(text)
+        assert token[3:] not in masked and handlers.MASK in masked, masked
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ('{"api_token": "opaque value with spaces"}', '{"api_token": "'),
+        ("{'client_secret': 'two words'}", "{'client_secret': '"),
+        ('"password" = "a b\\" c d"', '"password" = "'),
+        ('"token": "Bearer opaque value here"', '"token": "Bearer '),
+    ],
+)
+def test_a_quoted_credential_is_masked_to_its_closing_quote(text: str, kept: str) -> None:
+    """A quoted label (a JSON field name) is read, and its quoted value is masked whole, past
+    any whitespace in it, up to its closing quote."""
+    masked = handlers._masked(text)
+    assert masked.startswith(kept + handlers.MASK), masked
+    assert not [
+        word for word in ("opaque", "value", "spaces", "two", "words", "c d") if word in masked
+    ]
 
 
 def test_a_check_name_is_withheld_wherever_the_name_is_recorded() -> None:

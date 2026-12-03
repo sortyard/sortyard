@@ -1302,23 +1302,34 @@ _ITEM_RUNS = (
 #: a credential a job printed stays in them, so a past stay does not serve them to every reader.
 _OUTPUT_KEPT = ("index", "check", "conclusion")
 OUTPUT_WITHHELD = "check output text withheld from the stays of an item: it is CI text, unredacted"
+#: A label that names a credential, with its assignment: a word with its hyphens, quoted or not
+#: (a JSON field name is `"api_token":`), then `:` or `=`.
+_LABEL = (
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd|credential"
+    r"|api[_-]?key))[A-Za-z0-9_-]++[\"']?+[ \t]*+[:=][ \t]*+"
+)
+#: The scheme word a labelled value may start with; it stays.
+_SCHEME = r"(?:(?i:bearer|basic|token)[ \t]++)?+"
 #: Text shaped like a credential, in any string of a detail: masked where it stands, in passes,
 #: so that no pattern's match can stand over the start of another's and leave it unmasked. First
 #: a PEM private key, from its BEGIN line on; then a credential with a shape of its own (a
-#: GitHub, Anthropic, AWS or Slack token, a JWT, a `Bearer ` scheme's value), wherever it stands,
-#: a URL's user and a label's value included; last what a name tells: a URL's password and a
-#: label's value. What names a credential (`Bearer `, `password=`, a URL's user, once a token in
-#: it is masked) is a named group, and stays. A label is a word with its hyphens (`x-api-key`),
-#: and its group takes in a `Bearer ` after it. Every repeat that a failed match could give back
-#: is possessive and every open-ended run starts at a word's start, so a long string is scanned
-#: in linear time, never retried from each of its characters.
+#: Sortyard session or service token, auth.TOKEN_PREFIX's; a GitHub, Anthropic, AWS or Slack
+#: token, a JWT, a `Bearer ` scheme's value), wherever it stands, a URL's user and a label's
+#: value included; last what a name tells: a URL's password and a label's value, which, quoted,
+#: is masked whole to its closing quote, spaces and all. What names a credential (`Bearer `,
+#: `password=`, `"api_token": "`, a URL's user, once a token in it is masked) is a named group,
+#: and stays. A label is a word with its hyphens (`x-api-key`), quoted or not, and its group
+#: takes in a `Bearer ` after it. Every repeat that a failed match could give back is possessive
+#: and every open-ended run starts at a word's start, so a long string is scanned in linear
+#: time, never retried from each of its characters.
 _CREDENTIAL_PASSES = (
     re.compile(
         r"-----BEGIN [A-Z ]*?PRIVATE KEY-----.*?(?:-----END [A-Z ]*?PRIVATE KEY-----|\Z)",
         re.DOTALL,
     ),
     re.compile(
-        r"(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
+        rf"(?<![A-Za-z0-9_-]){re.escape(auth.TOKEN_PREFIX)}[A-Za-z0-9_-]{{32,}}+"
+        r"|(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}+"
         r"|(?<![A-Za-z0-9_-])sk-(?:ant-)?[A-Za-z0-9_-]{16,}+"
         r"|(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}\b"
         r"|(?<![A-Za-z0-9_-])xox[abprs]-[A-Za-z0-9-]{10,}+"
@@ -1328,9 +1339,9 @@ _CREDENTIAL_PASSES = (
     ),
     re.compile(
         r"(?P<user>://[^/\s:@]++:)[^/\s@]++(?=@)"
-        r"|(?P<named>(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?i:token|secret|password|passwd"
-        r"|credential|api[_-]?key))[A-Za-z0-9_-]++[ \t]*+[:=][ \t]*+[\"']?"
-        r"(?:(?i:bearer|basic|token)[ \t]++)?+)[^\s\"',;]{4,}+"
+        rf"|(?P<double>{_LABEL}\"{_SCHEME})(?:[^\"\\\n]|\\.){{4,}}+"
+        rf"|(?P<single>{_LABEL}'{_SCHEME})(?:[^'\\\n]|\\.){{4,}}+"
+        rf"|(?P<named>{_LABEL}{_SCHEME})[^\s\"',;]{{4,}}+"
     ),
 )
 #: What a check name becomes here. A check name is the repository's text (a workflow's job name,
