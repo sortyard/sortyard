@@ -235,6 +235,9 @@ describe("hostile values the console does not link", () => {
       { label: "go", url: "https://example.com", route: "/overview", params: [{ name: 5, value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: 5, value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: null, value: "x" }] },
+      // A param without a value, or with a numeric one, is rejected, not a reason to drop the surface.
+      { label: "go", route: "/overview", params: [{ name: "id" }] },
+      { label: "go", route: "/overview", params: [{ name: "id", value: 5 }] },
     ];
     for (const props of cases) {
       const r = render(<Surfaces messages={surfaceOf(props)} />);
@@ -254,6 +257,37 @@ test("an http url beside a data-bound unknown route is text, not a link", () => 
   const r = render(<Surfaces messages={messages} />);
   expect(r.container.querySelector("a, [href]")).toBeNull();
   expect(r.container.textContent).toContain("/nowhere");
+});
+
+test("a route binding that resolves to nothing, an empty string or an object leaves the url as text", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  for (const model of [{}, { r: "" }, { r: { a: 1 } }]) {
+    const messages = SHAPES["top-level"](
+      component(link, { label: "go", url: "https://example.com", route: { "@path": "/r" } }),
+      model,
+    );
+    const r = render(<Surfaces messages={messages} />);
+    expect(r.container.querySelector("a, [href]"), JSON.stringify(model)).toBeNull();
+    expect(r.container.textContent).toContain("https://example.com");
+    r.unmount();
+  }
+});
+
+test("a rejected param leaves its valid siblings on the surface", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  const messages = SHAPES["top-level"](
+    [
+      { id: "root", component: "Column", children: ["t", "l"] },
+      { id: "t", component: "Text", text: "sibling" },
+      { id: "l", component: "Link", label: "go", route: "/overview", params: [{ name: "id" }] },
+    ],
+    {},
+  );
+  void link;
+  const r = render(<Surfaces messages={messages} />);
+  expect(r.container.textContent).toContain("sibling");
+  expect(r.container.textContent).toContain("go");
+  expect(r.container.querySelector("a")).toBeNull();
 });
 
 describe("the shipped App", () => {

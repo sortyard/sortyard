@@ -294,6 +294,19 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
   window.location.hash = "";
 });
 
+test("choosing a view clears a malformed fragment's no-view state", async () => {
+  mockApi();
+  window.location.hash = "#/overview/%";
+  render(<App />);
+  await signIn();
+  await screen.findByRole("status");
+  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBe("page");
+  window.location.hash = "";
+});
+
 test("a malformed fragment behind a recognised view prefix still shows the no-view state", async () => {
   mockApi();
   window.location.hash = "#/overview/%";

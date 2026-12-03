@@ -17,7 +17,7 @@ import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
-const ID = new RegExp($defs.ComponentId["x-sortyard-ecma-pattern"], "u");
+const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
@@ -86,7 +86,7 @@ class PlainHost extends HTMLElement {
 function define(
   name: string,
   bind: Shape,
-  render: (p: Resolved, buildChild: Rendering["buildChild"]) => ReactNode,
+  render: (p: Resolved, buildChild: Rendering["buildChild"], raw: Resolved) => ReactNode,
   invalid: (p: Resolved) => ReactNode = () => null,
 ) {
   const keys = Object.keys(bind);
@@ -101,7 +101,7 @@ function define(
       const raw: Resolved = { id: model.id, component: model.type };
       for (const k of keys) if (Object.hasOwn(model.properties as object, k)) raw[k] = (model.properties as Resolved)[k];
       const rawOk = isValidComponent(raw);
-      return rawOk ? render(declared, buildChild) : invalid(declared);
+      return rawOk ? render(declared, buildChild, raw) : invalid(declared);
     }) as never,
   );
   return { ...impl, tagName: `sortyard-console-${name.toLowerCase()}`, element: class extends PlainHost {} };
@@ -203,17 +203,21 @@ const LINK_BIND = {
   route: Text.optional(),
   // `name` is checked in routeHref, not here: a non-string name must reach the literal fallback,
   // not make the processor discard the whole surface.
-  params: z.array(z.object({ name: z.unknown(), value: Text })).optional(),
+  // `value` likewise: a missing or numeric value must reach the literal fallback, not make the
+  // processor discard the whole surface with its valid siblings.
+  params: z.array(z.object({ name: z.unknown(), value: z.union([Text, z.unknown()]) })).optional(),
   url: Url.optional(),
 };
 
 export const Link = define(
   "Link",
   LINK_BIND,
-  (p) => {
+  (p, _build, raw) => {
     const label = <InertText value={p.label} />;
     const hasUrl = literal(p.url) !== "";
-    const hasRoute = literal(p.route) !== "" || paramList(p.params).length > 0;
+    // A route counts as supplied when the message carried one, whatever it resolves to: a binding
+    // that resolves to nothing, an empty string or an object is an unresolved route, not an absent one.
+    const hasRoute = raw.route !== undefined || paramList(p.params).length > 0;
     // An internal route with its params is checked first, whether or not a url comes with it: a
     // route or param that is unknown, unused, repeated or unencodable leaves no link at all.
     const internal = hasRoute ? routeHref(p.route, paramList(p.params)) : null;
@@ -237,9 +241,9 @@ export const Link = define(
         </span>
       );
     }
-    if (literal(p.route) === "") return plain(p);
+    if (internal === null) return plain(p);
     return (
-      <a href={internal!} className="text-sky-700 underline">
+      <a href={internal} className="text-sky-700 underline">
         {label}
       </a>
     );

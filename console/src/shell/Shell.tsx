@@ -98,6 +98,8 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
+  const noView = route.path !== "" && !viewOf(route);
+
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
       <aside className="flex w-full shrink-0 flex-col md:w-56 gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
@@ -108,9 +110,12 @@ export function Shell({
               key={n.id}
               onClick={() => {
                 setActive(n.id);
+                // Choosing a view leaves a stale fragment (and its no-view state) behind.
+                setRoute({ path: "", bad: false });
+                if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
                 contentRef.current?.focus();
               }}
-              aria-current={active === n.id ? "page" : undefined}
+              aria-current={active === n.id && !noView ? "page" : undefined}
               className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
               {n.label}
@@ -160,7 +165,7 @@ export function Shell({
           )}
         </header>
         <main className="flex-1 p-3 md:p-6">
-          {route.path !== "" && !viewOf(route) && (
+          {noView && (
             <p role="status" className="mb-3 text-sm text-slate-600 dark:text-slate-300">
               No view at <span>{"/" + route.path}</span>.
             </p>

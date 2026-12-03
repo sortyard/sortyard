@@ -2,8 +2,10 @@
 declares exactly the components console/src/catalog/registry.ts registers, and no console source
 has a raw-HTML sink (CP-GENUI-EXPORT: model text must reach the page only as a React text node)."""
 
+import functools
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +58,11 @@ def _registered() -> set[str]:
 
 
 def test_schema_is_valid_json_schema() -> None:
-    jsonschema.Draft202012Validator.check_schema(_schema())
+    # Python's `re` cannot read the ECMA 262 \\p{...} classes the `regex` format would compile
+    # them with, so each pattern is compiled by node (the u flag) instead of the format checker.
+    jsonschema.Draft202012Validator.check_schema(_schema(), format_checker=None)
+    for pattern in re.findall(r'"pattern":\s*"((?:[^"\\]|\\.)*)"', SCHEMA.read_text()):
+        assert _node_matches(json.loads(f'"{pattern}"'), "x") in (True, False), pattern
 
 
 def test_schema_has_the_text_and_url_types_and_the_required_components() -> None:
@@ -109,7 +115,9 @@ _FRAGMENT = re.compile(r"""["'`](?:inner|outer|html|insertadjacent|adjacenthtml)
 def _normalized(text: str) -> str:
     """Source with unicode/hex escapes decoded and adjacent string literals joined, so
     `el.inner\\u0048TML` and `el["inner" + "HTML"]` read as the sink they resolve to."""
+    text = re.sub(r"\\(?:\r\n|[\n\r\u2028\u2029])", "", text)  # a line continuation inside a string
     text = _ESCAPE.sub(lambda m: chr(int(next(g for g in m.groups() if g), 16)), text)
+    text = re.sub(r"\\([^\\nrtbfv0-9xu])", r"\1", text)  # `inn\erHTML`: an identity escape
     while (joined := _JOIN.sub("", text)) != text:
         text = joined
     return text
@@ -151,37 +159,51 @@ def test_the_sink_scan_sees_every_access_form() -> None:
         "const k = 'inner'; el[k + 'HTML']",
         "Reflect.get(el, k)",
         "el.INNERHTML = x",
+        "el['inner\\\nHTML'] = x",
+        'el["outer\\\r\nHTML"]',
+        "el[`insertAdjacent\\\nHTML`](p, x)",
+        "el['inn\\erHTML'] = x",
     ):
         assert _sink_in(form), form
     for fine in ("el.textContent = x", "a[i] = x", "a[0]", "m['key']", "x[-1]"):
         assert not _sink_in(fine), fine
 
 
-_XID = {r"^[\p{XID_Start}_][\p{XID_Continue}]*$"}
-
-
 def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
     """`pattern` as ECMA 262 reads it (the dialect JSON Schema names, which the console's
-    JavaScript uses): `$` ends the string only, never before a trailing newline as Python's does."""
-    if isinstance(instance, str):
+    JavaScript uses): `$` ends the string only, never before a trailing newline as Python's does.
+    A pattern with \\p{...} classes (the u flag, as the message processor's identifier rule has)
+    is evaluated by node itself, not Python's `re` or `str.isidentifier`, whose Unicode tables
+    are older than the processor's (U+11F04 is an identifier there, not in Python 3.11)."""
+    if not isinstance(instance, str):
+        return
+    if "\\p{" in pattern:
+        matched = _node_matches(pattern, instance)
+    else:
         assert pattern.endswith("$") and not pattern.endswith("\\$"), pattern
-        if re.search(pattern[:-1] + r"\Z", instance) is None:
-            yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+        matched = re.search(pattern[:-1] + r"\Z", instance) is not None
+    if not matched:
+        yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
 
 
-def _ecma_unicode_pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Any:
-    """`x-sortyard-ecma-pattern`: a pattern with \\p{...} classes (the u flag), which Python's `re`
-    and the metaschema's `regex` format reject, so it is not a `pattern`. The one rule used is the
-    message processor's, which is str.isidentifier (XID_Start or `_`, then XID_Continue)."""
-    assert pattern in _XID, pattern
-    if isinstance(instance, str) and not instance.isidentifier():
-        yield jsonschema.ValidationError(f"{instance!r} is not an identifier")
+@functools.cache
+def _node_matches(pattern: str, instance: str) -> bool:
+    out = subprocess.run(
+        [
+            "node",
+            "-e",
+            "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
+            pattern,
+            instance,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout == "true"
 
 
-_Validator = jsonschema.validators.extend(
-    jsonschema.Draft202012Validator,
-    {"pattern": _pattern, "x-sortyard-ecma-pattern": _ecma_unicode_pattern},
-)
+_Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})
 
 
 def _schema_accepts(component: dict[str, Any]) -> bool:
@@ -215,9 +237,9 @@ def test_the_cases_table_runs_through_the_schema() -> None:
 def test_component_ids_follow_the_message_processors_identifier_rule() -> None:
     """The schema's pattern is the processor's own (UAX #31: XID_Start or _, then XID_Continue)."""
     defs: dict[str, dict[str, str]] = _schema()["$defs"]  # type: ignore[assignment]
-    assert defs["ComponentId"]["x-sortyard-ecma-pattern"] in _XID
+    assert defs["ComponentId"]["pattern"] == r"^[\p{XID_Start}_][\p{XID_Continue}]*$"
     check = _Validator(defs["ComponentId"])
-    for ok in ("root", "_a", "a1", "A_b", "é", "ñ_1"):
+    for ok in ("root", "_a", "a1", "A_b", "é", "ñ_1", "\U00011f04", "a\U00011f04"):
         assert check.is_valid(ok), ok
     for bad in ("", "1a", "a-b", "a b", "a.b", "<x>", "a\n", "a\n\n", "\na"):
         assert not check.is_valid(bad), bad
