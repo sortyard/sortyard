@@ -3,8 +3,9 @@
 - With nothing stored every stage reports its policy default; an admin's change is stored,
   audited and read back.
 - An operator or viewer write is 403; an unknown provider or effort is 422.
-- applied is false for every stage; a project-scoped admin gets 403 on update; concurrent
-  updates audit their real previous values; a model with a trailing newline is 422.
+- applied is false for a stage with no chart template (and always for view); a project-scoped
+  admin gets 403 on update; concurrent updates audit their real previous values; a model with
+  a trailing newline is 422.
 """
 
 from __future__ import annotations
@@ -154,3 +155,22 @@ def test_concurrent_updates_audit_their_real_previous_values(api: Api) -> None:
         afters[:0] + [a for a in afters if a != read(api)["review"]["model"]]
     )
     assert read(api)["review"]["model"] in afters
+
+
+@requires_postgres
+def test_stages_with_a_chart_template_are_applied_and_view_never_is(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude,codex")
+    got = read(api)
+    for stage in ("build", "fix", "review"):
+        assert got[stage]["applied"] is True and got[stage]["reason"] is None
+    assert got["view"]["applied"] is False and got["view"]["reason"] == "no view Jobs yet"
+    monkeypatch.setenv("SORTYARD_WORKER_PROVIDERS", "claude")
+    got = read(api)
+    assert got["build"]["applied"] is True
+    assert got["review"]["applied"] is False
+    assert "kernel.worker.providers.codex" in got["review"]["reason"]
+    assert "kernel.worker.agents.review" in got["review"]["reason"]
+    monkeypatch.delenv("SORTYARD_WORKER_PROVIDERS")
+    assert all(not e["applied"] and e["reason"] for e in read(api).values())

@@ -126,10 +126,14 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   refused (422 `create_and_claim`) if it — together with the service account's other live
   tokens — would both create and claim tasks; the table refuses such a row too.
 - **Operators**: until OIDC sessions land, an operator credential is printed by
-  `sortyard-api --issue-operator-token <role-binding-id>` (admin/operator/viewer bindings;
+  `sortyard-api --issue-operator-token <role-binding-id>` (admin/operator/viewer/filer bindings;
   the binding's current role applies on every call), e.g.
   `kubectl exec deployment/sortyard-api -- sortyard-api --issue-operator-token rb-admin`.
   The binding comes from `sortyard-api --bootstrap` ([First operator](#first-operator)).
+  A `filer` binding is for an agent that files ad-hoc work: its token creates backlog entries
+  and reads backlog entries, items and timelines (in its project, if the binding is
+  project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
+  a fresh token of the same binding, the presented one revoked.
 
 Every mutation writes an AuditLog entry and a ledger event.
 
@@ -169,7 +173,7 @@ state = "active"
 [[role_bindings]]
 id = "rb-first-admin"
 principal = { kind = "operator", id = "op-first" }
-role = "admin"                # admin, operator or viewer
+role = "admin"                # admin, operator, viewer or filer
 scope = { kind = "workspace" } # or { kind = "project", ref = "proj-app" }
 ```
 
@@ -197,7 +201,7 @@ What the command does:
   SY-DEC-027) has its id as its name: declare that name. A file that leaves `installation_id` out is the same
   declaration only under the same `SORTYARD_INSTALLATION_ID`: run under another value, it
   differs from the stored workspace and is refused.
-- The file declares operators and their bindings (`admin`, `operator`, `viewer`). An
+- The file declares operators and their bindings (`admin`, `operator`, `viewer`, `filer`). An
   `agent-service-account` binding is refused here: an admin grants those through the API.
 - `--bootstrap` and `--issue-operator-token` are separate runs; giving both, or an empty
   value, is a usage error (exit 2).
@@ -331,6 +335,38 @@ Push it, name it by digest in the lane capability file (`[images] worker` and `c
 the same image), and give the agent's command line in `kernel.worker.agents`. The agent is run
 in the item's clone with the brief on standard input, and never holds the GitHub token.
 `replica/worker/` is a complete example with a scripted agent.
+
+To let the dashboard's provider configuration (`getProviderConfig`, Settings › Providers) pick
+the agent, give a command template per provider in `kernel.worker.providers`:
+
+```yaml
+kernel:
+  worker:
+    providers:
+      claude:
+        argv: ["my-claude-agent", "--model", "{model}", "--effort", "{effort}"]
+        effortFlag: "--effort"
+        secrets: [CLAUDE_CODE_OAUTH_TOKEN]
+      codex:
+        argv: ["codex", "exec", "-m", "{model}", "-c", "model_reasoning_effort={effort}"]
+        secrets: [OPENAI_API_KEY]
+```
+
+`{effort}` as a whole element (the claude example) is dropped together with its `effortFlag`
+when the stage has no effort, so the command reads `my-claude-agent --model opus`. Embedded in a
+longer element (the codex example, since `codex exec -c` takes `key=value`), it is replaced by
+the empty string when there is none. Give every stage that runs on such a template an effort
+(the review stage's default is `high`), or put the command in a wrapper script that leaves the
+setting out when it is empty.
+
+A build, fix or review Job runs its stage's provider template, with `{model}` and `{effort}`
+replaced by the stored choice, or the stage's default when nothing is stored. An element that
+is exactly `{effort}` is dropped when no effort is set, and so is the `effortFlag` just before
+it. `secrets` are more lane-style secret names given to the agent. A stage whose provider has
+no template runs `kernel.worker.agents` as before. With neither, the dispatch ends at once and
+gives the reason. `getProviderConfig` reports `applied: true` for the stages a template covers.
+The Job's stay records the provider and model, and a retried dispatch reuses the argv and
+secrets its Job was made with.
 
 The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
 `limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job

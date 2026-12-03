@@ -306,6 +306,7 @@ export function formatAge(v: unknown): string {
   return parts.join(" ");
 }
 
+const ITEM_ID = /^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/;
 const records = (v: unknown): Resolved[] =>
   Array.isArray(v) ? v.filter((x): x is Resolved => typeof x === "object" && x !== null && !Array.isArray(x)) : [];
 const strings = (v: unknown): string[] =>
@@ -383,7 +384,7 @@ export const Board = define(
     route: Text.optional(),
     id_param: z.string().optional(),
   },
-  (p) => {
+  (p, _build, raw) => {
     const field = p.group_by === "state_kind" ? "state_kind" : "state";
     const items = records(p.items);
     const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
@@ -398,11 +399,15 @@ export const Board = define(
       col.items.push(item);
     }
     // Defaults: the item route, and its one placeholder as the id param.
-    const route = literal(p.route) === "" ? "/overview/{id}" : literal(p.route);
+    // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
+    const route = raw.route === undefined ? "/overview/{id}" : literal(p.route);
     const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
     const idParam = typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
+    // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
     const hrefOf = (item: Resolved): string | null =>
-      routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: literal(item.id) }], { encodeAny: true });
+      ITEM_ID.test(literal(item.id))
+        ? routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: literal(item.id) }], { encodeAny: true })
+        : null;
     // A route that cannot link (unknown, or lacking the id_param's placeholder) is shown as text.
     const unlinked = routeHref(route, idParam === undefined ? [] : [{ name: idParam, value: "x" }]) === null;
     const note = unlinked ? (

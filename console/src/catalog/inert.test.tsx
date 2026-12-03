@@ -126,21 +126,23 @@ const SHAPES: Record<string, Shape> = {
 };
 
 /** The rendered DOM, every element with every attribute and value; text is a marker. */
-function dom(node: Node): string {
+function dom(node: Node, ignoreHref = false): string {
   if (node.nodeType === Node.TEXT_NODE) return "#text";
   if (!(node instanceof Element)) return "";
+  // A Board card is a link only while its id is a plain one: the link wrapper is not compared there.
+  if (ignoreHref && node.tagName === "A") return Array.from(node.childNodes).map((c) => dom(c, ignoreHref)).join("");
   const attrs = Array.from(node.attributes)
-    // A Board card's href carries its item's id, percent-encoded as one segment: the one value that
-    // belongs in the URL. Its path stays in the comparison; the id does not.
-    .map((a) => `${a.name}=${JSON.stringify(a.name === "href" ? a.value.replace(/^(#\/overview\/).*$/, "$1<id>") : a.value)}`)
+    // Only when the injected prop is a Board item's id: a card's link legitimately follows its id.
+    .filter((a) => !(ignoreHref && a.name === "href"))
+    .map((a) => `${a.name}=${JSON.stringify(a.value)}`)
     .sort()
     .join(" ");
-  return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map(dom).join("")}</>`;
+  return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map((c) => dom(c, ignoreHref)).join("")}</>`;
 }
 
-function show(messages: unknown[]) {
+function show(messages: unknown[], ignoreHref = false) {
   const r = render(<Surfaces messages={messages} />);
-  const out = { html: dom(r.container), container: r.container };
+  const out = { html: dom(r.container, ignoreHref), container: r.container };
   return out;
 }
 
@@ -170,7 +172,7 @@ describe.each(REGISTRY)("$name", (entry) => {
           const value = (leaf: string) => (via === "literal" ? leaf : { "@path": "/h" });
           const render1 = (leaf: string) => {
             const props = build(defs[entry.name], path, value(leaf)) as Json;
-            return show(shape(component(entry, props), { h: leaf }));
+            return show(shape(component(entry, props), { h: leaf }), entry.name === "Board" && path[path.length - 1] === "id");
           };
           const baseline = render1("ok");
           cleanup();

@@ -106,3 +106,14 @@ describe("Board", () => {
     expect([0, 59, 60, 3600, 90061, "7", -1, "x", null].map(formatAge)).toEqual(["0s", "59s", "1m", "1h", "1d 1h", "7s", "", "", ""]);
   });
 });
+
+describe("Board links from model text", () => {
+  test("an id that is not plain segments leaves its card unlinked", () => {
+    const c = board({ items: [{ ...items[0], id: "**bold**" }], group_by: "state" });
+    expect(c.querySelector("a")).toBeNull();
+  });
+  test("a supplied route that resolves to nothing leaves cards unlinked", () => {
+    const c = board({ items, group_by: "state", route: { "@path": "/target" } });
+    expect(c.querySelector("a")).toBeNull();
+  });
+});

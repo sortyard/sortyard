@@ -281,3 +281,20 @@ test("reading a stage again after a lost answer leaves a draft on another stage 
   await r.findByRole("alert");
   expect((build.getByLabelText("Model") as HTMLInputElement).value).toBe("sonnet");
 });
+
+test("each stage says whether it is in effect, with the API's reason when it is not", async () => {
+  config = defaults().map((e) =>
+    e.stage === "view"
+      ? { ...e, applied: false, reason: "no view Jobs yet" }
+      : { ...e, applied: true, reason: null },
+  );
+  vi.stubGlobal("fetch", fakeApi("viewer"));
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  const view = await screen.findByRole("region", { name: "View" });
+  expect(within(view).getByText("Not in effect: no view Jobs yet")).toBeTruthy();
+  const build = screen.getByRole("region", { name: "Build" });
+  expect(within(build).getByText(/In effect/)).toBeTruthy();
+  expect(screen.queryByText(/Stored only/)).toBeNull();
+});

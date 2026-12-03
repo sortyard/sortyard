@@ -1290,7 +1290,7 @@ class RepoLastObservedHead(Model):
 @dataclass(frozen=True, kw_only=True)
 class RoleBinding(Model):
     """Grants a console/API role to an operator or agent service account (§3.9): admin, operator,
-    viewer, agent-service-account. Distinct from workflow Roles (§3.4).
+    viewer, filer, agent-service-account. Distinct from workflow Roles (§3.4).
     """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/role-binding.schema.json"
@@ -1300,7 +1300,7 @@ class RoleBinding(Model):
     created_at: str | None = None
     updated_at: str | None = None
     principal: Actor
-    role: Literal["admin", "operator", "viewer", "agent-service-account"]
+    role: Literal["admin", "operator", "viewer", "filer", "agent-service-account"]
     #: A project scope names its project in ref; with none it would read as no confinement at all,
     #: so it is refused.
     scope: RoleBindingScope

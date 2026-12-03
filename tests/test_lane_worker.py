@@ -22,11 +22,13 @@ from typing import Any
 
 import pytest
 
+from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.kernel.states import shipped
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -40,12 +42,14 @@ from sortyard.lane.jobs import (
 from sortyard.lane.worker import (
     BRIEF_DIR,
     BRIEF_ENV,
+    CHOSEN,
     LIMIT_ENV,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
     Launcher,
+    Provider,
     Work,
     WorkerConfig,
     item_label,
@@ -91,6 +95,10 @@ class World:
     tokens: Tokens = field(default_factory=Tokens)
     repositories: dict[str, str] = field(default_factory=dict)
     now: float = 1_000_000.0
+    stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+
+    def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
+        return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
 
     def lookup(self, tenant: str, item: str) -> Work:
         assert tenant == TENANT, tenant
@@ -105,6 +113,7 @@ class World:
             tokens=self.tokens,
             config=self.config,
             clock=lambda: self.now,
+            choose=self.choose,
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -1090,3 +1099,202 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     assert capacity is not None and capacity["outcome"] == "capacity"
     dropped = result("findings", finding="k", findings=[{"key": "k", "text": "t"}], dropped=4)
     assert outcome_of("reviewing", dropped, 0.0, full)["detail"]["dropped"] == 4  # type: ignore[index]
+
+
+TEMPLATES = {
+    "codex": Provider(["codex", "-m", "{model}", "-c", "effort={effort}"], ["CODEX_KEY"], "-c"),
+    "claude": Provider(["claude", "--model", "{model}", "--effort", "{effort}"], [], "--effort"),
+}
+
+
+def _agent(w: World, item: str, dispatch: int) -> list[str]:
+    name = job_name(TENANT, item, dispatch)
+    return list(json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])["agent"])
+
+
+def _env(w: World, item: str, dispatch: int) -> list[str]:
+    job = w.cluster.get("job", job_name(TENANT, item, dispatch))
+    return [e["name"] for e in job["spec"]["template"]["spec"]["containers"][0]["env"]]
+
+
+def test_a_review_jobs_argv_comes_from_the_codex_template_and_without_one_the_agents_argv() -> None:
+    """A review Job's argv comes from the codex template with the stored model and effort; with
+    no template the agents argv is used."""
+    config = WorkerConfig(agents=AGENTS, providers=TEMPLATES)
+    with world(config) as w:
+        w.stored["review"] = ("codex", "gpt-x", "low")
+        assert w.launcher().launch(call("ITEM-1", "reviewing", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "gpt-x", "-c", "effort=low"]
+        assert "CODEX_KEY" in _env(w, "ITEM-1", 1)
+        w.launcher().launch(call("ITEM-1", "building", 2))  # claude by default, no effort
+        assert _agent(w, "ITEM-1", 2) == ["claude", "--model", "opus"]
+        assert "CODEX_KEY" not in _env(w, "ITEM-1", 2)
+    with world(WorkerConfig(agents=AGENTS, providers={"claude": TEMPLATES["claude"]})) as w:
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))  # codex has no template
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+    with world() as w:  # no templates at all: nothing about the Job changes
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+        note = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["metadata"]["annotations"]
+        assert json.loads(note[CHOSEN])["agent"] == AGENTS["review"]
+
+
+def test_a_stage_with_no_template_and_no_fallback_ends_its_dispatch_at_once_with_the_reason() -> (
+    None
+):
+    """It is answered with an outcome its state has, and the reason; no Job is made."""
+    config = WorkerConfig(agents={"fix": ["a"]}, providers={"claude": TEMPLATES["claude"]})
+    with world(config) as w:
+        w.stored["build"] = w.stored["fix"] = w.stored["review"] = ("codex", "m", None)
+        answers = {
+            state: w.launcher().launch(call("ITEM-1", state, n))
+            for n, state in enumerate(("building", "fixing", "reviewing"))
+        }
+        assert answers["fixing"] is None
+        table = shipped()
+        for state in ("building", "reviewing"):
+            reply = answers[state]
+            assert reply is not None
+            # An outcome the state has (version 6), and it goes to a decision: never round a
+            # review and a fix again, never a merge.
+            assert reply["outcome"] == "unrunnable"
+            assert table.state(state).next["unrunnable"] == "decision"
+            assert "providers.codex template" in reply["detail"]["finding"]
+        assert table.state("fixing").next["unrunnable"] == "decision"
+
+
+def test_a_retried_dispatch_reuses_its_jobs_argv_and_secrets() -> None:
+    """A retry that finds its Job made never renders from the template again, even when the
+    configuration changed, and puts back a brief that was lost with the Job's own argv."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        w.stored["review"] = ("codex", "first", "high")
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        w.stored["review"] = ("claude", "second", None)
+        kube = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        kube._delete(f"{kube._core}/configmaps/{job_name(TENANT, 'ITEM-1', 1)}")
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "first", "-c", "effort=high"]
+        assert "CODEX_KEY" in _env(w, "ITEM-1", 1)
+        w.stored["review"] = ("other", "m", None)  # no template now: the Job is there all the same
+        assert w.launcher().launch(call("ITEM-1", "reviewing", 1)) is None
+
+
+def test_an_embedded_effort_is_substituted_and_only_an_exact_one_is_dropped() -> None:
+    flagged = Provider(["t", "-m", "{model}", "-e", "{effort}", "--x={effort}"], [], "-e")
+    assert flagged("m", "high")[0] == ["t", "-m", "m", "-e", "high", "--x=high"]
+    assert flagged("m", None)[0] == ["t", "-m", "m", "--x="]
+    other = Provider(["t", "-c", "{effort}", "{model}"], [], "-e")  # not its flag: kept
+    assert other("m", None)[0] == ["t", "-c", "m"]
+
+
+def test_a_retry_puts_back_the_brief_of_the_job_that_exists_even_after_a_lost_race() -> None:
+    """A fallback Job's brief keeps its agents argv; a call that read no Job, then lost the
+    creation race, publishes the winner's argv and not its own."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        w.stored["review"] = ("other", "m", None)  # no template: the agents argv
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        kube = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        kube._delete(f"{kube._core}/configmaps/{job_name(TENANT, 'ITEM-1', 1)}")
+        w.stored["review"] = ("codex", "m", None)
+        loser, real = w.launcher(), kube.get
+
+        class Blind(KubeJobs):  # reads no Job, as a call that ran before the winner's POST
+            seen = False
+
+            def get(self, name: str) -> Mapping[str, Any] | None:
+                first, self.seen = not self.seen, True
+                return None if first else super().get(name)
+
+        loser._jobs = Blind(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        loser.launch(call("ITEM-1", "reviewing", 1))
+        assert real(job_name(TENANT, "ITEM-1", 1)) is not None
+        assert _agent(w, "ITEM-1", 1) == AGENTS["review"]
+        assert "CODEX_KEY" not in _env(w, "ITEM-1", 1)
+
+
+def test_a_provider_template_must_be_lists_and_render_a_command() -> None:
+    with pytest.raises(ValueError):
+        Provider.parse({"argv": "codex"})
+    with pytest.raises(ValueError):
+        Provider.parse({"argv": ["codex"], "secrets": "KEY"})
+    only = Provider(["{effort}"], [], "")
+    config = WorkerConfig(agents=AGENTS, providers={"claude": only})
+    with world(config) as w:
+        reply = w.launcher().launch(call("ITEM-1", "building", 1))
+        assert reply is not None and "renders no command" in reply["detail"]["finding"]
+
+
+def test_an_effort_flag_goes_only_with_the_placeholder_directly_after_it() -> None:
+    template = Provider(["codex", "-e", "-e", "{effort}", "{effort}"], [], "-e")
+    assert template("m", None)[0] == ["codex", "-e"]
+
+
+def test_a_stage_with_no_command_still_deletes_the_earlier_jobs() -> None:
+    config = WorkerConfig(agents={"fix": ["a"]}, providers={"claude": TEMPLATES["claude"]})
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 1))
+        w.stored["build"] = ("codex", "m", None)
+        assert w.launcher().launch(call("ITEM-1", "building", 2)) is not None
+        assert w.cluster.names("job") == []
+
+
+def test_the_stays_record_and_its_launch_see_one_choice_even_when_the_dashboard_changes() -> None:
+    """The recorder asks what the Job will run before the launch makes it; a change in Settings
+    in between does not split them: the launch runs the choice the stay recorded."""
+    with world(WorkerConfig(agents=AGENTS, providers=TEMPLATES)) as w:
+        launcher = w.launcher()
+        name = job_name(TENANT, "ITEM-1", 1)
+        w.stored["review"] = ("claude", "opus", None)
+        recorded = launcher.chosen(TENANT, "reviewing", name)  # as runtime.record asks
+        w.stored["review"] = ("codex", "newer", "high")
+        launcher.launch(call("ITEM-1", "reviewing", 1))
+        assert (recorded["provider"], recorded["model"]) == ("claude", "opus")
+        assert _agent(w, "ITEM-1", 1) == ["claude", "--model", "opus"]
+        # Once made, the Job's own record answers, and the pin is gone.
+        assert launcher.chosen(TENANT, "reviewing", name)["model"] == "opus"
+        assert name not in launcher._pinned
+
+
+def test_a_job_made_before_jobs_kept_their_choice_keeps_its_brief_on_a_provider_only_install() -> (
+    None
+):
+    """A Job with no record (made by an earlier release) is retried without an error on an
+    install that has templates only: its brief, when there, is kept as it was; a missing one
+    is written with the current choice."""
+    config = WorkerConfig(agents={}, providers=TEMPLATES)
+    with world(config) as w:
+        w.stored["build"] = ("claude", "opus", None)
+        launcher = w.launcher()
+        assert launcher.launch(call("ITEM-1", "building", 1)) is None
+        name = job_name(TENANT, "ITEM-1", 1)
+        job = w.cluster.objects[("job", name)]
+        job["metadata"].pop("annotations")  # as an earlier release made it
+        brief_map = w.cluster.objects[("configmap", name)]
+        old = json.loads(brief_map["data"][BRIEF_KEY])
+        brief_map["data"][BRIEF_KEY] = json.dumps({**old, "agent": ["legacy-agent"]})
+        w.stored["build"] = ("codex", "m", "low")
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["legacy-agent"]  # its own brief, untouched
+        del w.cluster.objects[("configmap", name)]
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None
+        assert _agent(w, "ITEM-1", 1) == ["codex", "-m", "m", "-c", "effort=low"]
+
+
+def test_an_oversized_fix_brief_keeps_its_template_argv_on_a_provider_only_install() -> None:
+    config = WorkerConfig(agents={}, providers=TEMPLATES)
+    huge = {"checks": [{"log": "x" * 600_000}, {"log": "y" * 600_000}]}
+    detail = {"failed": ["test"], "finding": "checks failed: test", "output": huge}
+    with world(config) as w:
+        w.stored["fix"] = ("claude", "opus", "high")
+        assert w.launcher().launch(call("ITEM-1", "fixing", 1, detail=detail)) is None
+        assert _agent(w, "ITEM-1", 1) == ["claude", "--model", "opus", "--effort", "high"]
+        made = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1))["data"][BRIEF_KEY]
+        )
+        assert made["finding"]["output"].startswith("check output left out")
+
+
+def test_with_no_effort_flag_only_the_effort_element_goes() -> None:
+    plain = Provider(["agent", "--prefix", "", "{effort}"], [])
+    assert plain("m", None)[0] == ["agent", "--prefix", ""]
+    assert plain("m", "low")[0] == ["agent", "--prefix", "", "low"]

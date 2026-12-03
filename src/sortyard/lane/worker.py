@@ -29,6 +29,8 @@ Job whose stay closed before it ended (its limit passed) leaves nothing behind o
 is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call), and
 its brief and the agent's `SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
 
+A stage runs its provider's template (`providers`), else `agents`; with neither it ends at once.
+
 `push` reports the result as its termination message; `observe` trusts it as far as the state
 can use it: an outcome the state has, a head commit, for findings one key, for a verify round
 `fixed` and keyed `new` findings. Anything else, a failed or a vanished Job, is no reply: the
@@ -82,6 +84,9 @@ BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
+CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
+# The outcome of a stage with no agent command, and how many choices are held for launch.
+UNRUNNABLE, PINNED = "unrunnable", 1024
 
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
@@ -106,11 +111,41 @@ WorkLookup = Callable[[str, str], Work]
 
 
 @dataclass(frozen=True)
+class Provider:
+    """A provider's agent command template: `{model}` and `{effort}` in `argv` are replaced. An
+    element that is exactly `{effort}` goes when no effort is set, and `effort_flag` before it."""
+
+    argv: Sequence[str]
+    secrets: Sequence[str] = ()
+    effort_flag: str = ""
+
+    @classmethod
+    def parse(cls, raw: Mapping[str, Any]) -> Provider:
+        """The template of a configured provider; `ValueError` when argv or secrets are no lists."""
+        argv, secrets = raw["argv"], raw.get("secrets", [])
+        if not (isinstance(argv, list) and argv and isinstance(secrets, list)):
+            raise ValueError("a provider's argv (not empty) and secrets are lists")
+        return cls(
+            [str(a) for a in argv], [str(x) for x in secrets], str(raw.get("effort-flag", ""))
+        )
+
+    def __call__(self, model: str, effort: str | None) -> tuple[list[str], Sequence[str]]:
+        out: list[str] = []
+        for before, part in zip(["", *self.argv], self.argv, strict=False):
+            if part != "{effort}" or effort:
+                out.append(part.replace("{model}", model).replace("{effort}", effort or ""))
+            elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
+                out.pop()
+        return out, self.secrets
+
+
+@dataclass(frozen=True)
 class WorkerConfig:
     """How workers run here. Everything a deployment decides, none of it in the kernel.
 
     `agents` gives the agent command (an argv; the brief text is its standard input) for each
-    of `BUILD`, `FIX` and `REVIEW`. `secrets` maps a secret name the lane declares to the
+    of `BUILD`, `FIX` and `REVIEW`; `providers` gives a template for each provider, which a
+    stage configured on it runs instead. `secrets` maps a secret name the lane declares to the
     Kubernetes Secret and key holding it; a name not listed is read from the Secret named
     after it in lower case with dashes, under the key of the same name. `services` maps a
     declared service name to the URL its probe calls. In seconds: `deadline` bounds a Job whose
@@ -119,6 +154,7 @@ class WorkerConfig:
     """
 
     agents: Mapping[str, Sequence[str]]
+    providers: Mapping[str, Provider] = field(default_factory=dict)
     git_url: str = "https://github.com/{repository}.git"
     secrets: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     services: Mapping[str, str] = field(default_factory=dict)
@@ -128,7 +164,8 @@ class WorkerConfig:
     token_age: int = 1800
 
     def __post_init__(self) -> None:
-        if missing := sorted({BUILD, FIX, REVIEW} - {m for m, a in self.agents.items() if a}):
+        have = {m for m, a in self.agents.items() if a}
+        if not self.providers and (missing := sorted({BUILD, FIX, REVIEW} - have)):
             raise ValueError(f"no agent command for {missing}")
 
     def secret_ref(self, name: str) -> tuple[str, str]:
@@ -145,7 +182,9 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
-def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[str, Any]:
+def brief(
+    mode: str, work: Work, call: Payload, config: WorkerConfig, agent: Sequence[str] = ()
+) -> dict[str, Any]:
     """The brief of one Job: what the entry point needs, and `text`, what the agent is told."""
     item, detail = str(call["item"]), dict(call.get("detail") or {})
     limit = call.get("limit_seconds")  # the stay's limit; the configured deadline when it has none
@@ -161,7 +200,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
         "base": work.base,
         "branch": branch_of(item),  # the one the adapters find the pull request by
         "spec": dict(work.spec),
-        "agent": list(config.agents[mode]),
+        "agent": list(agent or config.agents.get(mode, ())),
         "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
     }
     lines = [
@@ -234,7 +273,7 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
     made["text"] = "\n".join(lines) + "\n"
     if len(json.dumps(made)) > CONFIGMAP and "output" in detail:  # a marker in its place, then none
         marker = {} if detail.pop("output") == DROPPED else {"output": DROPPED}
-        return brief(mode, work, {**call, "detail": detail | marker}, config)
+        return brief(mode, work, {**call, "detail": detail | marker}, config, agent)
     return made
 
 
@@ -244,6 +283,7 @@ def manifest(
     config: WorkerConfig,
     deadline: int,
     labels: Mapping[str, str] | None = None,
+    chosen: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -251,6 +291,7 @@ def manifest(
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
     holds neither, and alone gets the lane's declared secrets and the deadline (`LIMIT_ENV`).
     """
+    note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
     brief = {"name": "brief", "mountPath": BRIEF_DIR, "readOnly": True}
     work = {"name": "work", "mountPath": WORK_DIR}
@@ -266,7 +307,7 @@ def manifest(
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
-        for declared in lane.secrets
+        for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
         for secret, key in [config.secret_ref(declared)]
     ]
 
@@ -298,7 +339,7 @@ def manifest(
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": name, "labels": labels},
+        "metadata": {"name": name, "labels": labels, "annotations": note},
         "spec": {
             "backoffLimit": 0,
             "activeDeadlineSeconds": deadline,
@@ -352,10 +393,12 @@ class Launcher:
         lookup: WorkLookup,
         tokens: TokenSource,
         config: WorkerConfig,
+        choose: Callable[[str, str], Sequence[Any]],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
-        self._config, self._clock = config, clock
+        self._config, self._clock, self._choose = config, clock, choose
+        self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
 
     def owners(self) -> dict[str, Owner]:
         """The two owners by the names the state table gives them, for `item.register`."""
@@ -370,27 +413,61 @@ class Launcher:
         permissions = permissions_for(wanted, repository.workflow_files)
         return work, lambda: self._tokens(work.repository, permissions)
 
-    def launch(self, call: Payload) -> None:
+    def chosen(self, tenant: str, state: str, name: str) -> dict[str, Any]:
+        """What the Job `name` of `state` runs: its own record when it is made, else the choice
+        pinned for it (the stay's record and its launch see one choice, even when the dashboard
+        changes in between), else its stage's provider template, else the `agents` command;
+        `LookupError` with the reason when none.
+
+        A Job made before Jobs kept their record (no annotation) is chosen for afresh: its
+        brief, when it is there, is kept as it is (`launch` never replaces a brief), and only a
+        missing one is written with the current choice."""
+        if (old := self._jobs.get(name)) and (kept := _kept(old)):
+            return kept
+        if name in self._pinned:
+            return self._pinned[name]
+        mode = MODES[state]
+        provider, model, effort = self._choose(tenant, mode)
+        if template := self._config.providers.get(provider):
+            argv, secrets = template(model, effort)
+            if not argv:
+                raise LookupError(f"kernel.worker.providers.{provider} renders no command")
+            made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+        elif agents := self._config.agents.get(mode):
+            made = {"agent": list(agents), "secrets": []}
+        else:
+            raise LookupError(f"no kernel.worker.providers.{provider} template or agents.{mode}")
+        while len(self._pinned) >= PINNED:  # oldest first: a pin outlives its launch only
+            self._pinned.pop(next(iter(self._pinned)))  # when the launch never came
+        self._pinned[name] = made
+        return made
+
+    def launch(self, call: Payload) -> Payload | None:
         """Launch the Job of this dispatch, unless it is there already, after deleting the
-        Jobs of the item's earlier dispatches. The outcome comes later, from `observe`. Safe
-        to call again for the same dispatch."""
+        Jobs of the item's earlier dispatches. The outcome comes later, from `observe`, except
+        for a stage with no command, which is answered at once. Safe to call again for the
+        same dispatch: a Job already made keeps its own argv and secrets, whichever call made it."""
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
-        dispatch = int(call["dispatch"])
+        dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
-        made, label = brief(MODES[state], work, call, self._config), item_label(tenant, item)
-        self._jobs.delete_earlier(label, dispatch)
-        self._jobs.launch(
-            manifest(
-                job_name(tenant, item, dispatch),
-                work.lane,
-                self._config,
-                made["limit_seconds"],
-                {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)},
-            ),
-            brief=json.dumps(made),
-            token=mint,
-            stamp=str(int(self._clock())),
-        )
+        self._jobs.delete_earlier(label := item_label(tenant, item), dispatch)
+        try:
+            chosen = self.chosen(tenant, state, name)
+        except LookupError as error:
+            # Answered at once, to a decision (table version 6); an item on an older table has
+            # no such outcome and waits out the stay's limit, whose default ends in one too.
+            return {"outcome": UNRUNNABLE, "detail": {"finding": str(error)}}
+        made = brief(MODES[state], work, call, self._config, chosen["agent"])
+        labels = {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)}
+        job = manifest(name, work.lane, self._config, made["limit_seconds"], labels, chosen)
+
+        # The brief carries the argv of the Job that is there, whichever call made it.
+        def text(held: Mapping[str, Any]) -> str:
+            return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
+
+        self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
+        self._pinned.pop(name, None)  # the Job holds its choice from here on
+        return None
 
     def observe(self, stay: Payload) -> Payload | None:
         """The outcome of the stay (tenant, item, state, dispatch), once its Job has finished.
@@ -414,6 +491,11 @@ class Launcher:
         if status is None or status.phase != SUCCEEDED:
             return None
         return outcome_of(state, status.message, self._clock(), stay.get("detail"))
+
+
+def _kept(job: Mapping[str, Any]) -> dict[str, Any]:
+    """What a Job was made to run: argv, secrets, provider and model."""
+    return dict(json.loads(job["metadata"].get("annotations", {}).get(CHOSEN, "{}")))
 
 
 def _http_status(url: str, timeout: float) -> int:
