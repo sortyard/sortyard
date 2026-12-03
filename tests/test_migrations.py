@@ -33,7 +33,8 @@ FIRST = ["installation", "workspace"]
 # runs and links, typed columns written by the item workflow; migration 0003), and what the
 # lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004),
 # the backlog of entries not yet admitted (migration 0006), the provider configuration per
-# stage (migration 0009), and subscription sign-in flows and credential status (migration 0012).
+# stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
+# and which stored credentials are out of capacity (migration 0014).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -48,6 +49,7 @@ INFRASTRUCTURE = {
     "provider_config",
     "sign_in_flow",
     "credential_status",
+    "credential_capacity",
 }
 
 

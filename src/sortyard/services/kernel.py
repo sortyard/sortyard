@@ -54,6 +54,9 @@ The worker configuration file says how workers run in this deployment
   argv = ["codex", "-m", "{model}", "-c", "effort={effort}"]  # a stage configured on it; then
   secrets = ["CODEX_API_KEY"]                        # [agents] may be empty. Secrets: more names
   effort-flag = "-c"                                 # for the agent; the flag goes with {effort}
+  credentials = ["byos/codex", "byok/openai"]        # optional: stored credential kinds it runs
+  credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }  # on, in order (a file
+                                                     # kind is mounted there; SY-DEC-030)
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -70,6 +73,7 @@ import functools
 import logging
 import os
 import pathlib
+import re
 import signal
 import ssl
 import sys
@@ -90,10 +94,13 @@ from sortyard.lane.github import API
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import Provider, WorkerConfig
+from sortyard.secrets.kubernetes import KubernetesCredentialStore
+from sortyard.secrets.slots import KINDS
 from sortyard.services import sign_in_launcher
 from sortyard.services.api import load_lanes
 from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
+from sortyard.services.credential_pool import StoreCredentialPool
 from sortyard.services.github_apps import App, Apps, apps_from
 
 log = logging.getLogger("sortyard.kernel")
@@ -144,6 +151,16 @@ def worker_config(text: str) -> WorkerConfig:
             if key in raw
         }
         providers = {n: Provider.parse(p) for n, p in dict(raw.get("providers", {})).items()}
+        for name, template in providers.items():  # kinds the store knows, file kinds placed
+            for kind in template.credentials:
+                if kind not in KINDS:
+                    raise ValueError(f"providers.{name}: unknown credential kind {kind!r}")
+                (file,) = KINDS[kind]
+                if not re.fullmatch(r"[A-Z_][A-Z0-9_]*", file) and kind not in template.paths:
+                    raise ValueError(
+                        f"providers.{name}: credential kind {kind} is the file {file}: "
+                        "credential-paths must say where it is mounted"
+                    )
         return WorkerConfig(
             providers=providers,
             agents={mode: list(argv) for mode, argv in dict(raw.get("agents", {})).items()},
@@ -172,6 +189,9 @@ class Settings:
     kube_ca_file: str | None
     decisions: policy.Policy
     interval: float
+    # The credential store the API writes (SORTYARD_CREDENTIAL_STORE): Jobs run on its
+    # credentials only when it is the kubernetes store, whose Secrets a Job references.
+    credential_store: str = "kubernetes"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -230,6 +250,7 @@ class Settings:
             kube_ca_file=env.get("SORTYARD_KUBE_CA_FILE") or None,
             decisions=decisions,
             interval=interval,
+            credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
         )
 
     def jobs(self) -> Jobs:
@@ -293,12 +314,27 @@ def chosen(conninfo: str) -> Callable[[str, str], Sequence[Any]]:
     return choose
 
 
+def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | None:
+    """The stored credentials Jobs run on (SY-DEC-030): the kubernetes store's, in the worker
+    namespace, read through the kernel's own client (metadata only). Where the credential
+    Secrets are not there (workers in another cluster, which the chart makes none in) nothing is
+    listed and Jobs keep their lane secrets. None with another store: its credentials are no
+    Secrets a Job can reference."""
+    if settings.credential_store != "kubernetes":
+        return None
+    if not isinstance(jobs, KubeJobs):
+        return None
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
+
+
 def assemble(settings: Settings) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
     return build(
+        credentials=credential_pool(settings, jobs),
         connect=functools.partial(psycopg.connect, settings.conninfo),
         lanes=settings.lanes,
         github=github,

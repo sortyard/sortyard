@@ -342,3 +342,69 @@ def test_without_a_credential_workspace_every_operation_answers_503() -> None:
         assert handle.cluster is not None and not [
             e for e in handle.cluster.exchanges if e.method == "PATCH"
         ]
+
+
+@requires_postgres
+def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api: Api) -> None:
+    """SY-DEC-030: a credential a Job ran out of quota on is `exhausted` until its reset; one
+    rotated since, or whose reset passed, is `ok`. Still no value."""
+    from datetime import UTC, datetime, timedelta
+
+    from sortyard.secrets.capacity import EXHAUST, marker_of
+
+    rest = "/credentials/byok/openai/quota"
+    body = {"files": {"OPENAI_API_KEY": SECRET}}
+    assert api.ws("PUT", rest, "admin", body).status == 201
+    listed = names(api, "byok/openai")["quota"]
+    assert listed["capacity"] == {"state": "ok", "until": None}
+    assert api.cluster is not None
+    from sortyard.lane.jobs import KubeJobs
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+
+    cluster = api.cluster
+    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    (found,) = [
+        f for f in KubernetesCredentialStore(client).list("byok/openai") if f["name"] == "quota"
+    ]
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+    with api.db() as conn:  # as the kernel marks it after a Job's capacity outcome
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until])
+    exhausted = names(api, "byok/openai")["quota"]["capacity"]
+    assert exhausted["state"] == "exhausted"
+    assert datetime.fromisoformat(exhausted["until"]) == until
+    # A reset that has passed is ok again.
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until - timedelta(hours=3)])
+    assert names(api, "byok/openai")["quota"]["capacity"]["state"] == "ok"
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byok/openai/quota", marker_of(found), until])
+    # A rotation is a new credential, even within the same second: no longer out of quota.
+    rotated = api.ws("PUT", rest, "admin", {"files": {"OPENAI_API_KEY": ROTATED}})
+    assert rotated.status == 200 and rotated.body["capacity"] == {"state": "ok", "until": None}
+    assert names(api, "byok/openai")["quota"]["capacity"] == {"state": "ok", "until": None}
+    assert SECRET not in json.dumps(api.ws("GET", "/credentials", "viewer").body)
+    assert api.ws("DELETE", rest, "admin").status == 204
+    # A subscription's capacity is in Settings > Subscriptions' list too.
+    login = "/credentials/byos/claude/main"
+    assert (
+        api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": SECRET}}).status == 201
+    )
+    (found,) = [
+        f for f in KubernetesCredentialStore(client).list("byos/claude") if f["name"] == "main"
+    ]
+    with api.db() as conn:
+        conn.execute(EXHAUST, ["byos/claude/main", marker_of(found), until])
+
+    def subscription() -> dict[str, Any]:
+        listed = api.ws("GET", "/subscriptions", "admin")
+        assert listed.status == 200, listed.body
+        (claude,) = [p for p in listed.body["items"] if p["provider"] == "claude"]
+        (main,) = [c for c in claude["credentials"] if c["name"] == "main"]
+        return dict(main["capacity"])
+
+    assert subscription()["state"] == "exhausted"
+    assert datetime.fromisoformat(subscription()["until"]) == until
+    assert (
+        api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": ROTATED}}).status == 200
+    )
+    assert subscription() == {"state": "ok", "until": None}

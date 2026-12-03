@@ -203,6 +203,12 @@ kernel:
     # for the stage, and `{stage}` by the stage (build, fix, review); an element exactly `{effort}` with no effort set is dropped, with
     # the flag before it when that flag is effortFlag. `secrets` are more names read as in
     # `secrets` below, given to the agent. A stage whose provider has no template runs `agents`.
+    # `credentials` (optional) lists the stored credential kinds the template runs on, most
+    # preferred first (e.g. ["byos/claude", "byok/anthropic"]): the Job gets the first usable
+    # one by reference to its Secret (an API key as the environment variable of its name, in
+    # place of the lane secret of that name; a login file mounted read-only at
+    # `credentialPaths.<kind>`), and a credential out of quota hands over to the next
+    # (DECISIONS.md SY-DEC-030). With no stored credential of those kinds the Job runs as before.
     providers: {}
     # The clone URL of a repository; `{repository}` is replaced by owner/name.
     # Empty: https://github.com/{repository}.git

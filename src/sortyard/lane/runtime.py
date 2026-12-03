@@ -147,11 +147,14 @@ def build(
     clock: Callable[[], float] = time.time,
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
+    credentials: worker.CredentialPool | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
-    provider's status read: true when down, false when operational, none when not read."""
+    provider's status read: true when down, false when operational, none when not read.
+    `credentials` is the pool of stored credentials Jobs run on (SY-DEC-030); none: lane
+    secrets alone."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -169,7 +172,11 @@ def build(
 
     preflight = Preflight(
         lookup=needs,
-        probes={REPOSITORY: RepositoryProbe(github), **worker_probes(jobs, config), **probes},
+        probes={
+            REPOSITORY: RepositoryProbe(github),
+            **worker_probes(jobs, config, credentials),
+            **probes,
+        },
         gaps=gaps,
         sink=items.record_probe,
     )
@@ -181,6 +188,7 @@ def build(
         tokens=lambda repository, permissions: github.token(repository, permissions).value,
         config=config,
         clock=clock,
+        credentials=credentials,
     )
     scheduler = Scheduler(connect, lanes, table)
     ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
@@ -209,7 +217,12 @@ def build(
         """The need owner. A wait on dependency:github-actions polls the CI provider's status;
         any other wait is preflight's. Its dispatch keeps the stay's action (a preflight that ran
         out of its limit opens or links its capability gap item there); a look carries none."""
-        if (stay.get("detail") or {}).get("need") != DEPENDENCY:
+        detail = stay.get("detail") or {}
+        # Every stored credential of the stage was out: one written again since (a rotation, a
+        # new one) or back ends the wait now, not at the old time (SY-DEC-030).
+        if credentials is not None and worker.capacity_back(credentials, detail):
+            return {"outcome": "closed", "detail": {}}
+        if detail.get("need") != DEPENDENCY:
             return preflight.wait(stay if dispatched else {**stay, "action": None})
         return {"outcome": "operational", "detail": {}} if ci_outage() is False else None
 

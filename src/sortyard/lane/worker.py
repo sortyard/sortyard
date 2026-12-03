@@ -49,11 +49,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import VERDICTS, Owner, Payload
-from sortyard.kernel.preflight import Probe, ProbeResult, capacity_wait
+from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -88,7 +89,21 @@ CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as m
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
 
+# The variables a model agent reads its credential from, by the stored kinds that stand in for
+# them (SY-DEC-030): with a stored credential chosen none of them reaches the Job from a lane or
+# template secret, so the agent cannot fall back on one; and the preflight's secret probe passes
+# for them while one of those kinds is stored.
+MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (
+        frozenset({"byos/claude", "byok/anthropic"}),
+        frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}),
+    ),
+    (frozenset({"byos/codex", "byok/openai"}), frozenset({"OPENAI_API_KEY", "CODEX_API_KEY"})),
+)
+# How many times one dispatch moves on to the next credential: its Jobs are `<job>-f1`, `-f2`...
+FAILOVERS = 16
 CONFIGMAP, DROPPED = 1_048_576, "check output left out: it did not fit the brief's ConfigMap"
+_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 _DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 
@@ -119,15 +134,29 @@ class Provider:
     argv: Sequence[str]
     secrets: Sequence[str] = ()
     effort_flag: str = ""
+    # The credential kinds it runs on, most preferred first (SY-QUOTA-FAILOVER), and where a
+    # kind whose file is not an environment variable name is mounted (kind -> file path).
+    credentials: Sequence[str] = ()
+    paths: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> Provider:
-        """The template of a configured provider; `ValueError` when argv or secrets are no lists."""
+        """The template of a configured provider; `ValueError` when argv, secrets or
+        credentials are no lists, or credential-paths no table of absolute paths."""
         argv, secrets = raw["argv"], raw.get("secrets", [])
+        kinds, paths = raw.get("credentials", []), raw.get("credential-paths", {})
         if not (isinstance(argv, list) and argv and isinstance(secrets, list)):
             raise ValueError("a provider's argv (not empty) and secrets are lists")
+        if not isinstance(kinds, list) or not isinstance(paths, Mapping):
+            raise ValueError("a provider's credentials are a list, its credential-paths a table")
+        if any(not str(path).startswith("/") for path in paths.values()):
+            raise ValueError("a provider's credential-paths are absolute file paths")
         return cls(
-            [str(a) for a in argv], [str(x) for x in secrets], str(raw.get("effort-flag", ""))
+            [str(a) for a in argv],
+            [str(x) for x in secrets],
+            str(raw.get("effort-flag", "")),
+            [str(k) for k in kinds],
+            {str(k): str(v) for k, v in paths.items()},
         )
 
     def __call__(
@@ -141,6 +170,24 @@ class Provider:
             elif self.effort_flag and before == self.effort_flag and out:  # its flag goes too
                 out.pop()
         return out, self.secrets
+
+
+class CredentialPool(Protocol):
+    """The stored credentials Jobs run on, and which are out of capacity (SY-QUOTA-FAILOVER).
+
+    A credential is a mapping with `slot` (`<kind>/<name>`), `secret` and `key` (the Secret and
+    key that hold its one file), `file` (the file's name: an environment variable name, or a
+    file the template mounts) and `marker` (what changes when it is written again). Never a
+    value."""
+
+    def usable(self, kinds: Sequence[str]) -> tuple[list[Mapping[str, str]], str | None]:
+        """The credentials of `kinds` not out of capacity, in preference order (the kinds'
+        order, then `default`, then by name); and, when there are credentials of them but none
+        is usable, the earliest time (ISO 8601) one is again."""
+
+    def exhaust(self, slot: str, marker: str, until: str) -> None:
+        """Mark the credential out of capacity until `until` (ISO 8601), for this write of it
+        (`marker`): a rotation or a removal ends the mark."""
 
 
 @dataclass(frozen=True)
@@ -174,6 +221,20 @@ class WorkerConfig:
 
     def secret_ref(self, name: str) -> tuple[str, str]:
         return self.secrets.get(name) or (re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-"), name)
+
+
+def model_variables(kinds: Sequence[str]) -> frozenset[str]:
+    """The model credential variables that credentials of `kinds` stand in for."""
+    found: set[str] = set()
+    for family, variables in MODEL_CREDENTIALS:
+        if family & set(kinds):
+            found |= variables
+    return frozenset(found)
+
+
+def standing_in(variable: str) -> frozenset[str]:
+    """The credential kinds a stored credential of which stands in for `variable`."""
+    return frozenset(k for family, names in MODEL_CREDENTIALS if variable in names for k in family)
 
 
 def job_name(tenant: str, item: str, dispatch: int) -> str:
@@ -309,10 +370,39 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
+    # The stored credential the Job runs on, by reference to its Secret (never a copy): an
+    # environment variable of the kind's file name, which the lane secret of that name gives
+    # way to, or a file mounted read-only where the template says.
+    credential = dict((chosen or {}).get("credential") or {})
+    ref = {"name": credential.get("secret"), "key": credential.get("key")}
+    as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
+    stored = [{"name": credential["file"], "valueFrom": {"secretKeyRef": ref}}] if as_env else []
+    mounted = (
+        [{"name": "credential", "mountPath": credential["path"], "subPath": credential["file"]}]
+        if credential and not as_env
+        else []
+    )
+    for mount in mounted:
+        mount["readOnly"] = True
+    # A stored credential replaces every lane or template secret of the same purpose: the
+    # variable it is set as, and every model credential variable of its kinds.
+    kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
+    replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
     lane_secrets = [
         {"name": declared, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
         for declared in dict.fromkeys([*lane.secrets, *(chosen or {}).get("secrets", ())])
+        if declared not in replaced
         for secret, key in [config.secret_ref(declared)]
+    ] + stored
+    credential_volume = [
+        {
+            "name": "credential",
+            "secret": {
+                "secretName": ref["name"],
+                "items": [{"key": ref["key"], "path": credential.get("file")}],
+            },
+        }
+        for _ in mounted
     ]
 
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
@@ -331,13 +421,14 @@ def manifest(
         "automountServiceAccountToken": False,
         "initContainers": [container(CLONE, holds_token, trusted)],
         "containers": [
-            container(AGENT, [*lane_secrets, {"name": LIMIT_ENV, "value": str(deadline)}], []),
+            container(AGENT, [*lane_secrets, {"name": LIMIT_ENV, "value": str(deadline)}], mounted),
             container(RESULT_CONTAINER, holds_token, trusted),
         ],
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
             *({"name": n, "emptyDir": {}} for n in ("work", "state")),
+            *credential_volume,
         ],
     }
     return {
@@ -399,9 +490,11 @@ class Launcher:
         config: WorkerConfig,
         choose: Callable[[str, str], Sequence[Any]],
         clock: Callable[[], float] = time.time,
+        credentials: CredentialPool | None = None,
     ) -> None:
         self._jobs, self._lookup, self._tokens = jobs, lookup, tokens
         self._config, self._clock, self._choose = config, clock, choose
+        self._credentials = credentials
         self._pinned: dict[str, dict[str, Any]] = {}  # Job name -> its choice until it is made
 
     def owners(self) -> dict[str, Owner]:
@@ -428,7 +521,8 @@ class Launcher:
         missing one is written with the current choice."""
         if (old := self._jobs.get(name)) and (kept := _kept(old)):
             return kept
-        if name in self._pinned:
+        if name in self._pinned:  # its credential as of now: one marked since is not run on
+            self._pinned[name] = self._recheck(self._pinned[name])
             return self._pinned[name]
         mode = MODES[state]
         provider, model, effort = self._choose(tenant, mode)
@@ -437,6 +531,10 @@ class Launcher:
             if not argv:
                 raise LookupError(f"kernel.worker.providers.{provider} renders no command")
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
+            if template.credentials and self._credentials is not None:
+                made["kinds"] = list(template.credentials)
+                if credential := self._credential(provider, made["kinds"]):
+                    made["credential"] = credential
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
         else:
@@ -446,6 +544,39 @@ class Launcher:
         self._pinned[name] = made
         return made
 
+    def _credential(self, provider: str, kinds: Sequence[str]) -> dict[str, str] | None:
+        """The first usable stored credential of `kinds` for a Job of `provider`, with where
+        its file goes: its slot is recorded, never its value. None when none of them is stored;
+        `Exhausted` when every stored one is out of capacity."""
+        assert self._credentials is not None
+        usable, again = self._credentials.usable(kinds)
+        if not usable:
+            if again is not None:  # every one is out of capacity: wait for the first back
+                raise Exhausted(again, kinds)
+            return None
+        found = dict(usable[0])
+        kind = found["slot"].rsplit("/", 1)[0]
+        template = self._config.providers.get(provider)
+        path = template.paths.get(kind, "") if template else ""
+        if not _ENV_NAME.fullmatch(found["file"]) and not path:
+            raise LookupError(
+                f"kernel.worker.providers.{provider}.credentialPaths names no path for {kind}"
+            )
+        return {**found, "path": path}
+
+    def _recheck(self, made: dict[str, Any]) -> dict[str, Any]:
+        """A pinned choice with its stored credential chosen again when it was marked out of
+        capacity (or rotated, or removed) since it was pinned; the provider and model stay."""
+        held = made.get("credential")
+        if not held or self._credentials is None:
+            return made
+        usable, _ = self._credentials.usable(made["kinds"])
+        if any(found["slot"] == held["slot"] for found in usable):
+            return made
+        if credential := self._credential(str(made.get("provider", "")), made["kinds"]):
+            return {**made, "credential": credential}
+        return {key: value for key, value in made.items() if key != "credential"}
+
     def launch(self, call: Payload) -> Payload | None:
         """Launch the Job of this dispatch, unless it is there already, after deleting the
         Jobs of the item's earlier dispatches. The outcome comes later, from `observe`, except
@@ -454,15 +585,33 @@ class Launcher:
         tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         dispatch, name = int(call["dispatch"]), job_name(tenant, item, int(call["dispatch"]))
         work, mint = self._mint(tenant, item, state)
-        self._jobs.delete_earlier(label := item_label(tenant, item), dispatch)
+        self._jobs.delete_earlier(item_label(tenant, item), dispatch)
         try:
             chosen = self.chosen(tenant, state, name)
+        except Exhausted as every:
+            # Every credential of the stage is out of capacity: the model-capacity wait, until
+            # the earliest is back (SY-DEC-017, per credential since SY-DEC-030).
+            return {"outcome": CAPACITY, "detail": stored_wait(every.until, every.kinds)}
         except LookupError as error:
             # Answered at once, to a decision (table version 6); an item on an older table has
             # no such outcome and waits out the stay's limit, whose default ends in one too.
             return {"outcome": UNRUNNABLE, "detail": {"finding": str(error)}}
+        self._start(call, name, chosen, work, mint)
+        self._pinned.pop(name, None)  # the Job holds its choice from here on
+        return None
+
+    def _start(
+        self,
+        call: Payload,
+        name: str,
+        chosen: Mapping[str, Any],
+        work: Work,
+        mint: Callable[[], str],
+    ) -> None:
+        """Create the Job `name` of the call's dispatch, running `chosen`."""
+        tenant, item, state = str(call["tenant"]), str(call["item"]), str(call["state"])
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
-        labels = {ITEM_LABEL: label, DISPATCH_LABEL: str(dispatch)}
+        labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
         job = manifest(name, work.lane, self._config, made["limit_seconds"], labels, chosen)
 
         # The brief carries the argv of the Job that is there, whichever call made it.
@@ -470,8 +619,6 @@ class Launcher:
             return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
-        self._pinned.pop(name, None)  # the Job holds its choice from here on
-        return None
 
     def observe(self, stay: Payload) -> Payload | None:
         """The outcome of the stay (tenant, item, state, dispatch), once its Job has finished.
@@ -484,6 +631,9 @@ class Launcher:
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
+        # Not running: it may have handed the dispatch on to another credential's Job.
+        if (status is None or status.phase != RUNNING) and (on := self._current(name)) != name:
+            status, name = self._jobs.status(on), on
         if status is not None and status.phase == RUNNING:
             minted, now = self._jobs.secret_minted(name), int(self._clock())
             if minted is not None and not (
@@ -494,7 +644,86 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        return outcome_of(state, status.message, self._clock(), stay.get("detail"))
+        reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+        if reply is not None and reply["outcome"] == CAPACITY:
+            return self._failover(stay, name, dict(reply["detail"]))
+        return reply
+
+    def _current(self, first: str) -> str:
+        """The dispatch's Job that runs now: `first`, or the last one it handed on to."""
+        name = first
+        for number in range(1, FAILOVERS + 1):
+            if self._jobs.get(after := f"{first}-f{number}") is None:
+                break
+            name = after
+        return name
+
+    def _failover(self, stay: Payload, name: str, wait: dict[str, Any]) -> Payload | None:
+        """A capacity outcome of the Job `name`. When it ran on a stored credential, that
+        credential is out of capacity until the wait's end, and when another of its kinds is
+        usable the same dispatch runs again on it, in place: the stay goes on (same state, same
+        detail, what is left of its limit), and there is no outcome yet. Otherwise the item
+        waits on model capacity: when every stored credential is out, until the first is back."""
+        held = self._jobs.get(name)
+        kept = _kept(held) if held else {}
+        credential = dict(kept.get("credential") or {})
+        if not credential or self._credentials is None:
+            return {"outcome": CAPACITY, "detail": wait}  # lane secrets: as before
+        slot, kinds = credential["slot"], list(kept.get("kinds") or [])
+        kinds = kinds or [slot.rsplit("/", 1)[0]]
+        self._credentials.exhaust(slot, credential["marker"], str(wait["until"]))
+        tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
+        first = job_name(tenant, item, int(stay["dispatch"]))
+        handed = 0 if name == first else int(name.rpartition("-f")[2])
+        left = _left(stay.get("deadline"), self._clock())
+        try:
+            nxt = self._credential(str(kept.get("provider", "")), kinds)
+        except Exhausted as every:
+            return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
+        except LookupError:
+            nxt = None
+        if nxt is None or handed >= FAILOVERS or (left is not None and left < 1):
+            return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
+        work, mint = self._mint(tenant, item, state)
+        call = {**stay, "limit_seconds": left}
+        self._start(call, f"{first}-f{handed + 1}", {**kept, "credential": nxt}, work, mint)
+        return None
+
+
+class Exhausted(LookupError):
+    """Every stored credential of `kinds` is out of capacity until `until` (ISO 8601)."""
+
+    def __init__(self, until: str, kinds: Sequence[str]) -> None:
+        super().__init__(f"every credential is out of capacity until {until}")
+        self.until, self.kinds = until, list(kinds)
+
+
+def stored_wait(until: str, kinds: Sequence[str]) -> dict[str, Any]:
+    """The model-capacity wait until the first stored credential of `kinds` is back (`until`,
+    which its mark already holds with the margin), and the kinds it is for: a rotation ends it
+    sooner (the need owner looks at the pool)."""
+    return {
+        "need": CAPACITY_NEED,
+        "reset": until,
+        "until": until,
+        "at_limit": "closed",
+        "kinds": list(kinds),
+    }
+
+
+def capacity_back(credentials: CredentialPool, wait: Mapping[str, Any]) -> bool:
+    """Whether a wait on model capacity for stored credentials (`stored_wait`) can end now:
+    one of its kinds is usable again (back, written again, or newly stored)."""
+    kinds = list(wait.get("kinds") or [])
+    return wait.get("need") == CAPACITY_NEED and bool(kinds) and bool(credentials.usable(kinds)[0])
+
+
+def _left(deadline: Any, now: float) -> float | None:
+    """What is left of a stay's limit at `now`, in seconds; None when it has none."""
+    if deadline is None:
+        return None
+    at = deadline if isinstance(deadline, datetime) else datetime.fromisoformat(str(deadline))
+    return (at - datetime.fromtimestamp(now, UTC)).total_seconds()
 
 
 def _kept(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -514,6 +743,7 @@ def _http_status(url: str, timeout: float) -> int:
 def probes(
     jobs: Jobs,
     config: WorkerConfig,
+    credentials: CredentialPool | None = None,
     *,
     get: Callable[[str, float], int] = _http_status,
     timeout: float = 5.0,
@@ -521,12 +751,21 @@ def probes(
     """The `secret`, `service` and `worker-image` probes of the preflight.
 
     `get` answers the HTTP status of a GET of a URL within a timeout, or raises. No probe
-    output holds a secret's value: the secret probe reads metadata only.
+    output holds a secret's value: the secret probe reads metadata only. A model credential
+    variable (`MODEL_CREDENTIALS`) is there too when a credential of a kind that stands in for
+    it is stored in `credentials`: a Job runs on that one instead (SY-DEC-030).
     """
 
     def secret(need: Need, lane: Lane) -> ProbeResult:
         name, _ = config.secret_ref(need.name)
         found = jobs.secret_minted(name) is not None
+        if not found and credentials is not None and (kinds := sorted(standing_in(need.name))):
+            usable, again = credentials.usable(kinds)
+            if usable or again is not None:
+                stored = usable[0]["slot"] if usable else f"one of {kinds}"
+                return ProbeResult(
+                    True, f"Secret {name!r} does not exist; stored {stored} stands in"
+                )
         return ProbeResult(found, f"Secret {name!r} {'exists' if found else 'does not exist'}")
 
     def service(need: Need, lane: Lane) -> ProbeResult:

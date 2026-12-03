@@ -11,6 +11,7 @@ fixed time.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import pathlib
 import time
@@ -48,18 +49,23 @@ from sortyard.lane.worker import (
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    CredentialPool,
     Launcher,
     Provider,
     Work,
     WorkerConfig,
+    _kept,
+    capacity_back,
     item_label,
     job_name,
+    manifest,
     outcome_of,
     probes,
 )
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
 from tests.kernel_harness import until
+from tests.pg import requires_postgres
 from tests.worker_harness import (
     LANE,
     TOKEN,
@@ -96,6 +102,7 @@ class World:
     repositories: dict[str, str] = field(default_factory=dict)
     now: float = 1_000_000.0
     stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
+    pool: CredentialPool | None = None
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -114,6 +121,7 @@ class World:
             config=self.config,
             clock=lambda: self.now,
             choose=self.choose,
+            credentials=self.pool,
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -1313,3 +1321,365 @@ def test_with_no_effort_flag_only_the_effort_element_goes() -> None:
     plain = Provider(["agent", "--prefix", "", "{effort}"], [])
     assert plain("m", None)[0] == ["agent", "--prefix", ""]
     assert plain("m", "low")[0] == ["agent", "--prefix", "", "low"]
+
+
+# --- Jobs on stored credentials, and a credential out of quota (SY-DEC-030) --------------------
+
+STORED = {
+    "claude": Provider(
+        ["claude", "--model", "{model}"],
+        ["ANTHROPIC_API_KEY"],
+        credentials=["byok/anthropic"],
+    ),
+    "codex": Provider(
+        ["codex", "-m", "{model}"],
+        [],
+        credentials=["byos/codex", "byok/openai"],
+        paths={"byos/codex": "/home/worker/.codex/auth.json"},
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def capacity_db() -> Iterator[Any]:
+    from tests import kernel_db
+
+    yield from kernel_db.database()
+
+
+@contextmanager
+def stored_world(connect: Any) -> Iterator[tuple[World, Any]]:
+    """A world whose launcher runs on the credential store (the strict Kubernetes fake) and
+    the capacity table (Postgres), with the chart's four empty credential Secrets."""
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+    from sortyard.services.credential_pool import StoreCredentialPool
+    from tests.fake_jobs import add_credential_secrets
+
+    with world(WorkerConfig(agents=AGENTS, providers=STORED)) as w:
+        w.cluster.add_secret("anthropic-api-key", {"ANTHROPIC_API_KEY": LANE_SECRET_VALUE})
+        add_credential_secrets(w.cluster)
+        with connect() as conn:
+            conn.execute("DELETE FROM sortyard.credential_capacity")
+        client = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        store = KubernetesCredentialStore(client, clock=lambda: w.now)
+        w.pool = StoreCredentialPool(store, connect, clock=lambda: w.now)
+        yield w, store
+
+
+def _agent_spec(w: World, item: str, dispatch: int) -> dict[str, Any]:
+    pod = w.cluster.get("job", job_name(TENANT, item, dispatch))["spec"]["template"]["spec"]
+    (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+    return {
+        "env": {e["name"]: e for e in agent["env"]},
+        "mounts": agent["volumeMounts"],
+        "pod": pod,
+    }
+
+
+@requires_postgres
+def test_a_job_runs_on_a_stored_credential_by_reference_and_an_empty_store_changes_nothing(
+    capacity_db: Any,
+) -> None:
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        # Empty store: the lane secret of that purpose, as before.
+        w.launcher().launch(call("ITEM-0", "building", 1))
+        before = _agent_spec(w, "ITEM-0", 1)
+        assert before["env"]["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+            "name": "anthropic-api-key",
+            "key": "ANTHROPIC_API_KEY",
+        }
+        assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-0", 1)))
+        # A stored key: the Job reads it from the store's Secret, and the lane secret is gone.
+        store.put("byok/anthropic/team", {"ANTHROPIC_API_KEY": b"sk-STORED-VALUE"})
+        w.launcher().launch(call("ITEM-1", "building", 1))
+        spec = _agent_spec(w, "ITEM-1", 1)
+        assert spec["env"]["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+            "name": "sortyard-credential-byok-anthropic",
+            "key": "team.ANTHROPIC_API_KEY",
+        }
+        assert [e for e in spec["pod"]["containers"][0]["env"] if e["name"] == "ANTHROPIC_API_KEY"]
+        assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
+        kept = _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        assert kept["credential"]["slot"] == "byok/anthropic/team"
+        # No value anywhere but the store's Secret: not the brief, the Job or its record.
+        held = json.dumps(
+            [
+                w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1)),
+                w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)),
+            ]
+        )
+        assert "sk-STORED-VALUE" not in held
+        assert base64.b64encode(b"sk-STORED-VALUE").decode() not in held
+
+
+@requires_postgres
+def test_a_login_file_is_mounted_read_only_where_the_template_says(capacity_db: Any) -> None:
+    with stored_world(capacity_db) as (w, store):
+        w.stored["review"] = ("codex", "gpt", "high")
+        store.put("byos/codex/default", {"auth.json": b'{"tokens": "LOGIN-VALUE"}'})
+        w.launcher().launch(call("ITEM-1", "reviewing", 1))
+        spec = _agent_spec(w, "ITEM-1", 1)
+        (mount,) = [m for m in spec["mounts"] if m["name"] == "credential"]
+        assert mount == {
+            "name": "credential",
+            "mountPath": "/home/worker/.codex/auth.json",
+            "subPath": "auth.json",
+            "readOnly": True,
+        }
+        (volume,) = [v for v in spec["pod"]["volumes"] if v["name"] == "credential"]
+        assert volume["secret"] == {
+            "secretName": "sortyard-credential-byos-codex",
+            "items": [{"key": "default.auth.json", "path": "auth.json"}],
+        }
+        assert w.cluster.unstartable(job_name(TENANT, "ITEM-1", 1)) == []
+        assert "LOGIN-VALUE" not in json.dumps(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+
+
+def _slot_of(w: World, name: str) -> str:
+    return str(_kept(w.cluster.get("job", name))["credential"]["slot"])
+
+
+def _iso(at: float) -> str:
+    return datetime.fromtimestamp(at, UTC).isoformat()
+
+
+@requires_postgres
+def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
+    capacity_db: Any,
+) -> None:
+    """A Job on `default` answers capacity: `default` is marked until the reset, and the same
+    dispatch runs again at once on `spare` (Job `<job>-f1`, same stay: no outcome). When
+    `spare` runs out too, the item waits until the first is back, by the marks' own times."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD})
+        stay |= {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byok/anthropic/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        w.now += 600
+        assert w.launcher().observe(stay) is None  # handed on: the stay goes on
+        assert _slot_of(w, f"{first}-f1") == "byok/anthropic/spare"
+        assert w.cluster.unstartable(f"{first}-f1") == []
+        held = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
+        assert held["dispatch"] == 1 and held["finding"] == {"finding": "f", "head": HEAD}
+        assert held["limit_seconds"] == 3000  # what is left of the stay's limit
+        assert w.launcher().observe(stay) is None  # the new Job runs
+        # The second runs out too, sooner: every one is out, the wait is until the earliest.
+        w.cluster.finish(f"{first}-f1", result("capacity", reset=_iso(w.now + 1800)))
+        both = w.launcher().observe(stay)
+        assert both is not None and both["outcome"] == "capacity"
+        earliest = datetime.fromtimestamp(w.now + 1800 + CAPACITY_MARGIN, UTC)
+        assert datetime.fromisoformat(both["detail"]["until"]) == earliest
+        assert both["detail"]["kinds"] == ["byok/anthropic"]
+        assert ("job", f"{first}-f2") not in w.cluster.objects
+        # A new dispatch meanwhile is that wait at once, with no Job and no second margin.
+        waits = w.launcher().launch(call("ITEM-1", "building", 2))
+        assert waits is not None and waits["outcome"] == "capacity"
+        assert (
+            waits["detail"]["need"] == "model-capacity" and waits["detail"]["at_limit"] == "closed"
+        )
+        assert datetime.fromisoformat(waits["detail"]["until"]) == earliest
+        assert ("job", job_name(TENANT, "ITEM-1", 2)) not in w.cluster.objects
+        # The need owner ends that wait as soon as one is usable again: a rotation, even
+        # within the second of the write before it.
+        assert w.pool is not None
+        assert not capacity_back(w.pool, waits["detail"])
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        assert capacity_back(w.pool, waits["detail"])
+        assert w.launcher().launch(call("ITEM-1", "building", 3)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-1", 3)) == "byok/anthropic/default"
+        # And once the reset passes, the other is back too.
+        w.now += 3600
+        assert [c["slot"] for c in w.pool.usable(["byok/anthropic"])[0]] == [
+            "byok/anthropic/default",
+            "byok/anthropic/spare",
+        ]
+
+
+@requires_postgres
+def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run_on_stale(
+    capacity_db: Any,
+) -> None:
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        assert w.pool is not None
+        # A Job on `default`; `default` is rotated while it runs; its capacity result comes
+        # late. The old write's mark is not made: the new write stays usable, and runs next.
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        w.launcher().launch(stay)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1-new"})
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None
+        assert w.pool.usable(["byok/anthropic"])[0][0]["slot"] == "byok/anthropic/default"
+        assert _slot_of(w, f"{first}-f1") == "byok/anthropic/default"
+        # A choice pinned (the stay's record reads it) before the credential is marked: the
+        # launch runs on the next one, with the same provider and model.
+        launcher = w.launcher()
+        pinned = launcher.chosen(TENANT, "building", job_name(TENANT, "ITEM-2", 1))
+        assert pinned["credential"]["slot"] == "byok/anthropic/default"
+        marker = pinned["credential"]["marker"]
+        w.pool.exhaust("byok/anthropic/default", marker, _iso(w.now + 3600))
+        assert launcher.launch(call("ITEM-2", "building", 1)) is None
+        made = _kept(w.cluster.get("job", job_name(TENANT, "ITEM-2", 1)))
+        assert made["credential"]["slot"] == "byok/anthropic/spare"
+        assert (made["provider"], made["model"]) == ("claude", "opus")
+
+
+def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisfies_the_probe() -> (
+    None
+):
+    """With a stored credential chosen, no lane or template secret of the same purpose reaches
+    the agent (no fallback the quota mark would not see); others still do. The preflight's
+    secret probe passes for a model variable while a credential that stands in is stored."""
+    lane = replace(LANE, secrets=("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "DEPLOY_TOKEN"))
+    config = WorkerConfig(agents=AGENTS)
+    key = {
+        "slot": "byok/anthropic/default",
+        "secret": "sortyard-credential-byok-anthropic",
+        "key": "default.ANTHROPIC_API_KEY",
+        "file": "ANTHROPIC_API_KEY",
+        "marker": "m",
+        "path": "",
+    }
+    chosen = {"agent": ["claude"], "secrets": ["ANTHROPIC_API_KEY"], "credential": key}
+    chosen["kinds"] = ["byos/claude", "byok/anthropic"]
+    pod = manifest("j", lane, config, 60, chosen=chosen)["spec"]["template"]["spec"]
+    (agent,) = [c for c in pod["containers"] if c["name"] == "agent"]
+    env = {e["name"]: e for e in agent["env"]}
+    assert "DEPLOY_TOKEN" in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "sortyard-credential-byok-anthropic",
+        "key": "default.ANTHROPIC_API_KEY",
+    }
+    plain = manifest("j", lane, config, 60, chosen={"agent": ["claude"], "secrets": []})
+    (agent,) = [c for c in plain["spec"]["template"]["spec"]["containers"] if c["name"] == "agent"]
+    assert {"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"} <= {e["name"] for e in agent["env"]}
+
+    class Pool:
+        def __init__(self) -> None:
+            self.stored: list[Mapping[str, str]] = []
+
+        def usable(self, kinds: Any) -> tuple[list[Mapping[str, str]], str | None]:
+            return [c for c in self.stored if c["slot"].rpartition("/")[0] in kinds], None
+
+        def exhaust(self, slot: str, marker: str, until: str) -> None:
+            raise AssertionError("not marked by a probe")
+
+    with world() as w:
+        pool = Pool()
+        jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
+        secret = probes(jobs, config, pool)["secret"]
+        need = Need("secret", "ANTHROPIC_API_KEY")
+        assert not secret(need, lane).passed
+        pool.stored = [key]
+        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane)
+        assert found.passed and "byok/anthropic/default" in found.output
+        assert not secret(Need("secret", "OPENAI_API_KEY"), lane).passed
+
+
+def test_a_template_with_a_file_kind_needs_a_path_and_unknown_kinds_are_refused() -> None:
+    from sortyard.services.kernel import SettingsError, worker_config
+
+    base = '[agents]\nbuild = ["a"]\nfix = ["a"]\nreview = ["a"]\n[providers.codex]\nargv = ["c"]\n'
+    ok = worker_config(base + 'credentials = ["byok/openai"]\n')
+    assert ok.providers["codex"].credentials == ["byok/openai"]
+    with pytest.raises(SettingsError, match="credential-paths"):
+        worker_config(base + 'credentials = ["byos/codex"]\n')
+    with pytest.raises(SettingsError, match="unknown credential kind"):
+        worker_config(base + 'credentials = ["byok/gemini"]\n')
+    with pytest.raises(SettingsError, match="absolute"):
+        worker_config(
+            base + 'credentials = ["byos/codex"]\ncredential-paths = { "byos/codex" = "x" }\n'
+        )
+
+
+@requires_postgres
+def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_on_the_next(
+    capacity_db: Any,
+) -> None:
+    """The real item workflow: a build on `default` answers capacity; the build's stay goes on,
+    on `spare` (no wait, no decision, no second building stay). When `spare` runs out too, the
+    item waits until the earliest is back."""
+    events: list[Mapping[str, Any]] = []
+    questions: list[Mapping[str, Any]] = []
+    scripted = {"scheduler": "dispatched", "capability-checker": "ready"}
+
+    def other(made: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        return {"outcome": scripted[made["owner"]]} if made["owner"] in scripted else None
+
+    async def scenario(w: World, reset: str) -> Any:
+        registry = Registry()
+        owners: dict[str, Any] = dict.fromkeys(
+            [*scripted, "need", "ci-adapter", "merge-adapter", "person"], other
+        )
+        owners |= {"executor": w.launcher().launch, "reviewer": w.launcher().launch}
+        register(registry, owners=owners, decide=questions.append, record=events.append)
+        async with time_skipping_engine() as skipping:
+            engine = skipping.engine
+            worker = asyncio.create_task(engine.run_worker(registry))
+
+            async def idle_in(state: str, count: int) -> Any:
+                return await until(
+                    lambda: engine.recorded(identifier),
+                    lambda recorded: (
+                        recorded.idle
+                        and sum(e["state"] == state for e in events) >= count
+                        and events[-1]["state"] == state
+                    ),
+                    f"idle in {state} #{count}",
+                )
+
+            async def capacity_on(name: str, stay: Mapping[str, Any]) -> Any:
+                assert w.cluster.unstartable(name) == []
+                w.cluster.finish(name, result("capacity", reset=reset))
+                w.now = (await skipping.clock.now()).timestamp()
+                return w.launcher().observe(stay)
+
+            try:
+                w.now = (await skipping.clock.now()).timestamp()
+                identifier = await start_item(engine, "ITEM-1", tenant=TENANT)
+                await idle_in("building", 1)
+                stay = {k: events[-1][k] for k in ("tenant", "item", "state", "dispatch")}
+                stay |= {"detail": events[-1]["detail"], "deadline": events[-1]["deadline"]}
+                name = job_name(TENANT, "ITEM-1", stay["dispatch"])
+                assert await capacity_on(name, stay) is None  # on `spare`, the same stay
+                outcome = await capacity_on(f"{name}-f1", stay)
+                assert outcome is not None
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state="building",
+                    outcome=outcome["outcome"],
+                    detail=outcome["detail"],
+                    dispatch=stay["dispatch"],
+                )
+                return await idle_in("waiting", 1)
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        reset = datetime.fromtimestamp(int(time.time()) + 7200, UTC).isoformat()
+        last_wait = asyncio.run(scenario(w, reset))
+        built = next(e for e in events if e["state"] == "building")
+        name = job_name(TENANT, "ITEM-1", built["dispatch"])
+        assert _slot_of(w, name) == "byok/anthropic/default"
+        assert _slot_of(w, f"{name}-f1") == "byok/anthropic/spare"
+        assert questions == []  # no decision was asked
+        assert sum(e["state"] == "building" for e in events) == 1
+        (wait,) = [e for e in events if e["state"] == "waiting"]
+        assert wait["detail"]["kinds"] == ["byok/anthropic"]
+        assert 7200 < wait["limit_seconds"] <= 7200 + CAPACITY_MARGIN
+        assert len(last_wait.pending_timers) == 1

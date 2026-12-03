@@ -12,6 +12,20 @@ export interface Credential {
   updated_at: string | null;
   updated_by: { kind?: string; id?: string } | null;
   status: string | null;
+  // Whether Jobs can run on it now: exhausted after a Job on it ran out of quota, until its
+  // reset (SY-DEC-030). Absent from an API that predates it.
+  capacity?: { state: "ok" | "exhausted"; until: string | null };
+}
+
+/** "out of quota until 3:40 PM" (viewer local time; the date too when it is not today), or
+ * null when the credential has quota. */
+export function quotaText(c: Credential, now: Date = new Date()): string | null {
+  if (c.capacity?.state !== "exhausted") return null;
+  if (!c.capacity.until) return "out of quota";
+  const until = new Date(c.capacity.until);
+  const time = until.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  const sameDay = until.toDateString() === now.toDateString();
+  return `out of quota until ${sameDay ? time : `${until.toLocaleDateString()} ${time}`}`;
 }
 
 export interface CredentialKind {

@@ -1655,6 +1655,34 @@ def test_worker_providers_render_and_an_install_without_them_renders_the_same_ma
     assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
 
 
+def test_a_provider_template_names_the_credential_kinds_it_runs_on(tmp_path: pathlib.Path) -> None:
+    """credentials and credentialPaths render into the worker configuration the kernel reads
+    (SY-QUOTA-FAILOVER); credentials that are no list fail the render."""
+    providers = {
+        "claude": {
+            "argv": ["estate-agent", "{stage}", "--model", "{model}"],
+            "credentials": ["byos/claude", "byok/anthropic"],
+        },
+        "codex": {
+            "argv": ["codex", "-m", "{model}"],
+            "credentials": ["byos/codex"],
+            "credentialPaths": {"byos/codex": "/home/agent/.codex/auth.json"},
+        },
+    }
+    worker = {"agents": AGENTS, "providers": providers}
+    docs = render(*kernel_values(tmp_path, worker=worker, github={"appKeySecretKey": "app.pem"}))
+    deploy = named(docs, "Deployment", "sy-sortyard-kernel")
+    secrets = {"github-app": {"app.pem": PEM.decode()}, "sy-sortyard-postgres": {"password": "pw"}}
+    started = as_started(docs, deploy, "kernel", tmp_path, secrets)
+    settings = kernel.Settings.from_env({**started, "KUBERNETES_SERVICE_HOST": "10.96.0.1"})
+    claude, codex = settings.worker.providers["claude"], settings.worker.providers["codex"]
+    assert list(claude.credentials) == ["byos/claude", "byok/anthropic"] and claude.paths == {}
+    assert list(codex.credentials) == ["byos/codex"]
+    assert codex.paths == {"byos/codex": "/home/agent/.codex/auth.json"}
+    bad = {"agents": AGENTS, "providers": {"codex": {"argv": ["codex"], "credentials": "x"}}}
+    assert "providers.codex.credentials" in render_fails(*kernel_values(tmp_path, worker=bad))
+
+
 def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     def api_env(*sets: str) -> dict[str, Any]:
         docs = render(*RELEASE, *sets)

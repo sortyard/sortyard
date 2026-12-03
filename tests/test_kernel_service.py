@@ -483,3 +483,19 @@ def test_one_look_that_raises_does_not_stop_the_pass_for_other_items(
     asyncio.run(scenario())
     (warned,) = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert warned.args is not None and "X" in warned.args
+
+
+def test_jobs_run_on_stored_credentials_only_with_the_kubernetes_store(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-DEC-030: the kernel reads the credentials of the kubernetes store (the Secrets a Job
+    can reference), through its own cluster client; another store leaves Jobs on lane secrets."""
+    from sortyard.services.credential_pool import StoreCredentialPool
+
+    env = environment(tmp_path)
+    settings = kernel.Settings.from_env(env)
+    assert settings.credential_store == "kubernetes"
+    jobs = settings.jobs()
+    assert isinstance(kernel.credential_pool(settings, jobs), StoreCredentialPool)
+    other = kernel.Settings.from_env({**env, "SORTYARD_CREDENTIAL_STORE": "vault"})
+    assert kernel.credential_pool(other, other.jobs()) is None
