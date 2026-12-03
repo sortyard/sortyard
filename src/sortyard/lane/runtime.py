@@ -191,7 +191,11 @@ def build(
         credentials=credentials,
     )
     scheduler = Scheduler(connect, lanes, table)
-    ci, merge = CiAdapter(github, target, ci_outage), MergeAdapter(github, target)
+    # The merge adapter's refusal count lives in the merging stay's saved detail.
+    ci, merge = (
+        CiAdapter(github, target, ci_outage),
+        MergeAdapter(github, target, keep=lambda stay, kept: items.keep_detail(stay, kept)),
+    )
 
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)

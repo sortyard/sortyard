@@ -476,8 +476,13 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         )
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
-        stuck("method", w, merge, merging)
-        assert w.calls("pulls/merge") == 2 and not pull.merged
+        # GitHub refuses the merge (405) with the head unchanged: read again from the start
+        # twice, and the third refusal of the same head in a row is the finding.
+        stays = Stays()
+        keeping = MergeAdapter(w.port, w.target_of, keep=stays.keep)
+        assert keeping(stays.read(merging)) is None and keeping(stays.read(merging)) is None
+        stuck("method", w, keeping, stays.read(merging))
+        assert w.calls("pulls/merge") == 4 and not pull.merged
         w.repo.methods.add("squash")
         pull.open = False
         stuck("closed", w, merge, merging)
@@ -580,32 +585,6 @@ class _Refuses(_Wrapped):
         return found
 
 
-def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
-    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
-    with world() as w:
-        w.fake.protect(w.repo, "main", ["test"], strict=True)
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
-        behind = adapter.observe(merging)
-        assert behind.outcome is None
-        assert behind.detail["waiting"] == "base moved; the branch is updated next"
-        # The next observation of the same stay updates the branch from its base.
-        updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        assert pull.updates == 1
-    with world() as w:
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
-        assert clean is not None and clean["outcome"] == "conflict"
-        assert "merge refused" in clean["detail"]["finding"]
-
-
 class _RefusesThen(_Refuses):
     """Refuses once; each later read answers the next state (the last repeats)."""
 
@@ -622,28 +601,171 @@ class _RefusesThen(_Refuses):
         return found
 
 
-def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_reported() -> None:
-    """A 405 whose reread is unknown stays in merging; a later behind updates the branch."""
+class Stays:
+    """The kernel's saved stay details, keyed by (tenant, item, dispatch): what `keep` writes
+    and what the next observation's call carries, as the projection would."""
+
+    def __init__(self) -> None:
+        self.saved: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+
+    def keep(self, call: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
+        key = (call["tenant"], call["item"], call["dispatch"])
+        self.saved[key] = {**self.saved.get(key, dict(call.get("detail") or {})), **detail}
+
+    def read(self, call: Mapping[str, Any]) -> dict[str, Any]:
+        key = (call["tenant"], call["item"], call["dispatch"])
+        return {**call, "detail": self.saved.get(key, dict(call.get("detail") or {}))}
+
+
+class _RefusesAlways(_Wrapped):
+    """Every merge is refused (405) and the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.merges = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        self.merges += 1
+        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+
+
+class _RefusesOnce(_Wrapped):
+    """The first merge is refused (405); the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.refused = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        if not self.refused:
+            self.refused += 1
+            raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+        return self._port.merge(token, repository, number, head, method)
+
+
+def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_reported() -> None:
+    """A 405 then a clean reread waits and merges next; behind updates; unknown waits; dirty
+    is a conflict; the same head refused three times in a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, keep=stays.keep)
+        first = adapter.observe(stays.read(merging))
+        assert first.outcome is None and first.detail["refusals"]["count"] == 1
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
     with world() as w:
         w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_RefusesThen(w.port, ["unknown", "behind"], w), w.target_of)
-        first = adapter.observe(merging)
-        assert first.outcome is None
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, keep=stays.keep)
+        assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        # The base moved when the merge was refused, so the fake applied the update.
-        assert pull.updates == 1
+        assert adapter.observe(stays.read(merging)).outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1 and pull.updates == 1
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
-        assert dirty is not None and dirty["outcome"] == "conflict"
+        port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
+        adapter = MergeAdapter(port, w.target_of, keep=stays.keep)
+        assert adapter.observe(stays.read(merging)).outcome is None  # refused
+        unknown = adapter.observe(stays.read(merging))
+        assert unknown.outcome is None and "has not said" in unknown.detail["waiting"]
+        dirty = adapter.observe(stays.read(merging))
+        assert dirty.outcome == "conflict" and "merge refused" not in dirty.detail["finding"]
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        always = _RefusesAlways(w.port)
+        adapter = MergeAdapter(always, w.target_of, keep=stays.keep)
+        assert adapter(stays.read(merging)) is None
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Base branch was modified"
+        assert always.merges == 3
+        # A moved head does as before: it is not reviewed, so moved.
+        w.fake.push(w.repo, BRANCH)
+        moved = adapter(stays.read(merging))
+        assert moved is not None and moved["outcome"] == "moved"
+
+
+def test_the_refusal_count_survives_a_restart() -> None:
+    """Two refusals, then a fresh adapter reading the saved stay detail: the third refusal
+    is merge refused. Nothing is kept in an adapter."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        for _ in range(2):
+            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+            assert gone(stays.read(merging)) is None
+        saved = json.loads(json.dumps(stays.read(merging)["detail"]))  # as the database has it
+        assert saved["refusals"]["head"] == pull.head and saved["refusals"]["count"] == 2
+        assert saved["head"] == pull.head
+        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=lambda *_: None)
+        third = fresh({**merging, "detail": saved})
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"].startswith("merge refused: ")
+
+
+class _UpdateLate(_Wrapped):
+    """A branch update whose response comes after the count is already saved: `before` runs
+    when the request is made, then GitHub answers."""
+
+    def __init__(self, port: GitHub, before: Callable[[], None]) -> None:
+        super().__init__(port)
+        self._before = before
+
+    def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
+        self._before()
+        return self._port.update_branch(token, repository, number, head)
+
+
+def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its_own() -> None:
+    """An update requested between refusals resets the count before its response arrives;
+    1 025 open stays each keep their own count."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+        assert refusing(stays.read(merging)) is None
+        assert refusing(stays.read(merging)) is None
+        seen: list[Any] = []
+        note = lambda: seen.append(stays.read(merging)["detail"]["refusals"])  # noqa: E731
+        late = _UpdateLate(_RefusesAlways(w.port), note)
+        updating = MergeAdapter(late, w.target_of, keep=stays.keep)
+        updating.observe(stays.read({**merging, "action": "update-branch"}))
+        assert seen == [{"head": pull.head, "count": 0}]  # reset before GitHub answered
+        assert refusing(stays.read(merging)) is None  # one refusal since: no finding
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+        many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
+        for each in many:
+            assert adapter(stays.read(each)) is None
+        for each in many[::2]:
+            assert adapter(stays.read(each)) is None
+        assert len(stays.saved) == 1025
+        counts = [stays.read(each)["detail"]["refusals"]["count"] for each in many]
+        assert counts == [2 if n % 2 == 0 else 1 for n in range(1025)]
+        third = adapter(stays.read(many[0]))
+        assert third is not None and third["detail"]["finding"].startswith("merge refused")
+        assert adapter(stays.read(many[1])) is None
 
 
 class _MergesTwice(_Wrapped):

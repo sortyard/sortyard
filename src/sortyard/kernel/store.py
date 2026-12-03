@@ -14,6 +14,7 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import astuple, dataclass
 from typing import Any
@@ -73,6 +74,16 @@ class Items:
                 " WHERE i.state_kind = ANY(%s) AND r.dispatch IS NOT NULL ORDER BY i.position",
                 (list(OPEN_KINDS),),
             ).fetchall()
+
+    def keep_detail(self, stay: Mapping[str, Any], kept: Mapping[str, Any]) -> None:
+        """Merge `kept` into the detail of the open stay `stay` names (tenant, item, dispatch),
+        so the next `open_stays` reads it back (migration 0015). A stay the item has left is
+        not changed."""
+        with self._connect() as conn:
+            conn.execute(
+                "SELECT sortyard.keep_stay_detail(%s, %s, %s, %s::jsonb)",
+                (str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), json.dumps(kept)),
+            )
 
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
