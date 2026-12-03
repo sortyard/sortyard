@@ -1167,7 +1167,12 @@ provenance; where they conflict, the amendment wins.
      that can appear when no policy applied, is never evidence on its own; (d) a named issuer-specific
      claim or API result with its accepted values listed (as in the table below). A lone
      `otp`, `hwk` or `swk` in `amr`, any `acr` not in the allow-list, and any claim the rule
-     does not name are not evidence: refused with the reason naming what was seen.
+     does not name are not evidence: refused with the reason naming what was seen. **Every
+     acceptance path, whichever rule the deployer picks, must also uphold the named provider's
+     refusal conditions in the table below** (for Entra, an `mfa` value with no first-factor
+     method of its own, the Temporary Access Pass shape, is refused even under rule (a)); a
+     generic rule never overrides a provider-specific refusal. The exact claim values are an
+     open point of build entry 1.
   5. Per-provider mapping (what reports the second factor; what happens if it cannot):
 
      | Provider | Adapter | Second factor reported by | When it cannot be reported |
@@ -1181,9 +1186,12 @@ provenance; where they conflict, the amendment wins.
      Okta and Keycloak work through generic OIDC (`amr`/`acr` mapped as configured). The table
      is a documented mapping, not a certification: the deployer's evidence rule decides (and must
      satisfy item 4), and the refusal reason names the missing or insufficient claim.
-  6. This replaces the interim operator tokens **for people** (the API cutover is build entry 8). Operator tokens stay for
-     machine and bootstrap use (first admin, break-glass), are not sessions, and carry no
-     principal. Sessions are short-lived and bound to one (issuer, subject); revoking a member
+  6. This replaces the interim operator tokens **for people** (the API cutover is build entry 8).
+     Two kinds of token stay, kept distinct as on main: **service-account tokens** (conductor,
+     worker, sensor, grooming) carry no principal; their attribution comes from the run's
+     stored binding or the system principal (4). **Operator tokens** remain only for bootstrap
+     and break-glass (first admin), are not sessions, and each names the accountable human
+     (4.3). Sessions are short-lived and bound to one (issuer, subject); revoking a member
      ends sessions at the next refresh.
 
   **(2) Principal, acting identity, workspace.**
@@ -1199,7 +1207,11 @@ provenance; where they conflict, the amendment wins.
      `effective = principal_rights ∩ identity_rights`. It can narrow only: a grant not held by
      the principal is ignored, and a later loss of the principal's role removes it from every
      acting identity at once. Creating an identity with a wider set is refused, not clipped
-     silently.
+     silently. **Project scope is preserved:** session authorization keeps the project
+     restrictions SY-DEC-021 puts on admin and operator backlog writes (a direct actor may
+     write only within the project scope assigned to them); workspace roles add to that
+     check and never lift it, and no amendment of SY-DEC-021 is made here. How existing
+     accounts map to principals and scopes is an open point of build entry 8.
   3. A **workspace** is a team of principals: membership (principal + role), invites (a
      single-use, expiring, role-carrying invite; the invitee must sign in through the
      configured adapter, so a second factor is already required), and removal (ends the
@@ -1239,7 +1251,10 @@ provenance; where they conflict, the amendment wins.
      `prefer_subscription`. The values are never merged (item `key` with stage unset gives
      `key`; item `key` with stage `subscription` gives `subscription`; both unset gives
      `prefer_subscription`). A pin names a credential and thereby its provider, scope and
-     kind, and then overrides `credential_kind` entirely.
+     kind, and then overrides `credential_kind` entirely. Where several named credentials
+     match the same provider, scope and kind, an unpinned run keeps the credential store's
+     existing `default_name` rule; further selection among matching names is an open point
+     of build entry 4.
   3. **Precedence, for one provider and one stage** (the first step that yields a usable
      credential decides): (a) the **stage** pin; else (b) the **item** pin (the more specific
      setting wins; the two are never merged); else (c) the bound principal's personal credential
@@ -1398,14 +1413,14 @@ open points; this record does not settle it.
    personal BYOS/BYOK credentials with the set/rotate/remove rights of (2), and a resolver
    applying pin, personal, workspace, none per stage (build, fix, review; view uses none),
    recording credential id and scope on the stage; `credential_pin` and `credential_kind`
-   per stage and item; the run binding of (3).4 stored on each run, stored and resolved but
-   not yet enforced. Depends on item 3. Acceptance test: `tests/test_credential_precedence.py`
+   per stage and item; the run binding of (3).4 stored on each run and resolved, not
+   enforced (no halting, no refusal; enforcement is entry 7). Depends on item 3. Acceptance test: `tests/test_credential_precedence.py`
    (each step of the order; stage pin beats item pin; an unusable pin stops the stage with its
    reason and never falls through; no fall through to another principal's credential or
    workspace; review resolves independently of build; `credential_kind` cases; automatic
-   transitions inherit the binding and are held when the identity is revoked or narrowed).
-   Open points: rollout of runs with no binding (queued and in-flight items keep dispatching
-   until entry 7 enforces binding), the reason codes' exact names.
+   transitions inherit the stored binding). Open points: handling of runs with no binding
+   (shared with entries 5 and 7), selection among several matching named credentials, the
+   reason codes' exact names.
 5. **`sy-two-party-audit`**: *Two-party audit.* Outcome: every AuditLog entry and credential
    use carries `actor` and `on_behalf_of`, neither empty, per (4), copied to the ledger Event:
    direct actions, acting identities, service accounts carrying the run's binding and
@@ -1413,12 +1428,14 @@ open points; this record does not settle it.
    items 3 and 4. Acceptance test: `tests/test_two_party_audit.py` (direct action, action
    through an acting identity and credential use each record both parties; a worker action
    records the run's principal, identity and run id; two identities of one principal run by one
-   service account are distinguishable; a sensor action records the system principal; a machine
-   action with no binding and an entry with an empty party are refused; a protected read
-   writes a `read` entry). Open points: attribution of existing human operator tokens until
-   cutover (a reserved `legacy_operator` principal is the candidate).
+   service account are distinguishable; a sensor action records the system principal; an entry
+   with an empty party is refused; a protected read writes a `read` entry). Refusing a
+   machine action with no run binding is enforced in entry 7, not here. Open points:
+   handling of runs with no binding (shared with entries 4 and 7), attribution of existing
+   human operator tokens until cutover (a reserved `legacy_operator` principal is the
+   candidate).
 6. **`sy-bootstrap-first-owner`**: *First owner and operator-token attribution.* Outcome: the
-   bootstrap call, `--on-behalf-of` on every operator token and the `break_glass` flag per
+   bootstrap call, `--on-behalf-of` on every bootstrap and break-glass operator token (service-account tokens are not operator tokens; they take attribution from the run or system principal) and the `break_glass` flag per
    (4).3, and `sortyard auth whoami`. Depends on item 5. Acceptance test:
    `tests/test_first_owner.py` (a token without `--on-behalf-of` refused; the declared human has
    no session until a signed-in, second-factor-asserted claim presents the code; a different
@@ -1426,17 +1443,20 @@ open points; this record does not settle it.
    owner). Open points: per-issuer redemption (email versus expected subject, Entra `sub`
    versus `oid`), attempt limit.
 7. **`sy-standing-start-authorization`**: *Standing start authorization.* Outcome: unattended
-   dispatch of admitted items per (4).2, and enforcement of run binding. Depends on items 4
-   and 5. Acceptance test: `tests/test_standing_start.py` (dispatch binds to the
+   dispatch of admitted items per (4).2, and enforcement of run binding: held runs when an identity is revoked or narrowed, and refusal
+   of a machine action with no run binding. Depends on items 4 and 5. Acceptance test: `tests/test_standing_start.py` (dispatch binds to the
    authorization's principal; without one the item waits; an owner or admin cannot name
    another principal; an identity cannot create a broader authorization than its own rights;
    personal credentials only with `allow_personal_credentials`; automatic transitions carry
-   the authorization id and are held on revocation). Open points: selection among several
-   covering authorizations, rule language, migration of queued and in-flight items when
-   binding becomes required.
+   the authorization id and are held on revocation; a revoked or narrowed identity halts the
+   next transition; a machine action with no binding is refused). Open points: selection
+   among several covering authorizations, rule language, handling of queued, in-flight and
+   other legacy runs with no binding when enforcement starts (shared with entries 4 and 5).
 8. **`sy-session-cutover`**: *Session cutover for people.* Outcome: every protected API route
    authorizes people by an MFA-asserted session bound to a principal; ordinary human operator
    tokens are no longer accepted there (machine, bootstrap and break-glass tokens remain, with
    attribution). Depends on items 1, 3 and 6. Acceptance test: `tests/test_session_cutover.py`
    (a valid session accepted; a session without a second factor, an expired one and a human
-   operator token refused; machine tokens still work; break-glass works and is flagged).
+   operator token refused; machine tokens still work; break-glass works and is flagged; a direct actor's project scope
+   per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
+   to principals and project scopes.
