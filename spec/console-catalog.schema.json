@@ -306,7 +306,7 @@
       }
     },
     "Route": {
-      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view).",
+      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and an item template a Board links to).",
       "enum": [
         "/overview",
         "/overview/{id}",
