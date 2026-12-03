@@ -280,15 +280,6 @@
    }
   },
   {
-   "valid": false,
-   "component": {
-    "id": "k",
-    "component": "Link",
-    "label": "x",
-    "route": "/overview/{id}"
-   }
-  },
-  {
    "valid": true,
    "component": {
     "id": "k",
@@ -618,6 +609,193 @@
     "rows": {
      "@path": "/rows"
     }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview/{id}"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i1",
+      "title": "t",
+      "state": "running",
+      "age_seconds": 5,
+      "blocked_by": [
+       "i0"
+      ]
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": {
+     "@path": "/items"
+    },
+    "group_by": "state_kind",
+    "columns": [
+     {
+      "value": "running",
+      "title": "Running"
+     }
+    ],
+    "route": "/overview",
+    "id_param": "id"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "owner"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "route": "/nowhere"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "route": "/overview/{id}",
+    "id_param": "id"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": []
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i1",
+      "title": "t",
+      "state": "running",
+      "age_seconds": -1,
+      "blocked_by": [
+       "i0"
+      ]
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i1",
+      "title": "t",
+      "state": "running",
+      "age_seconds": 5,
+      "blocked_by": [
+       "i0"
+      ],
+      "extra": "x"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "sy-q",
+      "title": "Queued",
+      "milestone_id": null,
+      "risk_tier": "low",
+      "state": null,
+      "owner": null,
+      "limit": null,
+      "reason": null,
+      "entered_at": null,
+      "age_seconds": 7,
+      "blocked_by": [],
+      "ended_blockers": {}
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": null,
+      "title": "t",
+      "state": "s"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "id_param": "bad-name"
    }
   }
  ]

@@ -327,3 +327,15 @@ test("row-link segment boundaries survive: an escaped slash is not a separator",
   expect(two.segments).toEqual(["overview", "a", "b/c"]);
   window.location.hash = "";
 });
+
+test("an item route opens an item-specific destination, ids with a slash included", async () => {
+  mockApi();
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  window.location.hash = "#/overview/group%2FITEM-1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect((await screen.findByRole("heading", { name: /Item group\/ITEM-1/ })).textContent).toContain("group/ITEM-1");
+  expect(screen.queryByRole("status")).toBeNull();
+  window.location.hash = "";
+});

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -22,13 +23,16 @@ interface Route {
   segments: string[];
   path: string;
   bad: boolean;
+  /** The id in `overview/<id>` (one encoded segment), else undefined. */
+  item?: string;
 }
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
 export function routeFromHash(): Route {
   const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
   try {
     const segments = raw.split("/").map(decodeURIComponent);
-    return { segments, path: segments.join("/"), bad: false };
+    const item = segments.length === 2 && segments[0] === "overview" && segments[1] !== "" ? segments[1] : undefined;
+    return { segments, path: segments.join("/"), bad: false, item };
   } catch {
     return { segments: raw.split("/"), path: raw, bad: true };
   }
@@ -100,6 +104,7 @@ export function Shell({
   }
 
   const noView = route.path !== "" && !viewOf(route);
+  const itemId = noView ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -177,7 +182,20 @@ export function Shell({
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
+            {noView ? null : active === "settings" ? (
+              <Settings session={session} />
+            ) : itemId !== undefined ? (
+              <div className="flex flex-col gap-2">
+                <h1 className="text-xl font-semibold">
+                  Item <span className="break-all"><InertText value={itemId} /></span>
+                </h1>
+                <a href="#/overview" className="text-sm underline">
+                  Back to Overview
+                </a>
+              </div>
+            ) : (
+              children
+            )}
           </section>
         </main>
       </div>
