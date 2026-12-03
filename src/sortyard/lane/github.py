@@ -55,7 +55,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import Payload
+from sortyard.kernel.item import LIMIT_STATUS, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -69,6 +69,8 @@ PASSED = frozenset({"success", "neutral", "skipped"})
 MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
+NO_RUN = "no check run started for head "
+DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Actions is down
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
 # How many merges of the base on top of the reviewed commit are followed before giving up.
@@ -419,6 +421,8 @@ class Target:
 
 # From (tenant, item) to the item's repository and base branch.
 TargetLookup = Callable[[str, str], Target]
+# The CI provider's status: true when down, false when operational, none when it was not read.
+Outage = Callable[[], bool | None]
 
 
 def branch_of(item: str) -> str:
@@ -448,8 +452,10 @@ def _waiting(why: str, **more: Any) -> Observation:
 class _Adapter:
     PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES
 
-    def __init__(self, port: GitHub, target_of: TargetLookup) -> None:
-        self._port, self._target_of = port, target_of
+    def __init__(
+        self, port: GitHub, target_of: TargetLookup, outage: Outage = lambda: None
+    ) -> None:
+        self._port, self._target_of, self._outage = port, target_of, outage
 
     def __call__(self, call: Payload) -> Payload | None:
         return self.observe(call).reply()
@@ -509,7 +515,23 @@ class _Adapter:
 
 
 class CiAdapter(_Adapter):
-    """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
+    """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch.
+
+    At a checking limit (the call's cause is `limit`) it reads the CI provider's status first.
+    Down: the observation is dependency-unavailable. Not read: nothing is observed, so the limit
+    does what it does without this read. Operational: the head is read as usual, and a head with
+    no check run at all is red. No write to GitHub restarts CI; the fix pushes a commit.
+    """
+
+    def observe(self, call: Payload) -> Observation:
+        if call.get("cause") != LIMIT_STATUS:
+            return super().observe(call)
+        down = self._outage()
+        if down is None:
+            return _waiting("the CI provider's status was not read")
+        if down:
+            return Observation("dependency-unavailable", {"need": DEPENDENCY})
+        return super().observe({**call, "runless": True})
 
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
@@ -526,6 +548,8 @@ class CiAdapter(_Adapter):
             finding = CHECKS_FAILED + ", ".join(names)
             return Observation("red", {**seen, "finding": finding, "failed": names, "output": said})
         if state == "pending":
+            if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
+                return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
 

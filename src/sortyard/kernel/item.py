@@ -282,7 +282,9 @@ def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], An
     return ("approved", kept), notes
 
 
-REVIEWING, VERDICTS, BLOCKING = "reviewing", ("approved", "findings"), ("security", "data-loss")
+CHECKING, REVIEWING = "checking", "reviewing"
+LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
+VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
@@ -526,24 +528,24 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 repeated, cause = True, "rounds"
 
         outcome: tuple[str, dict[str, Any]] | None = None
+        left = None if deadline is None else deadline - ctx.now()
+        call = {
+            **who,
+            "state": state.name,
+            "owner": state.owner,
+            "dispatch": dispatch,
+            "attempt": attempt[state.name],
+            "cause": move["cause"],
+            "action": move.get("action"),
+            "detail": detail,
+            # What is left of the stay's limit: work the owner starts need not outlive it.
+            "limit_seconds": None if left is None else left.total_seconds(),
+            "deadline": None if deadline is None else deadline.isoformat(),
+        }
         if resumed:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
         elif not repeated:
-            left = None if deadline is None else deadline - ctx.now()
-            call = {
-                **who,
-                "state": state.name,
-                "owner": state.owner,
-                "dispatch": dispatch,
-                "attempt": attempt[state.name],
-                "cause": move["cause"],
-                "action": move.get("action"),
-                "detail": detail,
-                # What is left of the stay's limit: work the owner starts need not outlive it.
-                "limit_seconds": None if left is None else left.total_seconds(),
-                "deadline": None if deadline is None else deadline.isoformat(),
-            }
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
             except (LimitPassed, StepFailed) as error:
@@ -556,6 +558,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
+        if outcome is None and cause == "limit" and table.version > 4 and state.name == CHECKING:
+            # A checking limit: the owner is asked once more, as a limit, for what the CI
+            # provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). An answer it does not give, or
+            # one this state has no outcome for, leaves the limit to the default.
+            with suppress(LimitPassed, StepFailed):
+                limit_call = {**call, "cause": LIMIT_STATUS, "action": None, "limit_seconds": None}
+                outcome = _outcome(await ctx.step(OWNER_STEP, limit_call, limit=STEP_TIMEOUT))
+            if outcome is not None and outcome[0] not in state.next:
+                outcome = None
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
