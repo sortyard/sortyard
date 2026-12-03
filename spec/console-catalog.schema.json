@@ -375,16 +375,20 @@
                     "label"
                   ],
                   "additionalProperties": false,
-                  "description": "A labelled value: Text, linked when a Url is given and is http/https.",
+                  "description": "A labelled value: Text or Url; a Url value is linked only when it is http/https, else shown as inert text.",
                   "properties": {
                     "label": {
                       "$ref": "#/$defs/TextValue"
                     },
                     "value": {
-                      "$ref": "#/$defs/TextValue"
-                    },
-                    "url": {
-                      "$ref": "#/$defs/UrlValue"
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/TextValue"
+                        },
+                        {
+                          "$ref": "#/$defs/UrlValue"
+                        }
+                      ]
                     }
                   }
                 }

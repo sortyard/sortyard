@@ -1,2 +1,11 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
+
+/* The theme tokens the copied-in shadcn Trace and Code Block read, mapped to the console's slate look. */
+@theme inline {
+  --color-foreground: var(--color-slate-900);
+  --color-muted-foreground: var(--color-slate-500);
+  --color-input: var(--color-slate-200);
+  --color-ring: var(--color-slate-400);
+  --color-destructive: var(--color-red-600);
+}

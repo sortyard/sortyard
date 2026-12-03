@@ -27,11 +27,11 @@ const fresh = (o: object, k: string) => {
   while (Object.prototype.hasOwnProperty.call(o, n)) n = `x-${n}`;
   return n;
 };
-function defang(v: unknown, depth: number): unknown {
+function defang(v: unknown, depth: number, inComponent = false): unknown {
   // No depth limit here: the processor accepts nested batches of any depth, so a Link in one must be
   // found too (a stack overflow on absurd nesting is caught in process() like any malformed set).
   if (typeof v !== "object" || v === null) return v;
-  if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1));
+  if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1, inComponent));
   const o = v as Record<string, unknown>;
   // Any object with an id is a component, whether or not an update to an existing one repeats its
   // `component`, so its params are held to the Link rule.
@@ -39,9 +39,15 @@ function defang(v: unknown, depth: number): unknown {
   const out: Record<string, unknown> = {};
   // A binding the data model refuses (it throws resolving it) is replaced by an empty string.
   if (Object.keys(o).length === 1 && typeof o["@path"] === "string" && !allowed(o["@path"])) return "";
+  // Everything inside a component is component props (a Timeline field's `value` is a Text prop, not
+  // a data-model payload), so only a message-level `value`/`dataModel` is passed on untouched.
+  const within = inComponent || isLink;
+  if (within && isBinding(o)) return o;
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
-    else own(out, k, DATA_KEYS.has(k) && !isLink ? x : defang(x, depth + 1));
+    // Inside a component only a data binding may use a reserved key; any other reserved key would make
+    // the processor discard the whole surface, so it is renamed and the prop is simply malformed.
+    else own(out, within && risky(k) ? fresh(out, rename(k)) : k, DATA_KEYS.has(k) && !within ? x : defang(x, depth + 1, within));
   }
   return out;
 }

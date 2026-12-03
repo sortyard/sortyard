@@ -8,13 +8,20 @@
 // operations). Every model-written string is a Text prop rendered through <InertText>; a URL is a
 // Url prop rendered through safeHttpUrl; neither passes through markdown or a raw-HTML sink.
 import { createComponentImplementation } from "@a2ui/react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
-import { CodeBlock } from "../components/ui/code-block";
-import { Trace, TraceItem } from "../components/ui/trace";
+import { CodeBlock, CodeBlockContent } from "../components/ui/code-block";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceLine,
+  TraceTitle,
+} from "../components/ui/trace";
 import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
@@ -41,7 +48,7 @@ const Entry = z
     status: z.enum(STATUSES as [string, ...string[]]),
     started_at: Text.optional(),
     ended_at: Text.optional(),
-    fields: z.array(z.object({ label: Text, value: Text.optional(), url: Url.optional() }).strict()).optional(),
+    fields: z.array(z.object({ label: Text, value: Url.optional() }).strict()).optional(),
     body: Text.optional(),
   })
   .strict();
@@ -310,41 +317,69 @@ function duration(start: unknown, end: unknown): string | null {
   return m < 60 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
 }
 
-// A body is plain text; JSON detail (an object or array) is pretty-printed, anything else as sent.
+// A body is plain text; JSON detail (an object or array) is re-indented from the text as recorded, so
+// no number or string is read into a JavaScript value and changed (9007199254740993 stays), anything
+// else is shown as sent.
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|[^\s{}[\]:,"]+/y;
 function bodyText(v: unknown): string {
   const s = literal(v);
   if (!/^\s*[[{]/.test(s)) return s;
   try {
-    const parsed: unknown = JSON.parse(s);
-    return typeof parsed === "object" && parsed !== null ? JSON.stringify(parsed, null, 2) : s;
+    if (typeof JSON.parse(s) !== "object") return s;
   } catch {
     return s;
   }
+  let out = "";
+  let depth = 0;
+  const nl = () => `\n${"  ".repeat(depth)}`;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i];
+    if (/\s/.test(c)) {
+      i++;
+    } else if (c === "{" || c === "[") {
+      const close = c === "{" ? "}" : "]";
+      const rest = s.slice(i + 1).trimStart();
+      if (rest[0] === close) {
+        out += c + close;
+        i = s.indexOf(close, i + 1) + 1;
+      } else {
+        depth++;
+        out += c + nl();
+        i++;
+      }
+    } else if (c === "}" || c === "]") {
+      depth--;
+      out += nl() + c;
+      i++;
+    } else if (c === ",") {
+      out += "," + nl();
+      i++;
+    } else if (c === ":") {
+      out += ": ";
+      i++;
+    } else {
+      JSON_TOKEN.lastIndex = i;
+      const m = JSON_TOKEN.exec(s);
+      if (!m) return s;
+      out += m[0];
+      i += m[0].length;
+    }
+  }
+  return out;
 }
 
 function TimelineField({ field }: { field: Resolved }) {
-  const href = safeHttpUrl(field.url);
-  const hasValue = literal(field.value) !== "";
-  const hasUrl = literal(field.url) !== "";
-  const label = hasValue ? <InertText value={field.value} /> : null;
+  // A value is Text, or a Url: it links only when it is an http/https address, else inert text.
+  const href = safeHttpUrl(field.value);
   let value: ReactNode;
-  if (href !== null) {
+  if (literal(field.value) === "") value = NOT_RECORDED;
+  else if (href !== null) {
     value = (
       <a href={href} className="text-sky-700 underline" target="_blank" rel="noopener noreferrer">
-        {label ?? <InertText value={field.url} />}
+        <InertText value={field.value} />
       </a>
     );
-  } else if (hasValue || hasUrl) {
-    // An unlinkable url is shown as inert text beside the value, never dropped.
-    value = (
-      <>
-        {label}
-        {hasUrl ? <Shown value={field.url} /> : null}
-      </>
-    );
-  } else {
-    value = NOT_RECORDED;
-  }
+  } else value = <InertText value={field.value} />;
   return (
     <div className="flex gap-2 text-xs">
       <dt className="text-slate-500">
@@ -356,32 +391,30 @@ function TimelineField({ field }: { field: Resolved }) {
 }
 
 function TimelineEntry({ entry }: { entry: Resolved }) {
+  const [expanded, setExpanded] = useState(false);
   const status = STATUS_TONE[STATUSES.includes(entry.status) ? entry.status : "absent"];
   const started = literal(entry.started_at) !== "";
   const ended = literal(entry.ended_at) !== "";
   const took = duration(entry.started_at, entry.ended_at);
   const fields = (Array.isArray(entry.fields) ? entry.fields : []).map(asObject);
   const hasBody = literal(entry.body) !== "";
-  const header = (
-    <span className="inline-flex flex-wrap items-center gap-2">
+  const line = (
+    <TraceLine status={entry.status === "running" || entry.status === "error" || entry.status === "pending" ? entry.status : undefined}>
       <Badge variant={status.variant} className={status.cls}>
         {status.label}
       </Badge>
-      <span className="break-words font-semibold">
+      <TraceTitle className="font-semibold text-slate-900">
         <InertText value={entry.title} />
-      </span>
-      {took !== null ? <span className="text-xs text-slate-500">{took}</span> : null}
-    </span>
+      </TraceTitle>
+      {took !== null ? <TraceDescription>{took}</TraceDescription> : null}
+    </TraceLine>
   );
-  return (
-    <TraceItem header={header}>
+  // Times and fields are always visible; only the body is behind the expansion.
+  const meta = (
+    <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4">
       <div className="flex flex-wrap gap-x-4 text-xs text-slate-600">
-        <span>
-          started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}
-        </span>
-        <span>
-          ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}
-        </span>
+        <span>started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}</span>
+        <span>ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}</span>
       </div>
       {fields.length > 0 ? (
         <dl className="flex flex-col gap-1">
@@ -390,8 +423,31 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
           ))}
         </dl>
       ) : null}
-      {hasBody ? <CodeBlock>{bodyText(entry.body)}</CodeBlock> : <span className="text-xs">body: {NOT_RECORDED}</span>}
-    </TraceItem>
+      {hasBody ? null : <span className="text-xs">body: {NOT_RECORDED}</span>}
+    </div>
+  );
+  if (!hasBody) {
+    return (
+      <div>
+        {line}
+        {meta}
+      </div>
+    );
+  }
+  return (
+    <TraceCollapsible open={expanded} onOpenChange={setExpanded}>
+      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+      {meta}
+      {/* The body stays in the DOM, hidden until expanded (a plain element: the library's content
+          part would unmount it and give it a generated id, which differs from render to render). */}
+      <div data-slot="trace-collapsible-content" data-state={expanded ? "open" : "closed"} hidden={!expanded} className="mt-2 mb-1 ml-1 min-w-0">
+        <CodeBlock size="sm">
+          <CodeBlockContent wrap>
+            <InertText value={bodyText(entry.body)} />
+          </CodeBlockContent>
+        </CodeBlock>
+      </div>
+    </TraceCollapsible>
   );
 }
 
@@ -402,7 +458,7 @@ const ENTRY_BIND = z.object({
   status: z.unknown(),
   started_at: Text.optional(),
   ended_at: Text.optional(),
-  fields: z.array(z.object({ label: Text.optional(), value: Text.optional(), url: Url.optional() }).passthrough()).optional(),
+  fields: z.array(z.object({ label: Text.optional(), value: Url.optional() }).passthrough()).optional(),
   body: Text.optional(),
 });
 

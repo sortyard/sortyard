@@ -542,8 +542,7 @@
           "fields": [
             {
               "label": "PR",
-              "value": "1",
-              "url": "https://x.y"
+              "value": "https://x.y"
             },
             {
               "label": "cost"
