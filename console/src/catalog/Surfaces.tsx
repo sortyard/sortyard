@@ -16,6 +16,9 @@ import { catalog } from "./registry";
 // `dataModel`) is data, not components, and is passed on untouched.
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
+// Keys the processor would coerce or call (valueOf, toString, ...) are renamed with the reserved ones.
+const risky = (k: string) => k.startsWith("@") || k in Object.prototype;
+const rename = (k: string) => (k.startsWith("@") ? `x-${k.slice(1)}` : `x-${k}`);
 const own = (o: object, k: string, v: unknown) =>
   Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
 function defang(v: unknown, depth: number): unknown {
@@ -50,7 +53,7 @@ function params(v: unknown): unknown {
   return v.map((e) => {
     if (typeof e !== "object" || e === null || Array.isArray(e)) return neutralize(e, 0);
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(e)) own(out, k.startsWith("@") ? `x-${k.slice(1)}` : k, k === "value" && isBinding(x) ? x : neutralize(x, 0));
+    for (const [k, x] of Object.entries(e)) own(out, k !== "name" && k !== "value" ? rename(k) : k, k === "value" && isBinding(x) ? x : neutralize(x, 0));
     return out;
   });
 }
@@ -59,7 +62,7 @@ function neutralize(v: unknown, depth: number): unknown {
   if (depth >= DEPTH) return null;
   if (Array.isArray(v)) return v.map((x) => neutralize(x, depth + 1));
   const out: Record<string, unknown> = {};
-  for (const [k, x] of Object.entries(v)) own(out, k.startsWith("@") ? `x-${k.slice(1)}` : k, neutralize(x, depth + 1));
+  for (const [k, x] of Object.entries(v)) own(out, risky(k) ? rename(k) : k, neutralize(x, depth + 1));
   return out;
 }
 

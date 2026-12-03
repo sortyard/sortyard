@@ -283,6 +283,9 @@ test("a function call inside Link params leaves the label and every sibling, in 
     { "@call": "" },
     { "@call": "nope", args: {} },
     [{ name: "id", value: { "@call": "" } }],
+    [{ valueOf: {} }],
+    [{ name: "id", value: "x", toString: {} }],
+    [{ name: "id", value: { valueOf: {} } }],
     [{ name: "id", value: { "@call": "nope" } }, { "@call": "" }],
     { nested: [{ "@call": "" }] },
   ];

@@ -7,7 +7,7 @@ import { expect, test } from "vitest";
 test("nothing under console/src/catalog, subdirectories included, uses createPortal or attachShadow", () => {
   const dir = import.meta.dirname;
   const sources = (readdirSync(dir, { recursive: true }) as string[]).filter(
-    (f) => /\.(tsx?|jsx?|mjs|cjs)$/.test(f) && f !== "no-portal.test.ts",
+    (f) => /\.([cm]?[tj]sx?)$/.test(f) && f !== "no-portal.test.ts",
   );
   expect(sources.length).toBeGreaterThan(0);
   for (const f of sources) {
