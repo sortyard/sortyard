@@ -198,6 +198,10 @@ def renew_filer_token(
     refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
     if principal.role != "filer":
         raise store.forbidden("only a filer token renews itself", "role")
+    if ttl_seconds <= 0:
+        raise ApiError(
+            500, "Internal Server Error", "token lifetime must be positive", "invalid_token_ttl"
+        )
     # Lock order is binding, then token: deleting a binding locks it first and cascades to its
     # tokens, so the opposite order here could deadlock with it.
     row = conn.execute(
@@ -216,15 +220,20 @@ def renew_filer_token(
         or operator_disabled(conn, binding["workspace_id"], binding["principal"])
     ):
         raise refused
-    # Revoked, and expiry judged, only now that the locks are held: a token that expired or was
-    # revoked while we waited is not exchanged.
-    revoked = conn.execute(
-        "UPDATE sortyard.api_token SET revoked_at = now()"
-        " WHERE id = %s AND revoked_at IS NULL AND expires_at > clock_timestamp() RETURNING id",
+    # The token row is locked after the binding, and revocation and expiry are judged only on
+    # the row as read under that lock (a plain UPDATE predicate is not rechecked for expiry
+    # when it resumes after a lock wait): a token that expired or was revoked while we waited
+    # is not exchanged.
+    token = conn.execute(
+        "SELECT revoked_at IS NULL AND expires_at > clock_timestamp()"
+        " FROM sortyard.api_token WHERE id = %s FOR UPDATE",
         [principal.token_id],
     ).fetchone()
-    if revoked is None:
+    if token is None or not token[0]:
         raise refused
+    conn.execute(
+        "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
+    )
     issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
     summary = {k: v for k, v in issued.body().items() if k != "token"}
     store.record(
