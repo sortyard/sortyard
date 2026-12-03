@@ -541,6 +541,38 @@ def test_only_a_live_filer_token_renews(api: Api) -> None:
 
 
 @requires_postgres
+def test_a_renewal_waiting_on_a_disable_is_refused_once_the_disable_commits(api: Api) -> None:
+    """The operator is disabled in a transaction that has not committed when the renewal starts:
+    the renewal waits for it and is then refused, never issuing a token after the disable."""
+    import threading
+
+    token = filer_token(api, "filer-dis")
+    done: dict[str, int] = {}
+    with api.db() as disabling, disabling.transaction():
+        disabling.execute(
+            "UPDATE sortyard.operator SET doc = jsonb_set(doc, '{state}', '\"disabled\"')"
+            " WHERE workspace_id = %s AND id = 'op-filer-dis'",
+            [WS],
+        )
+        renewal = threading.Thread(
+            target=lambda: done.update(
+                status=api.call("POST", "/v1/session/renew", token=token).status
+            )
+        )
+        renewal.start()
+        renewal.join(1.0)
+        assert renewal.is_alive(), "the renewal waits for the disable to commit"
+    renewal.join(10.0)
+    assert done.get("status") == 401
+    with api.db() as conn:
+        live = conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE role_binding_id = 'rb-filer-dis'"
+            " AND revoked_at IS NULL"
+        ).fetchone()
+    assert live == (1,), "the old token stays as it was, and no new one was issued"
+
+
+@requires_postgres
 def test_a_renewal_lives_the_cli_default_or_the_servers_smaller_cap(api: Api) -> None:
     for name, cap, expected in (("filer-c1", 86400, 12 * 3600), ("filer-c2", 600, 600)):
         token = filer_token(api, name)

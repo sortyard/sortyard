@@ -217,8 +217,17 @@ def renew_filer_token(
         or binding.get("role") != "filer"
         or binding.get("principal") != principal.actor
         or unnamed_project(binding)
-        or operator_disabled(conn, binding["workspace_id"], binding["principal"])
     ):
+        raise refused
+    # The operator row is share-locked after the binding, so disabling the operator (an update
+    # of that row) either commits before the state is read below or waits until this renewal
+    # commits: a token is never issued after a disable has committed. The state is read by a
+    # separate statement once the lock is held, as for the token below.
+    conn.execute(
+        "SELECT 1 FROM sortyard.operator WHERE workspace_id = %s AND id = %s FOR SHARE",
+        [binding["workspace_id"], str(binding["principal"].get("id", ""))],
+    )
+    if operator_disabled(conn, binding["workspace_id"], binding["principal"]):
         raise refused
     # The token row is locked after the binding. Revocation and expiry are judged by a separate
     # statement run after the lock is held: one SELECT ... FOR UPDATE may evaluate its
