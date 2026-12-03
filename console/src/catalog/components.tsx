@@ -324,11 +324,13 @@ function TableView({ p }: { p: Resolved }) {
     (c: unknown): c is Col => typeof c === "object" && c !== null && typeof (c as Col).key === "string",
   );
   // A column's identity for sorting: its key plus which same-keyed column it is, so reordering columns keeps the sort.
+  // The kind is part of it: same-keyed columns of different kinds sort differently and must not trade places.
   const seen = new Map<string, number>();
   const ids = cols.map((c) => {
-    const n = seen.get(c.key) ?? 0;
-    seen.set(c.key, n + 1);
-    return `${n}:${c.key}`;
+    const id = JSON.stringify([c.kind, c.key]);
+    const n = seen.get(id) ?? 0;
+    seen.set(id, n + 1);
+    return `${n}:${id}`;
   });
   const rows: Row[] = useMemo(
     () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
@@ -353,7 +355,7 @@ function TableView({ p }: { p: Resolved }) {
   const cell = (c: Col, row: Row) => {
     const v = scalar(own(row, c.key));
     if (c.kind === "age") return <InertText value={ageText(v)} />;
-    if (c.kind === "state") return <Badge variant="outline"><InertText value={v} /></Badge>;
+    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-500 dark:text-slate-200"><InertText value={v} /></Badge>;
     if (c.kind === "link" && typeof p.route === "string") {
       const href = routeHref(
         p.route,
@@ -362,7 +364,7 @@ function TableView({ p }: { p: Resolved }) {
       );
       if (href !== null && literal(v) !== "")
         return (
-          <a href={href} className="text-sky-700 underline">
+          <a href={href} className="text-sky-700 underline dark:text-sky-300">
             <InertText value={v} />
           </a>
         );
@@ -378,7 +380,7 @@ function TableView({ p }: { p: Resolved }) {
             <TableHead key={i} aria-sort={sort?.col === ids[i] ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
               <button
                 type="button"
-                className="font-medium hover:underline"
+                className="font-medium hover:underline text-slate-600 dark:text-slate-300"
                 onClick={() => setSort((s) => (s?.col === ids[i] ? (s.dir === 1 ? { col: ids[i], dir: -1 } : null) : { col: ids[i], dir: 1 }))}
               >
                 <InertText value={c.header} />
@@ -390,7 +392,7 @@ function TableView({ p }: { p: Resolved }) {
       <TableBody>
         {shown.length === 0 ? (
           <TableRow>
-            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500">
+            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500 dark:text-slate-400">
               {literal(p.empty) !== "" ? <InertText value={p.empty} /> : "no rows"}
             </TableCell>
           </TableRow>
@@ -405,9 +407,9 @@ function TableView({ p }: { p: Resolved }) {
         )}
         {shown.length > limit && (
           <TableRow>
-            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500">
+            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500 dark:text-slate-400">
               {`showing the first ${limit} of ${shown.length} rows; ${shown.length - limit} not shown `}
-              <button type="button" className="text-sky-700 underline" onClick={() => setLimit((n) => n + MAX_ROWS)}>
+              <button type="button" className="text-sky-700 underline dark:text-sky-300" onClick={() => setLimit((n) => n + MAX_ROWS)}>
                 show more rows
               </button>
             </TableCell>
