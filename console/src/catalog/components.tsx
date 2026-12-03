@@ -14,7 +14,7 @@ import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
 import { Table as UiTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
-import { InertText, literal, ROUTES, routeHref, safeHttpUrl } from "./text";
+import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
@@ -73,7 +73,7 @@ export function isValidComponent(raw: unknown): boolean {
   if (!check || !check.safeParse(raw).success) return false;
   // The route list is the schema's: a literal route outside it is invalid; a path is resolved later.
   const route = (raw as { route?: unknown }).route;
-  if (name === "Table") return typeof route !== "string" || ROUTES.includes(route);
+  if (name === "Table") return typeof route !== "string" || isRowRoute(route);
   return name !== "Link" || typeof route !== "string" || routeHref(route, []) !== null;
 }
 
@@ -309,7 +309,12 @@ const num = (v: unknown, kind: string): number | null =>
 function compare(a: unknown, b: unknown, kind: string): number {
   const x = num(a, kind);
   const y = num(b, kind);
-  if (kind === "count" || kind === "age") if (x !== null && y !== null) return x - y;
+  // Counts and ages: numbers in numeric order, then everything else in text order (one total order).
+  if (kind === "count" || kind === "age") {
+    if (x !== null && y !== null) return x - y;
+    if (x !== null) return -1;
+    if (y !== null) return 1;
+  }
   return literal(a).localeCompare(literal(b));
 }
 
@@ -318,16 +323,16 @@ function TableView({ p }: { p: Resolved }) {
     (c: unknown): c is Col => typeof c === "object" && c !== null && typeof (c as Col).key === "string",
   );
   const rows: Row[] = useMemo(
-    () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)).slice(0, MAX_ROWS),
+    () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
     [p.rows],
   );
-  const [sort, setSort] = useState<{ key: string; dir: 1 | -1 } | null>(null);
+  const [sort, setSort] = useState<{ col: number; dir: 1 | -1 } | null>(null);
   const shown = useMemo(() => {
-    const col = sort && cols.find((c) => c.key === sort.key);
+    const col = sort ? cols[sort.col] : undefined;
     if (!sort || !col) return rows;
     return rows
       .map((r, i) => [r, i] as const)
-      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, sort.key), own(b, sort.key), col.kind) || i - j)
+      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind) || i - j)
       .map(([r]) => r);
   }, [rows, sort, cols]);
   const params = (Array.isArray(p.linkFields) ? p.linkFields : []).filter(
@@ -343,6 +348,7 @@ function TableView({ p }: { p: Resolved }) {
       const href = routeHref(
         p.route,
         params.map((q) => ({ name: q.name, value: scalar(own(row, q.field)) })),
+        true,
       );
       if (href !== null && literal(v) !== "")
         return (
@@ -359,11 +365,11 @@ function TableView({ p }: { p: Resolved }) {
       <TableHeader>
         <TableRow>
           {cols.map((c, i) => (
-            <TableHead key={i} aria-sort={sort?.key === c.key ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
+            <TableHead key={i} aria-sort={sort?.col === i ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
               <button
                 type="button"
                 className="font-medium hover:text-slate-900"
-                onClick={() => setSort((s) => (s?.key === c.key ? (s.dir === 1 ? { key: c.key, dir: -1 } : null) : { key: c.key, dir: 1 }))}
+                onClick={() => setSort((s) => (s?.col === i ? (s.dir === 1 ? { col: i, dir: -1 } : null) : { col: i, dir: 1 }))}
               >
                 <InertText value={c.header} />
               </button>
@@ -379,13 +385,20 @@ function TableView({ p }: { p: Resolved }) {
             </TableCell>
           </TableRow>
         ) : (
-          shown.map((row, i) => (
+          shown.slice(0, MAX_ROWS).map((row, i) => (
             <TableRow key={i}>
               {cols.map((c, j) => (
                 <TableCell key={j}>{cell(c, row)}</TableCell>
               ))}
             </TableRow>
           ))
+        )}
+        {shown.length > MAX_ROWS && (
+          <TableRow>
+            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500">
+              {`showing the first ${MAX_ROWS} of ${shown.length} rows; ${shown.length - MAX_ROWS} not shown`}
+            </TableCell>
+          </TableRow>
         )}
       </TableBody>
     </UiTable>

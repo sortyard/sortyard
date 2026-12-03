@@ -312,6 +312,11 @@
         "/settings"
       ]
     },
+    "RowRoute": {
+      "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment.",
+      "type": "string",
+      "pattern": "^/(overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*$"
+    },
     "RouteValue": {
       "description": "The Link route: a known route template, or a data-model path. A path that resolves to anything else renders as text.",
       "oneOf": [
@@ -325,7 +330,7 @@
     },
     "Table": {
       "type": "object",
-      "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name whose value must be one plain path segment, else the cell is text). Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
+      "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
       "required": [
         "id",
         "component",
@@ -377,7 +382,7 @@
           "$ref": "#/$defs/TextValue"
         },
         "route": {
-          "$ref": "#/$defs/Route"
+          "$ref": "#/$defs/RowRoute"
         },
         "linkFields": {
           "type": "array",

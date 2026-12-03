@@ -67,8 +67,12 @@ describe("Table", () => {
     const ok = table({ route: "/overview" }, { rows: ROWS });
     expect(Array.from(ok.container.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(["#/overview", "#/overview", "#/overview"]);
     cleanup();
-    // A param the template does not use leaves no link; so does no route.
-    for (const extra of [{ route: "/overview", linkFields: [{ name: "id", field: "name" }] }, {}]) {
+    // Row fields fill the template's placeholders, percent-encoded as one segment each.
+    const t = table({ route: "/overview/{id}", linkFields: [{ name: "id", field: "name" }] }, { rows: [{ name: "a b/c?#%" }, { name: "x" }, { name: "" }, { name: ".." }] });
+    expect(Array.from(t.container.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual(["#/overview/a%20b%2Fc%3F%23%25", "#/overview/x"]);
+    cleanup();
+    // A param the template does not use, or a placeholder left unfilled, leaves no link; so does no route.
+    for (const extra of [{ route: "/overview", linkFields: [{ name: "id", field: "name" }] }, { route: "/overview/{id}" }, {}]) {
       const r = table(extra, { rows: ROWS });
       expect(r.container.querySelector("a, [href]")).toBeNull();
       expect(col(r.container, 0)).toEqual(["b", "a", "c"]);
@@ -79,10 +83,37 @@ describe("Table", () => {
   });
 
   test("hostile cell values are text nodes", () => {
-    const { container } = table({ route: "/overview" }, { rows: [{ name: "<img src=x onerror=alert(1)>", state: "<b>x</b>", n: "@here", age: "javascript:1" }] });
+    const { container } = table({ route: "/overview" }, { rows: [{ name: "<img src=x onerror=alert(1)>", state: "<b>x</b>", n: "<i>@here</i>", age: "javascript:1" }] });
+    expect(container.textContent).toContain("<i>@here</i>");
+    expect(container.querySelector("i")).toBeNull();
     expect(container.querySelector("img, b")).toBeNull();
     expect(container.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(container.textContent).toContain("<b>x</b>");
     expect(container.textContent).toContain("javascript:1");
+  });
+
+  test("every row is reachable: sorting precedes the 500-row cap, and the cap is stated", () => {
+    const rows = Array.from({ length: 501 }, (_, i) => ({ name: `r${i}`, n: 501 - i }));
+    const { container } = table({}, { rows });
+    fireEvent.click(container.querySelectorAll("th button")[2]);
+    expect(container.querySelectorAll("tbody tr")[0].children[2].textContent).toBe("1");
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(501);
+    expect(container.textContent).toContain("showing the first 500 of 501 rows; 1 not shown");
+  });
+
+  test("mixed count values sort in one consistent order", () => {
+    const { container } = table({}, { rows: [{ n: 2 }, { n: "1x" }, { n: 10 }] });
+    fireEvent.click(container.querySelectorAll("th button")[2]);
+    expect(col(container, 2)).toEqual(["2", "10", "1x"]);
+  });
+
+  test("columns sharing a row key sort and are marked independently", () => {
+    const { container } = table(
+      { columns: [{ key: "n", header: "Text", kind: "text" }, { key: "n", header: "Count", kind: "count" }] },
+      { rows: [{ n: 10 }, { n: 9 }] },
+    );
+    fireEvent.click(container.querySelectorAll("th button")[1]);
+    expect(col(container, 1)).toEqual(["9", "10"]);
+    expect(Array.from(container.querySelectorAll("th")).map((h) => h.getAttribute("aria-sort"))).toEqual([null, "ascending"]);
   });
 });

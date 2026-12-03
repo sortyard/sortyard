@@ -533,3 +533,22 @@ test("a binding to /constructor renders nothing from it and keeps every sibling,
     r.unmount();
   }
 });
+
+// Table cells: hostile row values in every column kind (text, link, state, count, age) are text.
+describe("Table cells", () => {
+  const entry = REGISTRY.find((e) => e.name === "Table")!;
+  const columns = ["text", "link", "state", "count", "age"].map((kind) => ({ key: kind, header: kind, kind }));
+  test.each(HOSTILE)("%s", (h) => {
+    const row = Object.fromEntries(columns.map((c) => [c.key, h]));
+    for (const [shapeName, shape] of Object.entries(SHAPES)) {
+      const props = { columns, rows: { "@path": "/rows" }, route: "/overview/{id}", linkFields: [{ name: "id", field: "link" }] };
+      const r = show(shape(component(entry, props), { rows: [row, { ...row, count: 5 }] }));
+      const c = r.container;
+      expect(textNodes(c).filter((t) => t.includes(h)).length, shapeName).toBeGreaterThanOrEqual(5);
+      expect(c.querySelector("script, img, code, b, strong"), shapeName).toBeNull();
+      for (const el of Array.from(c.querySelectorAll("*")))
+        for (const a of Array.from(el.attributes)) expect(a.name === "href" ? a.value.startsWith("#/overview/") : !a.value.includes(h), shapeName).toBe(true);
+      cleanup();
+    }
+  });
+});
