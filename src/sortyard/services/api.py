@@ -81,6 +81,9 @@ class Config:
     engine_target: str | None = None
     #: The directory of lane capability files (`*.toml`). Unset: admission is answered 503.
     lanes_dir: str | None = None
+    #: The workspace the installation's credentials belong to (the credential operations answer
+    #: only there, 404 elsewhere). Unset: every credential operation answers 503.
+    credential_workspace: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -95,6 +98,7 @@ class Config:
             token_ttl_seconds=int(env.get("SORTYARD_API_TOKEN_TTL_SECONDS", cls.token_ttl_seconds)),
             engine_target=env.get("SORTYARD_ENGINE_TARGET") or None,
             lanes_dir=env.get("SORTYARD_LANES_DIR") or None,
+            credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
     def conninfo(self) -> str:
@@ -241,6 +245,9 @@ class Server(ThreadingHTTPServer):
         # cannot be opened answers the credential operations 503 and nothing else.
         self._credentials = credentials
         self._credentials_lock = threading.Lock()
+        self.credential_access = handlers.CredentialAccess(
+            self.credential_store, config.credential_workspace
+        )
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
         self.signal_item = signal_item
         self.kernel = kernel
@@ -384,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.config.token_ttl_seconds,
             self.server.signal_item,
             self.server.kernel,
-            self.server.credential_store,
+            self.server.credential_access,
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

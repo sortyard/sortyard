@@ -1702,3 +1702,13 @@ def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib
             assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
             assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
             assert cluster.violations == []
+
+
+def test_the_credential_workspace_reaches_the_api_when_set() -> None:
+    def api_env(*sets: str) -> dict[str, Any]:
+        docs = render(*RELEASE, *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+
+    assert "SORTYARD_CREDENTIAL_WORKSPACE" not in api_env()
+    env = api_env("--set", "kernel.credentialWorkspace=ws-estate")
+    assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"

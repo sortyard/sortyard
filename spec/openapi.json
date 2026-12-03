@@ -17947,7 +17947,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "One entry per kind (byos/claude, byos/codex, byok/anthropic, byok/openai) with the file names a credential of it holds, and each named credential of the kind that is set: when and by whom it was last written and its status. Never a value: the API cannot read one back.",
+        "description": "One entry per kind (byos/claude, byos/codex, byok/anthropic, byok/openai) with the file names a credential of it holds, and each named credential of the kind that is set: when and by whom it was last written and its status. Never a value: the API cannot read one back. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. `status` is what a keeper last reported of a credential, or null.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18006,8 +18006,11 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "503": {
-            "description": "The service runs without a credential store, or the store failed.",
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18091,7 +18094,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, and refused (403) to a token confined to a project: credentials are workspace-wide. `files` carries exactly the file names of the kind (byos/claude: `.credentials.json`; byos/codex: `auth.json`; byok/anthropic: `ANTHROPIC_API_KEY`; byok/openai: `OPENAI_API_KEY`), each a non-empty string. A name not yet set is added (201); a set one is rotated (200). The value goes to the credential store only: no response, audit entry, event, problem or log line holds it; the audit entry names the credential, its keys and the actor. A body over 64 KiB is refused unread (413).",
+        "description": "Admin only, and refused (403) to a token confined to a project: credentials are workspace-wide. `files` carries exactly the file names of the kind (byos/claude: `.credentials.json`; byos/codex: `auth.json`; byok/anthropic: `ANTHROPIC_API_KEY`; byok/openai: `OPENAI_API_KEY`), each a non-empty string. A name not yet set is added (201); a set one is rotated (200). The value goes to the credential store only: no response, audit entry, event, problem or log line holds it; the audit entry names the credential, its keys and the actor. A body over 64 KiB is refused unread (413). The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default. Writes to one credential are serialized: of concurrent adds of a new name one answers 201 and the rest 200, audited in the order they were written.",
         "requestBody": {
           "required": true,
           "content": {
@@ -18146,6 +18149,9 @@
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "413": {
             "description": "The body is over 64 KiB; it was not read.",
             "content": {
@@ -18160,7 +18166,7 @@
             "$ref": "#/components/responses/Unprocessable"
           },
           "503": {
-            "description": "The service runs without a credential store, or the store failed. Nothing was written.",
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -18187,7 +18193,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, and refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404.",
+        "description": "Admin only, and refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
         "responses": {
           "204": {
             "description": "Removed"
@@ -18205,7 +18211,7 @@
             "$ref": "#/components/responses/Unprocessable"
           },
           "503": {
-            "description": "The service runs without a credential store, or the store failed. Nothing was removed.",
+            "description": "No credential workspace is configured (reason `credential_workspace`), or the credential store could not be opened or failed. Nothing was written.",
             "content": {
               "application/problem+json": {
                 "schema": {

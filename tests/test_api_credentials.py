@@ -4,6 +4,11 @@
   updated_at, and no response, audit row, event, database row or captured log holds a value.
 - An operator or viewer write is 403; an unknown kind, a malformed name or wrong keys are 422;
   a body over 64 KiB is 413; a project-confined admin is 403.
+- Only the installation's credential workspace has credentials: another workspace's admin gets
+  404, and with none configured every operation answers 503. Concurrent writes to one slot
+  answer one 201 and then 200s, audited in write order. A write answers from the store's own
+  write, so nothing after it can lose its audit. A keeper's status is listed. A store that
+  cannot be opened answers 503.
 """
 
 from __future__ import annotations
@@ -11,6 +16,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import threading
 import urllib.parse
 from collections.abc import Iterator
 from typing import Any
@@ -18,8 +24,9 @@ from typing import Any
 import pytest
 
 from sortyard.api import auth
+from sortyard.secrets.kubernetes import STATUS
 from sortyard.secrets.slots import data_key
-from tests.api_harness import WS, Api, role_binding, running_api
+from tests.api_harness import OTHER_WS, WS, Api, role_binding, running_api
 from tests.pg import requires_postgres
 
 SECRET = "sk-ant-live-VALUE-never-shown-0123456789"
@@ -44,8 +51,22 @@ def api() -> Iterator[Api]:
         rb = role_binding("rb-cred-admin", "operator", "op-cred-admin", "admin")
         rb["scope"] = {"kind": "project", "ref": "proj-a"}
         handle.insert("role_binding", rb)
+        handle.insert(
+            "operator",
+            {
+                "id": "op-other-admin",
+                "workspace_id": OTHER_WS,
+                "subject": "oidc|other-admin",
+                "display_name": "other-admin",
+                "state": "active",
+            },
+        )
+        other = role_binding("rb-other-admin", "operator", "op-other-admin", "admin")
+        other["workspace_id"] = OTHER_WS
+        handle.insert("role_binding", other)
         with handle.db() as conn:
             handle.tokens["project-admin"] = auth.issue_operator_token(conn, rb["id"]).token
+            handle.tokens["other-admin"] = auth.issue_operator_token(conn, other["id"]).token
         yield handle
 
 
@@ -197,3 +218,125 @@ def test_a_body_over_64_kib_is_refused_unread(api: Api) -> None:
     fits = {"files": {"auth.json": "x" * (60 * 1024)}}
     assert api.ws("PUT", "/credentials/byos/codex/big", "admin", fits).status == 201
     assert api.ws("DELETE", "/credentials/byos/codex/big", "admin").status == 204
+
+
+def audited(api: Api, slot: str) -> list[dict[str, Any]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc FROM sortyard.audit_log WHERE doc -> 'object' ->> 'kind' = 'credential'"
+            " AND doc -> 'object' ->> 'id' = %s ORDER BY doc ->> 'ts'",
+            [slot],
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+@requires_postgres
+def test_another_workspace_has_no_credentials_here(api: Api) -> None:
+    body = {"files": {"OPENAI_API_KEY": SECRET}}
+    assert api.ws("PUT", "/credentials/byok/openai/mine", "admin", body).status == 201
+    base = f"/v1/workspaces/{OTHER_WS}/credentials"
+    token = api.tokens["other-admin"]
+    for method, rest, sent in (
+        ("GET", "", None),
+        ("PUT", "/byok/openai/mine", body),
+        ("DELETE", "/byok/openai/mine", None),
+    ):
+        r = api.call(method, base + rest, token=token, body=sent)
+        assert r.status == 404, (method, r.body)
+        assert SECRET not in json.dumps(r.body)
+    assert "mine" in names(api, "byok/openai")
+    assert api.ws("DELETE", "/credentials/byok/openai/mine", "admin").status == 204
+
+
+@requires_postgres
+def test_a_value_sent_as_a_property_name_is_never_echoed(api: Api) -> None:
+    dummy = "sk-DUMMY-as-a-property-name"
+    bads: list[dict[str, Any]] = [
+        {dummy: "x"},
+        {"files": {"OPENAI_API_KEY": "x"}, dummy: 1},
+        {dummy: {}},
+    ]
+    for bad in bads:
+        r = api.ws("PUT", "/credentials/byok/openai/default", "admin", bad)
+        assert r.status == 422, r.body
+        assert dummy not in json.dumps(r.body)
+    r = api.ws("PUT", "/credentials/byok/openai/default", "admin", {"files": {dummy: "x"}})
+    assert r.status == 422 and dummy not in json.dumps(r.body)
+
+
+@requires_postgres
+def test_concurrent_writes_to_one_slot_add_once_and_audit_in_write_order(api: Api) -> None:
+    slot, rest = "byok/openai/race", "/credentials/byok/openai/race"
+    count = 4
+    barrier = threading.Barrier(count)
+    answers: list[Any] = []
+
+    def put(i: int) -> None:
+        barrier.wait()
+        r = api.ws("PUT", rest, "admin", {"files": {"OPENAI_API_KEY": f"race-{i}"}})
+        answers.append(r)
+
+    threads = [threading.Thread(target=put, args=(i,)) for i in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(r.status for r in answers) == [200, 200, 200, 201]
+    entries = audited(api, slot)
+    assert [e["action"] for e in entries] == ["create", "update", "update", "update"]
+    assert names(api, "byok/openai")["race"]["updated_by"] == entries[-1]["actor"]
+    assert api.ws("DELETE", rest, "admin").status == 204
+
+
+@requires_postgres
+def test_a_write_answers_from_the_store_write_and_a_keepers_status_is_listed(api: Api) -> None:
+    assert api.cluster is not None
+    reads = len([e for e in api.cluster.exchanges if e.method == "GET"])
+    r = api.ws("PUT", "/credentials/byos/codex/kept", "admin", {"files": {"auth.json": "{}"}})
+    assert r.status == 201 and r.body["updated_at"] and r.body["status"] is None
+    # One look before the write (is it set?), none after it.
+    exchanges = api.cluster.exchanges
+    assert exchanges[-1].method == "PATCH"
+    assert len([e for e in exchanges if e.method == "GET"]) == reads + 1
+    labels = api.cluster.objects[("secret", "sortyard-credential-byos-codex")]["metadata"]
+    labels["labels"][STATUS + "kept"] = "expired"  # as a keeper reports it
+    assert names(api, "byos/codex")["kept"]["status"] == "expired"
+    rotated = api.ws("PUT", "/credentials/byos/codex/kept", "admin", {"files": {"auth.json": "1"}})
+    assert rotated.status == 200 and rotated.body["status"] is None
+    assert [e["action"] for e in audited(api, "byos/codex/kept")] == ["create", "update"]
+    assert api.ws("DELETE", "/credentials/byos/codex/kept", "admin").status == 204
+
+
+@requires_postgres
+def test_a_store_that_cannot_be_opened_answers_503() -> None:
+    for handle in running_api(credentials=False):
+        for method, rest, body in (
+            ("GET", "/credentials", None),
+            ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
+            ("DELETE", "/credentials/byok/openai/x", None),
+        ):
+            r = handle.ws(method, rest, "admin", body)
+            assert r.status == 503, (method, r.body)
+            assert SECRET not in json.dumps(r.body)
+        with handle.db() as conn:
+            found = conn.execute(
+                "SELECT count(*) FROM sortyard.audit_log"
+                " WHERE doc -> 'object' ->> 'kind' = 'credential'"
+            ).fetchone()
+        assert found is not None and found[0] == 0
+
+
+@requires_postgres
+def test_without_a_credential_workspace_every_operation_answers_503() -> None:
+    for handle in running_api(credential_workspace=None):
+        for method, rest, body in (
+            ("GET", "/credentials", None),
+            ("PUT", "/credentials/byok/openai/x", {"files": {"OPENAI_API_KEY": SECRET}}),
+            ("DELETE", "/credentials/byok/openai/x", None),
+        ):
+            r = handle.ws(method, rest, "admin", body)
+            assert r.status == 503, (method, r.body)
+            assert r.body["reason_code"] == "credential_workspace"
+        assert handle.cluster is not None and not [
+            e for e in handle.cluster.exchanges if e.method == "PATCH"
+        ]

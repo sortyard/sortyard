@@ -160,6 +160,10 @@ kernel:
   # API on exactly those. With any other store, or the workers in another cluster, it makes none
   # (register an estate's own store).
   credentialStore: ""
+  # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
+  # credential API answers only there, any other workspace gets 404. Empty: nothing is shared by
+  # default, and every credential operation answers 503 (reason credential_workspace).
+  credentialWorkspace: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # How long the pod waits at start for the engine to answer before it fails and is restarted.

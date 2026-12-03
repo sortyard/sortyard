@@ -29,19 +29,21 @@ class CredentialStoreError(Exception):
 
 
 class CredentialStore(Protocol):
-    def put(self, slot: str, files: dict[str, bytes]) -> None:
+    def put(self, slot: str, files: dict[str, bytes]) -> dict[str, Any]:
         """Set the named credential `<kind>/<name>` to exactly these files: adds a new name,
-        rotates an existing one. The files are the kind's own."""
+        rotates an existing one. The files are the kind's own. Answers the credential as
+        `describe` would after the write, from the write itself."""
 
     def remove(self, slot: str) -> None:
         """Remove one named credential; removing one that is not set is not an error."""
 
     def describe(self, slot: str) -> dict[str, Any]:
-        """`{set, keys, updated_at}` of one named credential: never a value. Not set:
-        `{set: False, keys: [], updated_at: None}`."""
+        """`{set, keys, updated_at, status}` of one named credential: never a value. `status` is
+        what a keeper last reported of it (a short word, e.g. `valid` or `expired`), or None.
+        Not set: `{set: False, keys: [], updated_at: None, status: None}`."""
 
     def list(self, kind: str) -> list[dict[str, Any]]:
-        """Every credential of `kind`, by name: `[{name, set, keys, updated_at}]`, no value."""
+        """Every set credential of `kind`, by name: `[{name, set, keys, updated_at, status}]`."""
 
     def read(self, slot: str) -> dict[str, bytes]:
         """A credential's files: `<kind>/<name>`, or a bare kind for its default credential

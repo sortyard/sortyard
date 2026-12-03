@@ -67,12 +67,24 @@ class Request:
     signal_item: SignalItem | None = None
     #: None when the service runs without an engine or without lane capability files.
     kernel: Kernel | None = None
-    #: Opens the credential store (sortyard.secrets); None when the service runs without one.
-    credentials: Callable[[], CredentialStore] | None = None
+    #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
+    #: service runs without one.
+    credentials: CredentialAccess | None = None
 
     @property
     def actor(self) -> Doc:
         return self.principal.actor
+
+
+@dataclass(frozen=True)
+class CredentialAccess:
+    """How the credential operations reach the installation's credential store."""
+
+    #: Opens the store (once; later calls answer the same one). Raises CredentialStoreError.
+    open: Callable[[], CredentialStore]
+    #: The workspace the credentials belong to; None: none is configured (every credential
+    #: operation answers 503).
+    workspace: str | None = None
 
 
 @dataclass

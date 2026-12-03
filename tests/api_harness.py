@@ -400,14 +400,19 @@ class Api:
 
 
 def running_api(
-    signal_item: Any = None, kernel: handlers.Kernel | bool | None = True
+    signal_item: Any = None,
+    kernel: handlers.Kernel | bool | None = True,
+    credentials: bool = True,
+    credential_workspace: str | None = WS,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
     `signal_item` is how the service reaches the workflow engine. By default it is a
     `FakeSignals` that knows one running workflow, the seeded item's. `kernel` is what
     admission stands on: by default the example lane and `FakeStarts`; None for a service
-    that runs without one.
+    that runs without one. `credentials`: the credential store is the Kubernetes store on the
+    fake cluster; False leaves the service to open its own (it cannot, outside a pod).
+    `credential_workspace` is the workspace the credentials belong to (WS; None: none).
     """
     for database in fresh_database():
         proc = database.migrate()
@@ -424,7 +429,12 @@ def running_api(
         # One kernel item, not yet started, for the tracker view's operations.
         Ledger(connect).create_item(tenant=WS, item=ITEM, project="proj-a", title="An item")
         signals = signal_item or FakeSignals({workflow_id(WS, ITEM)})
-        config = api.Config(host="127.0.0.1", port=0, database_name=database.name)
+        config = api.Config(
+            host="127.0.0.1",
+            port=0,
+            database_name=database.name,
+            credential_workspace=credential_workspace,
+        )
         door = example_kernel() if kernel is True else (kernel or None)
         # The credential store: the default Kubernetes store, on the contract-verified fake with
         # the four Secrets the chart makes.
@@ -438,7 +448,7 @@ def running_api(
             connect=connect,
             signal_item=signals,
             kernel=door,
-            credentials=KubernetesCredentialStore(client),
+            credentials=KubernetesCredentialStore(client) if credentials else None,
         )
         threading.Thread(target=server.serve_forever, daemon=True).start()
         handle = Api(f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster)
