@@ -1187,6 +1187,21 @@ def test_an_embedded_effort_is_substituted_and_only_an_exact_one_is_dropped() ->
     assert other("m", None)[0] == ["t", "-c", "m"]
 
 
+def test_one_template_serves_every_stage_through_its_stage_placeholder() -> None:
+    """An agent that takes its stage as an argument (estate-agent build|fix|review) is one
+    template: `{stage}` is the stage of the Job launched."""
+    staged = {"claude": Provider(["agent", "{stage}", "--model", "{model}"], [], "")}
+    with world(WorkerConfig(agents={}, providers=staged)) as w:
+        for state, stage, n in (
+            ("building", "build", 1),
+            ("fixing", "fix", 2),
+            ("reviewing", "review", 3),
+        ):
+            w.stored[stage] = ("claude", "opus", None)
+            w.launcher().launch(call("ITEM-1", state, n))
+            assert _agent(w, "ITEM-1", n) == ["agent", stage, "--model", "opus"]
+
+
 def test_a_retry_puts_back_the_brief_of_the_job_that_exists_even_after_a_lost_race() -> None:
     """A fallback Job's brief keeps its agents argv; a call that read no Job, then lost the
     creation race, publishes the winner's argv and not its own."""
