@@ -166,6 +166,39 @@ except ImportError:  # pragma: no cover - exercised only without the validator
     jsonschema = None
 
 
+def _ecma_matches(pattern, text):
+    """An ECMA 262 `pattern` with \\p{...} classes (the u flag; Python's `re` cannot read them),
+    evaluated by node, as the console's JavaScript reads it."""
+    import subprocess
+    out = subprocess.run(
+        ["node", "-e", "process.stdout.write(String(new RegExp(process.argv[1], 'u').test(process.argv[2])))",
+         pattern, text], capture_output=True, text=True, check=True)
+    return out.stdout == "true"
+
+
+if jsonschema is not None:
+    def _pattern(validator, pattern, instance, schema):
+        if isinstance(instance, str) and "\\p{" in pattern:
+            if not _ecma_matches(pattern, instance):
+                yield jsonschema.ValidationError(f"{instance!r} does not match {pattern!r}")
+        else:
+            yield from jsonschema._keywords.pattern(validator, pattern, instance, schema)
+
+    _Validator = jsonschema.validators.extend(jsonschema.Draft202012Validator, {"pattern": _pattern})
+    _FORMATS = jsonschema.FormatChecker()
+
+    @_FORMATS.checks("regex", raises=Exception)
+    def _regex_format(value):
+        if not isinstance(value, str):
+            return True
+        if "\\p{" in value:
+            _ecma_matches(value, "")
+            return True
+        import re
+        re.compile(value)
+        return True
+
+
 @unittest.skipIf(jsonschema is None, "jsonschema not installed: validator checks NOT run")
 class ValidatorTest(unittest.TestCase):
     @classmethod
@@ -175,9 +208,9 @@ class ValidatorTest(unittest.TestCase):
             (doc["$id"], Resource.from_contents(doc)) for doc in cls.docs.values())
 
     def validator(self, stem):
-        cls = jsonschema.Draft202012Validator
+        cls = _Validator
         return cls(self.docs[f"{stem}.schema.json"], registry=self.registry,
-                   format_checker=cls.FORMAT_CHECKER)
+                   format_checker=_FORMATS)
 
     def assert_invalid(self, stem, instance):
         errors = list(self.validator(stem).iter_errors(instance))
@@ -186,7 +219,7 @@ class ValidatorTest(unittest.TestCase):
     def test_every_schema_is_a_valid_2020_12_schema(self):
         for name, doc in self.docs.items():
             with self.subTest(schema=name):
-                jsonschema.Draft202012Validator.check_schema(doc)
+                jsonschema.Draft202012Validator.check_schema(doc, format_checker=_FORMATS)
 
     def test_every_example_validates(self):
         for name, doc in self.docs.items():
