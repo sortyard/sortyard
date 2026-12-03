@@ -107,7 +107,11 @@ _JOIN = re.compile(r"""(["'`])\s*\+\s*(["'`])""")
 _DYNAMIC = re.compile(
     r"(?<=[\w)\]])\s*\??\.?\s*\[[^\]\n]*(?:\+|\$\{)"  # a computed member key being concatenated
     r"|(?<=[\w)\]])\s*\??\.?\s*\[[^\]\n]*\("  # a computed member key built by a call
-    r"|\.\s*(?:concat|join|repeat|replace|replaceAll|slice|substring|substr|reverse)\s*\("
+    # a name assembled by a method on a string or array literal (`["in", "ner"].join("")`); the same
+    # methods on a variable are ordinary string handling, and a key built from them is caught by
+    # the computed-member alternatives above
+    r"|\[\s*[\"'`][^\]]*\]\s*\.\s*(?:concat|join|reverse|map)\s*\("
+    r"|[\"'`]\s*\.\s*(?:concat|repeat|replace|replaceAll|slice|substring|substr|split)\s*\("
     r"|fromCharCode|fromCodePoint|\batob\b|Reflect\s*\.\s*get|getOwnPropertyDescriptor"
     r"|\beval\s*\(|new\s+Function"
 )

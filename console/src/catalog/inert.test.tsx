@@ -25,6 +25,11 @@ const HOSTILE = [
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 const defs = schema.$defs as Record<string, Json>;
 const TEXTISH = new Set(["#/$defs/TextValue", "#/$defs/UrlValue", "#/$defs/RouteValue"]);
+const refName = (ref: string): string => ref.slice("#/$defs/".length);
+const deref = (ref: string): Json => {
+  const name = refName(ref);
+  return defs[name];
+};
 
 const BRANCHES = ["oneOf", "anyOf", "allOf"] as const;
 const same = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
@@ -32,7 +37,7 @@ const same = (a: string[], b: string[]) => a.length === b.length && a.every((x, 
 /** Paths (`["params", "*", "value"]`) of every prop the schema types Text, Url or Route, through
  * $ref, oneOf/anyOf/allOf, items and properties. */
 function textPaths(node: Json, prefix: string[] = []): string[][] {
-  if (node.$ref) return TEXTISH.has(node.$ref) ? [prefix] : textPaths(defs[node.$ref.replace("#/$defs/", "")], prefix);
+  if (node.$ref) return TEXTISH.has(node.$ref) ? [prefix] : textPaths(deref(node.$ref), prefix);
   const found: string[][] = [];
   for (const key of BRANCHES) for (const b of (node[key] ?? []) as Json[]) found.push(...textPaths(b, prefix));
   if (node.items) found.push(...textPaths(node.items, [...prefix, "*"]));
@@ -51,7 +56,7 @@ function textPaths(node: Json, prefix: string[] = []): string[][] {
  */
 function build(node: Json, path: string[] | null, leaf: unknown, top = true): unknown {
   if (node.$ref && TEXTISH.has(node.$ref)) return path !== null && path.length === 0 ? leaf : "x";
-  if (node.$ref) return build(defs[node.$ref.replace("#/$defs/", "")], path, leaf, top);
+  if (node.$ref) return build(deref(node.$ref), path, leaf, top);
   for (const key of BRANCHES) {
     const branches = (node[key] ?? []) as Json[];
     if (!branches.length) continue;
@@ -227,7 +232,8 @@ describe("hostile values the console does not link", () => {
     expect(a.getAttribute("href")).toBe("https://example.com/");
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
     ok.unmount();
-    for (const url of ["javascript:alert(1)", "data:text/html,x", "ftp://x.y", "//x.y", "https:", " https://x.y", "https://x.y/ a", "https://x.y\\@evil", "<script>"]) {
+    const BAD_URLS = ["javascript:alert(1)", "data:text/html,x", "ftp://x.y", "//x.y", "https:", " https://x.y", "https://x.y/ a", "https://x.y\\@evil", "<script>"];
+    for (const url of BAD_URLS) {
       const bad = render(<Surfaces messages={surfaceOf({ label: "go", url })} />);
       expect(bad.container.querySelector("a, [href]"), url).toBeNull();
       expect(bad.container.textContent).toContain(url);
