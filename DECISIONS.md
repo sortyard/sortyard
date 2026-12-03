@@ -1161,16 +1161,26 @@ provenance; where they conflict, the amendment wins.
      router, the console and `GET /v1/onboarding` are served, and the manifest flow is the only
      thing the user can do until an App exists. Once the credential is stored, the user enables
      the first repository from it (the connect step, point 4's binding). `kernel.github.apps`
-     and the required-App rule stay for operators who bring their own. **Store write access.**
-     Registering `github/app` in `sortyard.secrets.slots` is not enough: the default Kubernetes
-     store needs the Secret to write into and the kernel's service account a Role to create and
-     update only that Secret (and the kernel to mount it, or read it through the store, since a
-     Secret created after start is not mounted); the chart's Role for the kernel carries it, in
-     manifest mode only. **Repository binding.** `github/app` holds App credentials only, and
+     and the required-App rule stay for operators who bring their own. **Store write access.** Registering `github/app` in `sortyard.secrets.slots` is not
+     enough, and the Role cannot be one that "creates only that Secret": Kubernetes RBAC cannot
+     restrict `create` by resource name. So the store's existing pattern applies unchanged: in
+     manifest mode the chart creates the `github/app` Secret (`sortyard-credential-github-app`)
+     empty, with `helm.sh/resource-policy: keep`, as it does for the other credential kinds, and
+     the API's Role gets `get`, `update` and `patch` on that name through `resourceNames`
+     (`charts/sortyard/templates/api.yaml`), never `create` or `delete`. The router reads the
+     credential through the store (a Secret filled after start is not mounted). *Rejected:* a
+     namespace-wide `create` on Secrets (lets a compromised API mint any Secret).
+     **Repository binding.** `github/app` holds App credentials only, and
      the port's `token` takes a repository, so the repository is bound separately: the connect
      step records, in the credential store's own non-secret slot metadata for `github/app`, the
      `owner/name` of the repository the App was installed on (the installation GitHub
-     reports back on the callback). That binding is the authority the router and the checklist
+     reports back on the callback). **Callback trust.** The callback is not trusted as given:
+     the `state` parameter is a single-use value the API issued to that console session and
+     checked on return, and the binding is recorded only after the API, as the new App (its
+     own JWT), reads the installation and finds it on the account that owns the repository
+     and the repository among the installation's repositories, and after GitHub's reported
+     installer is checked to be the onboarding user's login. A callback that fails any of
+     these binds nothing. That binding is the authority the router and the checklist
      read; it is not a second table and holds no secret. **Probe.** Check (b) is made by the
      router (it holds the key inside the kernel process), by minting a token for the bound
      repository through the port; the API returns only `done` and a `detail` without the key,
@@ -1265,10 +1275,9 @@ record merges). Detail an entry settles itself is listed as an open point.
   method and `AppCredentials`; the fragment's new operation in `OPERATIONS` and the fake; the
   store slot `github/app` (kind `github` registered in `sortyard.secrets.slots`, files `id`
   and `key`, `webhook_secret`); the router reading the store as well as `kernel.github.apps`,
-  the file winning on a tie; the chart's manifest mode (kernel starts with no App, Role to write
-  the one Secret) and the default store's write path for `github/app`; the repository binding
+  the file winning on a tie; the chart's manifest mode (kernel starts with no App, empty Secret and a Role of get, update and patch by name) and the default store's write path for `github/app`; the repository binding
   stored as slot metadata. It depends on sy-secret-store (merged, #127). Open: the manifest's
-  permission list, the callback route and its state parameter (CSRF), when the router re-reads
+  permission list, the callback route, the state parameter's storage and lifetime, and how the installer's login is read for the callback-trust check, when the router re-reads
   the store (per call or on change), the error codes when the code is expired or reused.
 - **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
   App's installation on the repository (GitHub's own install page, the link the console shows),
