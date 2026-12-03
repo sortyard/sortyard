@@ -129,7 +129,7 @@ class Apps(Generic[C]):
 
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | str:
         return self.of(repository).failed_output(token, repository, sha, names, call)
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:

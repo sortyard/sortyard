@@ -37,6 +37,7 @@ from sortyard.lane.github import (
     CiAdapter,
     GitHub,
     GitHubError,
+    HttpGitHub,
     MergeAdapter,
     RepositoryProbe,
     Target,
@@ -44,7 +45,17 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.services import check_output
-from sortyard.services.check_output import CAP, ENTRIES, CheckOutput, clip, field
+from sortyard.services.check_output import (
+    CAP,
+    ENTRIES,
+    ENTRY,
+    LEAST,
+    NO_ROOM,
+    WRAP,
+    CheckOutput,
+    clip,
+    field,
+)
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
@@ -1111,7 +1122,7 @@ def test_long_and_escaped_names_never_push_the_observation_past_its_cap_or_drop_
             assert red is not None
             out = red["detail"]["output"]
             assert len(out["checks"]) == 5 and out["more"].startswith("509 ")
-            assert len(json.dumps(red["detail"])) < 150_000
+            assert max(len(json.dumps(red)), engine_bytes(red)) <= 150_000
 
 
 def test_a_call_from_before_deadline_is_held_to_its_limit_seconds(
@@ -1140,6 +1151,7 @@ def test_a_call_from_before_deadline_is_held_to_its_limit_seconds(
     )
     # Every request is held to the call's start plus its second, already past.
     assert asked and all(deadline <= spent["begun"] + 1 for _, _, deadline, *_ in asked)
+    assert isinstance(out, dict)
     assert out["checks"][0]["log"].startswith("output unavailable: ")
 
 
@@ -1153,6 +1165,7 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
         return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
 
     for _ in range(300):
+        share = rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
         entries = [
             entry_of(
                 text(500),
@@ -1162,11 +1175,14 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
                     "output": rng.choice([None, {"title": text(800), "summary": text(9000)}]),
                 },
                 text(40_000),
+                share=share,
             )
             for _ in range(ENTRIES)
         ]
+        assert all(len(json.dumps(e)) <= share for e in entries)
         made = field(entries, rng.randrange(5000))
-        assert max(len(json.dumps(made)), engine_bytes(made)) <= CAP < 150_000
+        bound = WRAP + ENTRIES * share
+        assert max(len(json.dumps(made)), engine_bytes(made)) <= bound <= CAP < 150_000
         assert "\\u0000" not in json.dumps(made)
     # Whole texts that fit are kept as they are; a cut says so.
     assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
@@ -1205,6 +1221,7 @@ def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_
     out = Odd("1", PEM, base_url="http://x").failed_output(
         Token("t", "", {}), "o/r", "sha", ["test"], {"begun": time.monotonic(), "deadline": None}
     )
+    assert isinstance(out, dict)
     assert out["checks"][0]["log"].startswith("output unavailable: ")
 
 
@@ -1293,16 +1310,22 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
 def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
     """with 514 failed checks the observation stays under 150,000 bytes and names every check:
     the names and the finding are whole, and the field takes what they leave"""
-    names = [f"check-{n:03d}-" + "n" * 57 for n in range(514)]
-    heavy = {"output": {"title": "T", "summary": "é\n" * BIG}, "log": b"\xf0\x9f\x98\x80\n" * BIG}
-    with world() as w:
-        ci, _ = red_world(w, names, **heavy)
-        red = ci(call("checking"))
-        assert red is not None
-        detail = red["detail"]
-        assert len(json.dumps(detail)) < 150_000
-        assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
-        assert len(detail["output"]["checks"]) == 5
+    for width in (57, 60):  # names of 67 and 70 characters, with five large outputs
+        names = [f"check-{n:03d}-" + "n" * width for n in range(514)]
+        heavy = {
+            "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
+            "log": b"\xf0\x9f\x98\x80\n" * BIG,
+        }
+        with world() as w:
+            ci, _ = red_world(w, names, **heavy)
+            red = ci(call("checking"))
+            assert red is not None
+            detail = red["detail"]
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
+            checks = detail["output"]["checks"]
+            assert len(checks) == 5 and all(e["check"] in names for e in checks)
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks)
 
 
 def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
@@ -1367,6 +1390,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
     client._log = lambda *a: "log"  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
+    assert isinstance(out, dict)
     (found,) = out["checks"]
     assert found["title"].startswith("the listing was cut short") and found["log"] == "log"
 
@@ -1393,22 +1417,35 @@ def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
     """with 514 distinct long names the field has its fixed shares: five entries, each name
     whole or left to its index, the literal conclusion never cut, measured as the engine
     stores it"""
-    for width in (67, 137, 142, 1_200):
+    for width in (67, 120, 137, 142, 1_200):
         names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
         with world() as w:
             ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
             red = ci(call("checking"))
             assert red is not None
             detail = red["detail"]
+            assert detail["failed"] == sorted(names), width
+            if width >= 137:  # the whole names leave less than one entry's least: one line
+                assert detail["output"] == NO_ROOM, width
+                assert width > 142 or engine_bytes(red) <= 150_000
+                continue
             checks = detail["output"]["checks"]
-            assert detail["failed"] == sorted(names) and len(checks) == 5, width
+            assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
             assert engine_bytes(detail["output"]) <= CAP
             assert [e["conclusion"] for e in checks] == ["failure"] * 5
             for e in checks:
-                assert e.get("check", detail["failed"][e["index"]]) == detail["failed"][e["index"]]
-                assert ("check" in e) == (width < 1_000)
-            if width <= 142:  # names this long still leave the observation under its cap
-                assert engine_bytes(detail) < 150_000, width
+                assert e["check"] == detail["failed"][e["index"]]
+
+
+def test_a_client_without_the_output_call_still_answers_red() -> None:
+    """the lane's own client (HttpGitHub) gives a red verdict with no output, never an error"""
+    with world() as w:
+        red_world(w, ["test"])
+        plain = CiAdapter(HttpGitHub(APP_ID, PEM, base_url=w.port._base), w.target_of)
+        red = plain(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        assert red["detail"]["finding"] == "checks failed: test"
+        assert red["detail"]["output"] == "output unavailable: not read"
 
 
 def test_an_older_run_does_not_replace_a_newer_run_that_cannot_be_read() -> None:
@@ -1467,6 +1504,7 @@ def test_a_slow_name_lookup_never_outlasts_the_time_left(monkeypatch: pytest.Mon
         )
         assert time.monotonic() - begun < left + 0.1, (lookup, left)
         assert len(looked) == (lookup < 1), (lookup, left)
+        assert isinstance(out, dict)
         assert out["checks"][0]["log"].startswith("output unavailable: ")
 
 

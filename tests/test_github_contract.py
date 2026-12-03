@@ -69,7 +69,9 @@ def every_call(fake: FakeGitHub, port: CheckOutput) -> tuple[FakeRepo, Token]:
         ("test", "completed", "failure")
     ]
     fake.granted["walwarden"]["actions"] = "read"
-    (said,) = port.failed_output(token, REPO, head, ["test"], {"begun": time.monotonic()})["checks"]
+    out = port.failed_output(token, REPO, head, ["test"], {"begun": time.monotonic()})
+    assert isinstance(out, dict)
+    (said,) = out["checks"]
     assert (said["title"], said["summary"]) == ("T", "S") and said["log"].endswith("one\ntwo")
     # Refusals: a second pull request, a merge on the wrong head, a merge while behind, an
     # update that expects another head, a branch and a pull request that do not exist.

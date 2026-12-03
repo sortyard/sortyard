@@ -47,7 +47,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Protocol, TypeVar
 
@@ -160,11 +160,6 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
-
-    def failed_output(
-        self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
-    ) -> dict[str, Any]:
-        """What the failed checks said, read within the time the owner call `call` has left."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -490,7 +485,10 @@ class _Adapter:
             return False
         return True
 
-    _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
+    def _look(
+        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
+    ) -> Observation:
+        raise NotImplementedError
 
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
@@ -522,7 +520,9 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            said = self._port.failed_output(token, target.repository, pull.head, names, call)
+            # What the failed checks said: a call beyond `GitHub` (services.check_output has it).
+            read = getattr(self._port, "failed_output", lambda *_: "output unavailable: not read")
+            said = read(token, target.repository, pull.head, names, call)
             finding = CHECKS_FAILED + ", ".join(names)
             return Observation("red", {**seen, "finding": finding, "failed": names, "output": said})
         if state == "pending":
