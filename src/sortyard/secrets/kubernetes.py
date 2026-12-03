@@ -14,6 +14,11 @@ them to null, and other names in the Secret are untouched. A merge patch is not 
 carries no annotation, so no `last-applied-configuration` copy of a value is ever made. Every
 call but `read` asks for metadata only (`PartialObjectMetadata`), so the API never receives a
 credential's value, not even in the answer to its own write.
+
+Merge patch, not the get-and-replace the first spec of this store named: owner intent I106 put
+any number of named credentials of a kind in one Secret, and a replace must carry the whole
+Secret's data, which the API may not read. A merge patch writes one name's keys and leaves its
+siblings' values alone without ever reading them.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from sortyard.secrets.store import CredentialStoreError
 
 LABEL = "sortyard.io/credential"
 STAMP = "updated-at.sortyard.io/"
+NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
 
 
 class KubernetesCredentialStore:
@@ -40,10 +46,7 @@ class KubernetesCredentialStore:
         clock: Callable[[], float] = time.time,
         environ: Mapping[str, str] = os.environ,
     ) -> None:
-        # The worker namespace (kernel.jobs): SORTYARD_WORKER_NAMESPACE, else the pod's own.
-        self._client = client or KubeJobs.in_cluster(
-            environ.get("SORTYARD_WORKER_NAMESPACE") or None, environ=environ
-        )
+        self._client = client or KubeJobs.in_cluster(namespace_of(environ), environ=environ)
         self._clock = clock
         self._path = f"{self._client._core}/secrets"
 
@@ -110,6 +113,12 @@ class KubernetesCredentialStore:
         if not name or None in wanted.values():
             raise CredentialStoreError(f"credential {kind}/{name or '<default>'} is not set")
         return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
+
+
+def namespace_of(environ: Mapping[str, str]) -> str | None:
+    """The worker namespace: SORTYARD_JOBS_NAMESPACE, the variable the kernel's jobs port reads
+    too (the chart sets it on the API and the kernel alike), else the pod's own namespace."""
+    return environ.get(NAMESPACE_ENV) or None
 
 
 def _kinds() -> tuple[str, ...]:

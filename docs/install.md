@@ -95,21 +95,16 @@ kubectl -n sortyard create secret generic claude-code-oauth-token \
 
 `--from-file` keeps the value off the command line and out of your shell history.
 
-### Model credentials (Settings)
+### Credential store (groundwork)
 
-The workspace's model credentials (Claude and Codex sign-ins, Anthropic and OpenAI API keys)
-are not Secrets you create: they are entered in the console's Settings, and the API keeps them
-in its credential store (`kernel.credentialStore`, default `kubernetes`). Each kind holds any
-number of named credentials. With the kubernetes store, the kernel on and the workers in the
-release's cluster, the chart makes four empty Secrets `sortyard-credential-byos-claude`,
-`-byos-codex`, `-byok-anthropic` and `-byok-openai` in the worker namespace and lets the API
-get, update and patch those four and nothing else (it never creates or deletes a Secret). They
-carry `helm.sh/resource-policy: keep`: an upgrade leaves what the API wrote, and an uninstall
-leaves the Secrets and their values; a later install of a release of the same name and
-namespace takes them back. To start over, delete them by hand. With the workers in another
-cluster, or to keep credentials in a vault of your own, register a store under the
-`sortyard.credential_stores` entry point and name it in `kernel.credentialStore`; the chart then
-makes none of these.
+The release includes the store that the console's Settings screens will keep model credentials
+in (`kernel.credentialStore`, default `kubernetes`). There is nothing to enter yet: the API
+does not offer it until those screens ship, and this section will then say how to use them.
+With the kubernetes store, the workers in the release's cluster and the kernel on (or
+`kernel.credentialStore=kubernetes` set), the chart makes four empty Secrets
+`sortyard-credential-*` in the worker namespace. It also gives the API get, update and patch
+on those four and nothing else. The Secrets carry `helm.sh/resource-policy: keep`, so an
+uninstall leaves them in place.
 
 ## Lanes and their checks
 

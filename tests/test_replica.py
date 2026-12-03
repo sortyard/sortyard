@@ -458,7 +458,7 @@ def test_replica_renders_the_deployment_topology_plus_the_shadow_the_engine_and_
         "checksum/lanes"
     ]
     # ... and the namespace its credential Secrets live in, and the account its Role is bound to.
-    (namespace,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_WORKER_NAMESPACE"]
+    (namespace,) = [e for e in c_replica["env"] if e["name"] == "SORTYARD_JOBS_NAMESPACE"]
     assert namespace["value"] == "sortyard"
     c_replica["env"].remove(namespace)
     assert api_replica["spec"]["template"]["spec"].pop("serviceAccountName") == "sortyard-api"

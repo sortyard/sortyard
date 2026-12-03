@@ -1,9 +1,11 @@
 {{- $name := printf "%s-api" (include "sortyard.fullname" .) }}
 {{- $selector := dict "root" . "component" "api" }}
-{{- /* The kubernetes credential store (src/sortyard/secrets) keeps credentials beside the worker
-Jobs that mount them, so the chart makes its Secrets only where it makes the workers' Role. */}}
+{{- /* The kubernetes credential store (src/sortyard/secrets) keeps credentials in the worker
+namespace of this cluster, beside the Jobs that mount them. The chart provisions it with the
+kernel on (the default store) or when it is named explicitly, kernel on or off. */}}
 {{- $kubeStore := eq (.Values.kernel.credentialStore | default "kubernetes") "kubernetes" }}
-{{- $credentials := and .Values.kernel.enabled .Values.kernel.workers.sameCluster $kubeStore }}
+{{- $wanted := or .Values.kernel.enabled (eq .Values.kernel.credentialStore "kubernetes") }}
+{{- $credentials := and $wanted .Values.kernel.workers.sameCluster $kubeStore }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -91,8 +93,9 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- if $credentials }}
-            # Where the credential store keeps its Secrets: the worker namespace.
-            - name: SORTYARD_WORKER_NAMESPACE
+            # Where the credential store keeps its Secrets: the worker namespace (the kernel's
+            # variable, so the API and the kernel open the same store).
+            - name: SORTYARD_JOBS_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
             {{- end }}
           readinessProbe:

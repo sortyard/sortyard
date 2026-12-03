@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import pathlib
@@ -17,10 +18,12 @@ from typing import Any
 import pytest
 import yaml
 
+from sortyard import secrets
 from sortyard.engine.testing import local_engine
 from sortyard.kernel import policy
 from sortyard.lane.jobs import DISPATCH_LABEL, ITEM_LABEL, KubeJobs
 from sortyard.lane.worker import WorkerConfig, manifest
+from sortyard.secrets.kubernetes import KubernetesCredentialStore, namespace_of
 from sortyard.secrets.slots import secret_names
 from sortyard.services import kernel, red_main
 from sortyard.services.api import load_lanes
@@ -1609,8 +1612,10 @@ def test_the_apis_role_covers_exactly_the_four_credential_secrets_in_the_worker_
         api = on[("Deployment", "sy-sortyard-api")]
         assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
         env = env_of(container_of(api, "api"))
-        assert env["SORTYARD_WORKER_NAMESPACE"]["value"] == where
+        assert env["SORTYARD_JOBS_NAMESPACE"]["value"] == where
         assert "SORTYARD_CREDENTIAL_STORE" not in env  # unset: the kubernetes default
+        kernel_env = env_of(container_of(on[("Deployment", "sy-sortyard-kernel")], "kernel"))
+        assert "SORTYARD_CREDENTIAL_STORE" not in kernel_env
         # No other pod holds the API's service account.
         for other in by_kind(docs, "Deployment") + by_kind(docs, "StatefulSet"):
             if other is not api:
@@ -1635,9 +1640,12 @@ def test_another_credential_store_or_remote_workers_render_no_credential_secrets
         api = named(docs, "Deployment", "sy-sortyard-api")
         assert "serviceAccountName" not in api["spec"]["template"]["spec"]
         env = env_of(container_of(api, "api"))
-        assert "SORTYARD_WORKER_NAMESPACE" not in env
+        assert "SORTYARD_JOBS_NAMESPACE" not in env
         store = over.get("credentialStore")
         assert env.get("SORTYARD_CREDENTIAL_STORE", {}).get("value") == store
+        # The kernel opens the same store the API does.
+        kernel_env = env_of(container_of(named(docs, "Deployment", "sy-sortyard-kernel"), "kernel"))
+        assert kernel_env.get("SORTYARD_CREDENTIAL_STORE", {}).get("value") == store
 
 
 def test_the_credential_store_setting_reaches_the_api_with_the_kernel_off() -> None:
@@ -1646,3 +1654,51 @@ def test_the_credential_store_setting_reaches_the_api_with_the_kernel_off() -> N
     assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "vault"
     assert not by_kind(docs, "Role")
     assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"] in secret_names()]
+
+
+def test_the_kubernetes_store_named_explicitly_is_provisioned_with_the_kernel_off() -> None:
+    docs = render(*RELEASE, "--set", "kernel.credentialStore=kubernetes")
+    on = keyed(docs)
+    assert on[("Role", "sy-sortyard-api")]["rules"][0]["resourceNames"] == list(secret_names())
+    assert ("RoleBinding", "sy-sortyard-api") in on and ("ServiceAccount", "sy-sortyard-api") in on
+    for name in secret_names():
+        assert on[("Secret", name)]["metadata"]["namespace"] == NAMESPACE
+    api = on[("Deployment", "sy-sortyard-api")]
+    assert api["spec"]["template"]["spec"]["serviceAccountName"] == "sy-sortyard-api"
+    env = env_of(container_of(api, "api"))
+    assert env["SORTYARD_CREDENTIAL_STORE"]["value"] == "kubernetes"
+    assert env["SORTYARD_JOBS_NAMESPACE"]["value"] == NAMESPACE
+    # Left empty with the kernel off, nothing is provisioned (the default install is unchanged).
+    assert not by_kind(render(*RELEASE), "Role")
+
+
+def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib.Path) -> None:
+    """The API and the kernel, each on the environment its Deployment gives it, open the same
+    store in the same worker namespace: what one writes, the other reads."""
+    for store_name in ("", "kubernetes"):
+        over: dict[str, Any] = {"workers": {"namespace": "lanes"}}
+        if store_name:
+            over["credentialStore"] = store_name
+        docs = render(*kernel_values(tmp_path, **over))
+        started = {}
+        for deploy, container in (("sy-sortyard-api", "api"), ("sy-sortyard-kernel", "kernel")):
+            env = env_of(container_of(named(docs, "Deployment", deploy), container))
+            started[container] = {k: v["value"] for k, v in env.items() if "value" in v}
+        assert secrets.resolve(started["api"]) is secrets.resolve(started["kernel"])
+        namespaces = {namespace_of(env) for env in started.values()}
+        assert namespaces == {"lanes"}
+        with FakeCluster(namespace="lanes") as cluster:
+            # The four Secrets as the chart renders them, in the worker namespace.
+            for name in secret_names():
+                made = copy.deepcopy(named(docs, "Secret", name))
+                made["metadata"]["uid"] = name
+                cluster.objects[("secret", name)] = made
+
+            def store(env: dict[str, str]) -> KubernetesCredentialStore:
+                client = KubeJobs(cluster.url, str(namespace_of(env)), token=lambda: cluster.token)
+                return KubernetesCredentialStore(client, environ=env)
+
+            store(started["api"]).put("byos/codex/default", {"auth.json": b'{"k": 1}'})
+            assert cluster.secret_data_reads == 0 and cluster.secret_data_answers == 0
+            assert store(started["kernel"]).read("byos/codex") == {"auth.json": b'{"k": 1}'}
+            assert cluster.violations == []
