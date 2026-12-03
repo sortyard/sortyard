@@ -234,7 +234,9 @@ def build(
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
         if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
-            with suppress(LookupError):
+            # The provider and model are shown, not relied on: a stage with no command, or a
+            # cluster or database that does not answer now, records the stay without them.
+            with suppress(Exception):
                 job = worker.job_name(tenant, item, int(transition["dispatch"]))
                 got = launcher.chosen(tenant, str(transition["state"]), job)  # the Job's own
                 named = {k: got[k] for k in ("provider", "model") if k in got}
