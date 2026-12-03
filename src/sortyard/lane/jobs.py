@@ -68,13 +68,18 @@ class JobStatus:
 
 class Jobs(Protocol):
     def launch(
-        self, job: Mapping[str, Any], *, brief: str, token: Callable[[], str], stamp: str
+        self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
     ) -> bool:
         """Create the Job (a batch/v1 manifest), its brief and its per-job secret, the secret
         stamped with `stamp` as its token's mint time.
 
-        True when this call created the Job, false when it was already there.
+        True when this call created the Job, false when it was already there. A `brief` that is a
+        function (Job -> str) is given the Job the cluster holds, so a call that lost the race
+        to create it publishes the brief of the Job that won.
         """
+
+    def get(self, name: str) -> Mapping[str, Any] | None:
+        """The Job's manifest as the cluster holds it, or nothing when no Job has the name."""
 
     def status(self, name: str) -> JobStatus | None:
         """The Job's status, or nothing when no Job has the name."""
@@ -184,11 +189,11 @@ class KubeJobs:
         return (self._call("GET", f"{path}?labelSelector={selector}") or {}).get("items") or ()
 
     def launch(
-        self, job: Mapping[str, Any], *, brief: str, token: Callable[[], str], stamp: str
+        self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
     ) -> bool:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
-        current = created or self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        current = created or self.get(name)
         if current is None or _phase(current) != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
@@ -197,7 +202,10 @@ class KubeJobs:
         metadata = {"name": name, "labels": labels, "ownerReferences": [owner]}
         config = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
         self._call(
-            "POST", f"{self._core}/configmaps", {**config, "data": {BRIEF_KEY: brief}}, absent=409
+            "POST",
+            f"{self._core}/configmaps",
+            {**config, "data": {BRIEF_KEY: brief(current) if callable(brief) else brief}},
+            absent=409,
         )
         if self.secret_minted(name) is None:
             secret: dict[str, Any] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque"}
@@ -206,8 +214,11 @@ class KubeJobs:
             self._call("POST", f"{self._core}/secrets", secret, absent=409)
         return created is not None
 
+    def get(self, name: str) -> Mapping[str, Any] | None:
+        return self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+
     def status(self, name: str) -> JobStatus | None:
-        job = self._call("GET", f"{self._batch}/jobs/{name}", absent=404)
+        job = self.get(name)
         if job is None:
             return None
         phase = _phase(job)

@@ -1628,6 +1628,33 @@ def test_a_kernel_side_read_finds_the_credential_the_api_wrote(tmp_path: pathlib
             assert cluster.violations == []
 
 
+def test_worker_providers_render_and_an_install_without_them_renders_the_same_manifests(
+    tmp_path: pathlib.Path,
+) -> None:
+    """kernel.worker.providers renders and an install without it renders the same manifests."""
+    base = render(*kernel_values(tmp_path))
+    assert "[providers" not in json.dumps(base) and "SORTYARD_WORKER_PROVIDERS" not in json.dumps(
+        base
+    )
+    assert render(*kernel_values(tmp_path, worker={"agents": AGENTS, "providers": {}})) == base
+    providers = {
+        "claude": {"argv": ["claude", "--model", "{model}"], "secrets": ["CLAUDE_KEY"]},
+        "codex": {"argv": ["codex", "-m", "{model}"], "effortFlag": "-e"},
+    }
+    text = json.dumps(
+        render(*kernel_values(tmp_path, worker={"agents": AGENTS, "providers": providers}))
+    )
+    assert "[providers.codex]" in text and 'effort-flag = \\"-e\\"' in text
+    assert '"value": "claude,codex"' in text
+    # Templates stand in for the agent commands; an empty argv does not render.
+    only = {"agents": {"build": [], "fix": [], "review": []}, "providers": providers}
+    assert "[agents]" in json.dumps(render(*kernel_values(tmp_path, worker=only)))
+    empty = {"agents": AGENTS, "providers": {"codex": {"argv": []}}}
+    assert "providers.codex.argv" in render_fails(*kernel_values(tmp_path, worker=empty))
+    none: dict[str, Any] = {"agents": {"build": [], "fix": [], "review": []}, "providers": {}}
+    assert "kernel.worker.agents.build" in render_fails(*kernel_values(tmp_path, worker=none))
+
+
 def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     def api_env(*sets: str) -> dict[str, Any]:
         docs = render(*RELEASE, *sets)
