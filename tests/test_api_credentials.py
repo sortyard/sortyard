@@ -346,7 +346,7 @@ def test_without_a_credential_workspace_every_operation_answers_503() -> None:
 
 @requires_postgres
 def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api: Api) -> None:
-    """SY-DEC-030: a credential a Job ran out of quota on is `exhausted` until its reset; one
+    """SY-DEC-031: a credential a Job ran out of quota on is `exhausted` until its reset; one
     rotated since, or whose reset passed, is `ok`. Still no value."""
     from datetime import UTC, datetime, timedelta
 

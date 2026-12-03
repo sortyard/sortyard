@@ -1,4 +1,4 @@
-"""The stored credentials worker Jobs run on, and which are out of capacity (SY-DEC-030).
+"""The stored credentials worker Jobs run on, and which are out of capacity (SY-DEC-031).
 
 `StoreCredentialPool` is the kernel's `CredentialPool` (sortyard.lane.worker): the credentials
 come from the credential store (metadata only: names, write stamps, never a value), and which

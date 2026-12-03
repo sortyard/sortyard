@@ -1323,7 +1323,7 @@ def test_with_no_effort_flag_only_the_effort_element_goes() -> None:
     assert plain("m", "low")[0] == ["agent", "--prefix", "", "low"]
 
 
-# --- Jobs on stored credentials, and a credential out of quota (SY-DEC-030) --------------------
+# --- Jobs on stored credentials, and a credential out of quota (SY-DEC-031) --------------------
 
 STORED = {
     "claude": Provider(

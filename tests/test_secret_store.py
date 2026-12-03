@@ -55,7 +55,7 @@ def test_put_describe_and_remove_never_return_a_value_and_write_no_annotation(
     stored = base64.b64decode(made["data"]["default.CLAUDE_CODE_OAUTH_TOKEN"])
     assert stored == CLAUDE["CLAUDE_CODE_OAUTH_TOKEN"]
     described = store.describe("byos/claude/default")
-    generation = described.pop("generation")  # new with every write (SY-DEC-030)
+    generation = described.pop("generation")  # new with every write (SY-DEC-031)
     assert described == {
         "set": True,
         "keys": ["CLAUDE_CODE_OAUTH_TOKEN"],

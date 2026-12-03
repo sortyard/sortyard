@@ -613,7 +613,7 @@ def list_subscriptions(req: Request) -> Reply:
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
         slots_of = {f"{kind}/{found['name']}": found for found in listed}
-        out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-030)
+        out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-031)
         named = [
             {
                 **_subscription(kind, found, rows.get(slot), now),

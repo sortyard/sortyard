@@ -13,7 +13,7 @@ export interface Credential {
   updated_by: { kind?: string; id?: string } | null;
   status: string | null;
   // Whether Jobs can run on it now: exhausted after a Job on it ran out of quota, until its
-  // reset (SY-DEC-030). Absent from an API that predates it.
+  // reset (SY-DEC-031). Absent from an API that predates it.
   capacity?: { state: "ok" | "exhausted"; until: string | null };
 }
 

@@ -56,7 +56,7 @@ The worker configuration file says how workers run in this deployment
   effort-flag = "-c"                                 # for the agent; the flag goes with {effort}
   credentials = ["byos/codex", "byok/openai"]        # optional: stored credential kinds it runs
   credential-paths = { "byos/codex" = "/home/worker/.codex/auth.json" }  # on, in order (a file
-                                                     # kind is mounted there; SY-DEC-030)
+                                                     # kind is mounted there; SY-DEC-031)
   [secrets]                                          # optional: lane secret name -> Secret, key
   DEPLOY_TOKEN = { secret = "deploy", key = "token" }
   [services]                                         # optional: lane service name -> probe URL
@@ -315,7 +315,7 @@ def chosen(conninfo: str) -> Callable[[str, str], Sequence[Any]]:
 
 
 def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | None:
-    """The stored credentials Jobs run on (SY-DEC-030): the kubernetes store's, in the worker
+    """The stored credentials Jobs run on (SY-DEC-031): the kubernetes store's, in the worker
     namespace, read through the kernel's own client (metadata only). Where the credential
     Secrets are not there (workers in another cluster, which the chart makes none in) nothing is
     listed and Jobs keep their lane secrets. None with another store: its credentials are no

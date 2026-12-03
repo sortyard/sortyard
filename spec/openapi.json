@@ -18458,7 +18458,7 @@
                                     "state",
                                     "until"
                                   ],
-                                  "description": "Whether worker Jobs can run on it now (SY-DEC-030): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+                                  "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
                                   "properties": {
                                     "state": {
                                       "type": "string",
@@ -20040,7 +20040,7 @@
               "state",
               "until"
             ],
-            "description": "Whether worker Jobs can run on it now (SY-DEC-030): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
+            "description": "Whether worker Jobs can run on it now (SY-DEC-031): exhausted after a Job on it answered out of capacity, until the reset its worker gave (an hour when none, at most 7 days), unless it has been written since; ok otherwise.",
             "properties": {
               "state": {
                 "type": "string",

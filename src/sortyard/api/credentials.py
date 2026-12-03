@@ -114,7 +114,7 @@ def _writers(req: Request) -> dict[str, Doc]:
 
 def capacity_of(until: datetime | None) -> Doc:
     """A credential's capacity: exhausted until a time (a Job ran out of quota on it, and it
-    has not been written since), else ok (SY-DEC-030)."""
+    has not been written since), else ok (SY-DEC-031)."""
     if until is None:
         return {"state": "ok", "until": None}
     return {"state": "exhausted", "until": until.astimezone(UTC).isoformat().replace("+00:00", "Z")}

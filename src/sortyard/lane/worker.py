@@ -90,7 +90,7 @@ CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as m
 UNRUNNABLE, PINNED = "unrunnable", 1024
 
 # The variables a model agent reads its credential from, by the stored kinds that stand in for
-# them (SY-DEC-030): with a stored credential chosen none of them reaches the Job from a lane or
+# them (SY-DEC-031): with a stored credential chosen none of them reaches the Job from a lane or
 # template secret, so the agent cannot fall back on one; and the preflight's secret probe passes
 # for them while one of those kinds is stored.
 MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
@@ -590,7 +590,7 @@ class Launcher:
             chosen = self.chosen(tenant, state, name)
         except Exhausted as every:
             # Every credential of the stage is out of capacity: the model-capacity wait, until
-            # the earliest is back (SY-DEC-017, per credential since SY-DEC-030).
+            # the earliest is back (SY-DEC-017, per credential since SY-DEC-031).
             return {"outcome": CAPACITY, "detail": stored_wait(every.until, every.kinds)}
         except LookupError as error:
             # Answered at once, to a decision (table version 6); an item on an older table has
@@ -753,7 +753,7 @@ def probes(
     `get` answers the HTTP status of a GET of a URL within a timeout, or raises. No probe
     output holds a secret's value: the secret probe reads metadata only. A model credential
     variable (`MODEL_CREDENTIALS`) is there too when a credential of a kind that stands in for
-    it is stored in `credentials`: a Job runs on that one instead (SY-DEC-030).
+    it is stored in `credentials`: a Job runs on that one instead (SY-DEC-031).
     """
 
     def secret(need: Need, lane: Lane) -> ProbeResult:

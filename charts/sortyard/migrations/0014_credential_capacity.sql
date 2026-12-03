@@ -1,4 +1,4 @@
--- 0014 — which stored credentials are out of capacity (SY-DEC-030, owner intent I106).
+-- 0014 — which stored credentials are out of capacity (SY-DEC-031, owner intent I106).
 --
 -- A Job that ran on a stored credential and answered `capacity` marks that credential out of
 -- capacity until the reset the worker gave (an hour when none, at most 7 days). The kernel then

@@ -1,4 +1,4 @@
-"""Which stored credentials are out of capacity (SY-DEC-030; migration 0014).
+"""Which stored credentials are out of capacity (SY-DEC-031; migration 0014).
 
 A Job that ran on a stored credential and answered `capacity` marks it out of capacity until a
 time, for the write it ran on (`marker`: the store's updated_at and revision of it). The mark

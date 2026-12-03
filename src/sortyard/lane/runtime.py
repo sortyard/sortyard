@@ -153,7 +153,7 @@ def build(
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
     provider's status read: true when down, false when operational, none when not read.
-    `credentials` is the pool of stored credentials Jobs run on (SY-DEC-030); none: lane
+    `credentials` is the pool of stored credentials Jobs run on (SY-DEC-031); none: lane
     secrets alone."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
@@ -219,7 +219,7 @@ def build(
         out of its limit opens or links its capability gap item there); a look carries none."""
         detail = stay.get("detail") or {}
         # Every stored credential of the stage was out: one written again since (a rotation, a
-        # new one) or back ends the wait now, not at the old time (SY-DEC-030).
+        # new one) or back ends the wait now, not at the old time (SY-DEC-031).
         if credentials is not None and worker.capacity_back(credentials, detail):
             return {"outcome": "closed", "detail": {}}
         if detail.get("need") != DEPENDENCY:

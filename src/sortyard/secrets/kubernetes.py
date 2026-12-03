@@ -43,7 +43,7 @@ STATUS = "status.sortyard.io/"
 # The writer's revision of a credential, when it gave one (a sign-in's flow id): what a
 # sign-in recorded about that write is bound to. A write without one clears it.
 REVISION = "revision.sortyard.io/"
-# A token new with every write: what a mark of the write is bound to (SY-DEC-030), so a rotation
+# A token new with every write: what a mark of the write is bound to (SY-DEC-031), so a rotation
 # within the second of the write before it is a new write all the same.
 GENERATION = "generation.sortyard.io/"
 NAMESPACE_ENV = "SORTYARD_JOBS_NAMESPACE"
@@ -163,7 +163,7 @@ def namespace_of(environ: Mapping[str, str]) -> str | None:
 def _described(kind: str, name: str, labels: Mapping[str, str]) -> dict[str, Any]:
     """One credential as its Secret's labels tell it: set, keys, updated_at and status,
     `revision` when its last write gave one, and the write's `generation` (none before
-    SY-DEC-030)."""
+    SY-DEC-031)."""
     updated = _iso(labels.get(STAMP + name))
     if updated is None:
         return {"set": False, "keys": [], "updated_at": None, "status": None}

@@ -101,6 +101,18 @@ docker run -d --name sortyard-pg -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:1
 PGHOST=localhost PGUSER=postgres PGPASSWORD=pw pytest tests/test_migrations.py   # needs psql
 ```
 
+The console (`/console/`) is a build output, not in git (SY-DEC-030). Build it from `console/`
+(Node 24, the version the image uses) before serving or testing it:
+
+```sh
+cd console && npm ci && npm run typecheck && npx vitest run && npm run build   # writes src/sortyard/console/static
+```
+
+Without the build, `sortyard-api` serves everything else and answers `/console/` with 503
+`console_not_built`, and the bundle checks (`tests/test_console_bundle.py`) skip, naming the
+build; CI sets `SORTYARD_REQUIRE_CONSOLE=1`, so there they fail instead. The image builds the
+bundle itself (the Dockerfile's `console` stage), so an installed image always has it.
+
 ## API service (Phase 1)
 
 `sortyard-api` is the only door (design §4). Under `/v1/workspaces/{workspace_id}/` it serves
@@ -369,7 +381,7 @@ The Job's stay records the provider and model, and a retried dispatch reuses the
 secrets its Job was made with.
 
 A template can run on the credentials entered in Settings, not a fixed lane secret, by naming
-their kinds in order of preference (DECISIONS.md SY-DEC-030):
+their kinds in order of preference (DECISIONS.md SY-DEC-031):
 
 ```yaml
       claude:
@@ -529,7 +541,8 @@ the render. With `image.digest` empty the chart names the image by tag, as befor
 | `src/sortyard/models/` | The §3 data models, generated from `spec/` (`codegen.py` is the generator). |
 | `charts/sortyard/` | The Helm chart: API Deployment + Service, Postgres StatefulSet + Service + Secret, the migration Job, and (opt-in) the workflow engine server on Postgres and the kernel service with its worker Role. |
 | `charts/sortyard/migrations/` | The SQL migrations (§3 tables + event ledger; 0002: the API token store) and `migrate.sh`, the Job's runner. |
-| `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). |
+| `Dockerfile` | One image for every service; the Deployment's `command` picks the entry point. It is also the base of a lane's worker image (it has `sortyard-worker` and `git`, and no agent). Its first stage builds the console bundle from `console/`. |
+| `console/` | The console source (React, TypeScript, Tailwind; Vitest). `npm run build` writes the bundle to `src/sortyard/console/static/`, which git ignores. |
 | `spec/` | Phase 0: the §3 JSON Schemas and the OpenAPI spec, with their tests. |
 | `replica/` | The one-command local replica: `replica.sh` (kind + this chart + fake outside providers), its kind config, values overrides, fakes, its lane file, its bootstrap declaration (`bootstrap.toml`) and its worker image (`replica/worker/`). |
 | `tests/` | Tests for the package, chart, CI, replica, this quickstart and `AGENTS.md`. |
