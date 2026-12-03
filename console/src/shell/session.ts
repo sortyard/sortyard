@@ -102,6 +102,8 @@ async function settle<T>(res: Response, epoch: number, token: string | null): Pr
     }
     throw new ApiError(res.status, detail);
   }
+  // 204 No Content (a DELETE) has no body to read.
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
