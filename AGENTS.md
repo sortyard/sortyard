@@ -286,20 +286,17 @@ Worked example (a first change): make `/v1/info` report something new.
 - **Configuration.** Services read `SORTYARD_*` environment variables (documented in each
   service's docstring). The chart is the only place they are set in a deployment, from the one
   `charts/sortyard/values.yaml`. A second values file in the chart is refused by a test.
-- **Kernel size.** The hand-written kernel (`src/sortyard/engine`, `kernel` and `lane`) stays
-  under 5,000 lines of Python as `wc -l` counts them, comments and docstrings included: the
-  same count as the conductor's 37,797 it is measured against ([SY-DEC-010](DECISIONS.md)).
-  `tests/test_kernel_size.py` holds the rule and the budget, and fails when a counted package
-  imports anything but the standard library, a declared dependency or a counted package;
-  `python -m tests.test_kernel_size` prints the figure by package, with code lines beside it
-  (not budgeted). A new failure class is a row in `item_states.toml` or
-  `decision_policy.toml`, not a module. Make room by removing what repeats, never by cutting
-  an explanation or moving code out of the counted packages. `src/sortyard/services` imports
-  the kernel and is not counted, so it holds wiring and entry points only: a state, an owner,
-  an adapter, a decision or a retry belongs in a counted package. The one exception is
-  recorded: `src/sortyard/services/red_main.py` (SY-DEC-014) is a client of the public API, not part of
-  the kernel: it holds no item state and admits and asks only through the API, as any
-  operator tool could.
+- **Kernel size.** The hand-written kernel (`src/sortyard/engine`, `kernel` and `lane`) is
+  measured in lines of Python as `wc -l` counts them ([SY-DEC-010](DECISIONS.md)) for win
+  criterion 10 of HARNESS-V3, judged at the project's verdict. No change is gated on the count
+  (SY-DEC-026): a pull request is not refused, and a review does not raise a finding, for the
+  lines it adds. `python -m tests.test_kernel_size` prints the figure by package, with code
+  lines beside it. A new failure class is still a row in `item_states.toml` or
+  `decision_policy.toml`, not a module. `src/sortyard/services` imports the kernel, so it holds
+  wiring and entry points only: a state, an owner, an adapter, a decision or a retry belongs in
+  `engine`, `kernel` or `lane`. The one exception is recorded: `src/sortyard/services/red_main.py`
+  (SY-DEC-014) is a client of the public API, not part of the kernel: it holds no item state and
+  admits and asks only through the API, as any operator tool could.
 - **Generated code.** `src/sortyard/models/_generated.py` comes only from `codegen.py`.
 - **Security posture.** Read-only adapters, least privilege (`runAsNonRoot`, read-only root
   filesystem, dropped capabilities, no service-account token unless needed). Secrets come in by
