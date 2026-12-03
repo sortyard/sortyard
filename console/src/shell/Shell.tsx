@@ -15,6 +15,26 @@ function initialTheme(): "light" | "dark" {
   return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
 }
 
+// An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
+// A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
+// recognised prefix (`#/overview/%`) does not open a view.
+interface Route {
+  path: string;
+  bad: boolean;
+}
+function routeFromHash(): Route {
+  const raw = window.location.hash.replace(/^#/, "");
+  let decoded = raw;
+  let bad = false;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    bad = true;
+  }
+  return { path: decoded.replace(/^\/+/, ""), bad };
+}
+const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.path.split("/")[0]));
+
 export function Shell({
   session,
   onSignOut,
@@ -29,7 +49,22 @@ export function Shell({
   const [projectsFailed, setProjectsFailed] = useState(false);
   const contentRef = useRef<HTMLElement>(null);
   const [active, setActive] = useState(NAV_ITEMS[0].id);
+  const [route, setRoute] = useState(routeFromHash);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
+
+  // Following an internal link: a route whose first segment is a view opens it; any other route
+  // is reported below, not silently ignored.
+  useEffect(() => {
+    const onHash = () => {
+      const r = routeFromHash();
+      setRoute(r);
+      const view = viewOf(r);
+      if (view) setActive(view.id);
+    };
+    window.addEventListener("hashchange", onHash);
+    onHash();
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -64,6 +99,8 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
+  const noView = route.path !== "" && !viewOf(route);
+
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
       <aside className="flex w-full shrink-0 flex-col md:w-56 gap-4 border-r border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-800">
@@ -74,9 +111,12 @@ export function Shell({
               key={n.id}
               onClick={() => {
                 setActive(n.id);
+                // Choosing a view leaves a stale fragment (and its no-view state) behind.
+                setRoute({ path: "", bad: false });
+                if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
                 contentRef.current?.focus();
               }}
-              aria-current={active === n.id ? "page" : undefined}
+              aria-current={active === n.id && !noView ? "page" : undefined}
               className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
               {n.label}
@@ -126,13 +166,18 @@ export function Shell({
           )}
         </header>
         <main className="flex-1 p-3 md:p-6">
+          {noView && (
+            <p role="status" className="mb-3 text-sm text-slate-600 dark:text-slate-300">
+              No view at <span>{"/" + route.path}</span>.
+            </p>
+          )}
           <section
             ref={contentRef}
             tabIndex={-1}
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {active === "settings" ? <Settings session={session} /> : children}
+            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
           </section>
         </main>
       </div>
