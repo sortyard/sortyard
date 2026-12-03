@@ -114,6 +114,11 @@ _OPERATIONS = [
     # credentials and spend every Job uses, so it is admin's alone, like createSecret.
     _op("getProviderConfig", "GET", "/provider-config", "admin operator viewer conductor"),
     _op("updateProviderConfig", "PUT", "/provider-config/{stage}", "admin"),
+    # The workspace's model credentials (sortyard.secrets), write-only: a list never carries a
+    # value, and a write is admin's alone, like createSecret.
+    _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
+    _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
+    _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

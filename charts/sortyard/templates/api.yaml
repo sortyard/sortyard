@@ -92,6 +92,10 @@ spec:
             - name: SORTYARD_CREDENTIAL_STORE
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.kernel.credentialWorkspace }}
+            - name: SORTYARD_CREDENTIAL_WORKSPACE
+              value: {{ . | quote }}
+            {{- end }}
             {{- if $credentials }}
             # Where the credential store keeps its Secrets: the worker namespace (the kernel's
             # variable, so the API and the kernel open the same store).

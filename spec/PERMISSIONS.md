@@ -44,22 +44,6 @@ claim tasks (§7).
 | `requeueTask` | POST | `/v1/workspaces/{workspace_id}/tasks/{task_id}/requeue` |  | ✓ | ✓ |  |  |  |  |  |  |
 | `resequenceTask` | POST | `/v1/workspaces/{workspace_id}/tasks/{task_id}/sequence` | `resequence_task` | ✓ | ✓ |  |  |  |  |  | ✓ |
 | `listTaskDecisionLog` | GET | `/v1/workspaces/{workspace_id}/tasks/{task_id}/decision-log` | `list_task_decision_log` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
-| `listItemProjects` | GET | `/v1/workspaces/{workspace_id}/item-projects` | `list_item_projects` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
-| `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |
-| `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` |  | ✓ |  |  |  |  |  |  |  |
-| `getProjectQueue` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/queue` | `get_project_queue` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
-| `listItems` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/items` | `list_items` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
-| `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |
-| `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
-| `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
-| `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |  |
-| `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | `list_backlog` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
-| `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | `create_backlog_entry` | ✓ | ✓ |  | ✓ |  |  |  | ✓ |
-| `getBacklogEntry` | GET | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | `get_backlog_entry` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
-| `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
-| `rankBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/rank` |  | ✓ | ✓ |  |  |  |  |  |  |
-| `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` |  | ✓ | ✓ |  |  |  |  |  |  |
-| `admitBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit` |  | ✓ | ✓ |  |  |  |  |  |  |
 | `listMilestones` | GET | `/v1/workspaces/{workspace_id}/milestones` | `list_milestones` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
 | `createMilestone` | POST | `/v1/workspaces/{workspace_id}/milestones` | `create_milestone` | ✓ | ✓ |  |  |  |  |  | ✓ |
 | `getMilestone` | GET | `/v1/workspaces/{workspace_id}/milestones/{milestone_id}` | `get_milestone` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
@@ -222,3 +206,22 @@ claim tasks (§7).
 | `updateRoleBinding` | PATCH | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` |  | ✓ |  |  |  |  |  |  |  |
 | `deleteRoleBinding` | DELETE | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}` |  | ✓ |  |  |  |  |  |  |  |
 | `issueServiceAccountToken` | POST | `/v1/workspaces/{workspace_id}/role-bindings/{role_binding_id}/tokens` |  | ✓ |  |  |  |  |  |  |  |
+| `listItemProjects` | GET | `/v1/workspaces/{workspace_id}/item-projects` | `list_item_projects` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
+| `getProjectQueue` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/queue` | `get_project_queue` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
+| `listItems` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/items` | `list_items` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |
+| `listBacklog` | GET | `/v1/workspaces/{workspace_id}/projects/{project_id}/backlog` | `list_backlog` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `admitItem` | POST | `/v1/workspaces/{workspace_id}/items` | `admit_item` | ✓ | ✓ |  |  |  |  |  | ✓ |
+| `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | `create_backlog_entry` | ✓ | ✓ |  | ✓ |  |  |  | ✓ |
+| `getBacklogEntry` | GET | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | `get_backlog_entry` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |
+| `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `rankBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/rank` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `dropBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `admitBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |
+| `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` |  | ✓ |  |  |  |  |  |  |  |
+| `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
+| `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
+| `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |

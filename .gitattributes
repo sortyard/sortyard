@@ -54,3 +54,7 @@ src/sortyard/console/static/**/*.svg text eol=lf
 src/sortyard/console/static/*.svg text eol=lf
 src/sortyard/console/static/**/*.map text eol=lf
 src/sortyard/console/static/*.map text eol=lf
+
+# The catalog schema is part of the console's source digest (console/scripts/manifest.mjs).
+spec/console-catalog.schema.json text eol=lf
+spec/console-catalog.cases.json text eol=lf

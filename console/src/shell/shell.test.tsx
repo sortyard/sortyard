@@ -268,3 +268,51 @@ test("Retry after a stall waits its own 10 s", async () => {
     vi.useRealTimers();
   }
 });
+
+test("following an internal link opens its view, and an unknown route is reported", async () => {
+  mockApi();
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  window.location.hash = "#/p/x1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect((await screen.findByRole("status")).textContent).toContain("/p/x1");
+  window.location.hash = "#/overview";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect(screen.queryByRole("status")).toBeNull();
+  window.location.hash = "";
+});
+
+test("a malformed URL fragment shows the no-view state, not a blank page", async () => {
+  mockApi();
+  window.location.hash = "#/%E0%A4%A";
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  expect((await screen.findByRole("status")).textContent).toContain("No view at");
+  expect(screen.getByRole("navigation")).toBeTruthy();
+  window.location.hash = "";
+});
+
+test("choosing a view clears a malformed fragment's no-view state", async () => {
+  mockApi();
+  window.location.hash = "#/overview/%";
+  render(<App />);
+  await signIn();
+  await screen.findByRole("status");
+  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBe("page");
+  window.location.hash = "";
+});
+
+test("a malformed fragment behind a recognised view prefix still shows the no-view state", async () => {
+  mockApi();
+  window.location.hash = "#/overview/%";
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  expect((await screen.findByRole("status")).textContent).toContain("No view at");
+  window.location.hash = "";
+});
