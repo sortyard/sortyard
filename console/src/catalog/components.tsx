@@ -13,6 +13,7 @@ import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
+import { ChartBody } from "./chart";
 import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
@@ -20,6 +21,8 @@ import { InertText, literal, routeHref, safeHttpUrl } from "./text";
 const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
+const KINDS = $defs.Chart.properties.kind.enum;
+const FIELD = new RegExp($defs.FieldName.pattern);
 const LEVELS = $defs.Heading.properties.level.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
@@ -41,6 +44,14 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Chart: strict({
+    kind: z.enum(KINDS as [string, ...string[]]),
+    data: path,
+    x: z.string().regex(FIELD),
+    y: z.string().regex(FIELD),
+    label: Text.optional(),
+    xLabel: Text.optional(),
+  }),
   Link: strict({
     label: Text,
     // A route is checked where it is resolved (text.tsx routeHref): a path may supply it.
@@ -268,4 +279,10 @@ export const Link = define(
     );
   },
   (p) => plain(p),
+);
+
+export const Chart = define(
+  "Chart",
+  { kind: z.string(), data: z.union([z.array(z.unknown()), path]), x: z.string(), y: z.string(), label: Text.optional(), xLabel: Text.optional() },
+  (p) => <ChartBody {...p} />,
 );

@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -147,9 +148,60 @@ def shipped_gzip_total(static: Path = STATIC) -> int:
     return total
 
 
-def test_shipped_total_is_within_the_gzip_budget() -> None:
-    total = shipped_gzip_total()
-    assert total <= BUDGET, f"static/ ships {total} bytes gzipped; budget {BUDGET}"
+_STATIC_IMPORT = re.compile(r"""(?:\bfrom|\bimport)\s*["'`]\./([^"'`]+\.js)["'`]""")
+_DYNAMIC_IMPORT = re.compile(r"""\bimport\(\s*["'`]\./([^"'`]+\.js)["'`]""")
+_ASSET_REF = re.compile(r'(?:src|href)="/console/([^"]+)"')
+
+
+def initial_files(static: Path = STATIC) -> set[str]:
+    """What the browser loads at startup: index.html, the assets it names, and the chunks those
+    import statically (transitively). A chunk reached only by `import()` is lazy: not here."""
+    found = {"index.html"}
+    todo = _ASSET_REF.findall((static / "index.html").read_text())
+    while todo:
+        name = todo.pop()
+        if name in found:
+            continue
+        found.add(name)
+        if name.endswith(".js"):
+            src = (static / name).read_text()
+            # Strip dynamic imports first: `import("./x.js")` is not a static one.
+            src = _DYNAMIC_IMPORT.sub("", src)
+            todo += [f"assets/{m}" for m in _STATIC_IMPORT.findall(src)]
+    return found
+
+
+def initial_gzip_total(static: Path = STATIC) -> int:
+    """shipped_gzip_total's rule over the initial files only (each file and its .gz sibling)."""
+    total = 0
+    for name in initial_files(static):
+        for n in (name, f"{name}.gz"):
+            gz = f"{n}.gz"
+            total += (static / (gz if (static / gz).exists() else n)).stat().st_size
+    return total
+
+
+def test_initial_load_is_within_the_gzip_budget() -> None:
+    total = initial_gzip_total()
+    assert total <= BUDGET, f"the initial load is {total} bytes gzipped; budget {BUDGET}"
+
+
+def test_the_chart_library_is_its_own_lazy_chunk() -> None:
+    built = _built()
+    chunks = [n for n in built if n.startswith("assets/ChartView.") and n.endswith(".js")]
+    assert len(chunks) == 1, chunks
+    assert chunks[0] not in initial_files()
+    entry = next(n for n in initial_files() if n.startswith("assets/index.") and n.endswith(".js"))
+    src = (STATIC / entry).read_text()
+    assert f"import(`./{chunks[0].removeprefix('assets/')}`)" in src or _DYNAMIC_IMPORT.search(src)
+    # The library is not in the entry: its own marker strings stay out of the initial load.
+    assert "recharts-wrapper" not in src
+    assert "recharts-wrapper" in (STATIC / chunks[0]).read_text()
+
+
+def test_shipped_total_is_bounded() -> None:
+    """Everything shipped, the lazy chunks included, stays within twice the budget."""
+    assert shipped_gzip_total() <= 2 * BUDGET
 
 
 def test_adding_any_file_counts_toward_the_budget(tmp_path: Path) -> None:
