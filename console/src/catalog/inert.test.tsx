@@ -202,6 +202,8 @@ describe.each(REGISTRY)("$name", (entry) => {
       cleanup();
       const withExtra = show(shape(extra, {}));
       expect(withExtra.html).toBe(baseline.html);
+      // ...and with the mixin it is the same own text, not a transformed one.
+      expect(textNodes(withExtra.container).filter((t) => t.trim() !== "")).toEqual(baselineText);
       expect(withExtra.html).not.toContain("@here");
       expect(withExtra.container.textContent).not.toContain("@here");
       cleanup();
@@ -274,6 +276,34 @@ describe("hostile values the console does not link", () => {
       r.unmount();
     }
   });
+});
+
+test("a function call inside Link params leaves the label and every sibling, in every message shape", () => {
+  const bad: Json[] = [
+    { "@call": "" },
+    { "@call": "nope", args: {} },
+    [{ name: "id", value: { "@call": "" } }],
+    [{ name: "id", value: { "@call": "nope" } }, { "@call": "" }],
+    { nested: [{ "@call": "" }] },
+  ];
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    for (const params of bad) {
+      const messages = shape(
+        [
+          { id: "root", component: "Column", children: ["t", "l"] },
+          { id: "t", component: "Text", text: "sibling" },
+          { id: "l", component: "Link", label: "go", route: "/overview", params },
+        ],
+        {},
+      );
+      const r = render(<Surfaces messages={messages} />);
+      const where = `${shapeName} ${JSON.stringify(params)}`;
+      expect(r.container.textContent, where).toContain("sibling");
+      expect(r.container.textContent, where).toContain("go");
+      expect(r.container.querySelector("a, [href]"), where).toBeNull();
+      r.unmount();
+    }
+  }
 });
 
 test("an http url beside a data-bound unknown route is text, not a link", () => {
