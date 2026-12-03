@@ -30,10 +30,15 @@ def _source_files(console: Path) -> list[str]:
     return sorted({f for f in out.split("\0") if f and (console / f).is_file()})
 
 
+# Inputs outside console/ that the bundle is built from (the renderer imports the catalog schema):
+# hashed after the console files, under their path relative to console/. The twin of EXTERNAL.
+EXTERNAL = ["../spec/console-catalog.schema.json"]
+
+
 def source_digest(console: Path = CONSOLE, files: list[str] | None = None) -> str:
     """The twin of sourceDigest() in console/scripts/manifest.mjs."""
     h = hashlib.sha256()
-    for f in _source_files(console) if files is None else sorted(files):
+    for f in [*(_source_files(console) if files is None else sorted(files)), *EXTERNAL]:
         h.update(f"{f}\0{_sha((console / f).read_bytes())}\n".encode())
     return h.hexdigest()
 
@@ -99,9 +104,15 @@ def test_a_changed_source_file_fails_the_digest(tmp_path: Path) -> None:
     for name in names:
         (copy / name).parent.mkdir(parents=True, exist_ok=True)
         (copy / name).write_bytes((CONSOLE / name).read_bytes())
+    for ext in EXTERNAL:
+        (tmp_path / ext[3:]).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / ext[3:]).write_bytes((CONSOLE / ext).read_bytes())
     assert source_digest(copy, names) == _manifest()["source_digest"]
     (copy / "src" / "App.tsx").write_text("// changed\n", encoding="utf-8")
     assert source_digest(copy, names) != _manifest()["source_digest"]
+    (copy / "src" / "App.tsx").write_bytes((CONSOLE / "src" / "App.tsx").read_bytes())
+    (tmp_path / "spec" / "console-catalog.schema.json").write_text("{}\n", encoding="utf-8")
+    assert source_digest(copy, names) != _manifest()["source_digest"], "the schema is a build input"
 
 
 def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
@@ -116,6 +127,8 @@ def test_an_ignored_file_is_not_a_source(tmp_path: Path) -> None:
     (tmp_path / "console" / "a.ts").write_text("a\n", encoding="utf-8")
     git("add", ".")
     tree = tmp_path / "console"
+    (tmp_path / "spec").mkdir()
+    (tmp_path / "spec" / "console-catalog.schema.json").write_text("{}\n", encoding="utf-8")
     before = source_digest(tree)
     (tree / ".DS_Store").write_bytes(b"x")
     assert source_digest(tree) == before
