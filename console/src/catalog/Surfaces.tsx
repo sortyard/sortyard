@@ -4,6 +4,7 @@
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState } from "react";
+import { $defs } from "../../../spec/console-catalog.schema.json";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -14,6 +15,13 @@ import { catalog } from "./registry";
 // for Link to fall back on, and anything nested deeper than the limit is cut to null. Link
 // components are found only in the message's component lists: the data model (`value`,
 // `dataModel`) is data, not components, and is passed on untouched.
+// A Board item's fields beyond the ones a card reads are dropped here, before the processor walks
+// them: they are not read, and a reserved key inside one would discard the surface and its siblings.
+const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
+const boardItem = (e: unknown) =>
+  typeof e !== "object" || e === null || Array.isArray(e)
+    ? e
+    : Object.fromEntries(Object.entries(e).filter(([k]) => BOARD_ITEM_KEYS.has(k)));
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
 // Keys the processor would coerce or call (valueOf, toString, ...) are renamed with the reserved ones.
@@ -41,6 +49,7 @@ function defang(v: unknown, depth: number): unknown {
   if (Object.keys(o).length === 1 && typeof o["@path"] === "string" && !allowed(o["@path"])) return "";
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
+    else if (isLink && k === "items" && (o.component === "Board" || o.component === undefined) && Array.isArray(x)) own(out, k, defang(x.map(boardItem), depth + 1));
     else own(out, k, DATA_KEYS.has(k) && !isLink ? x : defang(x, depth + 1));
   }
   return out;

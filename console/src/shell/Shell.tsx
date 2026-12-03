@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -17,23 +18,31 @@ function initialTheme(): "light" | "dark" {
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
 // A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
-// recognised prefix (`#/overview/%`) does not open a view.
+// recognised prefix (`#/overview/%`) does not open a view. `#/items/<id>` (the schema's `/items/{id}`,
+// what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
+// Table row link there keeps showing the Overview.
+const ITEM_ROUTE = "items";
 interface Route {
   segments: string[];
   path: string;
   bad: boolean;
+  /** The id in `items/<id>` (one encoded segment), else undefined. */
+  item?: string;
 }
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
 export function routeFromHash(): Route {
   const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
   try {
     const segments = raw.split("/").map(decodeURIComponent);
-    return { segments, path: segments.join("/"), bad: false };
+    const item = segments.length === 2 && segments[0] === ITEM_ROUTE && segments[1] !== "" ? segments[1] : undefined;
+    return { segments, path: segments.join("/"), bad: false, item };
   } catch {
     return { segments: raw.split("/"), path: raw, bad: true };
   }
 }
-const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
+// An item destination belongs to the Overview in the navigation.
+const viewOf = (r: Route) =>
+  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
 
 export function Shell({
   session,
@@ -100,6 +109,7 @@ export function Shell({
   }
 
   const noView = route.path !== "" && !viewOf(route);
+  const itemId = noView ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -177,7 +187,20 @@ export function Shell({
             id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
+            {noView ? null : active === "settings" ? (
+              <Settings session={session} />
+            ) : itemId !== undefined ? (
+              <div className="flex flex-col gap-2">
+                <h1 className="text-xl font-semibold">
+                  Item <span className="break-all"><InertText value={itemId} /></span>
+                </h1>
+                <a href="#/overview" className="text-sm underline">
+                  Back to Overview
+                </a>
+              </div>
+            ) : (
+              children
+            )}
           </section>
         </main>
       </div>
