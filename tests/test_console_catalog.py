@@ -35,7 +35,7 @@ def _declared() -> set[str]:
 def _registered() -> set[str]:
     """Names on the implementations the Catalog is built from: registry.ts maps each entry's
     `impl` to a constant, and components.tsx defines that constant under a name."""
-    entry = re.compile(r'name:\s*"([A-Za-z][A-Za-z0-9]*)"[^\n]*?impl:\s*([A-Za-z]\w*)', re.S)
+    entry = re.compile(r'name:\s*"([A-Za-z][A-Za-z0-9]*)".*?impl:\s*([A-Za-z]\w*)', re.S)
     defined = dict(
         (const, name)
         for const, name in re.findall(
