@@ -8,27 +8,31 @@
 // operations). Every model-written string is a Text prop rendered through <InertText>; a URL is a
 // Url prop rendered through safeHttpUrl; neither passes through markdown or a raw-HTML sink.
 import { createComponentImplementation } from "@a2ui/react";
-import type { ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
 import { ChartBody } from "./chart";
-import { InertText, literal, routeHref, safeHttpUrl } from "./text";
+import { Table as UiTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
+import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
 
 // The schema's constraints, read from it (spec/console-catalog.schema.json is the one source);
 // schema.test.ts runs a table of valid and invalid components through this and the schema.
 const ID = new RegExp($defs.ComponentId.pattern, "u");
 const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name.pattern);
 export const TONES = $defs.Tone.enum;
-const KINDS = $defs.Chart.properties.kind.enum;
-const FIELD = new RegExp($defs.FieldName.pattern);
+const CHART_KINDS = $defs.Chart.properties.kind.enum;
+const CHART_FIELD = new RegExp($defs.FieldName.pattern);
 const LEVELS = $defs.Heading.properties.level.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
 const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
 const Text = z.union([z.string(), path]);
 const Url = Text;
+const FIELD = new RegExp($defs.Table.properties.linkFields.items.properties.name.pattern);
+const KEY = z.string().min(1).refine((k) => k !== "__proto__"); // any JSON key but the one the schema refuses
+export const KINDS: string[] = $defs.Table.properties.columns.items.properties.kind.enum;
 const ChildId = z.string().regex(ID);
 const Id = ChildId;
 
@@ -45,12 +49,22 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
   Chart: strict({
-    kind: z.enum(KINDS as [string, ...string[]]),
+    kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
-    x: z.string().regex(FIELD),
-    y: z.string().regex(FIELD),
+    x: z.string().regex(CHART_FIELD),
+    y: z.string().regex(CHART_FIELD),
     label: Text.optional(),
     xLabel: Text.optional(),
+  }),
+  Table: strict({
+    columns: z.array(z.object({ key: KEY, header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
+    rows: path,
+    empty: Text.optional(),
+    route: z.string().optional(),
+    linkFields: z
+      .array(z.object({ name: z.string().regex(FIELD), field: KEY }).strict())
+      .refine((ps) => new Set(ps.map((p) => p.name)).size === ps.length)
+      .optional(),
   }),
   Link: strict({
     label: Text,
@@ -71,6 +85,7 @@ export function isValidComponent(raw: unknown): boolean {
   if (!check || !check.safeParse(raw).success) return false;
   // The route list is the schema's: a literal route outside it is invalid; a path is resolved later.
   const route = (raw as { route?: unknown }).route;
+  if (name === "Table") return typeof route !== "string" || isRowRoute(route);
   return name !== "Link" || typeof route !== "string" || routeHref(route, []) !== null;
 }
 
@@ -285,4 +300,153 @@ export const Chart = define(
   "Chart",
   { kind: z.string(), data: z.union([z.array(z.unknown()), path]), x: z.string(), y: z.string(), label: Text.optional(), xLabel: Text.optional() },
   (p) => <ChartBody {...p} />,
+);
+
+// ---- Table: rows from a data-model list, every cell a text node (or an in-console link) ----
+const MAX_ROWS = 500;
+type Col = { key: string; header: unknown; kind: string };
+type Row = Record<string, unknown>;
+
+const own = (row: Row, key: string): unknown => (Object.hasOwn(row, key) ? row[key] : undefined);
+const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
+
+// An age is a number of seconds (or an ISO time); anything else is shown as it came.
+const seconds = (v: unknown, now: number = Date.now()): number | null => {
+  const t = typeof v === "string" && /^\d{4}-\d\d-\d\d/.test(v) ? (now - Date.parse(v)) / 1000 : v;
+  return typeof t === "number" && t >= 0 ? t : null;
+};
+const UNITS: [string, number][] = [["d", 86400], ["h", 3600], ["m", 60], ["s", 1]];
+function ageText(v: unknown): string {
+  const s = seconds(v);
+  const u = UNITS.find(([, n]) => s! >= n) ?? UNITS[3];
+  return s === null ? literal(v) : `${Math.floor(s / u[1])}${u[0]}`;
+}
+const num = (v: unknown, kind: string, now: number): number | null =>
+  kind === "age" ? seconds(v, now) : typeof v === "number" || (typeof v === "string" && v.trim() !== "") ? (Number.isFinite(+v) ? +v : null) : null;
+
+function compare(a: unknown, b: unknown, kind: string, now: number): number {
+  const x = num(a, kind, now);
+  const y = num(b, kind, now);
+  // Counts and ages: numbers in numeric order, then everything else in text order (one total order).
+  if (kind === "count" || kind === "age") {
+    if (x !== null && y !== null) return x - y;
+    if (x !== null) return -1;
+    if (y !== null) return 1;
+  }
+  return literal(a).localeCompare(literal(b));
+}
+
+function TableView({ p }: { p: Resolved }) {
+  const cols = (Array.isArray(p.columns) ? p.columns : []).filter(
+    (c: unknown): c is Col => typeof c === "object" && c !== null && typeof (c as Col).key === "string",
+  );
+  // A column's identity for sorting: its key plus which same-keyed column it is, so reordering columns keeps the sort.
+  // The kind is part of it: same-keyed columns of different kinds sort differently and must not trade places.
+  const seen = new Map<string, number>();
+  const ids = cols.map((c) => {
+    const id = JSON.stringify([c.kind, c.key]);
+    const n = seen.get(id) ?? 0;
+    seen.set(id, n + 1);
+    return `${n}:${id}`;
+  });
+  const rows: Row[] = useMemo(
+    () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
+    [p.rows],
+  );
+  const [sort, setSort] = useState<{ col: string; dir: 1 | -1 } | null>(null);
+  const [limit, setLimit] = useState(MAX_ROWS);
+  const shown = useMemo(() => {
+    const col = sort ? cols[ids.indexOf(sort.col)] : undefined;
+    if (!sort || !col) return rows;
+    const now = Date.now();
+    return rows
+      .map((r, i) => [r, i] as const)
+      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind, now) || i - j)
+      .map(([r]) => r);
+  }, [rows, sort, cols, ids]);
+  const params = (Array.isArray(p.linkFields) ? p.linkFields : []).filter(
+    (q: unknown): q is { name: string; field: string } =>
+      typeof q === "object" && q !== null && typeof (q as { field?: unknown }).field === "string",
+  );
+
+  const cell = (c: Col, row: Row) => {
+    const v = scalar(own(row, c.key));
+    if (c.kind === "age") return <InertText value={ageText(v)} />;
+    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-500 dark:text-slate-200"><InertText value={v} /></Badge>;
+    if (c.kind === "link" && typeof p.route === "string") {
+      const href = routeHref(
+        p.route,
+        params.map((q) => ({ name: q.name, value: scalar(own(row, q.field)) })),
+        true,
+      );
+      if (href !== null && literal(v) !== "")
+        return (
+          <a href={href} className="text-sky-700 underline dark:text-sky-300">
+            <InertText value={v} />
+          </a>
+        );
+    }
+    return <InertText value={v} />;
+  };
+
+  return (
+    <UiTable>
+      <TableHeader>
+        <TableRow>
+          {cols.map((c, i) => (
+            <TableHead key={i} aria-sort={sort?.col === ids[i] ? (sort.dir === 1 ? "ascending" : "descending") : undefined}>
+              <button
+                type="button"
+                className="font-medium hover:underline text-slate-600 dark:text-slate-300"
+                onClick={() => setSort((s) => (s?.col === ids[i] ? (s.dir === 1 ? { col: ids[i], dir: -1 } : null) : { col: ids[i], dir: 1 }))}
+              >
+                <InertText value={c.header} />
+              </button>
+            </TableHead>
+          ))}
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {shown.length === 0 ? (
+          <TableRow>
+            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500 dark:text-slate-400">
+              {literal(p.empty) !== "" ? <InertText value={p.empty} /> : "no rows"}
+            </TableCell>
+          </TableRow>
+        ) : (
+          shown.slice(0, limit).map((row, i) => (
+            <TableRow key={i}>
+              {cols.map((c, j) => (
+                <TableCell key={j}>{cell(c, row)}</TableCell>
+              ))}
+            </TableRow>
+          ))
+        )}
+        {shown.length > limit && (
+          <TableRow>
+            <TableCell colSpan={Math.max(cols.length, 1)} className="text-slate-500 dark:text-slate-400">
+              {`showing the first ${limit} of ${shown.length} rows; ${shown.length - limit} not shown `}
+              <button type="button" className="text-sky-700 underline dark:text-sky-300" onClick={() => setLimit((n) => n + MAX_ROWS)}>
+                show more rows
+              </button>
+            </TableCell>
+          </TableRow>
+        )}
+      </TableBody>
+    </UiTable>
+  );
+}
+
+export const Table = define(
+  "Table",
+  {
+    // Typed so the library resolves a data binding in them (an `unknown` is left as sent); a
+    // malformed value falls to the empty table rather than discarding the surface.
+    columns: z.array(z.object({ key: z.unknown(), header: Text.optional(), kind: z.unknown() }).catch({} as never)).catch([]),
+    rows: z.union([z.array(z.unknown()), Text]).catch([]),
+    empty: Text.optional(),
+    route: z.string().optional(),
+    linkFields: z.unknown().optional(),
+  },
+  (p) => <TableView p={p} />,
 );
