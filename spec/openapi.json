@@ -17716,7 +17716,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "One entry per stage (build, fix, review, view). A stage with nothing stored reports its policy default (build and fix: claude, opus; review: codex, gpt-6.2-sol, effort high; view: claude, opus) with source `default`. Worker Jobs do not use this configuration yet, so every entry reports `applied: false`.",
+        "description": "One entry per stage (build, fix, review, view). A stage with nothing stored reports its policy default (build and fix: claude, opus; review: codex, gpt-6.2-sol, effort high; view: claude, opus) with source `default`. Build, fix and review Jobs run on an entry whose provider has a kernel.worker.providers template in the chart (`applied: true`); otherwise they run kernel.worker.agents and the entry reports `applied: false` with the `reason`. The view stage is never applied: no view Jobs yet.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17741,6 +17741,7 @@
                           "effort",
                           "source",
                           "applied",
+                          "reason",
                           "updated_by",
                           "updated_at"
                         ],
@@ -17785,7 +17786,7 @@
                           },
                           "applied": {
                             "type": "boolean",
-                            "description": "Whether worker Jobs run on this entry. False for every stage until sy-kernel-provider-argv: the configuration is stored and served, not yet in effect."
+                            "description": "Whether worker Jobs run on this entry: true when the chart has a kernel.worker.providers template for its provider; false when the Job falls back to kernel.worker.agents (see reason)."
                           },
                           "updated_by": {
                             "type": [
@@ -17800,6 +17801,13 @@
                               "null"
                             ],
                             "format": "date-time"
+                          },
+                          "reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Why applied is false: null when applied."
                           }
                         }
                       }
@@ -17873,7 +17881,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only: it decides which credentials and spend every Job uses. A token confined to a project is refused (403): the configuration is workspace-wide. `provider` is `claude` or `codex`, `effort` is `low`, `medium`, `high` or null, `model` a non-empty token. Audited with the entry it replaced. Stored and served only: worker Jobs do not use it yet (`applied: false`).",
+        "description": "Admin only: it decides which credentials and spend every Job uses. A token confined to a project is refused (403): the configuration is workspace-wide. `provider` is `claude` or `codex`, `effort` is `low`, `medium`, `high` or null, `model` a non-empty token. Audited with the entry it replaced. Worker Jobs use it where the chart has a kernel.worker.providers template for the provider (`applied: true`); otherwise they run kernel.worker.agents (`applied: false`, with the `reason`).",
         "requestBody": {
           "required": true,
           "content": {
@@ -17932,6 +17940,7 @@
                     "effort",
                     "source",
                     "applied",
+                    "reason",
                     "updated_by",
                     "updated_at"
                   ],
@@ -17976,7 +17985,7 @@
                     },
                     "applied": {
                       "type": "boolean",
-                      "description": "Whether worker Jobs run on this entry. False for every stage until sy-kernel-provider-argv: the configuration is stored and served, not yet in effect."
+                      "description": "Whether worker Jobs run on this entry: true when the chart has a kernel.worker.providers template for its provider; false when the Job falls back to kernel.worker.agents (see reason)."
                     },
                     "updated_by": {
                       "type": [
@@ -17991,6 +18000,13 @@
                         "null"
                       ],
                       "format": "date-time"
+                    },
+                    "reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Why applied is false: null when applied."
                     }
                   }
                 }
