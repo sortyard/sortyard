@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://sortyard.ai/spec/role-binding.schema.json",
   "title": "RoleBinding",
-  "description": "Grants a console/API role to an operator or agent service account (§3.9): admin, operator, viewer, agent-service-account. Distinct from workflow Roles (§3.4).",
+  "description": "Grants a console/API role to an operator or agent service account (§3.9): admin, operator, viewer, filer, agent-service-account. Distinct from workflow Roles (§3.4).",
   "x-sortyard-design-ref": "§3.9",
   "x-sortyard-store": "config",
   "type": "object",
@@ -15,7 +15,7 @@
   "required": ["principal", "role", "scope"],
   "properties": {
     "principal": {"$ref": "common.schema.json#/$defs/actor"},
-    "role": {"enum": ["admin", "operator", "viewer", "agent-service-account"]},
+    "role": {"enum": ["admin", "operator", "viewer", "filer", "agent-service-account"]},
     "scope": {
       "type": "object",
       "required": ["kind"],

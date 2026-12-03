@@ -30,7 +30,16 @@ OPENAPI = json.loads((SPEC / "openapi.json").read_text())
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
 METHODS = {"get", "post", "patch", "put", "delete"}
 PROBLEM = "application/problem+json"
-ROLES = ["admin", "operator", "viewer", "conductor", "build-worker", "sensor", "grooming-agent"]
+ROLES = [
+    "admin",
+    "operator",
+    "viewer",
+    "filer",
+    "conductor",
+    "build-worker",
+    "sensor",
+    "grooming-agent",
+]
 
 # The Phase 1 surface this task delivers (tasks, lanes, policy read paths, decision-log read),
 # plus the operations the §7 matrix names.
@@ -386,6 +395,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelTask", "admin", 200),
     ("deleteLane", "operator", 204),
     ("instructIntegrator", "conductor", 202),  # run last, on a task of its own (below)
+    ("renewSession", "filer", 201),
 ]
 # Scenario calls aimed elsewhere than target(): only a backlog task is made ready, and the
 # lane created above is the one deleted.
