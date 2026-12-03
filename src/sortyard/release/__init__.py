@@ -1,8 +1,8 @@
 """The release side of Sortyard (HARNESS-V3 section 3.4; DECISIONS.md SY-DEC-018).
 
 What happens after an item merges belongs here, not to the kernel: the kernel packages
-(`engine`, `kernel`, `lane`) never import this package, so it is not counted against the kernel
-budget (SY-DEC-010), and `tests/test_kernel_size.py` holds that. It reaches the kernel's engine
+(`engine`, `kernel`, `lane`) never import this package, so it is not counted in the kernel's
+measured size (SY-DEC-010), and `tests/test_kernel_size.py` holds that. It reaches the kernel's engine
 only through `sortyard.engine`, and GitHub through the App client of `sortyard.lane.github`, as
 the red-main observer does; nothing else of the kernel (SY-DEC-020).
 
