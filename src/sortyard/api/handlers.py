@@ -28,6 +28,7 @@ from sortyard import models
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
+from sortyard.api.subscription_ports import CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
@@ -86,6 +87,9 @@ class CredentialAccess:
     #: The workspace the credentials belong to; None: none is configured (every credential
     #: operation answers 503).
     workspace: str | None = None
+    #: The Codex issuer the subscription sign-in reaches (subscriptions.py); None: the
+    #: Codex sign-in operations answer 503.
+    codex: CodexIssuer | None = None
 
 
 @dataclass

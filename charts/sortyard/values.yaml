@@ -161,8 +161,9 @@ kernel:
   # (register an estate's own store).
   credentialStore: ""
   # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
-  # credential API answers only there, any other workspace gets 404. Empty: nothing is shared by
-  # default, and every credential operation answers 503 (reason credential_workspace).
+  # credential API (credentials, subscriptions, sign-ins) answers only there, any other workspace
+  # gets 404. Empty: nothing is shared by default, and every credential operation answers 503
+  # (reason credential_workspace).
   credentialWorkspace: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15

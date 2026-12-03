@@ -119,6 +119,13 @@ _OPERATIONS = [
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin"),
+    # Subscriptions (Settings > Subscriptions; owner intents I96, I106): each subscription
+    # credential's state, and the Codex sign-in by device code. A sign-in writes the workspace's
+    # credential, so it is admin's alone, like createSecret.
+    _op("listSubscriptions", "GET", "/subscriptions", "admin operator viewer"),
+    _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin"),
+    _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
+    _op("cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),
