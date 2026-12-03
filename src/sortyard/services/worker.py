@@ -7,7 +7,9 @@ GitHub token:
 - `sortyard-worker clone` (init container; holds the token): clones the item's repository
   twice. A bare clone goes to the state directory, which the agent's container does not mount;
   the agent's workspace is cloned from it. A build starts the work branch at the base branch's
-  head; a fix starts it at its own head on the remote; a review checks that head out detached.
+  head; a fix starts it at its own head on the remote; a review checks out detached the commit
+  the brief names (`head`: the one checking found green, fetched by its id when the branch has
+  moved on since), or else the branch's head.
   Where the agent started and the branch head seen on the remote are written to the state
   directory, with a random key for this Job; a copy of the key is left in the workspace.
 - `sortyard-worker agent` (no token, no secret volume): takes the key out of the workspace
@@ -35,7 +37,14 @@ GitHub token:
   does not say what the reviewer checked (`checked`: the findings it looked for and ruled
   out) and what it ran to see it (`evidence`: commands and what they showed), each a list of
   non-empty text (SORTYARD-196, SY-V3-REVIEW-STEERING: a reviewer steered by the change
-  under review into a bare approval is not read as approving it).
+  under review into a bare approval is not read as approving it). A verify round (the brief
+  names the recorded findings' keys in `recorded`: SY-DEC-024) must answer
+  `{"verdict":"verify","fixed":{"<key>":true|false},"new":[{"key","text","kind"}],
+  "evidence":[...]}`; its result (`_verified`) reports, per recorded key, fixed or not, and
+  the new findings, and the item workflow judges it. Finding keys are made unique (among the
+  answer's and against the recorded ones), so one answer never stands for two findings. A
+  review pinned to a head (the brief's `head`) whose branch has moved past it by the time the
+  agent ends reports `moved`, not its verdict: the verdict would be for a stale commit.
 
 What anything the agent command starts cannot do (SY-DEC-012 in DECISIONS.md): write the
 sentinel or the answer. It runs as the entry point's user and can write every file of the
@@ -69,7 +78,7 @@ without the host's or the user's configuration.
 The termination message is capped at 4096 bytes by Kubernetes, so the result is kept compact:
 each finding's text is cut to 600 characters, trailing findings are dropped (and counted in
 `dropped`), and the leading finding's text is cut further until the result is under 3500
-bytes.
+bytes. A verify result is under 3500 bytes by construction (`_verified`).
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -111,6 +120,12 @@ TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
+# new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
+# and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
+# finding that block a verify round (SY-DEC-024).
+FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
+BLOCKING = ("security", "data-loss")
 FAILED = "failed"
 # The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
 CAPACITY_STATUS = "75"
@@ -193,8 +208,9 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
     return done.stdout.strip()
 
 
-def _verdict(answer: str, head: str) -> dict[str, Any]:
-    """The review result in the agent's answer, or `WorkerError` when it holds none."""
+def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> dict[str, Any]:
+    """The review result in the agent's answer, or `WorkerError` when it holds none. With the
+    keys of the recorded findings (a verify round's brief names them) it is a verify result."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
@@ -202,27 +218,15 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
         verdict = None
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
+    if recorded is not None:
+        return _verified(verdict, head, recorded)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
-        for part in APPROVAL_EVIDENCE:
-            said = verdict.get(part)
-            if not isinstance(said, list) or not said:
-                raise WorkerError(f"the review approves with no {part}: it is not an approval")
-            if not all(isinstance(entry, str) and entry.strip() for entry in said):
-                raise WorkerError(f"the review approves with an empty {part}: not an approval")
+        _evidenced(verdict, APPROVAL_EVIDENCE)
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept: list[dict[str, str]] = []
-    for finding in findings:
-        key = finding.get("key") if isinstance(finding, Mapping) else None
-        text = finding.get("text") if isinstance(finding, Mapping) else None
-        slug = (
-            re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
-        )
-        if not slug or not isinstance(text, str) or not text.strip():
-            raise WorkerError("a review finding has no key or no text")
-        kept.append({"key": slug, "text": text.strip()[:TEXT_LIMIT]})
+    kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -239,6 +243,85 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
     return result
+
+
+def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
+    """`WorkerError` unless each of `parts` of the verdict is a list of non-empty text."""
+    for part in parts:
+        said = verdict.get(part)
+        if not isinstance(said, list) or not said:
+            raise WorkerError(f"the review approves with no {part}: it is not an approval")
+        if not all(isinstance(entry, str) and entry.strip() for entry in said):
+            raise WorkerError(f"the review approves with an empty {part}: not an approval")
+
+
+def _finding(finding: Any, limit: int) -> dict[str, str]:
+    """A finding of the answer as a result carries it: its key as a slug, its text cut to
+    `limit` characters, and its kind when that is one that blocks a verify round."""
+    key = finding.get("key") if isinstance(finding, Mapping) else None
+    text = finding.get("text") if isinstance(finding, Mapping) else None
+    slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
+    if not slug or not isinstance(text, str) or not text.strip():
+        raise WorkerError("a review finding has no key or no text")
+    kept = {"key": slug, "text": text.strip()[:limit]}
+    if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
+        kept["kind"] = finding["kind"]
+    return kept
+
+
+def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
+    """`found` with each key made unique, among them and against `taken` (the recorded keys):
+    a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
+    then never stands for two findings, and a new finding never merges into a recorded one."""
+    seen = set(taken)
+    for finding in found:
+        key, n = finding["key"], 1
+        while key in seen:
+            n += 1
+            key = f"{finding['key'][: 80 - len(str(n)) - 1]}-{n}"
+        seen.add(key)
+        finding["key"] = key
+    return found
+
+
+def _clip(text: str, share: int) -> str:
+    """The longest start of `text` that takes at most `share` bytes as a JSON string, quotes
+    and escapes included (a character's escape is the same alone as within a string)."""
+    used, end = 2, 0
+    while end < len(text) and used + len(json.dumps(text[end]).encode()) - 2 <= share:
+        used, end = used + len(json.dumps(text[end]).encode()) - 2, end + 1
+    return text[:end]
+
+
+def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) -> dict[str, Any]:
+    """A verify round's result (SY-DEC-024), which fits the termination message by
+    construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
+    `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
+    of `NEW_SHARE` bytes (a unique key and clipped text), the blocking ones first. Blocking ones
+    that find no slot are counted in `dropped` and in the last slot, which blocks too (the
+    item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
+    The item workflow judges it."""
+    fixed, new = verdict.get("fixed"), verdict.get("new", [])
+    if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
+        raise WorkerError("the verify answer is not a verify verdict with what is fixed")
+    if not isinstance(new, list):
+        raise WorkerError("the verify answer's new findings are not a list")
+    _evidenced(verdict, ("evidence",))
+    bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
+    found = sorted((_finding(f, TEXT_LIMIT) for f in new), key=lambda f: "kind" not in f)
+    for finding in _unique(found, recorded):
+        finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
+    slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
+    blocking = sum("kind" in finding for finding in found)
+    result: dict[str, Any] = {"head": head, "fixed": bits, "new": found[:slots]}
+    if blocking > slots:
+        result["dropped"] = blocking - slots + 1
+        more = f"{result['dropped']} more security or data-loss findings did not fit"
+        result["new"][-1] = {"key": "more-blocking-findings", "text": more, "kind": "security"}
+    ordinary = sum("kind" not in finding for finding in result["new"])
+    result["noticed_dropped"] = len(found) - blocking - ordinary
+    every = len(bits) == len(recorded) and "0" not in bits
+    return {"outcome": "approved" if every and not blocking else "findings", **result}
 
 
 def _capacity(answer: str, head: str) -> dict[str, Any]:
@@ -270,6 +353,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         seen = git("rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}", cwd=origin)
     except WorkerError:
         seen = ""  # the work branch is not on the remote yet
+    reviewed = str(brief.get("head") or seen)  # a review's: the commit checking found green
+    if mode == "review" and not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", reviewed):
+        raise WorkerError(f"the branch {branch} has no commit to review")
+    if mode == "review" and reviewed != seen:  # the branch moved on: that commit, by its id
+        git("fetch", "--quiet", "--no-tags", url, reviewed, cwd=origin, url=url)
     # No hard links: the agent must not hold the bare clone's own object files.
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
@@ -282,12 +370,12 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
             f"refs/remotes/origin/{brief['base']}",
             cwd=workspace,
         )
+    elif mode == "review":
+        git("checkout", "--quiet", "--detach", reviewed, cwd=workspace)
     elif not seen:
         raise WorkerError(f"the branch {branch} is not on the remote")
-    elif mode == "fix":
-        git("checkout", "--quiet", "-B", branch, seen, cwd=workspace)
     else:
-        git("checkout", "--quiet", "--detach", seen, cwd=workspace)
+        git("checkout", "--quiet", "-B", branch, seen, cwd=workspace)
     git("config", "user.name", str(brief.get("author_name") or "sortyard-worker"), cwd=workspace)
     email = str(brief.get("author_email") or "worker@sortyard.invalid")
     git("config", "user.email", email, cwd=workspace)
@@ -565,8 +653,12 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         return _capacity(answer, before)
     if status != "0":
         raise WorkerError(f"the agent command exited {status[:40]}")
+    if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
+        tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]
+        if tip != [before]:  # the verdict would be for a commit no longer the head: none
+            return {"outcome": "moved", "head": before}
     if mode == "review":
-        return _verdict(answer, before)
+        return _verdict(answer, before, brief.get("recorded"))
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)

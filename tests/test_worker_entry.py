@@ -1210,3 +1210,143 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
         finally:
             sleeper.kill()
             sleeper.wait()
+
+
+def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A review pinned to the head checking found green (the brief's `head`, version 4 only)
+    checks out that commit, though the branch has moved on since or been pushed over, and
+    reports `moved` instead of its verdict when the branch is no longer there as the agent
+    ends: a verdict for a stale commit is not given. Unpinned (version 3), it reads the tip and
+    gives its verdict as before (SY-DEC-024)."""
+    bare = make_remote(tmp_path)
+    green = push_branch(tmp_path, bare, "feature.txt")
+    review = brief(bare, "review", agent_command(tmp_path, "review"), head=green)
+    status, text = run_worker(tmp_path / "job0", review)
+    assert (status, json.loads(text)["outcome"], json.loads(text)["head"]) == (0, "findings", green)
+    tip = push_branch(tmp_path, bare, "fix.txt")
+    status, text = run_worker(tmp_path / "job", review)
+    assert (status, json.loads(text)) == (0, {"outcome": "moved", "head": green})
+    assert seen(tmp_path)["head"] == green and "fix.txt" not in seen(tmp_path)["files"]
+    unpinned = brief(bare, "review", agent_command(tmp_path, "review"))
+    status, text = run_worker(tmp_path / "job-v3", unpinned)
+    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": tip})
+    # Pushed over: the commit is on no branch of the remote, and is fetched by its id.
+    git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
+    status, text = run_worker(tmp_path / "job2", review)
+    assert (status, json.loads(text)) == (0, {"outcome": "moved", "head": green})
+    for wrong in ("--upload-pack=x", "main"):
+        status, text = run_worker(tmp_path / f"job-{wrong[:3]}", {**review, "head": wrong})
+        assert (status, json.loads(text)["outcome"]) == (1, "failed")
+
+
+def verify_answer(fixed: dict[str, Any], new: list[Any], **over: Any) -> str:
+    said = {"verdict": "verify", "fixed": fixed, "new": new, "evidence": ["pytest: 3 passed"]}
+    return "I checked each.\n" + json.dumps({**said, **over})
+
+
+def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its_new_ones(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
+    a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
+    `new` the other findings, security and data loss first with their kind (SY-DEC-024)."""
+    new = [
+        {"key": "Edge case", "text": "an edge"},
+        {"key": "leak", "text": "a token is logged", "kind": "security"},
+        {"key": "style", "text": "naming", "kind": "other"},
+    ]
+    answer = verify_answer({"k1": True, "k2": "yes", "k4": True}, new)
+    result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    assert result == {
+        "outcome": "findings",
+        "head": "a" * 40,
+        "noticed_dropped": 0,
+        "fixed": "100",
+        "new": [
+            {"key": "leak", "text": "a token is logged", "kind": "security"},
+            {"key": "edge-case", "text": "an edge"},
+            {"key": "style", "text": "naming"},
+        ],
+    }
+    every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"])
+    assert (every["outcome"], every["fixed"]) == ("approved", "1")
+    assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"
+    for unreadable in (
+        verify_answer({"k1": True}, [], verdict="approve"),
+        verify_answer({"k1": True}, [], evidence=[]),
+        verify_answer(["k1"], []),  # type: ignore[arg-type]
+        verify_answer({"k1": True}, [{"key": "no text"}]),
+        verify_answer({"k1": True}, {"key": "k"}),  # type: ignore[arg-type]
+        '{"verdict":"approve","checked":["a"],"evidence":["b"]}',
+    ):
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(unreadable, "a" * 40, ["k1"])
+    # Through the entry point: the brief names the recorded keys.
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    agent = agent_command(tmp_path, "say:" + answer.splitlines()[-1])
+    status, text = run_worker(
+        tmp_path / "job", brief(bare, "review", agent, recorded=["k1", "k2", "k3"])
+    )
+    assert status == 0 and json.loads(text) == {**result, "head": head}
+
+
+@pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
+@pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
+def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
+    recorded: int, count: int
+) -> None:
+    """Adversarial answers: many recorded findings, many new ones of the longest key and of
+    text that JSON escapes to the most bytes (astral and control characters, quotes), half of
+    them security. The serialized result fits under 4096 bytes, and every security finding is
+    either carried or counted in the last one, which blocks (SY-DEC-024)."""
+    keys = [f"{'k' * 75}{n}" for n in range(recorded)]
+    texts = ["😀" * 600, "\x01" * 600, '"\\' * 300, "漢" * 600]
+    new = [
+        {"key": "Z" * 200 + str(n), "text": texts[n % 4], **({"kind": "security"} if n % 2 else {})}
+        for n in range(count)
+    ]
+    answer = verify_answer(dict.fromkeys(keys, True), new)
+    result = entry._verdict(answer, "f" * 64, keys)
+    # As the entry point writes it to the termination log.
+    assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
+    assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
+    blocking = count // 2
+    carried = [found for found in result["new"] if "kind" in found]
+    more = [f for f in carried if f["key"] == "more-blocking-findings"]
+    counted = int(more[0]["text"].split()[0]) if more else 0
+    assert len(carried) - len(more) + counted == blocking
+    assert result.get("dropped", 0) == counted  # the workflow's sign that the record is not whole
+    ordinary = [found for found in result["new"] if "kind" not in found]
+    assert len(ordinary) + result["noticed_dropped"] == count - blocking
+    named = [found["key"] for found in result["new"]]
+    assert len(set(named)) == len(named) and not set(named) & set(keys)
+    assert all(len(key) <= 80 for key in named)
+    assert result["outcome"] == (
+        "approved" if not blocking and recorded <= entry.FIXED_LIMIT else "findings"
+    )
+
+
+def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> None:
+    """Keys that are the same once made slugs get "-2", "-3"; a verify round's new finding
+    whose key is a recorded one's gets its own, and keeps its text (SY-DEC-024)."""
+    findings = [
+        {"key": "Missing check", "text": "a"},
+        {"key": "missing-check", "text": "b"},
+        {"key": "MISSING CHECK!", "text": "c"},
+        {"key": "x" * 90, "text": "d"},
+        {"key": "x" * 85, "text": "e"},
+    ]
+    full = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
+    assert [f["key"] for f in full["findings"]] == [
+        "missing-check",
+        "missing-check-2",
+        "missing-check-3",
+        "x" * 80,
+        "x" * 78 + "-2",
+    ]
+    leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
+    result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
+    assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"

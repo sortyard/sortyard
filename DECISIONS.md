@@ -1010,3 +1010,55 @@ provenance; where they conflict, the amendment wins.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
+
+## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)
+
+- **Context:** The estate's review rule (owner intent I74, the standing rule since) is one Codex
+  review, fix its findings, merge, no re-review. The kernel did otherwise: `reviewing` ran a full
+  review of the whole diff on every round, so each round could find new edges and an item had no
+  end. Evidence, 2026-12-02: sy-console-shell (sortyard/sortyard#114) and
+  sy-fix-brief-check-output-10 (#110) both had green CI and reached the 12-round cap on review
+  findings that were new each round (session edge cases; unbounded sizes and times), and both
+  were narrowed and re-admitted by hand. The coordinator ruled on the review rule the same day.
+- **Choice:** State table version 4 (`sortyard.kernel.item`; versions 1 to 3 replay on their
+  own rules: the workflow takes the new path only when `table.version > 3`).
+  1. The full review counts as spent only when it gives a verdict (approved or findings) that
+     carried everything it found. A capacity wait, a passed limit, an unreadable result, or a
+     result that dropped findings to fit (`dropped`) leaves the next reviewing stay a full
+     review. The verdict's findings are the item's recorded set, which the workflow holds and
+     writes into each reviewing stay's detail (`recorded`: none for the full review).
+  2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
+     `sortyard.lane.worker`) names the head checking found green, lists the recorded findings
+     in order, and asks for each whether that commit fixes it, and for anything else noticed,
+     with its kind (security, data-loss or other).
+  3. A version 4 review is pinned to the head checking found green: the worker checks out
+     exactly that commit (fetched by its id if the branch has moved), and if the branch is not
+     at it when the agent ends it reports `moved`, which the table sends back to `checking` for
+     the new head; no verdict for a stale commit is used. The launcher takes a result only for
+     the pinned head, and for a verify stay only a verify report (a full review's result there,
+     or a verify report for a full review, is no reply). Version 3 reviews are not pinned.
+  4. The worker returns, per recorded key, "1" (reported fixed) or "0" in `fixed`, and the new
+     findings in `new`; it drops no recorded key, and makes every finding key unique (among the
+     answer's and against the recorded ones). The workflow decides (`_verified`): approved only
+     when every recorded key is reported fixed (one not answered is not fixed) and no new
+     finding is security or data loss. Such a one blocks, leads the fix round's findings (so the
+     repeat-finding limit sees it) and joins the recorded set.
+  5. Any other new finding is noticed and does not block the merge. The verify report and the
+     noticed findings are kept on the reviewing stay's own run as it closes (`left_detail` of
+     the next transition; migration 0010), with the count of ordinary ones that did not fit
+     (`noticed_dropped`). Nothing is filed from the kernel: filing them as backlog entries is
+     sy-review-findings-filed, a separate backlog entry.
+  6. The verify result fits the 4,096-byte termination message by construction
+     (`sortyard.services.worker`): one byte per recorded key (at most 1,000; a key past that is
+     not answered, so not fixed), and new findings in 300-byte slots (key and a text clipped to
+     180 bytes as JSON), security and data loss first. Blocking ones that find no slot are
+     counted (`dropped`) in the last one, which blocks; and since the record is then not whole,
+     the next reviewing stay is a full review, so the overflow is never cleared by a verify
+     answer.
+- **Not here:** the first review's depth, the repeat-finding limit and the round budget are
+  unchanged; on version 4 they bound verify rounds that keep a recorded finding open.
+- **Deploy:** a lane's worker image runs `sortyard-worker`; one older than this change cannot
+  read a verify answer (its result fails, and the stay ends at its limit and default), so a
+  lane's image is rebuilt from this change before its items reach a verify round.
+- **To reverse:** set the table's version back to 3 for new items; items already on version 4
+  keep the rules they started on.

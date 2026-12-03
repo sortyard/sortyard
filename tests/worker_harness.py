@@ -91,7 +91,12 @@ elif action == "hook":
 elif action == "review":
     # Approves once the fix is in, as a reviewer reading the branch would.
     print("I read the change.")
-    if pathlib.Path("fix.txt").exists():
+    brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
+    if "recorded" in brief:  # a verify round: each recorded finding fixed once the fix is in
+        fixed = {key: pathlib.Path("fix.txt").exists() for key in brief["recorded"]}
+        print(json.dumps({"verdict": "verify", "fixed": fixed, "new": [],
+                          "evidence": ["ls: fix.txt"]}))
+    elif pathlib.Path("fix.txt").exists():
         print(json.dumps({"verdict": "approve", "checked": ["fix.txt is added"],
                           "evidence": ["ls: fix.txt"]}))
     else:
