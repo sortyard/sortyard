@@ -42,7 +42,6 @@ from __future__ import annotations
 import base64
 import http.client
 import json
-import math
 import secrets
 import time
 import urllib.error
@@ -164,8 +163,7 @@ class GitHub(Protocol):
 
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str], deadline: float
-    ) -> dict[str, Any]:
-        """What the failed checks said, bounded and marked as data; none read after `deadline`."""
+    ) -> dict[str, Any]: ...
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -442,9 +440,7 @@ class Observation:
 
     def reply(self) -> Payload | None:
         """The owner's reply, and what a poller sends with `send_outcome`: none while open."""
-        if self.outcome is None:
-            return None
-        return {"outcome": self.outcome, "detail": dict(self.detail)}
+        return {"outcome": self.outcome, "detail": dict(self.detail)} if self.outcome else None
 
 
 def _waiting(why: str, **more: Any) -> Observation:
@@ -524,7 +520,7 @@ class CiAdapter(_Adapter):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
             lim = call.get("limit_seconds")  # the owner call's time: its step timeout, less 10 s
-            stop = call["begun"] + min(math.inf if lim is None else lim, STEP_TIMEOUT.seconds - 10)
+            stop = call["begun"] + min(1e9 if lim is None else lim, STEP_TIMEOUT.seconds - 10)
             output = self._port.failed_output(token, target.repository, pull.head, names, stop)
             finding = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **finding, "output": output})
@@ -556,12 +552,10 @@ class MergeAdapter(_Adapter):
         for _ in range(BASE_MERGES):
             if sha == reviewed or not isinstance(reviewed, str):
                 break
-            parents = self._port.parents(token, repository, sha)
-            if len(parents) != 2:
+            up = self._port.parents(token, repository, sha)
+            if len(up) != 2 or not self._port.on_branch(token, repository, pull.base, up[1]):
                 return False
-            if not self._port.on_branch(token, repository, pull.base, parents[1]):
-                return False
-            sha = parents[0]
+            sha = up[0]
         return bool(sha == reviewed)
 
     def _look(

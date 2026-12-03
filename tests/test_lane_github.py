@@ -13,10 +13,13 @@ import asyncio
 import dataclasses
 import json
 import random
+import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -1025,7 +1028,7 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
             (entry,) = again["detail"]["output"]["checks"]
             assert entry["log"].startswith("output unavailable: ") and entry["title"] == "T"
     # A check run with no output object is marked, not read as blank.
-    absent = entry_of("test", {"conclusion": "failure"}, "ok")
+    absent = entry_of("test", 0, {"conclusion": "failure"}, "ok")
     assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
 
 
@@ -1057,14 +1060,17 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         def lose(seen: Any) -> None:
             nonlocal pages
             pages += seen.operation == "checks/list-for-ref"
-            w.fake.truncate = pages == 8  # the listing for output: its second page
+            # the listing for output: its second page, and nothing else
+            w.fake.truncate = seen.operation == "checks/list-for-ref" and pages == 8
 
         w.fake.arriving = lose
         partial = ci(call("checking"))
         assert partial is not None and partial["outcome"] == "red"
         assert partial["detail"]["failed"] == detail["failed"] and pages >= 8
         assert [e["check"] for e in partial["detail"]["output"]["checks"]] == names[:5]
-        assert all(e["summary"] for e in partial["detail"]["output"]["checks"])
+        assert all(
+            e["summary"] and "cut]" in e["log"] for e in partial["detail"]["output"]["checks"]
+        )
         # The listing of the check itself failing is the call failing, never a partial verdict.
         pages = 0
 
@@ -1103,6 +1109,7 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
         entries = [
             entry_of(
                 text(500),
+                rng.randrange(5000),
                 {
                     "conclusion": text(200),
                     "output": rng.choice([None, {"title": text(800), "summary": text(9000)}]),
@@ -1117,3 +1124,68 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
     # Whole texts that fit are kept as they are; a cut says so.
     assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
     assert clip("a\nb" * 100, 60, tail=True).startswith("[cut] ")
+
+
+def test_output_is_of_the_failing_run_whole_names_and_a_malformed_run_marks_one_entry() -> None:
+    """a rerun between the listings, a long last line, names that share a prefix and a run
+    without an id: each is one entry's output, never the verdict"""
+    emoji = "😀" * 44
+    with world() as w:
+        ci, head = red_world(w, ["test", emoji + "a", emoji + "b"], log=b"x" * 70_000 + b"ACTUAL\n")
+        listed = 0
+
+        def rerun(seen: Any) -> None:
+            nonlocal listed
+            listed += seen.operation == "checks/list-for-ref"
+            if listed == 2 and seen.operation == "checks/list-for-ref":
+                w.fake.check(w.repo, head, "test", "success", log=b"passing\n")
+
+        w.fake.arriving = rerun
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        mine = {e["index"]: e for e in red["detail"]["output"]["checks"]}
+        assert sorted(mine) == [0, 1, 2]  # each entry says which of `failed` it is
+        by_name = {red["detail"]["failed"][i]: e for i, e in mine.items()}
+        assert by_name["test"]["log"].startswith("output unavailable: the check no longer fails")
+        for name in (emoji + "a", emoji + "b"):
+            assert by_name[name]["log"].endswith("ACTUAL")  # the end of a long last line survives
+    odd = {"total_count": 1, "check_runs": [{"name": "test", "status": "completed"}]}
+
+    class Odd(CheckOutput):
+        def _get(self, *args: Any, **more: Any) -> tuple[bytes, int]:
+            return json.dumps(odd).encode(), 0
+
+    out = Odd("1", PEM, base_url="http://x").failed_output(
+        Token("t", "", {}), "o/r", "sha", ["test"], time.monotonic() + 5
+    )
+    assert out["checks"][0]["log"].startswith("output unavailable: ")
+
+
+def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
+    """collection never outlives the owner activity's deadline, whatever the reply does"""
+
+    class Endless(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(500):
+                    self.wfile.write(b" " * 10)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Endless)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
+        begun = time.monotonic()
+        with pytest.raises(GitHubError):
+            client._get("/x", Token("t", "", {}), begun + 0.1, 10_000_000)
+        assert time.monotonic() - begun < 0.3
+    finally:
+        server.shutdown()

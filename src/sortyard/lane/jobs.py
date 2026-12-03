@@ -37,7 +37,11 @@ from typing import Any, Protocol
 
 RUNNING, SUCCEEDED, FAILED = "running", "succeeded", "failed"
 # Labels: a Job's pods carry its name; a Job and what it created carry the item and dispatch.
-JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (f"sortyard.dev/{k}" for k in ("job", "item", "dispatch"))
+JOB_LABEL, ITEM_LABEL, DISPATCH_LABEL = (
+    "sortyard.dev/job",
+    "sortyard.dev/item",
+    "sortyard.dev/dispatch",
+)
 # The annotation of a per-job secret that says when its token was minted.
 MINTED = "sortyard.dev/token-minted-at"
 # The container whose termination message is the Job's result.
