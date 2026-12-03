@@ -1007,6 +1007,26 @@ provenance; where they conflict, the amendment wins.
 - **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
   placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
   limit that keeps `test` near its ~10 minute budget. The shipped gzipped total, counted as the test does (each file at its .gz sibling's size), is 199,524 bytes, about 195 KiB.
-- **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
-  pinned but not yet imported.
+- **Not here:** no API route serves the page (it is a placeholder frame).
+- **Catalog (sy-console-catalog-core, sy-console-catalog-core-2):** `spec/console-catalog.schema.json`
+  declares the only catalog (Column, Row, Card, Heading, Text, Stat, Badge, Link; TextValue, UrlValue
+  and RouteValue types) and is the single source of prop constraints: ids, Link param names, tones,
+  heading levels and the route list are read from it at run time (`components.tsx`, `text.tsx`).
+  `console/src/catalog/registry.ts` registers it; model strings render only through
+  `catalog/text.tsx` as React text nodes, and a Url is a link only for http/https.
+  The catalog is enforced where the renderer reads, not on wire shapes: a component renders only
+  the props its schema declares, picked by name, and its host element (`PlainHost`) never reads the
+  node's other props, so `@accessibility` and any other undeclared prop cannot reach the DOM whatever
+  message shape carried it (no envelope form is enumerated). A Link whose route is unknown, whose
+  param is unused, repeated, badly named or unencodable renders as literal text and never throws.
+  `spec/console-catalog.cases.json` is a table of valid and invalid components run through both the
+  schema (`tests/test_console_catalog.py`) and the runtime validator (`catalog/schema.test.ts`).
+  `inert.test.tsx` takes each registered component's Text, Url and Route prop paths from the schema
+  and compares the whole rendered DOM with a benign one, for every message shape the bundled
+  MessageProcessor accepts (top-level, inline createSurface, nested batch, normalized operations).
+- **Bundle cap kept at 400 KiB:** the A2UI runtime (`@a2ui/web_core` MessageProcessor, zod,
+  `@a2ui/react`) first took the total to 428,520 bytes. `console/vite.config.ts` now replaces the
+  runtime's JSON-schema export path (zod-to-json-schema, its schema generator) and its v0.8/v0.9
+  message schemas with stubs that throw or reject (the console renders v1.0 only), and the total is
+  404,002 bytes counted as `shipped_gzip_total` does (unchanged).
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.

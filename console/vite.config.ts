@@ -1,11 +1,42 @@
 /// <reference types="vitest/config" />
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
-// The bundle is served by the Sortyard API from src/sortyard/console/static (SY-DEC-023).
+// The console renders v1.0 surfaces against its own catalog and never asks the A2UI runtime for a
+// JSON-schema description of a catalog (client capabilities, a validation schema): that path
+// (zod-to-json-schema and the runtime's schema generator) is the one part of the runtime it does
+// not run. Those two modules are replaced by ones that throw if ever called. Likewise the runtime's
+// v0.8 and v0.9 message schemas: the console accepts v1.0 only, so those versions' messages are
+// rejected (z.never) rather than parsed. Together this keeps ~45 KB out of the bundle (the 400 KiB
+// gzip cap, DECISIONS.md).
+const no = 'const no = () => { throw new Error("catalog JSON-schema export is not part of the console bundle"); };';
+const STUBS: Record<string, string> = {
+  "zod-to-json-schema": `${no}\nexport const zodToJsonSchema = no, parseDef = no, ignoreOverride = Symbol("ignoreOverride");`,
+  "@a2ui/web_core/src/catalog/schema_generator.js": `${no}\nexport const cleanSchemaNode = no, generateValidationSchema = no, generateCatalogSchema = no;`,
+};
+const never = 'import { z } from "zod";\nexport const A2uiMessageSchema = z.never();';
+STUBS["@a2ui/web_core/src/v0_8/schema/server-to-client.js"] = never;
+STUBS["@a2ui/web_core/src/v0_9/schema/server-to-client.js"] = never;
+const withoutSchemaExport: Plugin = {
+  name: "sortyard-without-schema-export",
+  enforce: "pre",
+  resolveId(id, importer) {
+    if (id === "zod-to-json-schema") return "\0stub:zod-to-json-schema";
+    if (importer && /\/@a2ui\/web_core\/src\//.test(importer) && /(^|\/)schema_generator\.js$/.test(id)) {
+      return "\0stub:@a2ui/web_core/src/catalog/schema_generator.js";
+    }
+    const old = importer && /\/@a2ui\/web_core\/src\//.test(importer) && /\/(v0_[89])\/schema\/server-to-client\.js$/.exec(id);
+    if (old) return `\0stub:@a2ui/web_core/src/${old[1]}/schema/server-to-client.js`;
+    return null;
+  },
+  load(id) {
+    return id.startsWith("\0stub:") ? STUBS[id.slice(6)] : null;
+  },
+};
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [withoutSchemaExport, react(), tailwindcss()],
   base: "/console/",
   build: {
     outDir: process.env.SORTYARD_CONSOLE_OUT ?? "../src/sortyard/console/static",

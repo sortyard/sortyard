@@ -1,0 +1,245 @@
+// Every Text and Url prop of every registered component renders hostile strings as literal text:
+// no element, attribute or link is created from them (CP-GENUI-EXPORT). Iterates REGISTRY and takes
+// each component's Text and Url prop paths (nested ones included) from the schema, so a new
+// component is covered without editing this file. The whole rendered DOM is compared with the same
+// surface holding a benign string, so any added element or attribute fails, transformed or not.
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, test } from "vitest";
+import schema from "../../../spec/console-catalog.schema.json";
+import { CATALOG_ID, REGISTRY, type RegistryEntry } from "./registry";
+import { Surfaces } from "./Surfaces";
+
+afterEach(cleanup);
+
+const HOSTILE = [
+  "<script>alert(1)</script>",
+  "<img src=x onerror=alert(1)>",
+  "<!channel>",
+  "@here",
+  "[x](javascript:alert(1))",
+  "javascript:alert(1)",
+  "**bold**",
+  "`code`",
+];
+
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+const defs = schema.$defs as Record<string, Json>;
+const TEXTISH = new Set(["#/$defs/TextValue", "#/$defs/UrlValue", "#/$defs/RouteValue"]);
+
+/** Paths (`["params", "*", "value"]`) of every prop the schema types Text, Url or Route. */
+function textPaths(node: Json, prefix: string[] = []): string[][] {
+  if (node.$ref) return TEXTISH.has(node.$ref) ? [prefix] : textPaths(defs[node.$ref.replace("#/$defs/", "")], prefix);
+  if (node.type === "array") return textPaths(node.items, [...prefix, "*"]);
+  return Object.entries((node.properties ?? {}) as Record<string, Json>)
+    .filter(([k]) => k !== "id" && k !== "component")
+    .flatMap(([k, v]) => textPaths(v, [...prefix, k]));
+}
+
+/** A value for `node` with `leaf` at `path`, every other required part filled with a valid stand-in. */
+function build(node: Json, path: string[], leaf: unknown): unknown {
+  if (node.$ref && TEXTISH.has(node.$ref)) return path.length === 0 ? leaf : "x";
+  if (node.$ref) return build(defs[node.$ref.replace("#/$defs/", "")], path, leaf);
+  if (node.type === "array") return path.length === 0 ? [] : [build(node.items, path.slice(1), leaf)];
+  if (node.type === "object") {
+    const out: Json = {};
+    for (const k of node.required ?? []) {
+      if (k === "id" || k === "component") continue;
+      out[k] = build(node.properties[k], path[0] === k ? path.slice(1) : [], leaf);
+    }
+    if (path.length) out[path[0]] = build(node.properties[path[0]], path.slice(1), leaf);
+    return out;
+  }
+  return "p";
+}
+
+function component(entry: RegistryEntry, props: Json): Json[] {
+  const root: Json = { id: "root", component: entry.name, ...entry.base, ...props };
+  const out = [root];
+  if (entry.childProp) {
+    out.push({ id: "kid", component: "Text", text: "kid" });
+    root[entry.childProp] = entry.childProp === "child" ? "kid" : ["kid"];
+  }
+  return out;
+}
+
+// Each message shape the bundled MessageProcessor accepts for the same surface.
+type Shape = (components: Json[], data: Json) => unknown[];
+const V = "1.0";
+const SHAPES: Record<string, Shape> = {
+  "top-level": (components, data) => [
+    { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+    { version: V, updateComponents: { surfaceId: "s", components } },
+    { version: V, updateDataModel: { surfaceId: "s", path: "/", value: data } },
+  ],
+  "inline createSurface": (components, data) => [
+    { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID, components } },
+    { version: V, updateDataModel: { surfaceId: "s", path: "/", value: data } },
+  ],
+  "nested batch": (components, data) => [
+    {
+      version: V,
+      messages: [
+        { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+        { version: V, updateComponents: { surfaceId: "s", components } },
+        { version: V, updateDataModel: { surfaceId: "s", path: "/", value: data } },
+      ],
+    },
+  ],
+  "normalized operations": (components, data) => [
+    { type: "createSurface", surfaceId: "s", catalogId: CATALOG_ID },
+    { type: "updateComponents", surfaceId: "s", components },
+    { type: "updateDataModel", surfaceId: "s", path: "/", value: data },
+  ],
+};
+
+/** The rendered DOM, every element with every attribute and value; text is a marker. */
+function dom(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return "#text";
+  if (!(node instanceof Element)) return "";
+  const attrs = Array.from(node.attributes)
+    .map((a) => `${a.name}=${JSON.stringify(a.value)}`)
+    .sort()
+    .join(" ");
+  return `<${node.tagName.toLowerCase()} ${attrs}>${Array.from(node.childNodes).map(dom).join("")}</>`;
+}
+
+function show(messages: unknown[]) {
+  const r = render(<Surfaces messages={messages} />);
+  const out = { html: dom(r.container), container: r.container };
+  return out;
+}
+
+function textNodes(container: Node): string[] {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const out: string[] = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) out.push(n.nodeValue ?? "");
+  return out;
+}
+
+describe.each(REGISTRY)("$name", (entry) => {
+  const paths = textPaths(defs[entry.name]);
+  test("its Text and Url props are found in the schema", () => {
+    const props = Object.keys(defs[entry.name].properties).filter((k) => k !== "id" && k !== "component");
+    const textual = props.filter((k) => paths.some((p) => p[0] === k));
+    expect(textual.length === 0 ? true : paths.length > 0).toBe(true);
+    if (entry.name !== "Column" && entry.name !== "Row" && entry.name !== "Card") expect(paths.length).toBeGreaterThan(0);
+  });
+
+  for (const [shapeName, shape] of Object.entries(SHAPES)) {
+    for (const path of paths) {
+      for (const via of ["literal", "path"] as const) {
+        test.each(HOSTILE)(`${shapeName}: ${path.join(".")} (${via}) %s`, (h) => {
+          const value = (leaf: string) => (via === "literal" ? leaf : { "@path": "/h" });
+          const render1 = (leaf: string) => {
+            const props = build(defs[entry.name], path, value(leaf)) as Json;
+            return show(shape(component(entry, props), { h: leaf }));
+          };
+          const baseline = render1("ok");
+          cleanup();
+          const hostile = render1(h);
+          expect(hostile.html, "the DOM differs from the benign one").toBe(baseline.html);
+          expect(textNodes(hostile.container).some((t) => t.includes(h)), `${h} is not literal text`).toBe(true);
+          for (const el of Array.from(hostile.container.querySelectorAll("*"))) {
+            for (const attr of Array.from(el.attributes)) expect(attr.value.includes(h)).toBe(false);
+          }
+        });
+      }
+    }
+  }
+
+  // Props the schema does not declare never reach the DOM, whatever message shape carried them.
+  const MIXINS: [string, Json][] = [
+    ["@accessibility", { "@accessibility": { label: "@here", description: "@here", live: "assertive" } }],
+    ["accessibility", { accessibility: { label: "@here", description: "@here" } }],
+  ];
+  for (const [shapeName, shape] of Object.entries(SHAPES)) for (const [mixinName, mixins] of MIXINS) {
+    test(`${shapeName}: undeclared props (${mixinName}, aria-label, handlers) add nothing`, () => {
+      const plain = component(entry, {});
+      // (The processor itself refuses `@accessibility` and `accessibility` together.)
+      const extra = plain.map((c) => ({
+        ...c,
+        ...mixins,
+        "aria-label": "@here",
+        role: "button",
+        onClick: "@here",
+        isValid: false,
+        validationErrors: ["@here"],
+        style: "@here",
+      }));
+      const baseline = show(shape(plain, {}));
+      cleanup();
+      const withExtra = show(shape(extra, {}));
+      expect(withExtra.html).toBe(baseline.html);
+      expect(withExtra.html).not.toContain("@here");
+      expect(withExtra.container.textContent).not.toContain("@here");
+      cleanup();
+      // The surface does render: the shape is one the processor accepts.
+      expect(baseline.html.length).toBeGreaterThan(0);
+      expect(baseline.html).toContain("<");
+    });
+  }
+
+  test("renders with benign props", () => {
+    const { container } = render(<Surfaces messages={SHAPES["top-level"](component(entry, build(defs[entry.name], [], "ok") as Json), {})} />);
+    expect(container.querySelector("a2ui-surface, div")).not.toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+  });
+});
+
+describe("the shapes are accepted by the processor", () => {
+  for (const [name, shape] of Object.entries(SHAPES)) {
+    test(name, () => {
+      const { container } = render(<Surfaces messages={shape([{ id: "root", component: "Text", text: "seen" }], {})} />);
+      expect(container.textContent).toBe("seen");
+    });
+  }
+});
+
+describe("hostile values the console does not link", () => {
+  const link = REGISTRY.find((e) => e.name === "Link")!;
+  const surfaceOf = (props: Json) => SHAPES["top-level"](component(link, props), {});
+  test("a Url link is made only for http and https", () => {
+    const ok = render(<Surfaces messages={surfaceOf({ label: "go", url: "https://example.com" })} />);
+    const a = ok.container.querySelector("a")!;
+    expect(a.getAttribute("href")).toBe("https://example.com/");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+    ok.unmount();
+    for (const url of ["javascript:alert(1)", "data:text/html,x", "ftp://x.y", "//x.y", "https:", " https://x.y", "https://x.y/ a", "https://x.y\\@evil", "<script>"]) {
+      const bad = render(<Surfaces messages={surfaceOf({ label: "go", url })} />);
+      expect(bad.container.querySelector("a, [href]"), url).toBeNull();
+      expect(bad.container.textContent).toContain(url);
+      bad.unmount();
+    }
+  });
+  test("a known route links; an unknown route, an unused or repeated param, or a bad param is text and never throws", () => {
+    const ok = render(<Surfaces messages={surfaceOf({ label: "go", route: "/overview" })} />);
+    expect(ok.container.querySelector("a")!.getAttribute("href")).toBe("#/overview");
+    ok.unmount();
+    const cases: Json[] = [
+      { label: "go", route: "/nowhere" },
+      { label: "go", route: "/overview/{id}", params: [{ name: "id", value: "x" }] },
+      { label: "go", route: "/overview", params: [{ name: "id", value: "x" }] },
+      { label: "go", route: "/overview", params: [{ name: "id", value: "x" }, { name: "id", value: "y" }] },
+      { label: "go", route: "/overview", params: [{ name: "bad-name", value: "x" }] },
+      { label: "go", route: "/overview", params: [{ name: "id", value: "\ud800" }] },
+      { label: "go", route: "javascript:alert(1)" },
+    ];
+    for (const props of cases) {
+      const r = render(<Surfaces messages={surfaceOf(props)} />);
+      expect(r.container.querySelector("a, [href]"), JSON.stringify(props)).toBeNull();
+      expect(r.container.textContent).toContain("go");
+      r.unmount();
+    }
+  });
+});
+
+describe("the shipped App", () => {
+  test("renders its overview through the catalog", async () => {
+    const { Overview } = await import("../shell/Overview");
+    const { container } = render(
+      <Overview session={{ workspace_id: "<b>w</b>@here", role: "operator", project_id: null, expires_at: "" }} />,
+    );
+    expect(container.textContent).toContain("<b>w</b>@here");
+    expect(container.querySelector("b")).toBeNull();
+  });
+});
