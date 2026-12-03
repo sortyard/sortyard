@@ -7,7 +7,7 @@ code and the contract cannot drift. A role outside an operation's set is refused
 anything is read; scope rules the role set cannot express (a build worker's own stage run, a
 sensor's own project) are enforced by the handlers.
 
-Roles: operator accounts carry their RoleBinding role (admin, operator, viewer; §3.9);
+Roles: operator accounts carry their RoleBinding role (admin, operator, viewer, filer; §3.9);
 service-account tokens carry an agent role (conductor, build-worker, sensor, grooming-agent).
 """
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-HUMAN_ROLES = ("admin", "operator", "viewer")
+HUMAN_ROLES = ("admin", "operator", "viewer", "filer")
 AGENT_ROLES = ("conductor", "build-worker", "sensor", "grooming-agent")
 ROLES = HUMAN_ROLES + AGENT_ROLES
 
@@ -56,6 +56,9 @@ _OPERATIONS = [
     # The token's own workspace, role and scope: outside the workspace path, because the
     # token names its workspace.
     Operation("getSession", "GET", "/v1/session", frozenset(ROLES), None),
+    # A filer token exchanges itself for a fresh one of the same binding (the old one is
+    # revoked in the same transaction). No other role renews: operators sign in again.
+    Operation("renewSession", "POST", "/v1/session/renew", frozenset({"filer"}), None),
     # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(
@@ -80,9 +83,11 @@ _OPERATIONS = [
         "getItemTimeline",
         "GET",
         "/items/{item_id}/timeline",
-        "admin operator viewer conductor grooming-agent",
+        "admin operator viewer filer conductor grooming-agent",
     ),
-    _op("getItem", "GET", "/items/{item_id}", "admin operator viewer conductor grooming-agent"),
+    _op(
+        "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
+    ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
     # Admission (HARNESS-V3 §3.5 step 4): the one way an item enters the kernel.
     _op("admitItem", "POST", "/items", "admin operator grooming-agent"),
@@ -91,14 +96,14 @@ _OPERATIONS = [
         "listBacklog",
         "GET",
         "/projects/{project_id}/backlog",
-        "admin operator viewer conductor grooming-agent",
+        "admin operator viewer filer conductor grooming-agent",
     ),
-    _op("createBacklogEntry", "POST", "/backlog", "admin operator grooming-agent"),
+    _op("createBacklogEntry", "POST", "/backlog", "admin operator filer grooming-agent"),
     _op(
         "getBacklogEntry",
         "GET",
         "/backlog/{backlog_entry_id}",
-        "admin operator viewer conductor grooming-agent",
+        "admin operator viewer filer conductor grooming-agent",
     ),
     _op("updateBacklogEntry", "PATCH", "/backlog/{backlog_entry_id}", "admin operator"),
     _op("rankBacklogEntry", "POST", "/backlog/{backlog_entry_id}/rank", "admin operator"),

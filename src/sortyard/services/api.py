@@ -18,8 +18,8 @@ SORTYARD_LANES_DIR (`*.toml`, the files the kernel service reads) and starts its
 that engine. Without both settings admission is answered 503.
 
 Operator credential (interim, until OIDC sessions): ``sortyard-api --issue-operator-token
-<role-binding-id>`` prints a bearer token for an admin/operator/viewer RoleBinding. The binding,
-its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
+<role-binding-id>`` prints a bearer token for an admin/operator/viewer/filer RoleBinding. The
+binding, its operator, the workspace and its projects come from ``sortyard-api --bootstrap FILE``
 (sortyard.api.bootstrap): it creates what a declaration file names and the database lacks.
 """
 
@@ -451,9 +451,16 @@ def claude_channel(environ: Mapping[str, str] = os.environ) -> ClaudeChannel | N
 
 def issue_operator_token(config: Config, role_binding_id: str, ttl_seconds: int) -> int:
     """Print a bearer token for an operator RoleBinding (the interim operator credential)."""
+    lifetime = min(ttl_seconds, config.token_ttl_seconds)
+    if lifetime <= 0:
+        print(
+            f"sortyard-api: token lifetime must be positive (got {lifetime} seconds)",
+            file=sys.stderr,
+        )
+        return 1
     try:
         with psycopg.connect(config.conninfo()) as conn:
-            issued = auth.issue_operator_token(conn, role_binding_id, ttl_seconds)
+            issued = auth.issue_operator_token(conn, role_binding_id, lifetime)
     except (ValueError, psycopg.Error) as exc:
         print(f"sortyard-api: {exc}", file=sys.stderr)
         return 1
@@ -519,13 +526,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_argument(
         "--issue-operator-token",
         metavar="ROLE_BINDING_ID",
-        help="print a bearer token for an admin/operator/viewer RoleBinding and exit "
+        help="print a bearer token for an admin/operator/viewer/filer RoleBinding and exit "
         "(the interim operator credential until OIDC sessions)",
     )
     parser.add_argument(
         "--ttl",
         type=int,
-        default=12 * 3600,
+        default=auth.OPERATOR_TTL_SECONDS,
         metavar="SECONDS",
         help="lifetime of a token from --issue-operator-token (default 43200)",
     )

@@ -1008,8 +1008,29 @@ provenance; where they conflict, the amendment wins.
 - **Measured:** `scripts/console-ci.sh` end to end took about 3.5 s here (warm npm cache, the
   placeholder page; the first build is `vite build` in about 0.1 s), far under the 3 minute
   limit that keeps `test` near its ~10 minute budget. The shipped gzipped total, counted as the test does (each file at its .gz sibling's size), is 199,524 bytes, about 195 KiB.
-- **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
-  pinned but not yet imported.
+- **Not here:** no API route serves the page (it is a placeholder frame).
+- **Catalog (sy-console-catalog-core, sy-console-catalog-core-2):** `spec/console-catalog.schema.json`
+  declares the only catalog (Column, Row, Card, Heading, Text, Stat, Badge, Link; TextValue, UrlValue
+  and RouteValue types) and is the single source of prop constraints: ids, Link param names, tones,
+  heading levels and the route list are read from it at run time (`components.tsx`, `text.tsx`).
+  `console/src/catalog/registry.ts` registers it; model strings render only through
+  `catalog/text.tsx` as React text nodes, and a Url is a link only for http/https.
+  The catalog is enforced where the renderer reads, not on wire shapes: a component renders only
+  the props its schema declares, picked by name, and its host element (`PlainHost`) never reads the
+  node's other props, so `@accessibility` and any other undeclared prop cannot reach the DOM whatever
+  message shape carried it (no envelope form is enumerated). A Link whose route is unknown, whose
+  param is unused, repeated, badly named or unencodable renders as literal text and never throws.
+  `spec/console-catalog.cases.json` is a table of valid and invalid components run through both the
+  schema (`tests/test_console_catalog.py`) and the runtime validator (`catalog/schema.test.ts`).
+  `inert.test.tsx` takes each registered component's Text, Url and Route prop paths from the schema
+  and compares the whole rendered DOM with a benign one, for every message shape the bundled
+  MessageProcessor accepts (top-level, inline createSurface, nested batch, normalized operations).
+- **Bundle cap kept at 400 KiB:** the A2UI runtime (`@a2ui/web_core` MessageProcessor, zod,
+  `@a2ui/react`) first took the total to 428,520 bytes. `console/vite.config.ts` now replaces the
+  runtime's JSON-schema export path (zod-to-json-schema, its schema generator) and its v0.8/v0.9
+  message schemas with stubs that throw or reject (the console renders v1.0 only), and the total is
+  409,364 bytes (399.8 KiB) at sy-console-catalog-core-4's final head (merging main's Settings added weight; `console/vite.config.ts` also empties the unused v0.8/v0.9 standard $defs and the v0.8 message conversion), counted as `shipped_gzip_total` does
+  (unchanged), under the 409,600-byte cap.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
 
 ## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)
@@ -1114,3 +1135,633 @@ provenance; where they conflict, the amendment wins.
 - **To reverse:** git history keeps all of it; restore the paths above from the commit before
   this one. The legacy estate deployment `sortyard-shadow` (estate-gitops `sortyard/`) is a
   render of chart commit `41f0ff1` with `shadow.enabled: false` and does not follow this chart.
+
+
+
+## SY-DEC-028 — Sortyard is multi-player: extensible authentication, principals and acting identities, shared and personal credentials, two-party audit (2026-12-03)
+
+- **Context:** SORTYARD item `sy-identity-multiplayer-32` (design; origin: owner intent I98, as
+  amended: subscription management is live in the dashboard first, Sortyard is multi-player,
+  authentication is extensible). DESIGN.md names "auth provider (OIDC)" as installation config
+  but only interim operator tokens (`sortyard-api --issue-operator-token`) exist for people.
+  Sortyard is open source and depends on no estate identity service (no Appwrite, no other).
+  Doc-only: this record changes no code; its "Build entries" section is applied to the backlog
+  by the build lead after the merge.
+- **Choice:**
+
+  **(1) Extensible authentication.**
+  1. An *auth provider adapter* is an extension point in the style of the credential store: a
+     port (`sortyard.auth.ports.AuthProvider`) defined in core, adapters discovered as Python
+     entry points (group `sortyard.auth_providers`), selected by name in configuration
+     (`kernel.auth.provider`, `SORTYARD_AUTH_PROVIDER`, plus the adapter's own settings). Core
+     code imports no provider SDK; an architecture-boundary test enforces it. The deployer
+     picks the adapter; there is no estate default.
+  2. Interface (all a core caller sees):
+     - `begin(redirect_uri, state) -> AuthRequest` (adapters with no browser flow raise
+       `NotInteractive`; the token-verifying adapter has none) and
+       `complete(callback | bearer_token) -> Assertion`.
+     - `Assertion` = `principal` (`issuer`, `subject`: the stable pair that is the principal's
+       external identity; `display_name`, `email` and `email_verified` as hints only, never
+       keys) + `second_factor` (`SecondFactor(asserted: bool, method: str | None,
+       at: datetime | None, source: "claim" | "api")`) + `issued_at`, `expires_at`.
+     - The adapter verifies signature, issuer, audience, expiry, nonce/state itself and returns
+       only a verified `Assertion` or raises `AuthRefused(reason)`. Core never sees an
+       unverified token.
+  3. **A second factor is required whatever the adapter.** Core refuses a session whose
+     `second_factor.asserted` is not true, and refuses to start with an adapter that declares
+     it cannot assert one (`capabilities.second_factor = false`). There is no deployer switch
+     to waive it. A provider that can only say "MFA is enabled for the user" without saying it
+     was used for this sign-in does not count; the assertion must be about this sign-in.
+  4. Built-in adapters: **generic OIDC** (the default; discovery document, authorization-code
+     flow with PKCE, ID-token validation against the issuer's JWKS) and a **token-verifying
+     adapter** for providers that issue signed tokens only (bearer JWT verified against the
+     issuer's JWKS URL, with configured issuer, audience, algorithms allow-list). Both take a
+     per-issuer **second-factor evidence rule**, which the deployer must configure (there is no
+     default rule that accepts anything). A rule is one of: (a) `amr` contains the explicit
+     `mfa` value (RFC 8176) *and the issuer is documented to emit it only for a multi-factor
+     sign-in*; (b) `amr` lists at least two distinct methods from different factor kinds
+     (`pwd` plus one of `otp`, `hwk`, `swk`, `sms`, `fpt`, ...), never one method alone;
+     (c) `acr` **exactly equal** to a value in a configured allow-list (OIDC defines no
+     ordering of `acr` values, so there is no "at or above"), accepted only when the rule
+     records the issuer documentation showing that value is emitted solely after a
+     multi-factor sign-in for *this* request; a value an application can merely request, or
+     that can appear when no policy applied, is never evidence on its own; (d) a named issuer-specific
+     claim or API result with its accepted values listed (as in the table below). A lone
+     `otp`, `hwk` or `swk` in `amr`, any `acr` not in the allow-list, and any claim the rule
+     does not name are not evidence: refused with the reason naming what was seen. **Every
+     acceptance path, whichever rule the deployer picks, must also uphold the named provider's
+     refusal conditions in the table below** (for Entra, an `mfa` value with no first-factor
+     method of its own, the Temporary Access Pass shape, is refused even under rule (a)); a
+     generic rule never overrides a provider-specific refusal. The exact claim values are an
+     open point of build entry 1.
+  5. Per-provider mapping (what reports the second factor; what happens if it cannot):
+
+     | Provider | Adapter | Second factor reported by | When it cannot be reported |
+     |---|---|---|---|
+     | Firebase Auth | token-verifying, **ID tokens only** (JWKS of `securetoken`; issuer `https://securetoken.google.com/<project>`). Session cookies are out of scope and refused: they use issuer `https://session.firebase.google.com/<project>` and different signing keys, and would need their own rule. **Tenants:** Identity Platform tenants have separate user pools under the same issuer, so the same `sub` can be different people. The adapter reads the `firebase.tenant` claim: the deployer configures the trusted tenant ids (an empty id means the project-level pool); a token whose tenant is not in that list is refused, and the principal's external identity is (issuer, tenant, subject), with the tenant folded into the issuer part (`<issuer>#<tenant>`), so identities from different tenants never merge | `firebase.sign_in_second_factor` (e.g. `phone`, `totp`) present in the ID token; it exists only with Identity Platform multi-factor enabled | Plain Firebase Auth (no Identity Platform MFA) puts no such claim in the token: refused. The deployer must enable Identity Platform MFA, or pick another provider |
+     | WorkOS | none built in: WorkOS documents no MFA claim in AuthKit access tokens and no `amr`/`acr` in Connect ID tokens, and its session API exposes no MFA-completion field (the session's `authMethod` says only how the session began) | Not reportable through the built-in adapters; no claim or session lookup is trusted, and MFA enforcement in AuthKit is not evidence | **Refused** on the built-in generic OIDC path (which consumes the Connect ID token, carrying no `amr`/`acr`). Fix: broker the upstream IdP (Entra, Okta) directly as its own issuer, or a deployer-supplied adapter (entry point) that performs WorkOS's documented backend MFA verification (challenge and verify of an auth factor bound to this session) and returns the assertion only after a successful verify; Sortyard builds no such adapter now |
+     | Microsoft Entra | generic OIDC (v2.0 endpoint) | The optional `amr` claim, added to the app registration's ID-token configuration: accepted when it contains `mfa` together with a first-factor method of its own; a token whose `mfa` stands without one (the Temporary Access Pass shape) is one factor presented as two. `acrs` (authentication context) is never evidence by itself, only in addition to `amr` | A tenant with no MFA policy, an app registration without the `amr` optional claim, or an `amr` lacking `mfa`: refused. Exact `amr` values and edge cases are an open point of build entry 1 |
+     | Google (Workspace / accounts) | generic OIDC (direct) | Google's OIDC endpoint returns `amr` in the ID token when it is enabled for the client and requested. The adapter configuration requests it (the `amr` claim in the authorization request, as Google documents) and the evidence rule accepts `amr` containing `mfa` (emitted for a qualifying multi-factor sign-in); nothing else Google reports is evidence | `amr` missing (not enabled or not requested), or present without `mfa`: refused, with the reason naming what was seen. The deployer enables it for the client, or federates Google behind a broker (Keycloak, Okta, Entra) that asserts the factor itself |
+     | GitHub | none by default: GitHub's OAuth is not OIDC for users (the OIDC token GitHub issues is for Actions workloads only), and it reports no per-sign-in second-factor fact | Not reportable | Refused. The same broker route applies (a brokering IdP that federates GitHub and enforces MFA itself). A GitHub-specific adapter is not planned |
+
+     Okta and Keycloak work through generic OIDC (`amr`/`acr` mapped as configured). The table
+     is a documented mapping, not a certification: the deployer's evidence rule decides (and must
+     satisfy item 4), and the refusal reason names the missing or insufficient claim.
+  6. This replaces the interim operator tokens **for people** (the API cutover is build entry 8).
+     Two kinds of token stay, kept distinct as on main: **service-account tokens** (conductor,
+     worker, sensor, grooming) carry no principal; their attribution comes from the run's
+     stored binding or the system principal (4). **Operator tokens** remain only for bootstrap
+     and break-glass (first admin), are not sessions, and each names the accountable human
+     (4.3). Sessions are short-lived and bound to one (issuer, subject); revoking a member
+     ends sessions at the next refresh.
+
+  **(2) Principal, acting identity, workspace.**
+  1. A *member* is one accountable human **principal**, keyed by (issuer, subject). A principal
+     acts directly or through any number of **acting identities** (digital twin, agent). The
+     two are separate records: `principal(id, issuer, subject, …)` and
+     `acting_identity(id, principal_id, kind, name, rights, revoked_at)`. An acting identity
+     always belongs to exactly one principal; the principal answers for it.
+  2. **Roles bind to the principal**, never to an acting identity: per workspace, one of
+     `owner`, `admin`, `member`, `viewer` (these name rights over the workspace; they do not
+     replace the kernel's existing operator/admin/grooming token roles, which stay for
+     machine tokens). An acting identity carries a *rights* set that is checked as
+     `effective = principal_rights ∩ identity_rights`. It can narrow only: a grant not held by
+     the principal is ignored, and a later loss of the principal's role removes it from every
+     acting identity at once. Creating an identity with a wider set is refused, not clipped
+     silently. **Project scope is preserved:** session authorization keeps the project
+     restrictions SY-DEC-021 puts on admin and operator backlog writes (a direct actor may
+     write only within the project scope assigned to them); workspace roles add to that
+     check and never lift it, and no amendment of SY-DEC-021 is made here. How existing
+     accounts map to principals and scopes is an open point of build entry 8.
+  3. A **workspace** is a team of principals: membership (principal + role), invites (a
+     single-use, expiring, role-carrying invite; the invitee must sign in through the
+     configured adapter, so a second factor is already required), and removal (ends the
+     principal's sessions and revokes their acting identities in that workspace). The last
+     owner cannot be removed or demoted. "Member" below always means any human principal in
+     the workspace; the role named `member` is written `role=member`.
+  4. **Permissions by role** (a role never grants a right on a credential it cannot read):
+
+     | Right | owner | admin | role=member | viewer |
+     |---|---|---|---|---|
+     | Invite, and the roles an invite may carry | yes: any role | yes: `admin`, `role=member`, `viewer` (never `owner`) | no | no |
+     | Change a role / remove a principal | any to any role, last owner protected | only between `role=member` and `viewer` (source and destination both in that set); never to or from `admin` or `owner`, so never a promotion above `role=member` | no | no |
+     | Set, rotate, remove **workspace-shared** credentials | yes | yes | no | no |
+     | Set, rotate, remove **own personal** credentials | yes | yes | yes | no |
+     | Act on another principal's personal credential (read, use, rotate, remove) | no | no | no | no |
+     | Start build, fix, review stages | yes | yes | yes | no |
+     | View (items, dashboards, logs, the credential list without secrets) | yes | yes | yes | yes |
+
+     An invite never creates a role above the inviter's own, and a role change never moves
+     anyone to a role above the changer's own (an admin cannot make an owner or another admin). Owners and admins hold personal
+     credentials on the same terms as `role=member`; no role can read any secret back (use is
+     by reference, through the credential store). Removing a principal deletes or disables
+     their personal credentials in that workspace.
+  5. Twins and agent teams are acting identities under a principal. The model admits them
+     (`kind` is open); nothing for them is designed further or built now.
+
+  **(3) Workspace-shared and personal credentials (BYOS subscriptions, BYOK API keys).**
+  1. Both kinds exist at two scopes: **workspace** (shared) and **personal** (one principal's).
+     Sortyard does not police providers' license terms: a workspace may share any subscription
+     or key its owner puts in; that is the user's responsibility.
+  2. **Settings.** Provider configuration per stage (`d272f7b`) stores only provider, model
+     and effort. This record adds two optional settings, stored beside it per stage and per
+     item: `credential_pin` (a credential id, by name in the UI) and `credential_kind`
+     (`subscription` | `key` | `prefer_subscription`). Both are nullable: *unset* is
+     distinct from an explicit `prefer_subscription`. **`credential_kind` resolves by the
+     same specificity as pins:** the stage value if set; else the item value if set; else
+     `prefer_subscription`. The values are never merged (item `key` with stage unset gives
+     `key`; item `key` with stage `subscription` gives `subscription`; both unset gives
+     `prefer_subscription`). A pin names a credential and thereby its provider, scope and
+     kind, and then overrides `credential_kind` entirely. Where several named credentials
+     match the same provider, scope and kind, an unpinned run keeps the credential store's
+     existing `default_name` rule; further selection among matching names is an open point
+     of build entry 4.
+  3. **Precedence, for one provider and one stage** (the first step that yields a usable
+     credential decides): (a) the **stage** pin; else (b) the **item** pin (the more specific
+     setting wins; the two are never merged); else (c) the bound principal's personal credential
+     for the stage's provider; else (d) the workspace's shared credential for that provider;
+     else (e) none: the stage does not start and the item reports which credential it lacks.
+     In (c) and (d), `credential_kind` selects between subscription and key; with
+     `prefer_subscription`, a subscription is used if present, else a key, within the scope.
+     **An unusable pin never falls through:** a pin that is missing, revoked, expired,
+     for another provider than the stage's, personal to another principal, or not permitted
+     to the bound principal (role or narrowed rights) stops the stage before it starts with
+     the reason named (`pin_missing`, `pin_revoked`, `pin_wrong_provider`, `pin_unauthorized`).
+     A pin to a personal credential is valid only for its owner's runs. **A pin must name a
+     credential of the run's own workspace** (shared, or personal to the bound principal in
+     that workspace), checked on lookup; a credential of another workspace, even one the
+     principal can use there, is `pin_unauthorized` with no fall through. There is also no
+     silent fall through to another principal's personal credential or to a different provider.
+  4. **Binding a run to an actor and principal.** Each stage run is bound once, when it is
+     created, to (acting identity or none, principal) by the authorized start, fix, retry or
+     review-start action. An automatic transition (review after build, fix after a failed check,
+     failed review or merge conflict, retry, resume) inherits the whole stored binding, never
+     the principal alone, and is never rebound by an unrelated item action. Before each
+     transition the effective rights are recomputed now (`principal_rights ∩ identity_rights`);
+     if the identity is revoked or narrowed, or the principal is gone or lost the right, the run
+     is held for an authorized restart and the hold is audited; the system never rebinds it. A
+     retry by another principal binds to them and uses their personal credential. Items admitted
+     with no human start are dispatched only through a standing start authorization (4.2).
+  5. **Per stage:** *build*, *fix* and *review* resolve by the rule above using their own
+     binding and the stage's provider configuration; a review stage resolves independently of
+     the build stage, so a reviewer need not share the builder's credential. *View* (reading,
+     dashboards, logs) uses no model credential. The resolved credential's id and scope,
+     never its value, are recorded on the stage.
+  6. A personal credential is used only on its owner's behalf: an acting identity of that
+     principal may use it (within narrowed rights); no other principal's work does.
+  7. The BYOS, BYOK and Providers screens ship **workspace-level first** and do not wait on
+     this record; the personal scope and the precedence rule land later behind them.
+
+  **(4) Two-party audit.** Every action, every credential use **and every read of a protected
+  resource (view: item, run log, dashboard, credential list without secrets; action `read`,
+  with resource id, no content)** writes the AuditLog entry with
+  both `actor` (the acting identity, or the principal itself when acting directly) and
+  `on_behalf_of` (the accountable human principal), plus the workspace and, for credential
+  use, the credential id and scope. An action that runs under a run binding also records
+  `run_id` and `acting_identity_id` (the run's bound acting identity, or null when the
+  principal acted directly), so that two acting identities of one principal are told apart
+  even when the same service account executes both runs. Neither field can be empty, for any caller, with these
+  exact rules:
+  1. **Machine tokens** (conductor, worker, sensor, grooming service accounts) are `actor`
+     only. They carry no principal of their own, so each action they take on a run must
+     carry the run's stored binding (3.4): the worker and conductor record `actor` = the
+     service account, `on_behalf_of` = the principal the run is bound to, and the run's
+     `acting_identity_id` and `run_id`; the credential use records the same. The worker receives the binding in the run it is
+     given, not from the item's latest activity. A machine action with no run binding that
+     is not a pre-run action (2) or on the bootstrap list (3) is refused, not recorded with an
+     empty party.
+  2. **Pre-run machine actions** (sensors, grooming, admission, housekeeping) happen before any
+     run exists: they record `on_behalf_of` = the workspace's system principal, a reserved
+     non-human record that cannot hold credentials, start stages or have roles. They may create or
+     admit an item (`admitted_by` = system principal) but never start a stage. An admitted item
+     is dispatched only by (a) a **standing start authorization**: the named principal's own
+     consent, created in their own session, for a workspace rule on which admitted items it
+     covers; it never widens its creator (rights are `principal ∩ creating identity ∩ named
+     identity`, and an owner or admin can request or revoke one but never name another
+     principal in it); personal credentials are covered only if the principal says so (default
+     no, and a personal pin then stops the stage with `pin_unauthorized`); or (b) a person's
+     start action. Without either, dispatch is refused. The run is bound to the authorization's
+     id with the rest of the binding and re-reads it before each automatic transition. The
+     system principal never becomes a run's principal. Open points (build entry 7): which
+     authorization is chosen when several cover an item, held-run behaviour on revocation, and
+     the authorization's rule language.
+  3. **Bootstrap and break-glass.** First-owner creation and break-glass use an operator token,
+     which is not a session. Every such token is issued for a named human
+     (`--on-behalf-of`, required: a token without it is refused at issue); the first owner is
+     stored as an unverified `declared` principal with a single-use, expiring claim code
+     delivered out of band, and has no rights or session until that human signs in through the
+     configured adapter with an asserted second factor and redeems the code against the
+     declared issuer and a verified email or an expected subject (`sortyard auth whoami` prints
+     the values redemption compares). Operator-token actions are flagged `break_glass`. Open
+     points (build entry 6): the exact redemption rules per issuer (an issuer with no
+     `email_verified`, the Entra subject versus object id), attempt limits and expiry.
+  4. The ledger Event copies both fields.
+
+- **Rejected options:**
+  - *A built-in user database with passwords:* Sortyard would own credential storage and
+    recovery; every deployer already has an identity system.
+  - *A fixed list of providers in core (SDKs imported):* ties core to vendors and breaks the
+    open-source, no-estate-dependency rule; the port plus entry points keeps SDKs out.
+  - *Making the second factor optional or per-deployer waivable:* the owner required it
+    whatever the adapter; a waiver would make the weakest install the default.
+  - *Trusting "MFA enabled" account flags (Google, GitHub) as an assertion:* it says nothing
+    about this sign-in.
+  - *A GitHub-specific adapter:* GitHub gives no sign-in second-factor fact; brokering covers it.
+  - *Roles on acting identities, or an identity that can exceed its principal:* untraceable
+    privilege; narrowing-only intersection keeps one accountable human.
+  - *Folding the principal and acting identity into one record:* a twin's rights and
+    revocation could not be separate from the human's.
+  - *Workspace-only credentials:* forces people to share personal subscriptions;
+    *personal-only:* defeats shared team keys. Both scopes, personal first, was chosen.
+  - *Exempting operator and service-account tokens from attribution (`on_behalf_of` = none):*
+    the delegated worker actions and credential uses are where an accountable human matters
+    most; an exemption leaves the largest class of actions unattributed. Binding every run to
+    a principal, a reserved system principal for human-free work, and a named human for
+    break-glass costs one field per entry and leaves no empty party.
+  - *Choosing the principal as "whoever last acted on the item":* an unrelated action could
+    change whose personal credential the next run uses; bind once at run creation.
+  - *Merging item and stage pins, or falling through past an unusable pin:* silently runs
+    on a credential the user did not choose.
+  - *Accepting a single `amr` method or an `acr` ordering as a second factor:* one method
+    can be one factor, and OIDC defines no `acr` order; issuer-specific evidence is required.
+  - *Policing license terms in Sortyard:* out of scope and not enforceable; stated as the
+    user's responsibility.
+- **Not here:** twins and agent teams beyond admitting them as acting identities; the BYOS,
+  BYOK and Providers screens (workspace-level, not waiting on this); SCIM or group sync; any
+  agent product.
+- **To reverse:** nothing here is built. Until the entries below land, operator tokens remain.
+
+
+### Build entries
+
+Applied to the backlog by the build lead after the merge. Project `sortyard`; each is ranked
+ahead of `sy-console-access`, in this order (each depends only on earlier ones), and is small
+enough for one item. None for agent products. Detail a build entry settles is listed as its
+open points; this record does not settle it.
+
+1. **`sy-auth-adapter-boundary`**: *Auth adapter boundary and generic OIDC adapter.*
+   Outcome: `sortyard.auth` holds the `AuthProvider` port, `Assertion`/`SecondFactor` types,
+   entry-point discovery (`sortyard.auth_providers`) and configuration selection; the generic
+   OIDC adapter (discovery, code flow with PKCE, JWKS validation, the per-issuer second-factor
+   evidence rules of (1).4); a **strict fake adapter** that fails on any unverified or
+   second-factor-less assertion; core refuses a session without an asserted second factor and
+   refuses an adapter that cannot assert one. Acceptance test: `tests/test_auth_adapter.py`
+   (fake adapter accepted with a factor, refused without; OIDC adapter against a local test
+   issuer: accepted with `mfa` or two distinct factor kinds or an allow-listed `acr`; refused
+   with a lone `otp`/`hwk`/`swk`, an unlisted `acr`, an unnamed claim, or no configured rule;
+   WorkOS-shaped token with no `amr`/`acr` refused with the missing-evidence reason) and the
+   architecture-boundary test `tests/test_auth_boundary.py`, which fails if any core module
+   imports a provider SDK. Open points: Entra `amr` values (Temporary Access Pass shape,
+   `acrs`), Google `amr` request and values, WorkOS refusal wording.
+2. **`sy-auth-token-adapter`**: *Token-verifying adapter.* Outcome: the built-in adapter that
+   verifies bearer JWTs against an issuer's JWKS (issuer, audience, algorithm allow-list,
+   expiry, key rotation) with a configured second-factor claim mapping, Firebase's
+   `firebase.sign_in_second_factor` as the example. Acceptance test:
+   `tests/test_auth_token_adapter.py` (valid token with factor accepted; wrong issuer,
+   audience, `alg: none`, expired, unknown `kid` and missing factor each refused; Firebase:
+   session-cookie token and untrusted tenant refused, same `sub` in two tenants gives two
+   principals). Open points: Firebase tenant and token-type edge cases, key-rotation timing.
+3. **`sy-principals-acting-identities`**: *Principals, acting identities and workspaces.*
+   Outcome: `principal`, `acting_identity`, membership, invites, removal, roles bound to
+   principals, narrowing-only effective rights, last-owner protection and one
+   `can(principal, identity, action, resource)` function (migration; API operations in
+   `spec/openapi.json`). Depends on items 1 and 2 (sessions). Acceptance test:
+   `tests/test_principals.py` (an identity never exceeds its principal; widening refused;
+   removal revokes sessions and identities; an invite cannot grant above the inviter; last
+   owner kept; every cell of the (2).4 table except the credential rows, which item 4 tests).
+   Open points: admin role-change edge cases, invite expiry values.
+4. **`sy-credential-precedence`**: *Credential precedence.* Outcome: workspace-shared and
+   personal BYOS/BYOK credentials with the set/rotate/remove rights of (2), and a resolver
+   applying pin, personal, workspace, none per stage (build, fix, review; view uses none),
+   recording credential id and scope on the stage; `credential_pin` and `credential_kind`
+   per stage and item; the run binding of (3).4 stored on each run and resolved, not
+   enforced (no halting, no refusal; enforcement is entry 7). Depends on item 3. Acceptance test: `tests/test_credential_precedence.py`
+   (each step of the order; stage pin beats item pin; an unusable pin stops the stage with its
+   reason and never falls through; no fall through to another principal's credential or
+   workspace; review resolves independently of build; `credential_kind` cases; automatic
+   transitions inherit the stored binding). Open points: handling of runs with no binding
+   (shared with entries 5 and 7), selection among several matching named credentials, the
+   reason codes' exact names.
+5. **`sy-two-party-audit`**: *Two-party audit.* Outcome: every AuditLog entry and credential
+   use carries `actor` and `on_behalf_of`, neither empty, per (4), copied to the ledger Event:
+   direct actions, acting identities, service accounts carrying the run's binding and
+   `run_id`, the system principal for pre-run machine actions, protected reads. Depends on
+   items 3 and 4. Acceptance test: `tests/test_two_party_audit.py` (direct action, action
+   through an acting identity and credential use each record both parties; a worker action
+   records the run's principal, identity and run id; two identities of one principal run by one
+   service account are distinguishable; a sensor action records the system principal; an entry
+   with an empty party is refused; a protected read writes a `read` entry). Refusing a
+   machine action with no run binding is enforced in entry 7, not here. Open points:
+   handling of runs with no binding (shared with entries 4 and 7), attribution of existing
+   human operator tokens until cutover (a reserved `legacy_operator` principal is the
+   candidate).
+6. **`sy-bootstrap-first-owner`**: *First owner and operator-token attribution.* Outcome: the
+   bootstrap call, `--on-behalf-of` on every bootstrap and break-glass operator token (service-account tokens are not operator tokens; they take attribution from the run or system principal) and the `break_glass` flag per
+   (4).3, and `sortyard auth whoami`. Depends on item 5. Acceptance test:
+   `tests/test_first_owner.py` (a token without `--on-behalf-of` refused; the declared human has
+   no session until a signed-in, second-factor-asserted claim presents the code; a different
+   account, a wrong issuer, an expired or over-attempted code each refused and leave no usable
+   owner). Open points: per-issuer redemption (email versus expected subject, Entra `sub`
+   versus `oid`), attempt limit.
+7. **`sy-standing-start-authorization`**: *Standing start authorization.* Outcome: unattended
+   dispatch of admitted items per (4).2, and enforcement of run binding: held runs when an identity is revoked or narrowed, and refusal
+   of a machine action with no run binding. Depends on items 4 and 5. Acceptance test: `tests/test_standing_start.py` (dispatch binds to the
+   authorization's principal; without one the item waits; an owner or admin cannot name
+   another principal; an identity cannot create a broader authorization than its own rights;
+   personal credentials only with `allow_personal_credentials`; automatic transitions carry
+   the authorization id and are held on revocation; a revoked or narrowed identity halts the
+   next transition; a machine action with no binding is refused). Open points: selection
+   among several covering authorizations, rule language, handling of queued, in-flight and
+   other legacy runs with no binding when enforcement starts (shared with entries 4 and 5).
+8. **`sy-session-cutover`**: *Session cutover for people.* Outcome: every protected API route
+   authorizes people by an MFA-asserted session bound to a principal; ordinary human operator
+   tokens are no longer accepted there (machine, bootstrap and break-glass tokens remain, with
+   attribution). Depends on items 1, 3 and 6. Acceptance test: `tests/test_session_cutover.py`
+   (a valid session accepted; a session without a second factor, an expired one and a human
+   operator token refused; machine tokens still work; break-glass works and is flagged; a direct actor's project scope
+   per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
+   to principals and project scopes.
+
+## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
+
+- **Context:** SORTYARD item `sy-spend-design-33` (design; origin: owner intent I99, Sortyard's
+  next capabilities). Sortyard records no usage today: DESIGN.md puts "per-key budgets" in the
+  agent's model policy (Joe, 2026-11-04: budgets live per API key, not in the product), and
+  SY-DEC-017 only reacts to a model account that has run out. Owners now want to see and cap
+  what a workspace spends. **Starting decision** (origin: harness, the build coordinator's
+  default, not the owner's words; kept, no evidence changed it): usage is recorded in tokens and
+  shown with a list-price money equivalent; budgets are set in that money equivalent;
+  subscription usage counts at its list-price equivalent; a spent budget means no new
+  admissions and no new stages (kept in full: point (5).2 gates admission as well as dispatch).
+  Doc-only: this record changes no code; its "Build
+  entries" section is applied to the backlog by the build lead after the merge.
+- **Choice:**
+
+  **(1) The usage record of one stay.**
+  1. One record per stay (a building, fixing or reviewing stay; the view stage reports none).
+     Fields: `provider`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`,
+     `cache_write_tokens`, `wall_seconds`, `cost` (`amount`, `currency`, `basis`: what the
+     stay cost as money, for display), `list_equivalent` (`amount`, `currency`: the tokens
+     priced at the table's list price, written for every stay whose model has a price; **the
+     only amount a budget is charged**, point (5).1), `source` (`reported` or `computed`),
+     `price_version` (when anything was priced).
+  2. `cost.basis` is one of `reported` (the agent CLI reported a cost for the stay; kept as
+     given, never recomputed; it may differ from list price, which is why it is not what a budget
+     counts), `computed` (the tokens priced from the price table), `list_equivalent` (point 2
+     below), `unclassified` (a cost was reported but the billing mode is unknown: kept as data,
+     never totalled as billed money, point 2) or `unknown` (the model has no price in the table:
+     tokens are kept, the amounts are null, and the stay counts for token budgets only).
+  3. **The price table is a data file**, `src/sortyard/usage/prices.toml`: one entry per
+     (provider, model) with `input`, `output`, `cache_read`, `cache_write` per million tokens, a
+     `currency`, and `as_of` (the date of that price, per entry) with a `source` URL. The file
+     has a `version`. A computed cost records the version and the entry's `as_of`, so a later
+     price change never rewrites an earlier record's meaning. A model with several price tiers
+     (long context) is a separate entry; which tier a stay used is an open point of the build entry.
+  - **Rejected:** prices in code (every price change would be a code release); fetching prices
+    from a provider at run time (a network dependency in cost recording, and a price that changes
+    underneath a record); recomputing every cost from tokens even when the agent reports one (it
+    discards a figure the provider already stands behind, and disagrees with the provider's bill);
+    storing tokens only with no money figure (the owner asked for spend).
+
+  **(2) Subscription (BYOS) use.** A subscription has no per-call price. A stay run on a
+  subscription credential (SY-DEC-028 (3): credential kind `byos`) records tokens as usual and a
+  cost with `basis = "list_equivalent"`: the tokens priced at the table's list price. It is
+  never shown as billed money: every surface that shows it (API field, console, report) labels
+  it "list-price equivalent" and totals it apart from `reported` and `computed` money (the total
+  has two lines: billed-basis money, the `cost` of stays classified `api`, and list-price
+  equivalent; `unclassified` amounts get a third line, "unclassified", and are in neither).
+  **What a budget counts is one amount, `list_equivalent`,** for every stay, API or
+  subscription, as the starting decision says (budgets are in the list-price money equivalent).
+  An agent-reported API cost is displayed but is not charged to a budget, so a reported figure
+  that differs from list price (discounts, tiers, batch) cannot make two stays of equal tokens
+  pause work at different thresholds; the budget's view shows billed-basis money beside it.
+  Departure from the starting decision: none; the earlier text of this record summed reported
+  and list amounts, which is withdrawn. If the agent reports a cost on a subscription it is
+  kept as data but is not billed money.
+  **Classification.** A stay is `api` (billed) only if billing is established: before SY-DEC-028's
+  run binding exists, only when the parser returns `billing = "api"`; after it, by the credential
+  kind of the binding (`byok` is `api`, `byos` is subscription), which wins over the parser if
+  they disagree (the parser's value is kept in the record). With `billing = "unknown"` and no
+  binding, a reported cost is recorded `unclassified` and enters no billed-basis total, at
+  capture or later; the stay's `list_equivalent` is still charged. Per-CLI mappings of output to
+  `billing` are open points of `sy-usage-capture`.
+  - **Rejected:** counting subscription use as zero (a subscription-heavy workspace would never
+    hit a budget); counting only tokens (no single number across BYOK and BYOS); presenting the
+    equivalent as spend (it is not billed, and an owner would read it as an invoice).
+
+  **(3) Where usage lives.** In the stay's outcome detail, written by the worker's attested
+  answer (SY-DEC-012, SY-DEC-017: the entry point already keeps the command's attested answer
+  in every mode): the attested answer carries `usage` (what is parsed is stated in point (6).2: only
+  attested input); the workflow records it in
+  the stay's `item_run` detail as it records the outcome, as it does `recorded` for a review
+  (SY-DEC-024). **No second truth:** there is no usage table and no running counter; every
+  total (item, project, workspace, acting identity, period) is a query over `item_run` detail,
+  recomputed on read. A stay that gave no usage (killed, capacity wait, unreadable answer)
+  records none and counts as none; the record says `usage` absent, never zeros. Computed costs
+  are written once with the stay (with `price_version`), so a total does not move when the
+  price file changes. A report of usage is read-only and may be cached, but a cache is never
+  read by the budget check.
+  - **Rejected:** a `usage` table or counters beside `item_run` (two truths that drift; a replay
+    of an item could not reproduce them); a ledger Event per stay for usage (the ledger records
+    what happened to objects, and the stay's own row already says it); pricing at read time
+    (totals would change with the price file).
+
+  **(4) Attribution.** Each usage record names the **acting identity** and the **principal** of
+  SY-DEC-028 (2): `acting_identity_id` (null when the principal acted directly) and
+  `principal_id`, plus the credential id and scope that paid for the stay (SY-DEC-028 (3)),
+  taken from the run's binding, which is what the stay already carries. **Until SY-DEC-028's
+  build entries land**, the record names the **workspace** and the item's **admitting actor**
+  (the operator or token that admitted it) and leaves identity and principal null; the build
+  entry that adds the binding fills the fields for stays from then on and does not rewrite
+  earlier ones. Budgets that name an acting identity (point 5) match nothing before then and
+  are refused at creation with that reason.
+  - **Rejected:** attributing to the credential only (a shared credential hides who spent);
+    to the principal only (a digital twin's spend would be indistinguishable from its
+    principal's own); inventing a principal for pre-multiplayer stays.
+
+  **(5) Budgets.**
+  1. A budget has a **scope** (`workspace`, `project`, or `acting_identity`; until
+     SY-DEC-028 exists, `workspace` and `project`), a **period** (`month`, calendar month in
+     UTC; the only period for now), and a **limit** in money (the list-price money equivalent
+     of the starting decision, one currency per budget; each stay is charged its
+     `list_equivalent`, point (2)) or in tokens (input + output; cache tokens are not counted).
+     A budget is *spent* when the sum of its scope's stays this period is at or over its limit. Several budgets may cover one stay: the item is held if any is
+     spent.
+  2. **A spent budget pauses; it does not stop work in progress.** It gates two separate
+     operations (SY-DEC-021 keeps admission and first dispatch apart), as the starting decision
+     says:
+     - *Admission.* A new admission (`admitBacklogEntry`, `admitItem`) whose scope is covered by
+       a spent budget is refused with a budget-spent answer naming the budget and its reset;
+       nothing is created, a backlog entry stays open and keeps its rank, and admission
+       succeeds when the budget has room. It is a refusal of a request, not a need (no item
+       exists to wait), and not a failure of the entry.
+     - *Dispatch.* Before each dispatch of an already admitted item (a first build, and every
+       fix or review round: the next stage boundary) the workflow checks the
+       budgets covering the item. If one is spent, the item **waits on the need `budget`**, as
+     it waits on `model-capacity` (SY-DEC-017): the need is a by-need wait the item holds until
+     the period resets or its covering budgets all have room, whichever comes first. A stay already running
+     finishes, and its usage counts. Nothing is escalated to a person's decision, failed or
+     withdrawn for budget; no retry, repeat-wait or decision is spent (SY-DEC-015, SY-DEC-016).
+  3. **The wait gives the stay back, not the work.** SY-DEC-017's accepted cost (a wait returns
+     the item to preflight and rebuilds it, losing a fix round) must not apply: the budget check is
+     a gate *before* the dispatch of the stage the item is about to run, not an outcome of a
+     stay, so when the budget clears the item dispatches the *same* stage, with its branch and recorded
+     findings intact. The table needs no `@origin` exit for this; how the gate is expressed
+     (a pre-dispatch hold on the stage, not a new `waiting` outcome) is an open point of
+     `sy-budget-need`. The item gives its lane slot back while it waits (as SY-DEC-019 does
+     for an escalated item) so a budget hold does not stall the lane for other projects.
+  4. **The need ends by itself.** Its limit is the start of the next period. Any budget write
+     (a raised or lowered limit, an added or removed budget) triggers a recomputation for the
+     items holding the need, through the gap registry that closes needs today; an item's need
+     closes only when **every** budget covering it has room, so an increase still below current
+     usage, or a new budget with room beside another spent one, leaves it held. The check is by
+     recomputation (point (3)), so there is no stored "spent" flag to go stale.
+  5. **One escalation Event per budget episode,** not per item (as SY-DEC-017 does per lane
+     episode). An *episode* starts when a hold or refused admission finds the budget spent
+     and none is open, and ends at the first of: the period resetting, the budget's limit
+     being written (any change, up or down), or the budget being removed. Its Event id is the
+     tenant, the budget, the period and the budget's `limit_revision` (a counter every limit
+     write increments), so a $100 budget raised to $200 and lowered to $100 in one month opens a
+     new episode with a new id each time, and deduplication holds only within an episode. The
+     first item held (or request refused) writes it; the rest append nothing. It names the budget, its scope, the period, the limit and the
+     amount spent, and the time the period resets.
+  6. Budgets are written through the API by an owner or admin of the scope (SY-DEC-028's roles;
+     until then operator and admin tokens within their project scope, SY-DEC-021), each write an
+     AuditLog entry and a ledger Event. The budget record carries no spend.
+  - **Rejected:** failing or escalating the item (the money is the owner's to raise; a held item
+    loses nothing); killing a running stay (it wastes the money already spent and leaves the
+    branch half done); a hard per-stay cap (a different feature: a stay's limit is the lane's
+    deadline); a stored running total with a reset job (a second truth, and a missed reset job
+    holds items for ever); per-API-key budgets in the agent's model policy (DESIGN.md, 2026-11-04:
+    stays as the provider-side limit; this is the owner's view across keys); an alert per item
+    (a flood: SY-DEC-015).
+
+  **(6) The extension boundary.**
+  1. A *usage parser* reads one agent CLI's attested output into the usage record of (1). Parsers are
+     adapters behind a port in core, `sortyard.usage.ports.UsageParser`, discovered as Python
+     entry points in the group **`sortyard.usage_parsers`**, selected by the agent's name in the
+     lane's configuration (as auth providers are, SY-DEC-028 (1)). Core imports no agent CLI
+     or provider SDK; an architecture-boundary test enforces it.
+  2. **Port signature:**
+     `parse(agent: str, stdout: str, exit_code: int) -> ParsedUsage | None`,
+     where `ParsedUsage` is `provider`, `model`, the four token counts, `wall_seconds` (or
+     null: the worker measures it), `reported_cost: Money | None` and `billing: "api" |
+     "subscription" | "unknown"`. It returns `None` for output that carries no usage, and raises
+     `UsageUnreadable(reason)` for output it recognises but cannot read; core records neither
+     as zeros, and neither fails the stay (usage is evidence, not the outcome).
+     **Attested input.** SY-DEC-012 seals only the command's own stdout and exit status
+     (digest-keyed, other writers' output logged and not heard), so those are the only inputs
+     the port takes: it has no `stderr`, and a parser must not read any file the agent can
+     write. The usage the command's own process emits is attested as emitted by that Job's
+     command, not as true: the command can understate its own usage, so usage is evidence for
+     owners, not a security control, and a budget is not a defence against a hostile
+     command (the provider-side key limit is). A CLI that reports usage only on stderr or in a
+     file is not supported until the capture seals that channel too (open point of
+     `sy-usage-capture`). Where parsing runs (in the entry point, which holds stdout before
+     sealing, or in `push` from stdout kept under the digest) is also an open point, provided
+     the parsed `usage` or its raw input is under the digest.
+  3. **Strict fake** (`tests/usage_parser_fake.py`, the contract tests' reference
+     implementation): it accepts only the exact recorded fixture bytes it was built with and
+     fails the test on any other input, on a call with a wrong argument type, on a negative or
+     non-integer count, and on a result that omits a field; a core path that parses output it did
+     not hand the fake, or that treats `None` as zero, fails.
+  4. Each shipped parser (first: Claude Code, Codex) is tested on **recorded fixtures**: real
+     CLI output captured once and kept in `tests/fixtures/usage/<agent>/`, one per shape (API
+     key, subscription, a killed run, a version that changed the format), never on a live call.
+     A CLI format change is a new fixture and a parser change, not a core change.
+  - **Rejected:** parsing in the worker image per agent without a port (adding an agent changes
+    core); parsing in the kernel (the kernel reads no agent output); a plugin API over
+    HTTP (the worker has the output already; a hop adds nothing).
+
+- **Agreement with existing records:** SY-DEC-017 (the need `budget` follows `model-capacity`'s
+  wait, but as a gate before dispatch, so it does not inherit that record's rebuild cost);
+  SY-DEC-019 (a hold gives the slot back); SY-DEC-015/016 (nothing escalates per item or
+  repeats); SY-DEC-012 (usage is part of the attested answer); SY-DEC-021 (project scope on
+  budget writes); SY-DEC-024 (usage sits in a stay's detail beside `recorded`); SY-DEC-028
+  (principal, acting identity, credential kind and the extension style); SY-DEC-026 (this
+  adds kernel lines only in the build entries, which are measured, not gated per change).
+  SY-DEC-017's rollout rule holds: an item keeps the table it started on; an item whose table has
+  no budget gate is never held.
+- **To reverse:** stop reading `usage` from the answer and remove the gate; the `usage` in
+  existing `item_run` detail is ignored by older code. No table to drop.
+
+### Build entries
+
+Applied to the backlog by the build lead after the merge. Project `sortyard`; each is small
+enough for one item and the order is the dependency order (each depends only on earlier
+ones). None for agent products. Detail a build entry settles is listed as its open points;
+this record does not settle it.
+
+1. **`sy-usage-capture`**: *Usage record, price table and parser boundary.* Outcome: the
+   `UsageParser` port, entry-point discovery (`sortyard.usage_parsers`), Claude Code and Codex
+   parsers, `prices.toml` and its loader, the worker adding `usage` to its attested answer,
+   the workflow writing it into the stay's detail (points (1), (2), (3), (6)); the strict fake.
+   **Spec amendments:** the item's spec predates points (2) and (3) and must be edited so that
+   it (a) records `list_equivalent` for every priced stay beside `cost`, with `cost.basis` one of
+   `reported`, `computed`, `list_equivalent`, `unclassified`, `unknown`; (b) states the
+   classification rule of point (2) (`api` only when established, `unclassified` for a reported
+   cost with unknown billing, binding wins after SY-DEC-028); (c) says usage is written into the
+   stay's `item_run` detail and that no usage table or counter exists; (d) names
+   `src/sortyard/usage/prices.toml` with per-entry `as_of` and a file `version`; (e) gives the
+   port as `parse(agent, stdout, exit_code)` with attested input only, and drops any stderr
+   input; (f) removes any statement that recomputes a reported cost or presents a
+   list-price equivalent as billed. Acceptance additions: a reported cost with unknown billing
+   is in no billed-basis total; a reported API cost that differs from list leaves
+   `list_equivalent` unchanged. Acceptance test: `tests/test_usage_capture.py` (reported
+   cost kept; computed cost with `price_version`; no price gives `unknown` and a null amount;
+   subscription gives `list_equivalent`; absent usage records none, not zeros; unreadable output
+   does not fail the stay) and `tests/test_usage_boundary.py` (no core import of an agent CLI),
+   with fixtures under `tests/fixtures/usage/`. Open points: per-provider token and cost field
+   tables, price tiers, cache-write variants, how the worker measures `wall_seconds`, the
+   `prices.toml` update procedure, where parsing runs and what capture or transport changes
+   (keeping stdout under the digest, sealing another channel) the attested-input rule needs.
+2. **`sy-usage-api`**: *Usage totals through the API.* Outcome: read operations in
+   `spec/openapi.json` totalling usage by item, project, workspace, acting identity (when it
+   exists) and period, recomputed from `item_run` (point (3)), billed-basis money and
+   list-price equivalent shown as separate totals (point (2)). Depends on 1. **Spec
+   amendment: any "spend" or "cost" field in the item's spec must split `list_equivalent`
+   from the rest; none otherwise.** Acceptance test: `tests/test_usage_api.py` (totals equal a
+   hand sum over `item_run`; a changed price file does not move a total; the two lines are
+   never merged; scope respected). Open points: pagination, period boundaries and time zone
+   display, currency mixing.
+3. **`sy-budget-api`**: *Budget records.* Outcome: create, list, change and remove budgets
+   (scope, period `month`, limit in money or tokens) with audit and ledger Event, per (5).1
+   and (5).6; refuses an `acting_identity` scope until SY-DEC-028 exists. Depends on 2.
+   **Spec amendment: where the spec says budgets per API key or in an agent's policy, restate
+   as per workspace/project/identity (the provider-side key limit is unchanged).** Acceptance
+   test: `tests/test_budget_api.py`. Open points: currency per budget, who may remove a
+   budget that holds items, limit change semantics mid-period.
+4. **`sy-budget-need`**: *The `budget` need and the pre-dispatch gate.* Outcome: the check
+   before each dispatch of a stage, the need `budget`, the lane-slot release, the same-stage
+   resume, the one escalation Event per budget episode (points (5).2 to (5).5). Depends on 3.
+   **Spec amendment: the item's spec must say "a stay already running finishes", "fix or
+   review waits at the next stage boundary" and "a new admission is refused while a covering
+   budget is spent (the entry stays open)", that the need closes only when every covering
+   budget has room after any budget write, and the episode rule of (5).5 with
+   `limit_revision`; and must not say "escalated", "failed" or
+   "withdrawn" for budget (and none of the retry, decision or repeat-wait counts moves).**
+   State table: a new version, taken only by items started on it (as SY-DEC-017, SY-DEC-019).
+   Acceptance test: `tests/test_budget_need.py` (a spent budget holds a first dispatch and a
+   fix round; a running stay finishes; the item resumes the same stage with its branch;
+   raising the limit closes the need; the period reset closes it; one escalation per budget
+   episode and none per item; the lane slot is free during the wait; an older table's item is
+   never held; two budgets, one spent; a raise below usage leaves the item held; raise then
+   lower in one month gives two episode Events; admission refused with the entry kept open) plus a replay test of an older table's history. Open
+   points: how the table expresses the gate, the refusal's exact code and
+   shape at each admission entry point, races between two stays finishing at once.
+5. **`sy-usage-identity`**: *Attribution to principal and acting identity.* Outcome: usage
+   records carry `principal_id`, `acting_identity_id` and credential id and scope from the
+   run's binding; `acting_identity` budgets enabled (point (4)). Depends on 4 and on
+   SY-DEC-028 build entries 4 and 5 (`sy-credential-precedence`, `sy-two-party-audit`).
+   **Spec amendment: until those land, the item's spec says workspace and admitting actor;
+   no change to any SY-DEC-028 entry.** Acceptance test: `tests/test_usage_identity.py`
+   (a stay run by an acting identity names it and its principal; a direct stay has a null
+   identity; earlier records are not rewritten; an identity budget counts only its own
+   stays). Open points: stays with no run binding, a revoked identity's earlier usage.
+6. **`sy-console-usage`**: *Console: usage and budgets.* Outcome: the console shows totals
+   and the budgets (spent, held items, reset), with the list-price equivalent labelled as
+   such (point (2)); a budget set and raised from it. Depends on 2 and 3 (and 4 for the held
+   items). **Spec amendment: the console's usage view must show billed-basis and
+   list-price-equivalent money as separate lines, never one number; otherwise none.**
+   Acceptance test: console tests (`console/`) for the labels, the two lines and a spent
+   budget's held-items list. Open points: charts, export, a per-item usage panel.

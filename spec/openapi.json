@@ -244,6 +244,7 @@
                         "admin",
                         "operator",
                         "viewer",
+                        "filer",
                         "conductor",
                         "build-worker",
                         "sensor",
@@ -306,6 +307,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "conductor"
             ]
@@ -330,12 +336,66 @@
           "admin",
           "operator",
           "viewer",
+          "filer",
           "conductor",
           "build-worker",
           "sensor",
           "grooming-agent"
         ],
         "x-sortyard-mcp-tool": "get_session"
+      }
+    },
+    "/v1/session/renew": {
+      "post": {
+        "operationId": "renewSession",
+        "summary": "Exchange a filer token for a fresh token of the same role binding",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Only a filer token renews: it is exchanged for a fresh token of the same role binding with the lifetime --issue-operator-token gives by default (12 hours, and at most the server's SORTYARD_API_TOKEN_TTL_SECONDS), and the presented token is revoked in the same transaction, so it stops working at once. Any other role is refused (403); a revoked or expired token, or one whose binding is gone or disabled, is 401; one whose binding now grants another role is refused as that role (403). Like getSession it lives outside /v1/workspaces/{workspace_id}. Answers the new bearer token and its expiry, and nothing else secret; the token is returned once.",
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "token",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "token": {
+                      "type": "string",
+                      "description": "The new bearer token; returned once, never retrievable again."
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "x-sortyard-roles": [
+          "filer"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "filer"
+            ]
+          }
+        ]
       }
     },
     "/v1/workspaces": {
@@ -16204,6 +16264,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "conductor"
             ]
@@ -16218,6 +16283,7 @@
           "admin",
           "operator",
           "viewer",
+          "filer",
           "conductor",
           "grooming-agent"
         ],
@@ -16632,6 +16698,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "conductor"
             ]
@@ -16646,6 +16717,7 @@
           "admin",
           "operator",
           "viewer",
+          "filer",
           "conductor",
           "grooming-agent"
         ],
@@ -16723,6 +16795,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "conductor"
             ]
@@ -16737,6 +16814,7 @@
           "admin",
           "operator",
           "viewer",
+          "filer",
           "conductor",
           "grooming-agent"
         ],
@@ -16755,7 +16833,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one.",
+        "description": "Creates an open entry at the bottom of its project's backlog. Nothing is admitted: admission is a separate step that makes an item under the entry's id. The id must be one an item can take (its branch is sortyard/<id>) and not an existing item's. `source` defaults to `native`. Creating the same id again is compared with the body the entry was created with (defaults filled in, `blocked_by` sorted), not with the entry as since changed: the same body changes nothing and answers 200 with the entry as it is now; another body is refused (409, `different`). A project-confined token creates in its own project only, and a grooming agent's token must be confined to one. A filer token (an operator-account role that files and reads, nothing else) creates entries here and calls no other write.",
         "requestBody": {
           "required": true,
           "content": {
@@ -16895,6 +16973,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "grooming-agent"
             ]
@@ -16903,6 +16986,7 @@
         "x-sortyard-roles": [
           "admin",
           "operator",
+          "filer",
           "grooming-agent"
         ],
         "x-sortyard-mcp-tool": "create_backlog_entry"
@@ -16967,6 +17051,11 @@
             ]
           },
           {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
             "serviceAccountToken": [
               "conductor"
             ]
@@ -16981,6 +17070,7 @@
           "admin",
           "operator",
           "viewer",
+          "filer",
           "conductor",
           "grooming-agent"
         ],
@@ -19362,7 +19452,7 @@
       "operatorSession": {
         "type": "openIdConnect",
         "openIdConnectUrl": "https://sortyard.internal/.well-known/openid-configuration",
-        "description": "Human operators via the installation's OIDC provider (§3.1). The listed role is the operator's RoleBinding role: admin, operator or viewer (§3.9)."
+        "description": "Human operators via the installation's OIDC provider (§3.1). The listed role is the operator's RoleBinding role: admin, operator, viewer or filer (§3.9); a filer files backlog entries and reads, and nothing else."
       },
       "serviceAccountToken": {
         "type": "http",

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import psycopg
 import pytest
 
 from sortyard.api import auth, permissions
-from tests.api_harness import AGENT_BINDINGS, OTHER_WS, WS, Api, running_api, task
+from tests.api_harness import AGENT_BINDINGS, OTHER_WS, WS, Api, role_binding, running_api, task
 from tests.pg import requires_postgres
 
 # --- the matrix in code (no database) ------------------------------------------------------
@@ -412,3 +413,189 @@ def test_every_mutation_is_audited_and_ledgered(api: Api) -> None:
         ).fetchall()
     assert any(a[0]["actor"] == {"kind": "operator", "id": "op-admin"} for a in audit)
     assert events
+
+
+# filer: an agent that files ad-hoc work: it creates backlog entries and reads, nothing else.
+
+
+def entry(entry_id: str, project_id: str = "proj-a") -> dict[str, object]:
+    return {
+        "id": entry_id,
+        "project_id": project_id,
+        "title": "Ad-hoc work",
+        "spec": {"outcome": "filed", "acceptance": [{"test": "tests/test_x.py", "name": "x"}]},
+    }
+
+
+def filer_token(api: Api, name: str, project: str | None = None) -> str:
+    """A filer binding (workspace-wide, or confined to ``project``) and a token for it."""
+    api.insert(
+        "operator",
+        {
+            "id": f"op-{name}",
+            "workspace_id": WS,
+            "subject": f"oidc|{name}",
+            "display_name": name,
+            "state": "active",
+        },
+    )
+    rb = role_binding(f"rb-{name}", "operator", f"op-{name}", "filer")
+    if project:
+        rb["scope"] = {"kind": "project", "ref": project}
+    api.insert("role_binding", rb)
+    with api.db() as conn:
+        return auth.issue_operator_token(conn, rb["id"]).token
+
+
+@requires_postgres
+def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> None:
+    token = filer_token(api, "filer-a", "proj-a")
+    assert api.ws("POST", "/backlog", "operator", entry("bl-other", "proj-b")).status == 201
+
+    def call(method: str, rest: str, body: object = None) -> int:
+        return api.call(method, f"/v1/workspaces/{WS}{rest}", token=token, body=body).status
+
+    assert api.call("GET", "/v1/session", token=token).body["role"] == "filer"
+    assert call("POST", "/backlog", entry("bl-filed")) == 201
+    assert call("GET", "/backlog/bl-filed") == 200
+    assert call("GET", "/projects/proj-a/backlog") == 200
+    assert call("GET", "/items/item-1") == 200
+    assert call("GET", "/items/item-1/timeline") == 200
+    # No other operation of the matrix: the roles say so, and so do the calls.
+    allowed = {
+        "getSession",
+        "renewSession",
+        "createBacklogEntry",
+        "listBacklog",
+        "getBacklogEntry",
+        "getItem",
+        "getItemTimeline",
+    }
+    assert {op for op, o in permissions.OPERATIONS.items() if "filer" in o.roles} == allowed
+    assert not permissions.capabilities("filer")
+    for method, rest, body in [
+        ("POST", "/items", {}),
+        ("POST", "/backlog/bl-filed/admit", {}),
+        ("POST", "/backlog/bl-filed/rank", {"to": "top"}),
+        ("PATCH", "/backlog/bl-filed", {"title": "x"}),
+        ("POST", "/backlog/bl-filed/drop", {"reason": "x"}),
+        ("POST", "/items/item-1/requests", {"answer": "resume", "reason": "x"}),
+        ("POST", "/tasks", task("task-f", origin="sensor")),
+        ("GET", "/tasks", None),
+        ("GET", "/projects/proj-a/items", None),
+    ]:
+        assert call(method, rest, body) == 403, (method, rest)
+    # Another project's entries: read, list and file are all refused.
+    assert call("GET", "/backlog/bl-other") == 403
+    assert call("GET", "/projects/proj-b/backlog") == 403
+    assert call("POST", "/backlog", entry("bl-elsewhere", "proj-b")) == 403
+
+
+@requires_postgres
+def test_a_filer_renews_itself_and_the_old_token_stops_working(api: Api) -> None:
+    old = filer_token(api, "filer-r", "proj-a")
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    assert set(renewed.body) == {"token", "expires_at"}
+    new = renewed.body["token"]
+    assert new != old
+    assert api.call("GET", "/v1/session", token=old).status == 401
+    assert api.call("POST", "/v1/session/renew", token=old).status == 401
+    session = api.call("GET", "/v1/session", token=new)
+    assert session.status == 200
+    assert (session.body["role"], session.body["project_id"]) == ("filer", "proj-a")
+    assert session.body["expires_at"] == renewed.body["expires_at"]
+    # The same binding: its project confinement still applies to the fresh token.
+    assert (
+        api.call("GET", "/v1/workspaces/" + WS + "/projects/proj-b/backlog", token=new).status
+        == 403
+    )
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT count(*) FILTER (WHERE revoked_at IS NULL), count(*) FROM sortyard.api_token"
+            " WHERE role_binding_id = 'rb-filer-r'"
+        ).fetchone()
+    assert rows == (1, 2)
+
+
+@requires_postgres
+def test_only_a_live_filer_token_renews(api: Api) -> None:
+    for role in ("operator", "viewer", "admin", "conductor", "grooming-agent", "sensor"):
+        assert api.call("POST", "/v1/session/renew", role).status == 403, role
+    assert api.call("POST", "/v1/session/renew", token="sy_nonsense").status == 401
+    assert api.call("POST", "/v1/session/renew").status == 401
+    expired = filer_token(api, "filer-e")
+    revoked = filer_token(api, "filer-v")
+    gone = filer_token(api, "filer-g")
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET expires_at = now() - interval '1 second'"
+            " WHERE role_binding_id = 'rb-filer-e'"
+        )
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE role_binding_id = 'rb-filer-v'"
+        )
+        conn.execute("DELETE FROM sortyard.role_binding WHERE id = 'rb-filer-g'")
+    for token in (expired, revoked, gone):
+        assert api.call("POST", "/v1/session/renew", token=token).status == 401
+
+
+@requires_postgres
+def test_a_renewal_waiting_on_a_disable_is_refused_once_the_disable_commits(api: Api) -> None:
+    """The operator is disabled in a transaction that has not committed when the renewal starts:
+    the renewal waits for it and is then refused, never issuing a token after the disable."""
+    import threading
+
+    token = filer_token(api, "filer-dis")
+    done: dict[str, int] = {}
+    with api.db() as disabling, disabling.transaction():
+        disabling.execute(
+            "UPDATE sortyard.operator SET doc = jsonb_set(doc, '{state}', '\"disabled\"')"
+            " WHERE workspace_id = %s AND id = 'op-filer-dis'",
+            [WS],
+        )
+        renewal = threading.Thread(
+            target=lambda: done.update(
+                status=api.call("POST", "/v1/session/renew", token=token).status
+            )
+        )
+        renewal.start()
+        renewal.join(1.0)
+        assert renewal.is_alive(), "the renewal waits for the disable to commit"
+    renewal.join(10.0)
+    assert done.get("status") == 401
+    with api.db() as conn:
+        live = conn.execute(
+            "SELECT count(*) FROM sortyard.api_token WHERE role_binding_id = 'rb-filer-dis'"
+            " AND revoked_at IS NULL"
+        ).fetchone()
+    assert live == (1,), "the old token stays as it was, and no new one was issued"
+
+
+@requires_postgres
+def test_a_renewal_lives_the_cli_default_or_the_servers_smaller_cap(api: Api) -> None:
+    for name, cap, expected in (("filer-c1", 86400, 12 * 3600), ("filer-c2", 600, 600)):
+        token = filer_token(api, name)
+        with api.db() as conn:
+            principal = auth.authenticate(conn, token)
+            assert principal is not None
+            issued = auth.renew_filer_token(conn, principal, cap)
+            lifetime = (issued.expires_at - datetime.now(UTC)).total_seconds()
+        assert expected - 5 < lifetime <= expected, name
+
+
+@requires_postgres
+def test_a_renewal_is_audited_and_ledgered(api: Api) -> None:
+    renewed = api.call("POST", "/v1/session/renew", token=filer_token(api, "filer-au"))
+    assert renewed.status == 201
+    with api.db() as conn:
+        audited = conn.execute(
+            "SELECT count(*) FROM sortyard.audit_log WHERE doc ->> 'action' = 'update'"
+            " AND doc -> 'object' ->> 'kind' = 'api_token'"
+            " AND doc -> 'actor' ->> 'id' = 'op-filer-au'"
+        ).fetchone()
+        ledgered = conn.execute(
+            "SELECT count(*) FROM sortyard.event WHERE transition = 'token_renewed'"
+        ).fetchone()
+    assert audited is not None and audited[0] == 1
+    assert ledgered is not None and ledgered[0] >= 1

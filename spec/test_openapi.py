@@ -19,7 +19,7 @@ API = SPEC / "openapi.json"
 MATRIX = SPEC / "PERMISSIONS.md"
 NOTES = SPEC / "NOTES.md"
 
-HUMAN_ROLES = ["admin", "operator", "viewer"]          # RoleBinding roles of operators (§3.9)
+HUMAN_ROLES = ["admin", "operator", "viewer", "filer"]          # RoleBinding roles of operators (§3.9)
 AGENT_ROLES = ["conductor", "build-worker", "sensor", "grooming-agent"]  # §7 service accounts
 ROLES = HUMAN_ROLES + AGENT_ROLES
 SCHEME_FOR = {**{r: "operatorSession" for r in HUMAN_ROLES},
@@ -89,7 +89,9 @@ class SpecStructureTest(unittest.TestCase):
                 self.assertEqual(op["security"], [{SCHEME_FOR[r]: [r]} for r in roles])
                 self.assertTrue(op.get("summary"))
                 self.assertIn("401", op["responses"])
-                if op["operationId"] != "getSession":  # every role may: nothing to forbid
+                if op["operationId"] not in ("getSession", "renewSession"):
+                    # getSession: every role may, nothing to forbid. renewSession: filer only,
+                    # and every other role is 403 by the matrix.
                     self.assertIn("403", op["responses"])
 
     def test_every_domain_schema_is_served(self):
@@ -103,7 +105,8 @@ class SpecStructureTest(unittest.TestCase):
                 reached.add(name)
                 doc = json.loads((SPEC / name).read_text())
                 todo += [r.partition("#")[0] for r in walk(doc, "$ref") if not r.startswith("#")]
-        files = {p.name for p in SPEC.glob("*.schema.json")}
+        # The console catalog (SY-DEC-023) is a view schema the console renders, not a domain object.
+        files = {p.name for p in SPEC.glob("*.schema.json")} - {"console-catalog.schema.json"}
         self.assertEqual(files - reached, set(), "§3 schemas no operation serves")
         self.assertGreater(len(direct), 40, "objects are served directly, not only embedded")
 
@@ -230,17 +233,19 @@ class PermissionMatrixTest(unittest.TestCase):
 
     def test_the_backlog_is_in_the_contract(self):
         # SORTYARD-273 (SY-DEC-021): entries are created, ranked and read in Sortyard. Admin
-        # and operator write, every reader reads, a grooming agent creates but does not rank,
-        # change or drop.
+        # and operator write, every reader reads, a grooming agent and a filer create but do not
+        # rank, change or drop.
         ws = "/v1/workspaces/{workspace_id}"
         entry = ws + "/backlog/{backlog_entry_id}"
         expected = {
             "listBacklog": ("get", ws + "/projects/{project_id}/backlog",
-                            {"admin", "operator", "viewer", "conductor", "grooming-agent"}),
+                            {"admin", "operator", "viewer", "filer", "conductor",
+                             "grooming-agent"}),
             "createBacklogEntry": ("post", ws + "/backlog",
-                                   {"admin", "operator", "grooming-agent"}),
+                                   {"admin", "operator", "filer", "grooming-agent"}),
             "getBacklogEntry": ("get", entry,
-                                {"admin", "operator", "viewer", "conductor", "grooming-agent"}),
+                                {"admin", "operator", "viewer", "filer", "conductor",
+                                 "grooming-agent"}),
             "updateBacklogEntry": ("patch", entry, {"admin", "operator"}),
             "rankBacklogEntry": ("post", entry + "/rank", {"admin", "operator"}),
             "dropBacklogEntry": ("post", entry + "/drop", {"admin", "operator"}),
