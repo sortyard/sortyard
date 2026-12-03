@@ -70,7 +70,7 @@ function thirdPartyNotices() {
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
     const file = readdirSync(dir).find((f) => /^licen[sc]e(\.md|\.txt)?$/i.test(f));
     const text = file
-      ? readFileSync(join(dir, file), "utf8").trim()
+      ? readFileSync(join(dir, file), "utf8").replace(/\r\n?/g, "\n").trim()
       : `No license file ships with the package; declared license: ${pkg.license}.`;
     seen.set(name, { version: pkg.version, license: pkg.license, text });
     for (const dep of Object.keys(pkg.dependencies ?? {})) visit(dep);
