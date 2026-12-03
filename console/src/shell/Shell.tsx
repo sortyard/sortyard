@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -188,7 +189,7 @@ export function Shell({
             ) : itemId !== undefined ? (
               <div className="flex flex-col gap-2">
                 <h1 className="text-xl font-semibold">
-                  Item <span className="break-all">{itemId}</span>
+                  Item <span className="break-all"><InertText value={itemId} /></span>
                 </h1>
                 <a href="#/overview" className="text-sm underline">
                   Back to Overview

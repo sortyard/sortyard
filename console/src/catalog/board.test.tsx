@@ -83,17 +83,28 @@ describe("Board", () => {
     expect(d.querySelectorAll("a").length).toBe(4);
   });
 
-  test("a route that is unknown, or lacks the id_param's placeholder, leaves cards unlinked", () => {
+  test("a route that is unknown, or whose placeholder is not the id_param, leaves cards unlinked", () => {
     expect(board({ items, group_by: "state", route: "/nowhere" }).querySelector("a")).toBeNull();
     cleanup();
-    const c = board({ items, group_by: "state", route: "/overview", id_param: "id" });
+    const c = board({ items, group_by: "state", route: "/overview/{id}", id_param: "other" });
     expect(c.querySelector("a")).toBeNull();
     expect(c.textContent).toContain("Alpha");
   });
 
   test("is read-only: nothing draggable, no controls", () => {
     const c = board({ items, group_by: "state", route: "/overview" });
-    expect(c.querySelector("[draggable], button, input")).toBeNull();
+    expect(c.querySelector("[draggable=true], button, input")).toBeNull();
+    // Anchors are natively draggable unless told otherwise.
+    const l = board({ items, group_by: "state" });
+    const anchors = Array.from(l.querySelectorAll("a"));
+    expect(anchors.length).toBeGreaterThan(0);
+    for (const a of anchors) expect(a.getAttribute("draggable")).toBe("false");
+  });
+
+  test("a static valid route keeps its links", () => {
+    const c = board({ items, group_by: "state", route: "/overview", id_param: "id" });
+    expect(c.querySelectorAll("a").length).toBe(4);
+    expect(c.querySelector("a")?.getAttribute("href")).toBe("#/overview");
   });
 
   test("no items shows an empty board; an invalid component renders nothing", () => {

@@ -357,7 +357,7 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
     </Card>
   );
   return href === null ? body : (
-    <a href={href} className="block">
+    <a href={href} className="block" draggable={false}>
       {body}
     </a>
   );
@@ -402,7 +402,8 @@ export const Board = define(
     // A route the message supplied that resolves to nothing is an unresolved route, not an absent one.
     const route = raw.route === undefined ? "/overview/{id}" : literal(p.route);
     const holes = Array.from(route.matchAll(/\{([A-Za-z][A-Za-z0-9_]*)\}/g), (m) => m[1]);
-    const idParam = typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
+    // A static route (no placeholder) has nothing to bind: its cards link to it as is, whatever id_param says.
+    const idParam = holes.length === 0 ? undefined : typeof p.id_param === "string" ? p.id_param : holes.length === 1 ? holes[0] : undefined;
     // Model text becomes a URL only as plain segments joined by `/`; any other id leaves its card unlinked.
     const hrefOf = (item: Resolved): string | null =>
       ITEM_ID.test(literal(item.id))

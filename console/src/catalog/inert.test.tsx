@@ -177,6 +177,8 @@ describe.each(REGISTRY)("$name", (entry) => {
           const baseline = render1("ok");
           cleanup();
           const hostile = render1(h);
+          if (entry.name === "Board" && path[path.length - 1] === "id" && !/^[A-Za-z0-9._~\/-]+$/.test(h))
+            expect(hostile.container.querySelectorAll("a").length, `${h} must not link`).toBe(0);
           expect(hostile.html, "the DOM differs from the benign one").toBe(baseline.html);
           expect(textNodes(hostile.container).some((t) => t.includes(h)), `${h} is not literal text`).toBe(true);
           for (const el of Array.from(hostile.container.querySelectorAll("*"))) {
