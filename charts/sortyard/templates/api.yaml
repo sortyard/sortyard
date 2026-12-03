@@ -6,6 +6,7 @@ kernel on (the default store) or when it is named explicitly, kernel on or off. 
 {{- $kubeStore := eq (.Values.kernel.credentialStore | default "kubernetes") "kubernetes" }}
 {{- $wanted := or .Values.kernel.enabled (eq .Values.kernel.credentialStore "kubernetes") }}
 {{- $credentials := and $wanted .Values.kernel.workers.sameCluster $kubeStore }}
+{{- $signIn := and $credentials .Values.kernel.enabled .Values.kernel.signIn.image }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -107,6 +108,12 @@ spec:
             - name: SORTYARD_JOBS_NAMESPACE
               value: {{ include "sortyard.kernel.workers.namespace" . | quote }}
             {{- end }}
+            {{- if $signIn }}
+            # Claude sign-in is on: the kernel starts its Job, and the API talks to the Job
+            # through the channel Secret sortyard-sign-in-claude.
+            - name: SORTYARD_CLAUDE_SIGN_IN
+              value: "true"
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -180,6 +187,9 @@ rules:
       {{- range $kind := list "byos-claude" "byos-codex" "byok-anthropic" "byok-openai" }}
       - sortyard-credential-{{ $kind }}
       {{- end }}
+      {{- if $signIn }}
+      - sortyard-sign-in-claude
+      {{- end }}
     verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -198,4 +208,67 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if $signIn }}
+{{- $signInName := printf "%s-sign-in" (include "sortyard.fullname" .) }}
+---
+# The channel between the API and the Claude sign-in Job (src/sortyard/services/claude_signin.py):
+# the Job reports its state and the authorize link as annotations, which the API reads as
+# metadata only; the API writes the person's code into its data, which the Job takes and clears.
+# It never holds a token. No data in the template, so an upgrade leaves a running flow alone.
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: sortyard-sign-in-claude
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sign-in
+---
+# The sign-in Job's own account: it reads and writes the channel and writes the Claude
+# credential, through a merge patch of its Secret. Nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $signInName }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sign-in
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $signInName }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sign-in
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sortyard-sign-in-claude"]
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sortyard-credential-byos-claude"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $signInName }}
+  namespace: {{ include "sortyard.kernel.workers.namespace" . }}
+  labels:
+    {{- include "sortyard.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sign-in
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $signInName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $signInName }}
+    namespace: {{ include "sortyard.kernel.workers.namespace" . }}
 {{- end }}

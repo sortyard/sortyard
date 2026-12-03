@@ -252,6 +252,13 @@ class FakeCluster:
             # removes a key. Anything else in a patch is refused.
             merged = copy.deepcopy(current)
             meta = request.get("metadata") or {}
+            # A resourceVersion in a patch is a precondition, as the API server makes it: the
+            # patch applies only to that version of the object, else 409 Conflict.
+            expected = meta.get("resourceVersion")
+            if expected is not None and expected != current["metadata"].get("resourceVersion"):
+                return self._status(
+                    409, "Conflict", f'{resource}s "{name}": the object has been modified'
+                )
             for part in ("labels", "annotations"):
                 if part in meta:
                     merged["metadata"][part] = _merge(merged["metadata"].get(part), meta[part])
@@ -264,7 +271,7 @@ class FakeCluster:
                     del merged["metadata"][part]
             if (
                 set(request) - {"metadata", "data", "stringData"}
-                or set(meta) - {"labels", "annotations"}
+                or set(meta) - {"labels", "annotations", "resourceVersion"}
                 or self.contract.errors("io.k8s.api.core.v1.Secret", merged)
             ):
                 self.violations.append(f"{what}: the patch is not one the fake applies")
@@ -375,10 +382,16 @@ class FakeCluster:
         """A Secret that was in the namespace before any Job: one a lane declares."""
         with self._lock:
             encoded = {k: base64.b64encode(v.encode()).decode() for k, v in data.items()}
+            self._serial += 1
             self.objects[("secret", name)] = {
                 "kind": "Secret",
                 "apiVersion": "v1",
-                "metadata": {"name": name, "namespace": self.namespace, "uid": str(uuid.uuid4())},
+                "metadata": {
+                    "name": name,
+                    "namespace": self.namespace,
+                    "uid": str(uuid.uuid4()),
+                    "resourceVersion": str(self._serial),
+                },
                 "type": "Opaque",
                 "data": encoded,
             }

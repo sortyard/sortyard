@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
-from sortyard.secrets.slots import data_key, default_name, keys_of, secret_name, split
+from sortyard.secrets.slots import RETIRED, data_key, default_name, keys_of, secret_name, split
 from sortyard.secrets.store import CredentialStoreError
 
 LABEL = "sortyard.io/credential"
@@ -86,7 +86,8 @@ class KubernetesCredentialStore:
         keys = keys_of(kind)
         if set(files) != set(keys):
             raise ValueError(f"credential kind {kind!r} takes exactly the keys {list(keys)}")
-        data = {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
+        data: dict[str, str | None] = {data_key(name, key): None for key in RETIRED.get(kind, ())}
+        data |= {data_key(name, key): base64.b64encode(v).decode() for key, v in files.items()}
         # A new value has no status yet: what a keeper said of the old one is cleared.
         labels = {
             STAMP + name: str(int(self._clock())),
@@ -104,7 +105,7 @@ class KubernetesCredentialStore:
 
     def remove(self, slot: str) -> None:
         kind, name = split(slot)
-        data = {data_key(name, key): None for key in keys_of(kind)}
+        data = {data_key(name, key): None for key in (*keys_of(kind), *RETIRED.get(kind, ()))}
         labels = {STAMP + name: None, STATUS + name: None, REVISION + name: None}
         self._patch(kind, {"metadata": {"labels": labels}, "data": data})
 
@@ -133,6 +134,15 @@ class KubernetesCredentialStore:
             name = default_name(n for n in names if _iso(labels[STAMP + n]) is not None) or ""
         data = found.get("data") or {}
         wanted = {key: data.get(data_key(name, key)) for key in keys_of(kind)}
+        if (
+            name
+            and None in wanted.values()
+            and any(data.get(data_key(name, k)) for k in RETIRED.get(kind, ()))
+        ):
+            raise CredentialStoreError(
+                f"credential {kind}/{name} holds only a file of an earlier format "
+                f"({', '.join(RETIRED[kind])}): sign in again or set it anew"
+            )
         if not name or None in wanted.values():
             raise CredentialStoreError(f"credential {kind}/{name or '<default>'} is not set")
         return {key: base64.b64decode(value) for key, value in wanted.items() if value is not None}
