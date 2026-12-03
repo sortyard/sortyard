@@ -431,8 +431,11 @@ What an agent command may rely on, and what it must not:
   approval is `{"verdict":"approve","checked":[...],"evidence":[...]}`: the findings the
   reviewer looked for and ruled out, and what it ran and what that showed, each a non-empty
   list of non-empty text. A bare `{"verdict":"approve"}`, or one missing either list, is a
-  failed result, never an approval. A wrapper that adds its own prompt around the brief (the
-  diff, say) must name the same verdict shape and mark what it adds as data. How often a real
+  failed result, never an approval. A verify round (an item's later reviews, SY-DEC-024: the
+  brief lists the recorded findings and its `recorded` names their keys) answers
+  `{"verdict":"verify","fixed":{"<key>":true|false},"new":[...],"evidence":[...]}` instead.
+  A wrapper that adds its own prompt around the brief (the diff, say) must name the same
+  verdict shape and mark what it adds as data. How often a real
   reviewer is still steered is measured by `tests/steering_corpus/run.py` (opt-in: it calls a
   model) and recorded in `docs/evidence/review-steering-2026-11-25.md`.
 - When the command exits, the work is over: what it queued on its output by then is read,

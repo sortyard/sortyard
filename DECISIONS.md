@@ -1020,40 +1020,34 @@ provenance; where they conflict, the amendment wins.
   sy-fix-brief-check-output-10 (#110) both had green CI and reached the 12-round cap on review
   findings that were new each round (session edge cases; unbounded sizes and times), and both
   were narrowed and re-admitted by hand. The coordinator ruled on the review rule the same day.
-- **Choice:** State table version 4 (versions 1 to 3 replay on their own rules; the workflow
-  takes the new path only when `table.version > 3`).
-  1. The item's first reviewing stay is its one full review, whatever it ends in (a timeout or
-     a capacity wait included: the next stay is then a verify round); its findings are recorded
-     as the item's review findings.
+- **Choice:** State table version 4 (`sortyard.kernel.item`; versions 1 to 3 replay on their
+  own rules: the workflow takes the new path only when `table.version > 3`).
+  1. The full review counts as spent only when it gives a verdict (approved or findings). A
+     capacity wait, a passed limit or an unreadable result leaves the next reviewing stay a
+     full review. The verdict's findings are the item's recorded set, which the workflow holds.
   2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
-     `sortyard.lane.worker`) lists the recorded findings and asks only whether the current head
-     fixes each. CI is not the reviewer's to check: the brief gives the checked head and the
-     checks the CI adapter found green, since the review agent has no GitHub credentials. It
-     answers approved (with `checked` and `evidence`) when all are fixed.
-  3. A finding a verify round notices that was not recorded (in the approval's `noticed` list,
-     or among the findings of a `findings` answer that lists no recorded or critical one) is
-     filed as a backlog entry of the item's project (the `file` step: `createBacklogEntry` of
-     the API, through `KernelApi`), with the item's id and pull request in its spec, and
-     blocks nothing. The one exception is a finding the reviewer names `"kind":"security"` or
-     `"kind":"data-loss"`: it goes to the fix round with the recorded findings it repeats and is
-     added to the recorded set. The finding key the table's repeat limit sees is a new blocking
-     finding's, so an old repeated finding cannot escalate the item before it is fixed.
-  4. The worker fits the result into the termination message by shortening every finding's text
-     first (to 200 characters), then dropping ordinary findings last first; a security or
-     data-loss finding is never dropped.
-  5. A filing that fails or has no API configured is logged and never holds the item. The chart
-     gives the kernel `SORTYARD_API_URL` and a token file (`kernel.api.tokenSecret`, required
-     with the kernel). A token belongs to one workspace: with `{workspace}` in the token file's
-     path (and in `kernel.api.tokenSecretKey`, which then mounts the whole Secret, one key per
-     workspace) each item's findings are filed with its own workspace's token. A backlog entry's
-     id is the item's (cut to 150 characters) and a digest of the item and the key.
-- **Not here:** the first review's depth and the 12-round cap are unchanged. An item with no
-  keyed finding in a verify round's answer blocks as before.
-- **Size (SY-DEC-010):** the counted packages grow by 47 raw lines (4,951 to 4,998), so the
-  item's requirement of net-zero is not met: the state-table interpretation and the review
-  brief are kernel logic, and a search of `kernel/item.py` and `lane/worker.py` found no
-  duplicated block or dead code to fold without cutting an explanation, joining lines or moving
-  logic out of the count. The size test (under 5,000) passes. The filing client is outside the
-  count, in `sortyard.services`.
+     `sortyard.lane.worker`) names the head checking found green, lists the recorded findings
+     in order, and asks for each whether that commit fixes it, and for anything else noticed,
+     with its kind (security, data-loss or other). The worker checks out exactly that commit
+     (fetched by its id if the branch has moved since); the verdict is for it alone, and the
+     merge adapter sends a moved branch back to checking as before.
+  3. The worker returns, per recorded key, "1" (reported fixed) or "0" in `fixed`, and the new
+     findings in `new`; it drops no recorded key. The workflow decides (`_verified`): approved
+     only when every recorded key is reported fixed (one not answered is not fixed) and no new
+     finding is security or data loss. Such a one blocks, leads the fix round's findings (so
+     the repeat-finding limit sees it) and joins the recorded set.
+  4. Any other new finding is kept in the reviewing run's detail as `noticed` and does not
+     block the merge. Nothing is filed from the kernel: filing those as backlog entries is
+     sy-review-findings-filed, a separate backlog entry.
+  5. The verify result fits the 4,096-byte termination message by construction
+     (`sortyard.services.worker`): one byte per recorded key (at most 1,000; a key past that is
+     not answered, so not fixed), and new findings in 300-byte slots (key and a text clipped to
+     180 bytes as JSON), security and data loss first. Blocking ones that find no slot are
+     counted in the last one, which blocks too.
+- **Not here:** the first review's depth, the repeat-finding limit and the round budget are
+  unchanged; on version 4 they bound verify rounds that keep a recorded finding open.
+- **Deploy:** a lane's worker image runs `sortyard-worker`; one older than this change cannot
+  read a verify answer (its result fails, and the stay ends at its limit and default), so a
+  lane's image is rebuilt from this change before its items reach a verify round.
 - **To reverse:** set the table's version back to 3 for new items; items already on version 4
   keep the rules they started on.

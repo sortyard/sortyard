@@ -299,9 +299,6 @@ sys.stdout.write(key.private_bytes(
 ' | k create secret generic "$GITHUB_APP_SECRET" --from-file=private-key.pem=/dev/stdin \
             >/dev/null
     fi
-    # The kernel's API token (SY-DEC-024): the replica runs no API, so it is a placeholder.
-    k get secret sortyard-replica-api-token >/dev/null 2>&1 ||
-        k create secret generic sortyard-replica-api-token --from-literal=token=replica >/dev/null
     local files=("$ROOT/replica/fakes/fake_github_host.py" "$ROOT/tests/fake_github.py"
         "$ROOT/tests/contracts/github/fragment.json")
     # Server-side: the files are too large for the annotation a client-side apply keeps.

@@ -840,10 +840,7 @@ AGENTS = {
     "review": ["agent", "--review"],
 }
 # What a release holds beside the chart: the Secrets its values refer to.
-APP_SECRET = {
-    "github-app": {"private-key.pem": PEM.decode()},
-    "api-token": {"token": "an-api-token"},
-}
+APP_SECRET = {"github-app": {"private-key.pem": PEM.decode()}}
 RULE = """version = 1
 [[rules]]
 state = "building"
@@ -882,7 +879,6 @@ def kernel_values(tmp_path: pathlib.Path, **over: Any) -> tuple[str, ...]:
                 "lanes": {"walwarden": LANE_TEXT},
                 "worker": {"agents": AGENTS},
                 "github": {"appId": "4242", "appKeySecret": "github-app"},
-                "api": {"tokenSecret": "api-token"},
             },
             over,
         ),
@@ -996,7 +992,6 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
     deploy = named(docs, "Deployment", "sy-sortyard-kernel")
     secrets = {
         "github-app": {"app.pem": PEM.decode()},
-        "api-token": {"token": "an-api-token"},
         "sy-sortyard-postgres": {"password": "pw"},
     }
     started = as_started(docs, deploy, "kernel", tmp_path, secrets)
@@ -1053,7 +1048,6 @@ def test_rendering_fails_when_a_required_secret_reference_is_missing(
     missing: dict[str, dict[str, Any]] = {
         "kernel.github.appKeySecret is required": {"github": {"appKeySecret": ""}},
         "kernel.github.appKeySecretKey is required": {"github": {"appKeySecretKey": ""}},
-        "kernel.api.tokenSecret is required": {"api": {"tokenSecret": ""}},
         "postgres.auth.existingSecret is required": {
             "postgres": {"enabled": False, "external": {"host": "db.example"}},
             # The engine on its own database, so that only the kernel's reference is missing.
@@ -1116,8 +1110,6 @@ def test_the_kernel_needs_the_engine_a_lane_the_agent_commands_and_the_app() -> 
         "kernel.github.appId=1",
         "--set",
         "kernel.github.appKeySecret=app",
-        "--set",
-        "kernel.api.tokenSecret=api",
         "--set-json",
         f"kernel.worker.agents={json.dumps(AGENTS)}",
     )

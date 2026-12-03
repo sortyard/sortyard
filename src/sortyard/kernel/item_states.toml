@@ -109,11 +109,15 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit; version 4 (SY-DEC-024) the first whose item has one full review:
-# its first reviewing stay's findings are recorded, and each later reviewing stay is a verify
-# round (the brief lists the recorded findings; a finding it notices that is not among them is
-# filed in the backlog and does not block, unless it is security or data loss, which goes to
-# fixing and is recorded). An item keeps the rules of the version it started on.
+# back and ends at its limit; version 4 (SY-DEC-024) the first whose item has one full review.
+# The first reviewing stay that gives a verdict (approved or findings: a capacity wait, a limit
+# passed or an unreadable result is none) is the full review, and its findings are recorded.
+# Every later reviewing stay is a verify round of the commit checking found green: its brief
+# lists the recorded findings and asks, for each, whether that commit fixes it, and for anything
+# else noticed, with its kind. The workflow decides: approved only when every recorded finding
+# is reported fixed; a new security or data-loss finding goes to fixing and joins the recorded
+# set; any other new finding is kept in the detail as noticed and does not block the merge.
+# An item keeps the rules of the version it started on.
 version = 4
 
 [reasons]

@@ -295,10 +295,6 @@ class KernelApi:
         """201 admitted, 200 the same item was admitted before; anything else as answered."""
         return self._call("POST", "/items", dict(body))
 
-    def create_entry(self, body: Mapping[str, Any]) -> None:
-        """File a backlog entry (createBacklogEntry): 201 made, 200 made before with this body."""
-        self._ok("POST", "/backlog", dict(body), ok=(200, 201))
-
     def request(self, item: str, answer: str, reason: str) -> None:
         path = f"/items/{urllib.parse.quote(item, safe='')}/requests"
         self._ok("POST", path, {"answer": answer, "reason": reason}, ok=(202,))

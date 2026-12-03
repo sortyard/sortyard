@@ -434,29 +434,9 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     findings = [{"key": "k", "text": "漢" * 600}, {"key": "second", "text": "x"}]
     result = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
-    assert result["finding"] == "k" and "dropped" not in result  # both kept, the text shortened
+    assert result["finding"] == "k" and result["dropped"] == 1
     assert 100 < len(result["findings"][0]["text"]) < 600
     assert set(result["findings"][0]["text"]) == {"漢"}
-
-
-def test_a_cut_keeps_the_security_findings_and_an_approval_carries_what_it_noticed() -> None:
-    """Findings that are cut are the ordinary ones (security and data loss are kept first), and
-    a verify round's approval carries what it noticed, cut the same way."""
-    many = [{"key": f"o{n}", "text": "x" * 500} for n in range(30)]
-    risky = {"key": "leak", "text": "y" * 500, "kind": "security"}
-    result = entry._verdict(
-        json.dumps({"verdict": "findings", "findings": [*many, risky]}), "a" * 40
-    )
-    assert result["dropped"] > 0 and result["findings"][0]["key"] == "leak"
-    approval = {
-        "verdict": "approve",
-        "checked": ["a"],
-        "evidence": ["b"],
-        "noticed": [*many, risky],
-    }
-    result = entry._verdict(json.dumps(approval), "a" * 40)
-    assert result["outcome"] == "approved" and result["findings"][0]["kind"] == "security"
-    assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
 
 
 def test_any_agent_command_given_as_configuration_runs(tmp_path: pathlib.Path) -> None:
@@ -1232,15 +1212,103 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
             sleeper.wait()
 
 
-def test_a_cut_never_drops_a_security_or_data_loss_finding() -> None:
-    """Eight data-loss findings of full length all reach the result: their texts are shortened
-    before anything is dropped, and only ordinary findings are dropped after that."""
-    risky = [{"key": f"loss{n}", "text": "y" * 600, "kind": "data-loss"} for n in range(8)]
-    ordinary = [{"key": f"o{n}", "text": "x" * 600} for n in range(30)]
-    result = entry._verdict(
-        json.dumps({"verdict": "findings", "findings": [*ordinary, *risky]}), "a" * 40
+def test_a_review_reads_the_commit_checking_found_green_though_the_branch_moved_on(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A review checks out the head the brief names, the one checking found green, and reports
+    for it, though the branch has moved on since, or been pushed over (SY-DEC-024)."""
+    bare = make_remote(tmp_path)
+    green = push_branch(tmp_path, bare, "feature.txt")
+    push_branch(tmp_path, bare, "fix.txt")
+    review = brief(bare, "review", agent_command(tmp_path, "review"), head=green)
+    status, text = run_worker(tmp_path / "job", review)
+    assert (status, json.loads(text)["head"]) == (0, green)
+    assert seen(tmp_path)["head"] == green and "fix.txt" not in seen(tmp_path)["files"]
+    # Pushed over: the commit is on no branch of the remote, and is fetched by its id.
+    git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
+    status, text = run_worker(tmp_path / "job2", review)
+    assert (status, json.loads(text)["head"]) == (0, green)
+    for wrong in ("--upload-pack=x", "main"):
+        status, text = run_worker(tmp_path / f"job-{wrong[:3]}", {**review, "head": wrong})
+        assert (status, json.loads(text)["outcome"]) == (1, "failed")
+
+
+def verify_answer(fixed: dict[str, Any], new: list[Any], **over: Any) -> str:
+    said = {"verdict": "verify", "fixed": fixed, "new": new, "evidence": ["pytest: 3 passed"]}
+    return "I checked each.\n" + json.dumps({**said, **over})
+
+
+def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its_new_ones(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With the recorded keys in the brief, the verdict is a verify one: `fixed` holds a "1" or
+    a "0" per recorded key in their order (one not answered, or not `true`, is a "0"), and
+    `new` the other findings, security and data loss first with their kind (SY-DEC-024)."""
+    new = [
+        {"key": "Edge case", "text": "an edge"},
+        {"key": "leak", "text": "a token is logged", "kind": "security"},
+        {"key": "style", "text": "naming", "kind": "other"},
+    ]
+    answer = verify_answer({"k1": True, "k2": "yes", "k4": True}, new)
+    result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    assert result == {
+        "outcome": "findings",
+        "head": "a" * 40,
+        "fixed": "100",
+        "new": [
+            {"key": "leak", "text": "a token is logged", "kind": "security"},
+            {"key": "edge-case", "text": "an edge"},
+            {"key": "style", "text": "naming"},
+        ],
+    }
+    every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"])
+    assert (every["outcome"], every["fixed"]) == ("approved", "1")
+    assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"
+    for unreadable in (
+        verify_answer({"k1": True}, [], verdict="approve"),
+        verify_answer({"k1": True}, [], evidence=[]),
+        verify_answer(["k1"], []),  # type: ignore[arg-type]
+        verify_answer({"k1": True}, [{"key": "no text"}]),
+        verify_answer({"k1": True}, {"key": "k"}),  # type: ignore[arg-type]
+        '{"verdict":"approve","checked":["a"],"evidence":["b"]}',
+    ):
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(unreadable, "a" * 40, ["k1"])
+    # Through the entry point: the brief names the recorded keys.
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    agent = agent_command(tmp_path, "say:" + answer.splitlines()[-1])
+    status, text = run_worker(
+        tmp_path / "job", brief(bare, "review", agent, recorded=["k1", "k2", "k3"])
     )
-    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
-    assert [f["key"] for f in result["findings"] if "kind" in f] == [f["key"] for f in risky]
-    alone = entry._verdict(json.dumps({"verdict": "findings", "findings": risky}), "a" * 40)
-    assert len(alone["findings"]) == 8 and "dropped" not in alone
+    assert status == 0 and json.loads(text) == {**result, "head": head}
+
+
+@pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
+@pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
+def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
+    recorded: int, count: int
+) -> None:
+    """Adversarial answers: many recorded findings, many new ones of the longest key and of
+    text that JSON escapes to the most bytes (astral and control characters, quotes), half of
+    them security. The serialized result fits under 4096 bytes, and every security finding is
+    either carried or counted in the last one, which blocks (SY-DEC-024)."""
+    keys = [f"{'k' * 75}{n}" for n in range(recorded)]
+    texts = ["😀" * 600, "\x01" * 600, '"\\' * 300, "漢" * 600]
+    new = [
+        {"key": "Z" * 200 + str(n), "text": texts[n % 4], **({"kind": "security"} if n % 2 else {})}
+        for n in range(count)
+    ]
+    answer = verify_answer(dict.fromkeys(keys, True), new)
+    result = entry._verdict(answer, "f" * 64, keys)
+    # As the entry point writes it to the termination log.
+    assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
+    assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
+    blocking = count // 2
+    carried = [found for found in result["new"] if "kind" in found]
+    more = [f for f in carried if f["key"] == "more-blocking-findings"]
+    counted = int(more[0]["text"].split()[0]) if more else 0
+    assert len(carried) - len(more) + counted == blocking
+    assert result["outcome"] == (
+        "approved" if not blocking and recorded <= entry.FIXED_LIMIT else "findings"
+    )

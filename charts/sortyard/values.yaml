@@ -191,13 +191,6 @@ kernel:
     secrets: {}
     # Lane service name -> the URL its preflight probe calls.
     services: {}
-  api:
-    # Required: the name of an existing Secret holding a token of the API (an operator's, with
-    # the right to create backlog entries), where a verify round's findings are filed (SY-DEC-024).
-    tokenSecret: ""
-    # A token is of one workspace. For several, name a key with "{workspace}" in it (each
-    # workspace's id is a key of the Secret, holding that workspace's token).
-    tokenSecretKey: token
   github:
     # The GitHub App the lanes' tokens are minted from. Required.
     appId: ""

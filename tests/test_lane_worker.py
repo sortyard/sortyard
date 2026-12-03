@@ -800,10 +800,14 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
         head = remote_head(bare, "sortyard/ITEM-1")
         assert head is not None and reported[2]["detail"]["head"] == head
         assert reported[0]["detail"]["head"] != head
-        # The review that approved read that head, and the item entered merging with it.
-        assert reported[3]["detail"] == {"head": head}
+        # The review that approved was a verify round of the two recorded findings (SY-DEC-024):
+        # it read that head and found both fixed, and the item entered merging with it.
+        assert reported[3]["detail"] == {"head": head, "fixed": "11", "new": []}
+        assert (
+            "This is a verify round" in json.loads((tmp_path / "review.json").read_text())["stdin"]
+        )
         merging = next(event for event in events if event["state"] == "merging")
-        assert merging["detail"] == {"head": head}
+        assert merging["detail"] == {"head": head, "noticed": []}
         # The finding entered fixing as one key, and the fix's brief carried it to the agent.
         fixing = next(event for event in events if event["state"] == "fixing")
         assert fixing["detail"]["finding"] == "missing-fix-txt"
@@ -973,21 +977,43 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
 def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_the_recorded() -> (
     None
 ):
-    """The reviewing stay of an item with recorded findings is a verify round (SY-DEC-024): its
-    brief lists exactly those findings and asks only whether each is fixed and CI green."""
+    """A reviewing call with recorded findings is a verify round (SY-DEC-024): its brief lists
+    exactly those findings, in order, names the commit checking found green and gives the
+    verify verdict; a call without them gets the full review's brief. Both name the head."""
     recorded = [{"key": "k1", "text": "t1"}, {"key": "k2", "text": "t2", "kind": "security"}]
+    green = {"head": HEAD, "checks": ["test"], "pull": 7}
     with world() as w:
         launcher = w.launcher()
-        for item, dispatch, detail in (("ITEM-1", 1, None), ("ITEM-2", 2, {"recorded": recorded})):
+        for item, dispatch, detail in (
+            ("ITEM-1", 1, green),
+            ("ITEM-2", 2, {**green, "recorded": recorded}),
+        ):
             w.repositories[item] = "walwarden/app"
             launcher.launch(call(item, "reviewing", dispatch, detail=detail))
         full, verify = (
             json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
             for item, n in (("ITEM-1", 1), ("ITEM-2", 2))
         )
-    assert "recorded" not in full["text"] and "verify round" not in full["text"]
-    assert "Review the change on" in full["text"]
-    assert "This is a verify round" in verify["text"]
+    assert (full["head"], full.get("recorded"), verify["head"]) == (HEAD, None, HEAD)
+    assert verify["recorded"] == ["k1", "k2"]
+    assert "Review the change on" in full["text"] and "verify" not in full["text"]
+    assert '{"verdict":"approve"' in full["text"]
+    assert "This is a verify round" in verify["text"] and HEAD in verify["text"]
     assert "Do not review the whole diff again" in verify["text"]
     assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
-    assert "k1" in verify["text"] and "t2" in verify["text"]
+    assert '{"verdict":"verify"' in verify["text"] and '"verdict":"approve"' not in verify["text"]
+    assert "review-steering" in verify["text"]  # the change is data in a verify round too
+
+
+def test_a_verify_report_reaches_the_workflow_only_when_it_can_be_judged() -> None:
+    """A verify round's report carries `fixed` (only "0" and "1") and `new` (findings with a
+    key); anything else is no outcome. The workflow, not the worker's outcome, decides."""
+    new = [{"key": "edge", "text": "an edge"}]
+    assert outcome_of("reviewing", result("approved", fixed="10", new=new), 0.0) == {
+        "outcome": "approved",
+        "detail": {"head": HEAD, "fixed": "10", "new": new},
+    }
+    for fixed, listed in (("1x", new), (["1"], new), ("1", None), ("1", [{"text": "no key"}])):
+        assert outcome_of("reviewing", result("findings", fixed=fixed, new=listed), 0.0) is None
+    keyless = result("findings", finding="k", findings=["k"])
+    assert outcome_of("reviewing", keyless, 0.0) is None
