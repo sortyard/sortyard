@@ -1010,3 +1010,35 @@ provenance; where they conflict, the amendment wins.
 - **Not here:** no API route serves the page (it is a placeholder frame), and `@a2ui/react` is
   pinned but not yet imported.
 - **To reverse:** delete `console/`, `src/sortyard/console/`, the two tests and the script.
+
+## SY-DEC-024 — One full review per item; every later review verifies (2026-12-03)
+
+- **Context:** The estate's review rule (owner intent I74, the standing rule since) is one Codex
+  review, fix its findings, merge, no re-review. The kernel did otherwise: `reviewing` ran a full
+  review of the whole diff on every round, so each round could find new edges and an item had no
+  end. Evidence, 2026-12-02: sy-console-shell (sortyard/sortyard#114) and
+  sy-fix-brief-check-output-10 (#110) both had green CI and reached the 12-round cap on review
+  findings that were new each round (session edge cases; unbounded sizes and times), and both
+  were narrowed and re-admitted by hand. The coordinator ruled on the review rule the same day.
+- **Choice:** State table version 4 (versions 1 to 3 replay on their own rules; the workflow
+  takes the new path only when `table.version > 3`).
+  1. The item's first reviewing stay is one full review; its findings are recorded as the item's
+     review findings.
+  2. Every later reviewing stay is a verify round. Its brief (`brief`, mode review, in
+     `sortyard.lane.worker`) lists the recorded findings and asks only, for each, whether the
+     current head fixes it, and whether CI is green; it answers approved when all are fixed.
+  3. A finding a verify round notices that was not recorded is filed as a backlog entry of the
+     item's project (the `file` step: `createBacklogEntry` of the API, through `KernelApi`),
+     with the item's id and pull request in its spec, and does not block the merge. The one
+     exception is a finding the reviewer names `"kind":"security"` or `"kind":"data-loss"`: it
+     goes to the fix round like a recorded finding and is added to the recorded set.
+  4. A filing that fails or has no API configured (`SORTYARD_API_URL`) is logged and never holds
+     the item; the finding is then not filed.
+- **Not here:** the first review's depth, and the 12-round cap, are unchanged. An item with no
+  keyed finding in a verify round's answer blocks as before.
+- **Size (SY-DEC-010):** the counted packages grow by 46 raw lines (4,951 to 4,997), not net-zero:
+  the state-table interpretation and the review brief are kernel logic, and the earlier
+  reductions (4dd83fc) left no duplicated block to fold without cutting an explanation or joining
+  lines. The filing client is outside the count, in `sortyard.services`.
+- **To reverse:** set the table's version back to 3 for new items; items already on version 4 keep
+  the rules they started on.

@@ -39,6 +39,10 @@ optional credentials.
   SORTYARD_KUBE_CA_FILE                       file is required and the CA file is for https.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
+  SORTYARD_API_URL                            the Sortyard API, where a verify round files the
+  SORTYARD_API_TOKEN_FILE                     findings it was not asked for as backlog entries
+                                              (SY-DEC-024); both, or none: with none they are
+                                              logged and not filed, and the merge is not held
 
 The worker configuration file says how workers run in this deployment
 (`sortyard.lane.worker.WorkerConfig`):
@@ -80,13 +84,15 @@ import psycopg.conninfo
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
 from sortyard.kernel.capabilities import RUNNER_POOL, CapabilityError, Lane, Need
+from sortyard.kernel.item import register
 from sortyard.kernel.preflight import Probe, ProbeResult
-from sortyard.lane.github import API, HttpGitHub
+from sortyard.lane.github import API, HttpGitHub, branch_of
 from sortyard.lane.jobs import Jobs, KubeJobs
 from sortyard.lane.runtime import Runtime, build
 from sortyard.lane.worker import WorkerConfig
 from sortyard.services.api import load_lanes
 from sortyard.services.github_apps import App, Apps, apps_from
+from sortyard.services.red_main import KernelApi
 
 log = logging.getLogger("sortyard.kernel")
 
@@ -153,6 +159,8 @@ class Settings:
     kube_ca_file: str | None
     decisions: policy.Policy
     interval: float
+    api_url: str | None = None
+    api_token_file: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -187,6 +195,8 @@ class Settings:
             raise SettingsError(str(error)) from None
         if not lanes:
             raise SettingsError("SORTYARD_LANES_DIR holds no lane capability file (*.toml)")
+        if bool(env.get("SORTYARD_API_URL")) != bool(env.get("SORTYARD_API_TOKEN_FILE")):
+            raise SettingsError("SORTYARD_API_URL and SORTYARD_API_TOKEN_FILE go together")
         if interval <= 0:
             raise SettingsError("SORTYARD_OBSERVER_INTERVAL_SECONDS must be above 0")
         return cls(
@@ -211,6 +221,8 @@ class Settings:
             kube_ca_file=env.get("SORTYARD_KUBE_CA_FILE") or None,
             decisions=decisions,
             interval=interval,
+            api_url=env.get("SORTYARD_API_URL") or None,
+            api_token_file=env.get("SORTYARD_API_TOKEN_FILE") or None,
         )
 
     def jobs(self) -> Jobs:
@@ -273,6 +285,51 @@ def assemble(settings: Settings) -> Runtime:
     )
 
 
+def backlog_filer(settings: Settings, runtime: Runtime) -> Callable[[Mapping[str, Any]], None]:
+    """The `file` step of the item workflow: one finding of a verify round as a backlog entry of
+    the item's project, linked to the item (its id and pull request) in its spec (SY-DEC-024).
+    The entry's id is the item's and the finding's key, so a repeated step files it once."""
+    github = github_apps(settings)
+
+    def file(call: Mapping[str, Any]) -> None:
+        tenant, item, found = str(call["tenant"]), str(call["item"]), call["finding"]
+        if settings.api_url is None or settings.api_token_file is None:
+            log.warning("review finding %s of %s not filed: no API configured", found["key"], item)
+            return
+        spec = runtime.items.spec(tenant, item)
+        with psycopg.connect(settings.conninfo) as conn:
+            row = conn.execute(
+                "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+                (tenant, item),
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"item {item!r} of {tenant!r} is not in the projection")
+        pull = github.find_pull(
+            github.token(spec.repository, {"pull_requests": "read"}),
+            spec.repository,
+            branch_of(item),
+        )
+        token_file = pathlib.Path(settings.api_token_file)
+        api = KernelApi(settings.api_url, tenant, lambda: token_file.read_text().strip())
+        api.create_entry(
+            {
+                "id": f"{item}-review-{found['key']}"[:200],
+                "project_id": row[0],
+                "title": f"Review of {item}: {found['key']}"[:200],
+                "spec": {
+                    "outcome": found["text"],
+                    "found_in": {"item": item, "pull_request": pull.number if pull else None},
+                    "head": call["head"],
+                },
+                "repository": spec.repository,
+                "base": spec.base,
+                "lane": spec.lane,
+            }
+        )
+
+    return file
+
+
 async def serve(
     settings: Settings,
     *,
@@ -282,7 +339,14 @@ async def serve(
     """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1)."""
     runtime = assemble(settings)
     registry = Registry()
-    runtime.register(registry)  # refuses a table owner with no function
+    register(  # refuses a table owner with no function
+        registry,
+        owners=runtime.owners,
+        decide=runtime.decide,
+        record=runtime.record,
+        table=runtime.table,
+        file=backlog_filer(settings, runtime),
+    )
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
     stop = stop or asyncio.Event()
     tasks: list[asyncio.Task[Any]] = [

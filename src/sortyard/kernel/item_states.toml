@@ -109,8 +109,12 @@
 
 # Version 2 (SY-V3-CHURN-BOUNDED) is the first whose decisions the table answers only so far
 # (above); version 3 (SY-V3-ESCALATION-FREES-SLOT) the first whose escalated stay gives its slot
-# back and ends at its limit. An item keeps the rules of the version it started on.
-version = 3
+# back and ends at its limit; version 4 (SY-DEC-024) the first whose item has one full review:
+# its first reviewing stay's findings are recorded, and each later reviewing stay is a verify
+# round (the brief lists the recorded findings; a finding it notices that is not among them is
+# filed in the backlog and does not block, unless it is security or data loss, which goes to
+# fixing and is recorded). An item keeps the rules of the version it started on.
+version = 4
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."

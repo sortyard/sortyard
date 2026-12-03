@@ -222,7 +222,8 @@ def _verdict(answer: str, head: str) -> dict[str, Any]:
         )
         if not slug or not isinstance(text, str) or not text.strip():
             raise WorkerError("a review finding has no key or no text")
-        kept.append({"key": slug, "text": text.strip()[:TEXT_LIMIT]})
+        kind = {"kind": finding["kind"]} if finding.get("kind") in ("security", "data-loss") else {}
+        kept.append({"key": slug, "text": text.strip()[:TEXT_LIMIT], **kind})
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,

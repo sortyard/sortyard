@@ -968,3 +968,26 @@ def test_build_and_fix_briefs_carry_the_run_ci_before_commit_instruction_and_rev
             w.cluster.get("configmap", job_name(TENANT, "ITEM-4", 6))["data"][BRIEF_KEY]
         )["text"]
         assert "CI workflow" not in text
+
+
+def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_the_recorded() -> (
+    None
+):
+    """The reviewing stay of an item with recorded findings is a verify round (SY-DEC-024): its
+    brief lists exactly those findings and asks only whether each is fixed and CI green."""
+    recorded = [{"key": "k1", "text": "t1"}, {"key": "k2", "text": "t2", "kind": "security"}]
+    with world() as w:
+        launcher = w.launcher()
+        for item, dispatch, detail in (("ITEM-1", 1, None), ("ITEM-2", 2, {"recorded": recorded})):
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+        full, verify = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n in (("ITEM-1", 1), ("ITEM-2", 2))
+        )
+    assert "recorded" not in full["text"] and "verify round" not in full["text"]
+    assert "Review the change on" in full["text"]
+    assert "This is a verify round" in verify["text"]
+    assert "Do not review the whole diff again" in verify["text"]
+    assert json.dumps(recorded, indent=2, sort_keys=True) in verify["text"]
+    assert "k1" in verify["text"] and "t2" in verify["text"]

@@ -34,7 +34,7 @@ from sortyard.kernel.item import (
 from sortyard.kernel.ledger import lifecycle_kind
 from sortyard.kernel.preflight import CAPACITY_MARGIN, capacity_wait
 from sortyard.kernel.states import StateTable, load, shipped, shipped_text
-from tests import item_v1, item_v2, item_v2_capacity
+from tests import item_v1, item_v2, item_v2_capacity, item_v3
 
 DEADLINE = 60.0
 T = TypeVar("T")
@@ -68,6 +68,10 @@ class Fakes:
     calls: list[Mapping[str, Any]] = field(default_factory=list)
     questions: list[Mapping[str, Any]] = field(default_factory=list)
     events: list[Mapping[str, Any]] = field(default_factory=list)
+    filed: list[Mapping[str, Any]] = field(default_factory=list)
+
+    def file(self, call: Mapping[str, Any]) -> None:
+        self.filed.append(call)
 
     def owner(self, call: Mapping[str, Any]) -> Reply:
         self.calls.append(call)
@@ -135,7 +139,7 @@ async def kernel(fakes: Fakes, table: StateTable | None = None) -> AsyncIterator
     states = (table or shipped()).states.values()
     owners = {state.owner: fakes.owner for state in states if state.owner is not None}
     registry = Registry()
-    register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+    register(registry, owners=owners, decide=fakes.decide, record=fakes.record, file=fakes.file)
     async with time_skipping_engine() as skipping:
         worker = asyncio.create_task(skipping.engine.run_worker(registry))
         try:
@@ -1393,7 +1397,8 @@ async def serving(engine: Engine, fakes: Fakes, code: Any) -> AsyncIterator[None
     """A worker running the item workflow of `code` (a module with `register`)."""
     owners = {s.owner: fakes.owner for s in shipped().states.values() if s.owner is not None}
     registry = Registry()
-    code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record)
+    filing = {"file": fakes.file} if code is current_item else {}
+    code.register(registry, owners=owners, decide=fakes.decide, record=fakes.record, **filing)
     worker = asyncio.create_task(engine.run_worker(registry))
     try:
         yield
@@ -1794,3 +1799,102 @@ def test_a_wait_answer_from_escalated_carries_the_need_and_the_question_into_the
     (waited,) = fakes.calls_for("waiting")
     assert waited["detail"]["need"] == "a-different-answer"
     assert waited["detail"]["question"]["state"] == "building"
+
+
+def review(*findings: dict[str, Any]) -> dict[str, Any]:
+    return {"outcome": "findings", "detail": {"head": "a" * 40, "findings": list(findings)}}
+
+
+def first(key: str) -> dict[str, str]:
+    return {"key": key, "text": f"{key} is wrong"}
+
+
+def reviewed(script: list[Reply]) -> tuple[Fakes, Any]:
+    fakes = Fakes(script={"reviewing": script})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    return fakes, asyncio.run(scenario())
+
+
+def test_a_verify_round_with_every_recorded_finding_fixed_approves() -> None:
+    """The first review's findings are recorded; the next review is a verify round that lists
+    them, and its approval merges the item (SY-DEC-024)."""
+    fakes, result = reviewed([review(first("k1"), first("k2")), {"outcome": "approved"}])
+    assert result["state"] == "merged"
+    calls = fakes.calls_for("reviewing")
+    assert "recorded" not in calls[0]["detail"]
+    assert calls[1]["detail"]["recorded"] == [first("k1"), first("k2")]
+    assert fakes.filed == []
+
+
+def test_a_new_finding_of_a_verify_round_is_filed_and_does_not_block() -> None:
+    fakes, result = reviewed([review(first("k1")), review(first("edge"))])
+    assert result["state"] == "merged"
+    assert fakes.states().count("fixing") == 1 and fakes.states().count("reviewing") == 2
+    assert [(f["item"], f["finding"], f["head"]) for f in fakes.filed] == [
+        ("ITEM-1", first("edge"), "a" * 40)
+    ]
+
+
+def test_a_security_finding_of_a_verify_round_blocks_and_joins_the_recorded_set() -> None:
+    risky = {"key": "leak", "text": "a token is logged", "kind": "security"}
+    fakes, result = reviewed(
+        [review(first("k1")), review(first("k1"), first("edge"), risky), {"outcome": "approved"}]
+    )
+    assert result["state"] == "merged" and fakes.states().count("fixing") == 2
+    fix = fakes.calls_for("fixing")[1]["detail"]
+    assert [f["key"] for f in fix["findings"]] == ["k1", "leak"]  # the new edge is not among them
+    assert [f["finding"]["key"] for f in fakes.filed] == ["edge"]
+    assert [f["key"] for f in fakes.calls_for("reviewing")[2]["detail"]["recorded"]] == [
+        "k1",
+        "leak",
+    ]
+
+
+def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:
+    """An item that started on version 3 and waits in its review, on the code before
+    SY-DEC-024, goes on under the current code with the old rules: its second review is a full
+    one (no recorded findings in the call), and its findings block."""
+    fakes = Fakes(script={"reviewing": [SILENT, SILENT]})
+    table = load((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
+    assert table.version == 3
+
+    async def scenario() -> Recorded:
+        async with local_engine() as local:
+            engine = local.engine
+            async with serving(engine, fakes, item_v3):
+                identifier = await start_item(engine, "OLD", tenant="acme", table=table)
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("reviewing")),
+                    lambda calls: len(calls) == 1,
+                    "the first review dispatched",
+                )
+            async with serving(engine, fakes, current_item):
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state="reviewing",
+                    outcome="findings",
+                    detail={"findings": [first("k1")], "finding": "k1"},
+                )
+                await until(
+                    lambda: asyncio.sleep(0, fakes.calls_for("reviewing")),
+                    lambda calls: len(calls) == 2,
+                    "the second review dispatched",
+                )
+                await send_outcome(
+                    engine,
+                    identifier,
+                    state="reviewing",
+                    outcome="findings",
+                    detail={"findings": [first("edge")], "finding": "edge"},
+                )
+                return await replayed_to_the_end(engine, identifier)
+
+    ended = asyncio.run(scenario())
+    assert (ended.status, ended.defect) == ("completed", None)
+    assert all("recorded" not in call["detail"] for call in fakes.calls_for("reviewing"))
+    assert fakes.states().count("fixing") == 2 and fakes.filed == []

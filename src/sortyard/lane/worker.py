@@ -203,6 +203,16 @@ def brief(mode: str, work: Work, call: Payload, config: WorkerConfig) -> dict[st
             '"evidence":["<each command you ran and what it showed>"]}. An approve without both '
             "lists is not an approval."
         ]
+        if isinstance(recorded := detail.get("recorded"), list):  # a verify round (SY-DEC-024)
+            lines += [
+                "This is a verify round: the change was reviewed in full; its recorded findings:",
+                json.dumps(recorded, indent=2, sort_keys=True),
+                "Do not review the whole diff again. Ask only, for each recorded finding, whether "
+                "the current head fixes it, and whether CI is green; if so, approve. Otherwise "
+                "answer findings: each unfixed one under its key, and anything else you notice "
+                'under a new key, which blocks nothing unless you add "kind":"security" or '
+                '"kind":"data-loss".',
+            ]
     else:
         lines += [
             "Before committing, run the steps of the repository's CI workflow (.github/workflows) "
