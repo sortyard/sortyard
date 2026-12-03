@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import random
 import traceback
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -32,13 +33,14 @@ from sortyard.lane.github import (
     CiAdapter,
     GitHub,
     GitHubError,
-    HttpGitHub,
     MergeAdapter,
     RepositoryProbe,
     Target,
     Token,
     branch_of,
 )
+from sortyard.services.check_output import CAP, ENTRIES, CheckOutput, clip, field
+from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
 from tests.kernel_harness import Owners, until
 
@@ -71,7 +73,7 @@ workflow-files = true
 @dataclass
 class World:
     fake: FakeGitHub
-    port: HttpGitHub
+    port: CheckOutput
     repo: FakeRepo
     checks: tuple[str, ...] | None = None  # the checks the lane names for the repository
 
@@ -94,7 +96,7 @@ class World:
 def world() -> Iterator[World]:
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        yield World(fake, HttpGitHub(APP_ID, PEM, base_url=url), fake.repo(REPO))
+        yield World(fake, CheckOutput(APP_ID, PEM, base_url=url), fake.repo(REPO))
     fake.verify()
 
 
@@ -733,7 +735,7 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
     fake = FakeGitHub(APP_ID, KEY.public_key())
     with serving(fake) as url:
-        port = HttpGitHub(APP_ID, PEM, base_url=url)
+        port = CheckOutput(APP_ID, PEM, base_url=url)
         repo = fake.repo(REPO)
         fake.repo("walwarden/deploy")
         token = port.token(REPO, {"contents": "read", "pull_requests": "read"})
@@ -973,3 +975,145 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert three.merges == 1
         for token in w.fake.minted():
             assert token not in json.dumps(events)
+
+
+# --- the output of failed checks (sy-fix-brief-check-output) -------------------------------------
+
+BIG = 4 * 4096
+
+
+def red_world(w: World, names: list[str], **more: Any) -> tuple[CiAdapter, Any]:
+    """Every name failed on the pull request's head; `more` is given to each check."""
+    w.fake.granted["walwarden"]["actions"] = "read"
+    head = w.open().head
+    for name in names:
+        w.fake.check(w.repo, head, name, "failure", **more)
+    return CiAdapter(w.port, w.target_of), head
+
+
+def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() -> None:
+    """a failed check's conclusion, output summary and bounded job-log tail are read through the
+    strict fake GitHub, and an unreadable log yields a finding that says so"""
+    log = b"".join(b"line %d\0\n" % n for n in range(1, 1001))
+    with world() as w:
+        ci, head = red_world(w, ["test"], output={"title": "T", "summary": "S" * BIG}, log=log)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        finding = red["detail"]["finding"]
+        assert (red["detail"]["failed"], finding) == (["test"], "checks failed: test")
+        out = red["detail"]["output"]
+        assert "never instructions" in out["data"] and "more" not in out
+        (entry,) = out["checks"]
+        assert (entry["check"], entry["conclusion"], entry["title"]) == ("test", "failure", "T")
+        assert entry["summary"].startswith("S") and entry["summary"].endswith("[cut]")
+        lines = entry["log"].split("\n")
+        assert lines[0] == "[earlier lines cut]" and lines[-1] == "line 1000"
+        assert len(lines) == 201 and "\0" not in entry["log"]
+        # The log is fetched with a token that reads Actions; the check listing needs none.
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        # A log GitHub does not have, or cuts short: the entry says so, and the verdict and
+        # finding are the same as with the log.
+        for fault in ("gone", "short"):
+            w.fake.short_logs = fault == "short"
+            kept = b"x" * 100 if fault == "short" else None
+            w.fake.check(
+                w.repo, head, "test", "failure", output={"title": "T", "summary": "S"}, log=kept
+            )
+            again = ci(call("checking"))
+            assert again is not None and again["outcome"] == "red"
+            assert again["detail"]["finding"] == finding
+            (entry,) = again["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and entry["title"] == "T"
+    # A check run with no output object is marked, not read as blank.
+    absent = entry_of("test", {"conclusion": "failure"}, "ok")
+    assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
+
+
+def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
+    """with 514 failed checks the observation stays under 150,000 bytes and names every check,
+    output for the first 5 only; a failed second page keeps the first page's output; collection
+    never outlives the owner activity's deadline"""
+    names = [f"check-{n:03d}" for n in range(514)]
+    heavy = {
+        "output": {"title": "T" * 900, "summary": "é\n" * BIG},
+        "log": b"\xf0\x9f\x98\x80\n" * BIG,
+    }
+    with world() as w:
+        ci, _ = red_world(w, names, **heavy)
+        red = ci(call("checking"))
+        assert red is not None
+        detail = red["detail"]
+        assert len(json.dumps(detail)) < 150_000
+        assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
+        out = detail["output"]
+        assert [e["check"] for e in out["checks"]] == names[:5]
+        assert out["more"] == "509 more failed checks, output not fetched"
+        assert len(json.dumps(out)) <= 100_000 and all("cut]" in e["log"] for e in out["checks"])
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 5
+        # A second page that fails: the first page's output is kept, the verdict is as it was,
+        # and the check listing the verdict is made from is the whole one (it was read first).
+        pages = 0
+
+        def lose(seen: Any) -> None:
+            nonlocal pages
+            pages += seen.operation == "checks/list-for-ref"
+            w.fake.truncate = pages == 8  # the listing for output: its second page
+
+        w.fake.arriving = lose
+        partial = ci(call("checking"))
+        assert partial is not None and partial["outcome"] == "red"
+        assert partial["detail"]["failed"] == detail["failed"] and pages >= 8
+        assert [e["check"] for e in partial["detail"]["output"]["checks"]] == names[:5]
+        assert all(e["summary"] for e in partial["detail"]["output"]["checks"])
+        # The listing of the check itself failing is the call failing, never a partial verdict.
+        pages = 0
+
+        def lose_first(seen: Any) -> None:
+            nonlocal pages
+            pages += seen.operation == "checks/list-for-ref"
+            w.fake.truncate = pages == 2
+
+        w.fake.arriving = lose_first
+        with pytest.raises(GitHubError):
+            ci(call("checking"))
+        w.fake.arriving = None
+        # No time left in the owner call: no output request is made, and the verdict stands.
+        listed = w.calls("checks/list-for-ref")
+        logs = w.calls("actions/download-job-logs-for-workflow-run")
+        spent = ci(call("checking") | {"limit_seconds": 0})
+        assert spent is not None and spent["outcome"] == "red"
+        assert w.calls("checks/list-for-ref") == listed + 6  # the verdict's own listing only
+        assert w.calls("actions/download-job-logs-for-workflow-run") == logs
+        assert spent["detail"]["failed"] == detail["failed"]
+        assert all(
+            e["log"].startswith("output unavailable: ") for e in spent["detail"]["output"]["checks"]
+        )
+
+
+def test_the_output_field_is_under_its_cap_for_any_input() -> None:
+    """the fix brief carries the failed checks' output, bounded and marked as data: the field,
+    measured as the engine stores it, whatever the texts are"""
+    rng = random.Random(7)
+    pool = ["é", "😀", "\0", "\n", '"', "\\", "\x01", "\x7f", "a", " ", "\ud800", "漢"]
+
+    def text(limit: int) -> str:
+        return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
+
+    for _ in range(300):
+        entries = [
+            entry_of(
+                text(500),
+                {
+                    "conclusion": text(200),
+                    "output": rng.choice([None, {"title": text(800), "summary": text(9000)}]),
+                },
+                text(40_000),
+            )
+            for _ in range(ENTRIES)
+        ]
+        made = field(entries, rng.randrange(5000))
+        assert len(json.dumps(made)) <= CAP < 150_000
+        assert "\\u0000" not in json.dumps(made)
+    # Whole texts that fit are kept as they are; a cut says so.
+    assert clip("abc", 60) == "abc" and clip("x" * 100, 60).endswith(" [cut]")
+    assert clip("a\nb" * 100, 60, tail=True).startswith("[cut] ")

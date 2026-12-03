@@ -40,11 +40,11 @@ import pytest
 import yaml
 
 from sortyard.kernel import capabilities
-from sortyard.lane.github import HttpGitHub
 from sortyard.lane.worker import Work, WorkerConfig, brief
 from sortyard.services import api as api_service
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
+from sortyard.services.check_output import CheckOutput
 from sortyard.shadow import evaluate, sources
 from tests.api_harness import running_api
 from tests.chart_mounts import as_started, container_of, named
@@ -678,7 +678,7 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     runs the replica's scripted agent and pushes over git with such a token, and the pull
     request the client then opens and merges is of the pushed commit."""
     url, host = github
-    client = HttpGitHub(APP_ID, PEM, base_url=url)
+    client = CheckOutput(APP_ID, PEM, base_url=url)
     lane = capabilities.load(
         (REPLICA / "lane.toml").read_text().replace("__WORKER_IMAGE__", WORKER_IMAGE)
     )

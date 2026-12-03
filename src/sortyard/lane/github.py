@@ -42,12 +42,13 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import math
 import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Protocol, TypeVar
 
@@ -55,7 +56,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from sortyard.kernel.capabilities import REPOSITORY, Lane, Need
-from sortyard.kernel.item import Payload
+from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.preflight import ProbeResult
 
 API = "https://api.github.com"
@@ -160,6 +161,11 @@ class GitHub(Protocol):
         """The checks the branch's protection requires; none for an unprotected branch."""
 
     def checks(self, token: Token, repository: str, sha: str) -> tuple[Check, ...]: ...
+
+    def failed_output(
+        self, token: Token, repository: str, sha: str, names: Sequence[str], deadline: float
+    ) -> dict[str, Any]:
+        """What the failed checks said, bounded and marked as data; none read after `deadline`."""
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         """Bring the pull request's branch up to date with its base, if its head is `head`."""
@@ -356,15 +362,14 @@ class HttpGitHub:
             return int(reply["total_count"]), runs
 
         found: list[Check] = []
-        page = 1
+        path = f"/repos/{repository}/commits/{sha}/check-runs"
+        query = {"per_page": 100, "page": 1}
         while True:
-            query = {"per_page": 100, "page": page}
-            path = f"/repos/{repository}/commits/{sha}/check-runs"
             total, runs = self._read(shape, "GET", path, token, query=query)
             found += runs
             if not runs or len(found) >= total:
                 return tuple(found)
-            page += 1
+            query["page"] += 1
 
     def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
         path = f"/repos/{repository}/pulls/{number}/update-branch"
@@ -447,7 +452,7 @@ def _waiting(why: str, **more: Any) -> Observation:
 
 
 class _Adapter:
-    PERMISSIONS: ClassVar[Mapping[str, str]] = {}
+    PERMISSIONS: ClassVar[Mapping[str, str]] = WRITES
 
     def __init__(self, port: GitHub, target_of: TargetLookup) -> None:
         self._port, self._target_of = port, target_of
@@ -457,6 +462,7 @@ class _Adapter:
 
     def observe(self, call: Payload) -> Observation:
         """Look at GitHub for the stay `call` describes (tenant, item, action, detail)."""
+        call = {**call, "begun": time.monotonic()}
         target = self._target_of(call["tenant"], call["item"])
         permissions = permissions_for(self.PERMISSIONS, target.workflow_files)
         token = self._port.token(target.repository, permissions)
@@ -485,10 +491,7 @@ class _Adapter:
             return False
         return True
 
-    def _look(
-        self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
-    ) -> Observation:
-        raise NotImplementedError
+    _look: Callable[[Payload, Target, Token, Pull, dict[str, Any]], Observation]
 
     def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
@@ -496,10 +499,8 @@ class _Adapter:
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
-        latest: dict[str, Check] = {}
         runs = self._port.checks(token, target.repository, pull.head)
-        for run in sorted(runs, key=lambda run: run.at):
-            latest[run.name] = run
+        latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
@@ -513,8 +514,6 @@ class _Adapter:
 class CiAdapter(_Adapter):
     """The `ci-adapter` owner of `checking`. It writes only to update a red head's branch."""
 
-    PERMISSIONS = WRITES
-
     def _look(
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
@@ -524,9 +523,11 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            return Observation(
-                "red", {**seen, "finding": CHECKS_FAILED + ", ".join(names), "failed": names}
-            )
+            lim = call.get("limit_seconds")  # the owner call's time: its step timeout, less 10 s
+            stop = call["begun"] + min(math.inf if lim is None else lim, STEP_TIMEOUT.seconds - 10)
+            output = self._port.failed_output(token, target.repository, pull.head, names, stop)
+            finding = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
+            return Observation("red", {**seen, **finding, "output": output})
         if state == "pending":
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, "checks": names})
@@ -540,8 +541,6 @@ class MergeAdapter(_Adapter):
     can clear answers `conflict` with a finding that is the same on every look, so the
     repeat-finding limit of `fixing` bounds it.
     """
-
-    PERMISSIONS = WRITES
 
     def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
         super().__init__(port, target_of)
