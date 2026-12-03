@@ -1097,6 +1097,33 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         )
 
 
+def test_long_and_escaped_names_never_push_the_observation_past_its_cap_or_drop_the_first_5() -> (
+    None
+):
+    """the names are whole; the output takes what they leave, by fixed shares, for the first 5"""
+    for names in (
+        [f"{n:03d}" + "😀" * 10 for n in range(514)],
+        [f"{n:03d}" + "x" * 132 for n in range(514)],
+    ):
+        with world() as w:
+            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            red = ci(call("checking"))
+            assert red is not None
+            out = red["detail"]["output"]
+            assert len(out["checks"]) == 5 and out["more"].startswith("509 ")
+            assert len(json.dumps(red["detail"])) < 150_000
+
+
+def test_a_call_from_before_deadline_is_held_to_its_limit_seconds() -> None:
+    """an owner call with no time left (limit_seconds 0) reads no log"""
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=b"L\n")
+        legacy = call("checking") | {"limit_seconds": 0}
+        legacy.pop("deadline", None)
+        red = ci(legacy)
+        assert red is not None and w.calls("actions/download-job-logs-for-workflow-run") == 0
+
+
 def test_the_output_field_is_under_its_cap_for_any_input() -> None:
     """the fix brief carries the failed checks' output, bounded and marked as data: the field,
     measured as the engine stores it, whatever the texts are"""

@@ -38,9 +38,9 @@ CAP, ENTRIES, WRAP, TOTAL = 100_000, 5, 500, 150_000  # bytes of the field; of a
 ENTRY = (CAP - WRAP) // ENTRIES  # bytes of one entry, as JSON
 FRAME, FLOOR, LEAST, REST = (
     300,
-    24,
-    500,
-    1_000,
+    8,
+    110,
+    400,
 )  # an entry's frame; a text's least; an entry's least
 CONCLUSION, TITLE, SUMMARY, LOG = 60, 300, 3_500, 15_000  # bytes (as JSON) of each text
 LINES, KEEP, REPLY = 200, 65_536, 65_536  # log lines kept, bytes of a log kept, bytes per read
@@ -91,12 +91,24 @@ def _opener(deadline: float) -> urllib.request.OpenerDirector:
             self.fp = io.BufferedReader(_Clocked(sock, deadline))
 
     def dial(address: tuple[str, int], timeout: float, *_: Any) -> socket.socket:
-        """A connection, in the calling thread, with at most the time left as its timeout (the
-        name lookup has none of its own: one request may overrun by what it takes)."""
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("no time left")
-        return socket.create_connection(address, min(timeout, left))
+        """A connection, in the calling thread, each address tried with at most the time left
+        (rechecked after the name lookup and before every address) as its timeout. The lookup
+        has none of its own: one request may overrun by what it takes, and then starts nothing."""
+        host, port = address
+        error: OSError = OSError("no address")
+        for family, kind, proto, _name, target in socket.getaddrinfo(host, port, type=1):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no time left")
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(min(timeout, left))
+                sock.connect(target)
+                return sock
+            except OSError as caught:
+                sock.close()
+                error = caught
+        raise error
 
     class Plain(http.client.HTTPConnection):
         response_class = Reply
@@ -159,8 +171,10 @@ def entry(
     """One check's entry, within `room` (from `LEAST` to `ENTRY`) bytes whatever the texts are:
     `log` is the log text or the reason it is not there; `note` leads the title."""
 
+    frame = min(FRAME, room // 2)  # a tight room gives the texts the floor and a thin frame
+
     def share(limit: int) -> int:  # what is left of `room` after the frame, shared by the texts
-        return max(limit * (room - FRAME) // (ENTRY - FRAME), FLOOR)
+        return max(limit * (room - frame) // (ENTRY - FRAME), FLOOR)
 
     said = run.get("output")
     if not isinstance(said, dict):
@@ -186,21 +200,26 @@ class CheckOutput(HttpGitHub):
         self, token: Token, repository: str, sha: str, names: Sequence[str], by: Any, begun: float
     ) -> dict[str, Any]:
         """The output of the first `ENTRIES` of the failed checks `names` of a commit, read
-        before `by`, the stay's absolute deadline (a datetime, its ISO text, or none: a retried
-        step and a poller's stay both bring the same one), and `begun` plus the step's timeout
-        less 10 s (`begun`: the monotonic time the look started)."""
+        before `by`, the stay's deadline (a datetime, its ISO text, seconds left, or none: a
+        retried step and a poller's stay both bring the same one), and `begun` plus the step's
+        timeout less 10 s (`begun`: the monotonic time the look started)."""
         by = datetime.fromisoformat(by) if isinstance(by, str) else by
-        left = 1e9 if by is None else (by - datetime.now(by.tzinfo)).total_seconds()
+        if isinstance(by, int | float):  # a call from before `deadline`: the seconds it had left
+            left = float(by)
+        else:
+            left = 1e9 if by is None else (by - datetime.now(by.tzinfo)).total_seconds()
         deadline = min(time.monotonic() + left, begun + STEP_TIMEOUT.seconds - 10)
         runs, lost = self._latest(token, repository, sha, deadline)
         failed = set(names)
         chosen = [name for name in runs if name in failed][:ENTRIES]
-        chosen += [n for n in names if n not in runs][: ENTRIES - len(chosen)]
+        if not lost:  # a listing that stopped early cannot say what GitHub's first five were
+            chosen += [n for n in names if n not in runs][: ENTRIES - len(chosen)]
         # The names (and the finding that repeats them) are the lane's and whole: what they and
         # the rest of the detail take comes off what the observation leaves the field.
-        avail = TOTAL - len(json.dumps(list(names))) - len(", ".join(names)) - REST
-        chosen = chosen[: max(min((min(CAP, avail) - WRAP) // LEAST, ENTRIES), 0)]
-        room = min(ENTRY, (min(CAP, avail) - WRAP) // max(len(chosen), 1))
+        names_cost = size(", ".join(names)) + len(json.dumps(list(names)))
+        avail = min(CAP, TOTAL - names_cost - REST) - len(json.dumps(field([], len(names))))
+        chosen = chosen[: max(min(avail // LEAST, ENTRIES), 0)]
+        room = min(ENTRY, avail // max(len(chosen), 1))
         note = "the listing was cut short, this may be an older run: " if lost else ""
         entries = []
         for name in chosen:
@@ -319,6 +338,8 @@ class CheckOutput(HttpGitHub):
             request = urllib.request.Request(path, data=data, headers=headers)
             with _opener(deadline).open(request, timeout=self._left(deadline)) as reply:
                 chunks, total = b"", 0
+                if reply.status == 206:  # a partial reply is not the whole
+                    raise GitHubError(reply.status, "GET", "", "the reply is not whole")
                 while chunk := reply.read1(REPLY):  # one receive: the deadline is checked after
                     total, chunks = total + len(chunk), chunks + chunk
                     chunks = chunks[-limit:] if keep else chunks

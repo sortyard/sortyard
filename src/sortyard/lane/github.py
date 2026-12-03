@@ -520,7 +520,8 @@ class CiAdapter(_Adapter):
         if state == "red" and self._updated(token, target.repository, pull):
             return _waiting("red: branch updated from its base", failed=names, **seen)
         if state == "red":
-            args = (target.repository, pull.head, names, call.get("deadline"), call["begun"])
+            by = call.get("deadline", call.get("limit_seconds"))
+            args = (target.repository, pull.head, names, by, call["begun"])
             output = self._port.failed_output(token, *args)
             finding = {"finding": CHECKS_FAILED + ", ".join(names), "failed": names}
             return Observation("red", {**seen, **finding, "output": output})
