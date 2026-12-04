@@ -305,14 +305,47 @@ def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
     the reviewer was given. A secret given in escapes JSON need not use (`\\u0053ECRET`) is
     found too (`_unescaped`), and redacted where it is: a line of the answer before its last,
     or an answer that ends with no JSON object, is text a reader could still decode."""
+    spans = _secret_spans(text, values)
+    return _masked(text, spans, mark) if spans else text
+
+
+def _secret_spans(text: str, values: Sequence[str]) -> list[tuple[int, int]]:
+    """Where in `text` one of `values` is, in any of its `_encodings` (`redact`)."""
     forms = [form for value in values for form in _encodings(value)]
     if not forms:
-        return text
+        return []
     spans = _spans(text, forms)
     if "\\" in text:
         plain, starts, ends = _unescaped(text)
         spans = _merged([*spans, *((starts[a], ends[b - 1]) for a, b in _spans(plain, forms))])
-    return _masked(text, spans, mark)
+    return spans
+
+
+def _redact_adjacent(items: list[Any], values: Sequence[str], mark: str = "***") -> list[Any]:
+    """`items` (each string already redacted alone) with every secret that spans adjacent
+    strings of them redacted too: a list of evidence is shown one entry a line, so a multiline
+    secret whose lines are each too short to be redacted alone (`SECRET_SHORTEST`) would be
+    whole again where its entries stand next to each other. The strings are read as one text,
+    a line each, and of each the part a secret found there covers is `mark`; an entry covered
+    whole is `mark`, never empty."""
+    texts = [(n, item) for n, item in enumerate(items) if isinstance(item, str)]
+    if len(texts) < 2:
+        return items
+    joined = "\n".join(item for _, item in texts)
+    # A secret written with other line ends (`\r\n`) shows the same, one line a line.
+    lined = sorted(
+        {*values, *(re.sub(r"\r\n?", "\n", value) for value in values)}, key=len, reverse=True
+    )
+    spans = _secret_spans(joined, lined)
+    if not spans:
+        return items
+    kept, at = list(items), 0
+    for n, item in texts:
+        end = at + len(item)
+        if any(left < end and right > at for left, right in spans):
+            kept[n] = _masked(joined, spans, mark, at, end) or mark
+        at = end + 1
+    return kept
 
 
 def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
@@ -496,7 +529,8 @@ def _redact_said(
                 kept[stand_ins.next()] = _redact_said(item, values, str(name), known, depth + 1)
         return kept
     if isinstance(node, list):
-        return [_redact_said(item, values, field, known, depth + 1) for item in node]
+        items = [_redact_said(item, values, field, known, depth + 1) for item in node]
+        return _redact_adjacent(items, values)
     if isinstance(node, str):
         if node in PROTOCOL.get(field, ()):
             return node

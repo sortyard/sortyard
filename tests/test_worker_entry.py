@@ -1347,6 +1347,25 @@ def test_a_secret_spanning_lines_before_the_answer_is_redacted_whole() -> None:
     assert entry._last_said(answer) == {"verdict": "approve"}
 
 
+def test_a_secret_spanning_adjacent_evidence_entries_is_redacted_whole() -> None:
+    """A multiline secret whose lines are each too short to be redacted alone, given one line
+    an entry of an approve's evidence, is redacted from those entries: shown one a line, they
+    would hold it whole again. The approve is still an approve with as many entries."""
+    for secret in ("ab1\ncd2\nef3", "ab1\r\ncd2\r\nef3"):
+        hidden = sorted(entry._pieces(secret), key=len, reverse=True)
+        said = {
+            "verdict": "approve",
+            "checked": ["the diff"],
+            "evidence": ["ran tests", "ab1", "cd2", "ef3", "done"],
+        }
+        answer = entry.redact_answer(json.dumps(said), hidden)
+        kept = entry._last_said(answer)
+        assert kept["verdict"] == "approve" and kept["checked"] == ["the diff"]
+        assert kept["evidence"] == ["ran tests", "***", "***", "***", "done"], kept
+        result = entry._verdict(answer, "abc", None, True)
+        assert result["outcome"] == "approved", result
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays
