@@ -270,15 +270,23 @@ def _age(value: str) -> int | None:
     return values.pop() if len(values) == 1 and None not in values else None
 
 
+EXPIRED = -1.0
+"""`response_lifetime` of a response that was already stale when received, or whose age or
+freshness cannot be read: it is not used at all, not even for the lookup that fetched it."""
+
+
 def response_lifetime(
     headers: Mapping[str, str], received: float | None = None, delay: float = 0.0
 ) -> float | None:
     """How long the response may be used from when it was requested, from its headers (RFC
-    9111 §4.2, a private cache): `no-store` or `no-cache` is 0, else `max-age`, else `Expires`
-    less `Date`, less the response's age when received (§4.2.3): the larger of its `Age` plus
-    the `delay` between request and response, and `received` (the wall clock then) less its
-    `Date`. A directive, `Age` or `Date` that cannot be read, or that is given twice with
-    different values, is 0, never longer. None: the headers say nothing."""
+    9111 §4.2, a private cache). 0: fresh, but not to be reused (`no-store`, `no-cache`, a
+    freshness lifetime of 0); it serves only the lookup that fetched it. Otherwise `max-age`,
+    else `Expires` less `Date`, less the response's age when received (§4.2.3): the larger of
+    its `Age` plus the `delay` between request and response, and `received` (the wall clock
+    then) less its `Date`. EXPIRED: that age is the whole lifetime or more, so the response
+    was stale on arrival, or a directive, `Age`, `Date` or `Expires` cannot be read or is
+    given twice with different values (its age or freshness unknown, never assumed).
+    None: the headers say nothing."""
     found = {name.lower(): value for name, value in headers.items()}
     directives: dict[str, set[str | None]] = {}
     for part in found.get("cache-control", "").split(","):
@@ -293,29 +301,38 @@ def response_lifetime(
         return None
     age = _age(found["age"]) if "age" in found else 0
     if age is None:
-        return 0.0
+        return EXPIRED
     date = None
     if "date" in found:
         try:
             date = email.utils.parsedate_to_datetime(found["date"])
         except (TypeError, ValueError, IndexError, OverflowError):
-            return 0.0
+            return EXPIRED
         if date.tzinfo is None:
-            return 0.0
+            return EXPIRED
     initial_age = age + max(0.0, delay)
     if date is not None and received is not None:
         initial_age = max(initial_age, received - date.timestamp())
     if "max-age" in directives:
         values = directives["max-age"]
         max_age = _seconds(next(iter(values)) or "") if len(values) == 1 else None
-        return 0.0 if max_age is None else max(0.0, max_age - initial_age)
-    try:
-        expires = email.utils.parsedate_to_datetime(found["expires"])
-    except (TypeError, ValueError, IndexError, OverflowError):
+        if max_age is None:
+            return EXPIRED
+        freshness = float(max_age)
+    else:
+        try:
+            expires = email.utils.parsedate_to_datetime(found["expires"])
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return EXPIRED  # RFC 9111 §5.3: an invalid Expires is a time in the past
+        if expires.tzinfo is None or date is None:
+            return EXPIRED
+        freshness = (expires - date).total_seconds()
+        if freshness < 0:
+            return EXPIRED
+    if freshness == 0:
         return 0.0
-    if expires.tzinfo is None or date is None:
-        return 0.0
-    return max(0.0, (expires - date).total_seconds() - initial_age)
+    remaining = freshness - initial_age
+    return remaining if remaining > 0 else EXPIRED
 
 
 class KeySet:
@@ -324,9 +341,11 @@ class KeySet:
     Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, or for
     less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), never
     longer: keys fetched for a verification serve that verification even when the issuer says
-    not to cache them, and none after. When the set cannot be fetched again by then
-    (unreachable, not a key set), the old keys are dropped and every token is refused until a
-    fetch succeeds. Fetches, successful or not, are at most one per `jwks_min_refetch_seconds`.
+    not to cache them, and none after. A response already stale when received, or whose age
+    cannot be read, is not used at all, not even for the verification that fetched it. When
+    the set cannot be fetched again by then (unreachable, not a key set, stale), the old keys
+    are dropped and every token is refused until a fetch succeeds. Fetches, successful or not,
+    are at most one per `jwks_min_refetch_seconds`.
 
     Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
     would make old keys look fresh and a throttled fetch look recent. A clock that still reads
@@ -370,8 +389,10 @@ class KeySet:
             lifetime = float(self._config.jwks_max_age_seconds)
             try:
                 from_headers = response_lifetime(response.headers, received, delay)
-            except Exception:  # headers that cannot be read: no longer than this verification
-                from_headers = 0.0
+            except Exception:  # headers that cannot be read: the response's age is unknown
+                from_headers = EXPIRED
+            if from_headers is not None and from_headers < 0:
+                return False  # stale when received: not trusted even for this verification
             if from_headers is not None:
                 lifetime = min(lifetime, from_headers)
         except Exception:  # unreachable or not a key set: the keys we had age out as they would

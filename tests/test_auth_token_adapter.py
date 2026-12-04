@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from sortyard.auth import AuthRefused, NotInteractive
 from sortyard.auth.token import (
+    EXPIRED,
     FIREBASE_JWKS_URL,
     ConfigError,
     Fetched,
@@ -451,8 +452,8 @@ def test_a_key_set_fetch_is_all_or_nothing(issuer: Issuer, clock: Clock) -> None
     clock.now += 1
     issuer.add("k2")
     issuer.published = ["k2"]
-    headers = {"Cache-Control": object()}  # unreadable: published as never trusted after
-    assert provider.complete(fresh("k2")).principal.subject == "user-1"
+    headers = {"Cache-Control": object()}  # unreadable: its age unknown, not used at all
+    assert refused(provider, fresh("k2")) == "unknown_kid"
     assert issuer.fetches == 2
     assert refused(provider, fresh("k2")) == "unknown_kid"
     assert refused(provider, fresh()) == "unknown_kid"
@@ -673,30 +674,33 @@ def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
     assert response_lifetime({}) is None
     assert response_lifetime({"cache-control": "public, max-age=600"}) == 600
     assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100"}) == 500
-    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "100"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "100"}) == EXPIRED
     assert response_lifetime({"Cache-Control": "no-store"}) == 0
     assert response_lifetime({"Cache-Control": "max-age=600, no-cache"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=ten"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=-1"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=ten"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=-1"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=0"}) == 0
     date = "Wed, 01 Jan 2031 00:00:00 GMT"
     assert response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == 300
-    assert response_lifetime({"Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == 0  # no Date
-    assert response_lifetime({"Date": date, "Expires": "0"}) == 0
+    assert response_lifetime({"Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == EXPIRED  # no Date
+    assert response_lifetime({"Date": date, "Expires": "0"}) == EXPIRED
+    assert response_lifetime({"Date": date, "Expires": date}) == 0
     # The configured lifetime caps a longer one (checked in KeySet: min of the two).
     assert response_lifetime({"Cache-Control": "max-age=999999"}) == 999999
     assert response_lifetime({"Cache-Control": "max-age=" + "9" * 400}) == 2**31
-    assert response_lifetime({"Cache-Control": "max-age=999999", "Age": "9" * 400}) == 0
-    # A directive given twice with different values is unreadable: 0.
-    assert response_lifetime({"Cache-Control": "max-age=999999, max-age=60"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=999999", "Age": "9" * 400}) == EXPIRED
+    # A directive given twice with different values is unreadable: expired.
+    assert response_lifetime({"Cache-Control": "max-age=999999, max-age=60"}) == EXPIRED
     assert response_lifetime({"Cache-Control": "max-age=60, max-age=60"}) == 60
 
 
-def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_is_zero() -> None:
+def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_expires_it() -> None:
     date = "Wed, 01 Jan 2031 00:00:00 GMT"
     at = email.utils.parsedate_to_datetime(date).timestamp()
     # Received six minutes after its Date, with no Age: six minutes of ten are gone.
     assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 360) == 240
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 900) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 900) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 600) == EXPIRED
     assert (
         response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:10:00 GMT"}, at + 360)
         == 240
@@ -708,12 +712,39 @@ def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_i
     assert response_lifetime(headers, at + 300, delay=50) == 300
     # A clock behind the Date does not make the response younger than its Age.
     assert response_lifetime(headers, at - 3600) == 500
-    # An Age or Date that cannot be read, or Ages that disagree: no lifetime at all.
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "ten"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "-1"}) == 0
-    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 0"}) == 0
+    # An Age or Date that cannot be read, or Ages that disagree: the response is not used.
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "ten"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "-1"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 0"}) == EXPIRED
     assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 100"}) == 500
-    assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == EXPIRED
+
+
+def test_a_key_set_stale_when_received_serves_not_even_the_lookup_that_fetched_it(
+    issuer: Issuer, clock: Clock
+) -> None:
+    headers = {"Cache-Control": "max-age=60", "Age": "600"}
+
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), dict(headers))
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    assert refused(provider, token) == "unknown_kid"
+    assert issuer.fetches == 1
+    # Unreadable ages are no better.
+    for unreadable in (
+        {"Cache-Control": "max-age=600", "Age": "ten"},
+        {"Cache-Control": "max-age=600", "Age": "100, 0"},
+    ):
+        headers = unreadable
+        clock.now += 31
+        assert refused(provider, token) == "unknown_kid"
+    # A fresh response that says not to cache serves the lookup that fetched it.
+    headers = {"Cache-Control": "no-cache"}
+    clock.now += 31
+    assert provider.complete(token).principal.subject == "user-1"
+    assert issuer.fetches == 4
 
 
 def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock) -> None:
