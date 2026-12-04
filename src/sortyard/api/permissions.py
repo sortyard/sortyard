@@ -118,6 +118,9 @@ _OPERATIONS = [
     # value, and setCredential is admin's alone, like createSecret. removeCredential is admin's,
     # and an operator's for a subscription (byos) only: the handler refuses an operator any
     # other source (SY-DEC-033).
+    # Console views (owner intent I96): the workspace's stored views and the built-in ones.
+    _op("listViews", "GET", "/views", "admin operator viewer"),
+    _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),

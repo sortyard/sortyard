@@ -223,6 +223,8 @@ claim tasks (§7). Narrower rules the table cannot show are the handlers': an op
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |  |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` |  | ✓ |  |  |  |  |  |  |  |
+| `listViews` | GET | `/v1/workspaces/{workspace_id}/views` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
+| `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
 | `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ | ✓ |  |  |  |  |  |  |
