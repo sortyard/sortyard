@@ -923,7 +923,10 @@ def test_unverified_lookups_share_one_fetch_at_a_time_never_holding_the_cache(
         thread.join(timeout=10)
     assert issuer.fetches == 2 and gate.most_in_flight == 1
     assert len(results["accepted"]) == 2
-    assert results["refused"] == ["bad_signature"] * 20
+    # Admitted again once fetch 1 named the kid: a forged token is held to the unknown kids'
+    # budget then (refused at once), or is served by fetch 2 if it waited for it.
+    assert len(results["refused"]) == 20
+    assert set(results["refused"]) <= {"bad_signature", "unknown_kid"}
     # Fetched before it arrived, neither fetch serves a lookup that comes after: it fetches.
     gate.gated = False
     assert provider.complete(token).principal.subject == "user-1"
@@ -1112,3 +1115,136 @@ def test_well_signed_tokens_refused_for_their_claims_do_not_fetch_freely(
             assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
             assert issuer.fetches == 3
             clock.now += 30
+
+
+def test_a_quoted_cache_control_value_is_one_directive_whatever_it_holds() -> None:
+    lifetime = response_freshness({"Cache-Control": 'ext="a, max-age=99999", max-age=5'})
+    assert lifetime == (5.0, True)
+    # Text like max-age inside a quoted value names no directive: the cap applies.
+    assert response_freshness({"Cache-Control": 'ext="x, max-age=99999"'}, cap=60.0) == (
+        60.0,
+        True,
+    )
+    assert response_freshness({"Cache-Control": 'ext="x\\", no-store=1", max-age=5'}) == (
+        5.0,
+        True,
+    )
+    # A header that cannot be read (an unterminated or misplaced quote) is no freshness.
+    for header in ('ext="x, max-age=5', 'max-age=5"', 'ext="x"y, max-age=5'):
+        assert response_freshness({"Cache-Control": header}, cap=60.0) == (EXPIRED, False)
+
+
+def test_lookups_waiting_on_a_fetch_are_admitted_again_when_it_ends(
+    issuer: Issuer, clock: Clock
+) -> None:
+    gate = GatedFetch(issuer, "max-age=600")
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    accepted: list[str] = []
+    threads = [
+        threading.Thread(target=lambda: accepted.append(provider.complete(token).principal.subject))
+        for _ in range(10)
+    ]
+    threads[0].start()
+    assert gate.started.acquire(timeout=10)  # fetch 1 in flight
+    for thread in threads[1:]:
+        thread.start()
+    time.sleep(0.3)
+    gate.gated = False
+    gate.release.release()
+    for thread in threads:
+        thread.join(timeout=10)
+    # Fetch 1's keys are fresh when the others resume: they are served from them, no fetch 2.
+    assert accepted == ["user-1"] * 10 and issuer.fetches == 1
+
+
+def test_lookups_waiting_on_a_failed_fetch_keep_its_cooldown(issuer: Issuer, clock: Clock) -> None:
+    started, release = threading.Semaphore(0), threading.Semaphore(0)
+    calls: list[int] = []
+
+    def failing(url: str) -> Fetched:
+        calls.append(1)
+        if len(calls) == 1:
+            started.release()
+            assert release.acquire(timeout=10)
+        raise OSError("unreachable")
+
+    provider = TokenVerifyingProvider(
+        firebase(PROJECT), fetch=failing, clock=clock, monotonic=clock
+    )
+    token = issuer.sign(claims())
+    reasons: list[str] = []
+
+    def verify() -> None:
+        try:
+            provider.complete(token)
+        except AuthRefused as refusal:
+            reasons.append(refusal.reason)
+
+    threads = [threading.Thread(target=verify) for _ in range(10)]
+    threads[0].start()
+    assert started.acquire(timeout=10)
+    for thread in threads[1:]:
+        thread.start()
+    time.sleep(0.3)
+    release.release()
+    for thread in threads:
+        thread.join(timeout=10)
+    # The fetch failed while they waited: none of them fetches again before the cooldown.
+    assert reasons == ["unknown_kid"] * 10 and len(calls) == 1
+
+
+ENTRA = "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0"
+
+
+def amr_adapter(
+    issuer: Issuer, clock: Clock, iss: str = ENTRA, **overrides: Any
+) -> TokenVerifyingProvider:
+    settings: dict[str, Any] = {
+        "issuer": iss,
+        "audience": "app",
+        "jwks_url": FIREBASE_JWKS_URL,  # the local issuer's set, whatever its URL
+        "algorithms": ("RS256",),
+        "second_factor_claim": "amr",
+        "second_factor_values": ("mfa",),
+        "second_factor_at_claim": None,
+    }
+    config = TokenConfig(**{**settings, **overrides})
+    return TokenVerifyingProvider(config, fetch=issuer.fetch, clock=clock, monotonic=clock)
+
+
+def test_named_providers_refusals_hold_however_configured(issuer: Issuer, clock: Clock) -> None:
+    # A generic rule naming another claim or value cannot be configured for Entra or Google.
+    for iss in (ENTRA, "https://sts.windows.net/t/", "https://accounts.google.com"):
+        for claim, values in (("acrs", ("c1",)), ("acr", ("1",)), ("amr", ("pwd", "mfa"))):
+            with pytest.raises(ConfigError, match="amr"):
+                amr_adapter(
+                    issuer, clock, iss, second_factor_claim=claim, second_factor_values=values
+                )
+    for iss in (
+        "https://api.workos.com/user_management/c",
+        "https://token.actions.githubusercontent.com",
+    ):
+        with pytest.raises(ConfigError, match="refused"):
+            amr_adapter(issuer, clock, iss)
+
+    entra = amr_adapter(issuer, clock)
+
+    def token(**changes: Any) -> str:
+        return issuer.sign(claims(iss=ENTRA, aud="app", firebase=None, **changes))
+
+    accepted = entra.complete(token(amr=["pwd", "mfa"]))
+    assert accepted.second_factor.method == "mfa"
+    # `mfa` alone (the Temporary Access Pass shape), a scalar, or no `mfa`: refused.
+    for amr in (["mfa"], "mfa", ["pwd"], ["pwd", "otp"], None):
+        assert refused(entra, token(amr=amr)) == "no_second_factor"
+    # Google: `amr` holding `mfa`.
+    google = amr_adapter(issuer, clock, "https://accounts.google.com")
+    signed = issuer.sign(
+        claims(iss="https://accounts.google.com", aud="app", firebase=None, amr=["mfa"])
+    )
+    assert google.complete(signed).second_factor.method == "mfa"
+    signed = issuer.sign(
+        claims(iss="https://accounts.google.com", aud="app", firebase=None, amr=["pwd"])
+    )
+    assert refused(google, signed) == "no_second_factor"

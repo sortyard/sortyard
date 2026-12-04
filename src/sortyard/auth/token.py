@@ -26,6 +26,11 @@ issuer is never trusted), the project as audience, the `firebase.tenant` claim w
 tenants named, the session-cookie issuer refused by name, `securetoken`'s key set, RS256
 alone, `auth_time` as the factor's time; and its tokens must carry the audience as a string,
 `iat` and `auth_time`, neither in the future.
+
+Likewise every configuration upholds the named providers' refusals (SY-DEC-028 (1).4-(1).5):
+a Microsoft Entra or Google issuer's factor is the `amr` claim, a list holding `mfa` (Entra's
+beside a first-factor method of its own: `mfa` alone, the Temporary Access Pass shape, is
+refused), never another claim or value; a WorkOS or GitHub Actions issuer is refused.
 """
 
 from __future__ import annotations
@@ -67,6 +72,36 @@ FIREBASE_SECOND_FACTOR_CLAIM = "firebase.sign_in_second_factor"
 # Firebase signs its ID tokens with RS256 only: no other algorithm is a Firebase ID token's.
 FIREBASE_ALGORITHMS = ("RS256",)
 PREFIX = "SORTYARD_AUTH_TOKEN_"
+
+# SY-DEC-028 (1).4: every acceptance path upholds the named providers' refusal conditions of
+# (1).5, whatever rule the deployer configures; a generic rule never overrides them. An
+# issuer of these is held to its provider's rule however it was configured.
+ENTRA_HOSTS = frozenset(
+    {
+        "login.microsoftonline.com",
+        "sts.windows.net",
+        "login.microsoftonline.us",
+        "login.chinacloudapi.cn",
+        "login.partner.microsoftonline.cn",
+    }
+)
+ENTRA_HOST_SUFFIXES = (".ciamlogin.com",)
+GOOGLE_HOSTS = frozenset({"accounts.google.com"})
+# Entra's `mfa` counts only beside a first-factor method of the token's own: `mfa` alone (the
+# Temporary Access Pass shape) is one factor presented as two.
+ENTRA_FIRST_FACTORS = ("pwd", "rsa", "wia", "fido")
+# Providers whose second factor no claim of theirs reports: refused, never configured.
+UNREPORTABLE_HOSTS = {
+    "api.workos.com": "WorkOS reports no second factor in its tokens",
+    "token.actions.githubusercontent.com": "GitHub's tokens are for Actions workloads, not people",
+}
+AMR_CLAIM, AMR_MFA = "amr", "mfa"
+
+
+def _issuer_host(issuer: str) -> str:
+    """The issuer's host, lower-cased (Google's issuer may come without a scheme)."""
+    found = urllib.parse.urlsplit(issuer if "://" in issuer else f"//{issuer}").hostname
+    return (found or "").lower()
 
 
 @dataclass(frozen=True)
@@ -145,8 +180,34 @@ class TokenConfig:
             return None
         return self.issuer.removeprefix(f"https://{FIREBASE_ID_TOKEN_HOST}/")
 
+    @property
+    def amr_provider(self) -> str | None:
+        """`entra` or `google` when the issuer is theirs: the factor is `amr` holding `mfa`."""
+        host = _issuer_host(self.issuer)
+        if host in ENTRA_HOSTS or host.endswith(ENTRA_HOST_SUFFIXES):
+            return "entra"
+        if host in GOOGLE_HOSTS:
+            return "google"
+        return None
+
+    def _check_providers(self) -> None:
+        host = _issuer_host(self.issuer)
+        if host in UNREPORTABLE_HOSTS:
+            raise ConfigError(f"issuer: {UNREPORTABLE_HOSTS[host]}; refused, never trusted")
+        provider = self.amr_provider
+        if provider is None:
+            return
+        # Entra and Google report the factor in `amr` only: no other claim, and no value but
+        # `mfa` (Entra's `acrs`, an `acr`, or a scalar claim of the deployer's naming, never).
+        if self.second_factor_claim != AMR_CLAIM or set(self.second_factor_values) != {AMR_MFA}:
+            raise ConfigError(
+                f"second_factor_claim: {provider}'s second factor is {AMR_CLAIM} holding "
+                f"{AMR_MFA!r} (second_factor_values: {AMR_MFA})"
+            )
+
     def _check_firebase(self) -> None:
-        host = (urllib.parse.urlsplit(self.issuer).hostname or "").lower()
+        self._check_providers()
+        host = _issuer_host(self.issuer)
         if host == FIREBASE_SESSION_COOKIE_HOST:
             raise ConfigError("issuer: Firebase session cookies are refused, never trusted")
         project = self.firebase_project
@@ -270,6 +331,67 @@ def _age(value: str) -> int | None:
     return values.pop() if len(values) == 1 and None not in values else None
 
 
+def _cache_directives(value: str) -> dict[str, set[str | None]] | None:
+    """Cache-Control's directives by name (RFC 9111 §5.2), each with its values (None for a
+    directive given without one); None when the header cannot be read. A comma or `=` inside
+    a quoted-string is part of that value, never a separator: `ext="x, max-age=99999"` is
+    one directive, `ext`, whatever its value looks like."""
+    directives: dict[str, set[str | None]] = {}
+    parts: list[tuple[str, str | None]] = []
+    i, n = 0, len(value)
+    while i <= n:
+        # One directive: a token, then optionally `=` and a token or a quoted-string.
+        j = i
+        while j < n and value[j] not in ',="':
+            j += 1
+        if j < n and value[j] == '"':
+            return None  # a quote inside a directive's name
+        name = value[i:j].strip()
+        argument: str | None = None
+        if j < n and value[j] == "=":
+            k = j + 1
+            while k < n and value[k] in " \t":
+                k += 1
+            if k < n and value[k] == '"':
+                chars: list[str] = []
+                k += 1
+                while True:
+                    if k >= n:
+                        return None  # an unterminated quoted-string
+                    if value[k] == "\\":
+                        if k + 1 >= n:
+                            return None
+                        chars.append(value[k + 1])
+                        k += 2
+                    elif value[k] == '"':
+                        k += 1
+                        break
+                    else:
+                        chars.append(value[k])
+                        k += 1
+                argument = "".join(chars)
+                while k < n and value[k] in " \t":
+                    k += 1
+                if k < n and value[k] != ",":
+                    return None  # text after a quoted-string, before the next comma
+                j = k
+            else:
+                end = value.find(",", k)
+                end = n if end < 0 else end
+                argument = value[k:end].strip()
+                if '"' in argument or "=" in argument:
+                    return None
+                j = end
+        if name:
+            parts.append((name.lower(), argument))
+        elif argument is not None:
+            return None  # a value with no directive's name
+        i = j + 1
+    for name, argument in parts:
+        directives.setdefault(name, set()).add(argument)
+    return directives
+
+
 EXPIRED = -1.0
 """`response_lifetime` of a response that was already stale when received, or whose age or
 freshness cannot be read: it is not used at all, not even for the lookup that fetched it."""
@@ -317,13 +439,9 @@ def response_freshness(
     keep its remaining freshness.
     None: the headers say nothing and there is no `cap`."""
     found = {name.lower(): value for name, value in headers.items()}
-    directives: dict[str, set[str | None]] = {}
-    for part in found.get("cache-control", "").split(","):
-        name, _, value = part.partition("=")
-        if name.strip():
-            directives.setdefault(name.strip().lower(), set()).add(
-                value.strip() if "=" in part else None
-            )
+    directives = _cache_directives(found.get("cache-control", ""))
+    if directives is None:
+        return EXPIRED, False
     no_reuse = "no-store" in directives or "no-cache" in directives
     if not (no_reuse or cap is not None or "max-age" in directives or "expires" in found):
         return None
@@ -404,6 +522,9 @@ class KeySet:
     fetch freely.
     After a fetch fails, none is made for `jwks_min_refetch_seconds`; only the issuer, not a
     token, makes a fetch fail.
+    A lookup is admitted (fresh keys, the failure cooldown, the unknown kids' budget) when it
+    arrives and again before it begins any fetch, however long it waited on one in flight:
+    lookups queued behind a fetch that failed, or that left fresh keys, fetch nothing more.
 
     Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
     would make old keys look fresh and a throttled fetch look recent. A clock that still reads
@@ -495,6 +616,40 @@ class KeySet:
             self._done, self._fetching = number, False
             self._done_cv.notify_all()
 
+    def _admit(
+        self, kid: str, accepted: Callable[[dict[str, Any]], bool] | None, spent: bool
+    ) -> dict[str, Any] | bool | None:
+        """Whether a lookup may fetch (the lock held): its fresh key, or None when it is refused
+        (a fetch failed lately, or the unknown kids' budget is spent), or True or False, may
+        fetch, having spent the unknown kids' budget or not. A lookup is admitted on arrival
+        and again before it begins any fetch, however long it waited for one in flight."""
+        now, wait = self._clock(), self._config.jwks_min_refetch_seconds
+        recorded = (self._fetched_at, self._failed_at, self._unknown_at)
+        if any(t is not None and now < t for t in recorded):
+            self._keys, self._named = {}, None
+            self._fetched_at = self._failed_at = self._unknown_at = None
+        fresh = self._fetched_at is not None and now - self._fetched_at < self._lifetime
+        if not fresh:
+            self._keys = {}
+        if kid in self._keys:
+            return self._keys[kid]
+        if self._failed_at is not None and now - self._failed_at < wait:
+            return None
+        # A kid the last set named, its token accepted under that set's key for it (signature
+        # and claims), or the first fetch, needs no budget; any other may be a forgery's or
+        # a replay's, and spends only the unknown kids' own (an empty set names none), once
+        # per lookup. The old key only spares a fetch's budget: the token is verified with the
+        # fetched key, never with it.
+        named = self._named
+        if spent or named is None:
+            return spent
+        if kid not in named or (accepted is not None and not accepted(named[kid])):
+            if self._unknown_at is not None and now - self._unknown_at < wait:
+                return None
+            self._unknown_at = now
+            return True
+        return False
+
     def get(
         self, kid: str, accepted: Callable[[dict[str, Any]], bool] | None = None
     ) -> dict[str, Any] | None:
@@ -504,38 +659,25 @@ class KeySet:
         claims, an expired one replayed) spends the unknown kids' budget, as a `kid` that set
         did not name does."""
         with self._lock:
-            now, wait = self._clock(), self._config.jwks_min_refetch_seconds
-            recorded = (self._fetched_at, self._failed_at, self._unknown_at)
-            if any(t is not None and now < t for t in recorded):
-                self._keys, self._named = {}, None
-                self._fetched_at = self._failed_at = self._unknown_at = None
-            fresh = self._fetched_at is not None and now - self._fetched_at < self._lifetime
-            if not fresh:
-                self._keys = {}
-            if kid in self._keys:
-                return self._keys[kid]
-            if self._failed_at is not None and now - self._failed_at < wait:
-                return None
             # The first fetch to begin after this lookup arrived serves it.
             due = self._started + 1
-            # A kid the last set named, its token accepted under that set's key for it (signature
-            # and claims), or the first fetch, needs no budget; any other may be a forgery's or
-            # a replay's, and spends only the unknown kids' own (an empty set names none). The
-            # old key only spares a fetch's budget: the token is verified with the fetched key,
-            # never with it.
-            named = self._named
-            if named is not None and (
-                kid not in named or (accepted is not None and not accepted(named[kid]))
-            ):
-                if self._unknown_at is not None and now - self._unknown_at < wait:
-                    return None
-                self._unknown_at = now
-            while self._done < due:
-                if not self._fetching and self._started < due:
-                    self._started, self._fetching = self._started + 1, True
-                    self._refresh()
-                else:
+            spent = False  # whether this lookup has spent the unknown kids' budget
+            while True:
+                admitted = self._admit(kid, accepted, spent)
+                if admitted is None or isinstance(admitted, dict):
+                    return admitted
+                spent = admitted
+                if self._fetching:
                     self._done_cv.wait()
+                    if self._done >= due:
+                        break
+                    continue
+                # Admitted again after every fetch it waited on: a fetch that finished while
+                # it waited may have left fresh keys, or failed, and those decide first.
+                self._started, self._fetching = self._started + 1, True
+                due = self._started
+                self._refresh()
+                break
             # Fetched after this lookup arrived, the keys serve it even when they may not be
             # reused; a lookup that arrives after the fetch began has them only while they
             # live. Keys serve no lookup past their freshness, cacheable or not, however long
@@ -627,6 +769,25 @@ class TokenVerifyingProvider:
         jws.verify(token, alg, key)
         return self._assertion(token.claims, issuer)
 
+    def _amr_factor(self, claims: Mapping[str, Any]) -> str:
+        """Entra's or Google's factor: `amr` a list holding `mfa` (Entra's beside a first-factor
+        method of its own), else refused, the reason naming what was seen."""
+        provider = self.config.amr_provider
+        amr = claims.get(AMR_CLAIM)
+        if amr is None:
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
+        if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
+        if AMR_MFA not in amr:
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} lacks {AMR_MFA!r}")
+        if provider == "entra" and not set(amr) & set(ENTRA_FIRST_FACTORS):
+            raise AuthRefused(
+                "no_second_factor",
+                f"{AMR_CLAIM} {amr!r}: {AMR_MFA!r} without a first-factor method "
+                f"({', '.join(ENTRA_FIRST_FACTORS)})",
+            )
+        return AMR_MFA
+
     def _assertion(self, claims: Mapping[str, Any], issuer: Any) -> Assertion:
         """The token's claims checked (its signature already checked, or being checked)."""
         config = self.config
@@ -669,7 +830,9 @@ class TokenVerifyingProvider:
             if tenant:
                 principal_issuer = f"{config.issuer}#{tenant}"
 
-        method = _path(claims, config.second_factor_claim)
+        method = self._amr_factor(claims) if config.amr_provider else None
+        if method is None:
+            method = _path(claims, config.second_factor_claim)
         if method is None:
             raise AuthRefused("no_second_factor", f"{config.second_factor_claim} is absent")
         if not isinstance(method, str) or method not in config.second_factor_values:
