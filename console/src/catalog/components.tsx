@@ -13,6 +13,15 @@ import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
 import { Card } from "../components/ui/card";
+import { CodeBlock, CodeBlockContent } from "../components/ui/code-block";
+import {
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceLine,
+  TraceTitle,
+} from "../components/ui/trace";
 import { ChartBody } from "./chart";
 import { Table as UiTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui/table";
 import { InertText, isRowRoute, literal, routeHref, safeHttpUrl } from "./text";
@@ -24,6 +33,7 @@ const PARAM_NAME = new RegExp($defs.Link.properties.params.items.properties.name
 export const TONES = $defs.Tone.enum;
 const CHART_KINDS = $defs.Chart.properties.kind.enum;
 const LEVELS = $defs.Heading.properties.level.enum;
+const STATUSES: string[] = $defs.Timeline.properties.entries.items.properties.status.enum;
 
 const BINDING_PATH = new RegExp($defs.PathBinding.properties["@path"].pattern, "u");
 const path = z.object({ "@path": z.string().regex(BINDING_PATH) }).strict();
@@ -38,6 +48,19 @@ const Id = ChildId;
 type Shape = Record<string, z.ZodTypeAny>;
 const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...shape }).strict();
 
+// An entry's absent value may be omitted or null: either is 'not recorded', never a rejection.
+const Absent = <T extends z.ZodTypeAny>(t: T) => t.nullable().optional();
+const Entry = z
+  .object({
+    title: Text,
+    status: z.enum(STATUSES as [string, ...string[]]),
+    started_at: Absent(Text),
+    ended_at: Absent(Text),
+    fields: z.array(z.object({ label: Text, value: Absent(z.union([Text, Url])), url: Absent(Url) }).strict()).optional(),
+    body: Absent(Text),
+  })
+  .strict();
+
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
@@ -47,6 +70,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
+  Timeline: strict({ entries: z.array(Entry) }),
   Chart: strict({
     kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
@@ -293,6 +317,202 @@ export const Link = define(
     );
   },
   (p) => plain(p),
+);
+
+// --- Timeline: a task's chain on one timeline (DESIGN §6.0). ---
+
+const STATUS_TONE: Record<string, { label: string; variant: "default" | "outline" | "destructive"; cls: string }> = {
+  running: { label: "running", variant: "outline", cls: "border-sky-200 bg-sky-50 text-sky-800" },
+  done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800" },
+  error: { label: "error", variant: "destructive", cls: "" },
+  pending: { label: "pending", variant: "default", cls: "" },
+  absent: { label: "not recorded", variant: "outline", cls: "text-slate-500 dark:text-slate-400" },
+};
+
+const NOT_RECORDED = <span className="italic text-slate-500 dark:text-slate-400">not recorded</span>;
+
+const asObject = (v: unknown): Resolved => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Resolved) : {});
+
+// "1m 05s" from two timestamps, or null when either is absent or not a time.
+function duration(start: unknown, end: unknown): string | null {
+  const a = Date.parse(literal(start));
+  const b = Date.parse(literal(end));
+  if (Number.isNaN(a) || Number.isNaN(b) || b < a) return null;
+  const s = Math.round((b - a) / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+// A body is plain text; JSON detail (an object or array) is re-indented from the text as recorded, so
+// no number or string is read into a JavaScript value and changed (9007199254740993 stays), anything
+// else is shown as sent. It is re-indented only once its line is expanded: a collapsed line holds the
+// text as recorded and does no formatting work.
+const MAX_INDENT = 16;
+const JSON_TOKEN = /"(?:[^"\\]|\\.)*"|[^\s{}[\]:,"]+/y;
+function bodyText(v: unknown): string {
+  const s = literal(v);
+  if (!/^\s*[[{]/.test(s)) return s;
+  try {
+    if (typeof JSON.parse(s) !== "object") return s;
+  } catch {
+    return s;
+  }
+  // Indentation stops growing past MAX_INDENT levels, so deep nesting costs linear, not quadratic, text.
+  let out = "";
+  let depth = 0;
+  const nl = () => `\n${"  ".repeat(Math.min(depth, MAX_INDENT))}`;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i];
+    if (/\s/.test(c)) {
+      i++;
+    } else if (c === "{" || c === "[") {
+      const close = c === "{" ? "}" : "]";
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (s[j] === close) {
+        out += c + close;
+        i = j + 1;
+      } else {
+        depth++;
+        out += c + nl();
+        i++;
+      }
+    } else if (c === "}" || c === "]") {
+      depth--;
+      out += nl() + c;
+      i++;
+    } else if (c === ",") {
+      out += "," + nl();
+      i++;
+    } else if (c === ":") {
+      out += ": ";
+      i++;
+    } else {
+      JSON_TOKEN.lastIndex = i;
+      const m = JSON_TOKEN.exec(s);
+      if (!m) return s;
+      out += m[0];
+      i += m[0].length;
+    }
+  }
+  return out;
+}
+
+function TimelineField({ field }: { field: Resolved }) {
+  // `value` is Text or Url: an http/https address is the Url form and links; anything else is Text,
+  // inert. `url` is a Url and is shown in place of the value when recorded. Either way the shown
+  // string is a text node, and a link's href is only ever an http/https URL (safeHttpUrl).
+  const isUrl = literal(field.url) !== "";
+  const shown = isUrl ? field.url : field.value;
+  const href = safeHttpUrl(shown);
+  let value: ReactNode;
+  if (literal(shown) === "") value = NOT_RECORDED;
+  else if (href !== null) {
+    value = (
+      <a href={href} className="text-sky-700 underline dark:text-sky-300" target="_blank" rel="noopener noreferrer">
+        <InertText value={shown} />
+      </a>
+    );
+  } else value = <InertText value={shown} />;
+  return (
+    <div className="flex min-w-0 gap-2 text-xs">
+      <dt className="min-w-0 max-w-[40%] shrink-0 text-slate-500 [overflow-wrap:anywhere] dark:text-slate-400">
+        <InertText value={field.label} />
+      </dt>
+      <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
+    </div>
+  );
+}
+
+function TimelineEntry({ entry }: { entry: Resolved }) {
+  const [expanded, setExpanded] = useState(false);
+  const status = STATUS_TONE[STATUSES.includes(entry.status) ? entry.status : "absent"];
+  const started = literal(entry.started_at) !== "";
+  const ended = literal(entry.ended_at) !== "";
+  const took = duration(entry.started_at, entry.ended_at);
+  const fields = (Array.isArray(entry.fields) ? entry.fields : []).map(asObject);
+  const hasBody = literal(entry.body) !== "";
+  const formatted = useMemo(() => (expanded ? bodyText(entry.body) : ""), [expanded, entry.body]);
+  const line = (
+    <TraceLine status={entry.status === "running" || entry.status === "error" || entry.status === "pending" ? entry.status : undefined}>
+      <Badge variant={status.variant} className={status.cls}>
+        {status.label}
+      </Badge>
+      <TraceTitle className="font-semibold text-slate-900 dark:text-slate-100">
+        <InertText value={entry.title} />
+      </TraceTitle>
+      {took !== null ? <TraceDescription className="text-slate-600 dark:text-slate-300">{took}</TraceDescription> : null}
+    </TraceLine>
+  );
+  // Times and fields are always visible; only the body is behind the expansion.
+  const meta = (
+    <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4">
+      <div className="flex flex-wrap gap-x-4 text-xs text-slate-600 dark:text-slate-300">
+        <span>started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}</span>
+        <span>ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}</span>
+      </div>
+      {fields.length > 0 ? (
+        <dl className="flex flex-col gap-1">
+          {fields.map((f, i) => (
+            <TimelineField key={i} field={f} />
+          ))}
+        </dl>
+      ) : null}
+      {hasBody ? null : <span className="text-xs">body: {NOT_RECORDED}</span>}
+    </div>
+  );
+  if (!hasBody) {
+    return (
+      <div>
+        {line}
+        {meta}
+      </div>
+    );
+  }
+  return (
+    <TraceCollapsible open={expanded} onOpenChange={setExpanded}>
+      <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+      {meta}
+      {/* The body stays in the DOM, hidden until expanded (a plain element: the library's content
+          part would unmount it and give it a generated id, which differs from render to render). */}
+      <div data-slot="trace-collapsible-content" data-state={expanded ? "open" : "closed"} hidden={!expanded} className="mt-2 mb-1 ml-1 min-w-0">
+        <CodeBlock size="sm">
+          <CodeBlockContent wrap>
+            <InertText value={expanded ? formatted : entry.body} />
+          </CodeBlockContent>
+        </CodeBlock>
+      </div>
+    </TraceCollapsible>
+  );
+}
+
+// Text typed here so the library resolves a data-model path inside a nested entry; `.catch` keeps
+// a malformed entry from making the processor discard the whole surface.
+const ENTRY_BIND = z.object({
+  title: Text.optional(),
+  status: z.unknown(),
+  started_at: Absent(Text),
+  ended_at: Absent(Text),
+  fields: z.array(z.object({ label: Text.optional(), value: Absent(z.union([Text, Url])), url: Absent(Url) }).passthrough()).optional(),
+  body: Absent(Text),
+});
+
+export const Timeline = define(
+  "Timeline",
+  // Entries are checked against the schema in isValidComponent; binding never rejects.
+  { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
+  (p) => {
+    const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
+    if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
+    return (
+      <Trace>
+        {entries.map((e, i) => (
+          <TimelineEntry key={i} entry={e} />
+        ))}
+      </Trace>
+    );
+  },
 );
 
 export const Chart = define(
