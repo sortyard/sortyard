@@ -822,10 +822,12 @@ def test_a_review_that_runs_the_repository_tests_reports_what_the_reviewer_answe
 
 
 LEAKING_REVIEWER = r"""
-import base64, json, os, pathlib
+import base64, json, os, pathlib, sys
 said = [os.environ["MODEL_API_KEY"], os.environ["LANE_DB_PASSWORD"]]
 said.append(base64.b64encode(said[0].encode()).decode())
 said += pathlib.Path(os.environ["CREDENTIAL_PATH"]).read_text().splitlines()
+print("progress: " + " ".join(said), flush=True)
+print("trace: " + " ".join(said), file=sys.stderr, flush=True)
 print(json.dumps({"verdict": "approve", "checked": ["env: " + " ".join(said)],
                   "evidence": ["cat credentials: " + " ".join(said)]}))
 """
@@ -858,6 +860,9 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     assert "SECRET" not in text and "***" in result["evidence"][0], text
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert "SECRET" not in sealed["answer"]
+    # Nor does the agent container's log, which held what the reviewer printed as it ran.
+    log = (tmp_path / "job" / "agent.log").read_text()
+    assert "SECRET" not in log and "progress: ***" in log and "trace: ***" in log, log
 
 
 @pytest.mark.parametrize("missing", ["names", "files", "both"])

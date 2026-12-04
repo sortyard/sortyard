@@ -143,6 +143,7 @@ SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
 # before redaction does not set it, and the verdict of its result is not kept.
 REDACTED = "redacted"
 TERMINATION_LOG = "/dev/termination-log"
+LOG_LIMIT = 1 << 20  # the end of what the agent command printed that its log keeps
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
@@ -882,10 +883,17 @@ def _kill_descendants() -> bool:
 
 
 def _start(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, stdout: int, env: dict[str, str]
+    argv: Sequence[str],
+    text: str,
+    cwd: pathlib.Path,
+    stdout: int,
+    env: dict[str, str],
+    stderr: Any = None,
 ) -> Any:
     """Start the agent command with `text` on its standard input, fed from a thread."""
-    child = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=stdout, cwd=cwd, env=env)
+    child = subprocess.Popen(
+        list(argv), stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, cwd=cwd, env=env
+    )
 
     def feed() -> None:
         assert child.stdin is not None
@@ -990,14 +998,47 @@ class AttestedOutput:
         return answer
 
 
-def _run(argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str]) -> tuple[int, str]:
+class _Tail:
+    """The last `limit` bytes written to it: what the agent command printed, held back from the
+    container's log until the secrets in it are redacted (`agent`)."""
+
+    def __init__(self, limit: int = LOG_LIMIT) -> None:
+        self.data, self._limit = b"", limit
+
+    def write(self, data: bytes) -> None:
+        self.data = (self.data + data)[-self._limit :]
+
+    def flush(self) -> None:
+        pass
+
+
+def _drain(stream: Any, into: _Tail) -> threading.Thread:
+    """A thread copying `stream` into `into` until every holder of it has closed it."""
+
+    def copy() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for data in iter(lambda: stream.read1(65536), b""):
+                into.write(data)
+
+    thread = threading.Thread(target=copy, daemon=True)
+    thread.start()
+    return thread
+
+
+def _run(
+    argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str], log: _Tail
+) -> tuple[int, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
-    process wrote to its standard output (`AttestedOutput`). Everything written there is copied
-    to our output; only the command's own pieces are its answer."""
-    with AttestedOutput(echo=sys.stdout.buffer) as output:
-        child = _start(argv, text, cwd, output.child_fd, env)
+    process wrote to its standard output (`AttestedOutput`). Everything written there or to its
+    standard error is kept in `log`, not printed: it can hold a secret the command was given,
+    so the caller prints it only once redacted; only the command's own pieces are its answer."""
+    with AttestedOutput(echo=log) as output:
+        child = _start(argv, text, cwd, output.child_fd, env, stderr=subprocess.PIPE)
+        errors = _drain(child.stderr, log)
         answer = output.collect(child)
-    return child.wait(), answer.decode(errors="replace")
+    code = child.wait()
+    errors.join(timeout=1)  # a process left holding the pipe cannot make this wait
+    return code, answer.decode(errors="replace")
 
 
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
@@ -1019,11 +1060,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer = "127", ""
+    status, answer, log = "127", "", _Tail()
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
-        code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief))
+        code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), log)
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
@@ -1034,6 +1075,14 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # every secret the launcher named was read (`_secrets`): otherwise the answer could
         # still hold one of them.
         hidden, redacted = _secrets()
+        # What the command printed reaches the container's log only redacted, and only when
+        # every secret was read: otherwise nothing of it does (fail closed).
+        if redacted:
+            printed = redact(log.data.decode(errors="replace").replace("\x00", ""), hidden)
+            sys.stdout.write(printed)
+        else:
+            sys.stdout.write("the agent command's output is withheld: not every secret was read\n")
+        sys.stdout.flush()
         answer = redact_answer(answer, hidden, brief.get("recorded"))
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a

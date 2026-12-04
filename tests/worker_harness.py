@@ -209,7 +209,8 @@ def run_worker(
 
     With `token_in="env"` the token is instead put in the environment of all three, the agent
     step included: the worst a deployment could do. `agent_env` is added to the agent's
-    environment alone, as the lane's secrets are.
+    environment alone, as the lane's secrets are. What each step printed (its container's
+    log) is left in `root` as `<step>.log`.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     untrusted = {**untrusted, **(agent_env or {})}
@@ -224,6 +225,7 @@ def run_worker(
             check=False,
         )
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
+        (root / f"{step}.log").write_text(done.stdout + done.stderr)  # the container's log
         status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
             assert status == 0, "the agent container always exits 0"
