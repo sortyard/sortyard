@@ -310,6 +310,83 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
     return spans
 
 
+def _merged(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """`spans`, in order, each run of overlapping ones made one."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+# The most characters of text one character of a secret can be written as in a JSON string:
+# a pair of `\uXXXX` escapes, for one outside the basic plane.
+ESCAPED_WIDEST = 12
+
+_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})(?:\\u([dD][c-fC-F][0-9a-fA-F]{2}))?|\\[\s\S]|[\s\S]")
+
+
+def _unescaped(text: str) -> tuple[str, list[int], list[int]]:
+    """`text` with each `\\uXXXX` escape (a pair for one character outside the basic plane)
+    and each `\\/` written as JSON writes it (`json.dumps`, not ASCII only), with where in
+    `text` each character of it starts and ends: a secret a JSON answer gives in escapes JSON
+    need not use (`\\u0053ECRET`, `\\u00E9`) is found there in a form it is redacted in
+    (`_encodings`), and redacted in `text` where it is. Any other escape is kept as it is, so
+    `\\\\u0053` (an escaped backslash) is never read as an escape."""
+    plain: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for match in _ESCAPE.finditer(text):
+        token = match.group(0)
+        if match.group(1) is not None:
+            code = int(match.group(1), 16)
+            low = match.group(2)
+            if low is not None and 0xD800 <= code < 0xDC00:
+                char = chr(0x10000 + ((code - 0xD800) << 10) + (int(low, 16) - 0xDC00))
+            else:
+                char = chr(code)
+                if low is not None:
+                    # The second escape is a character of its own.
+                    token = token[:6]
+            written = json.dumps(char, ensure_ascii=False)[1:-1]
+        elif token == "\\/":
+            written = "/"
+        else:
+            written = token
+        start, end = match.start(), match.start() + len(token)
+        plain.append(written)
+        starts += [start] * len(written)
+        ends += [end] * len(written)
+        if len(token) < len(match.group(0)):
+            # Read the low surrogate's escape again as its own character.
+            rest = match.group(0)[6:]
+            written = json.dumps(chr(int(rest[2:], 16)), ensure_ascii=False)[1:-1]
+            plain.append(written)
+            starts += [end] * len(written)
+            ends += [end + 6] * len(written)
+    starts.append(len(text))
+    return "".join(plain), starts, ends
+
+
+def _escape_begun(text: str, starts: Sequence[int]) -> int:
+    """Where an escape at the end of `text` begins that more text could make one that
+    `_unescaped` reads otherwise: a lone backslash, a `\\u` of fewer than four digits, or a
+    high surrogate's escape whose low one may come next (or has begun
+    to); else the end of `text`."""
+    begun = set(starts)
+    for pattern in (
+        # A high surrogate's escape, and as much of a low one's as has come.
+        r"\\u[dD][89abAB][0-9a-fA-F]{2}(?:\\(?:u(?:[dD][0-9a-fA-F]{0,2})?)?)?\Z",
+        r"\\(?:u[0-9a-fA-F]{0,3})?\Z",
+    ):
+        found = re.search(pattern, text)
+        if found and found.start() in begun:
+            return found.start()
+    return len(text)
+
+
 def _masked(
     text: str, spans: Sequence[tuple[int, int]], mark: str, start: int = 0, end: int | None = None
 ) -> str:
@@ -1085,7 +1162,10 @@ class _Log:
         self._hidden, self._complete = hidden, complete
         self._out = sys.stdout if out is None else out
         self._forms = [form for value in hidden for form in _encodings(value)]
-        self._longest = max((len(form) for form in self._forms), default=0)
+        # What is kept of what was written, to search again with what comes: room for the
+        # longest form with each character as a JSON escape (`_unescaped`), a pair for one
+        # outside the basic plane.
+        self._longest = ESCAPED_WIDEST * max((len(form) for form in self._forms), default=0)
         self._lock, self._streams = threading.Lock(), list[_Stream]()
         self.readers = list[threading.Thread]()
         if not complete:
@@ -1114,10 +1194,25 @@ class _Log:
                 + stream.pending
                 + stream.decoder.decode(data, final=final).replace("\x00", "")
             )
-            cut = len(text) if final else max(self._cut(text, self._started(text)), seen)
+            plain, starts, ends = _unescaped(text)
+            escaped = [(starts[a], ends[b - 1]) for a, b in _spans(plain, self._forms)]
+            spans = _merged([*_spans(text, self._forms), *escaped])
+            if final:
+                cut = len(text)
+            else:
+                # An escape still to be completed holds back what before it could start a
+                # secret together with the character it will be.
+                begun = _escape_begun(text, starts)
+                before = starts.index(begun)
+                started = min(
+                    self._started(text),
+                    starts[self._started(plain)],
+                    starts[self._started(plain[:before])],
+                )
+                cut = max(self._cut(spans, started), seen)
             stream.pending = text[cut:]
             stream.written = text[:cut][-self._longest :] if self._longest else ""
-            self._emit(_masked(text, _spans(text, self._forms), "***", seen, cut))
+            self._emit(_masked(text, spans, "***", seen, cut))
 
     def _started(self, text: str) -> int:
         """Where the end of `text` that could be the start of a secret begins."""
@@ -1129,19 +1224,16 @@ class _Log:
                     break
         return cut
 
-    def _cut(self, text: str, cut: int) -> int:
-        """`cut`, moved on to the end of each secret in `text` that runs across it, until none
-        does: what is before it holds every such secret whole, so it is redacted there and no
-        part of one is written plain. It only moves forward, so what is kept back is never more
-        than the end that could start a secret: a run of overlapping secrets (a secret repeated
-        within itself) is never held back whole while more could come."""
-        moved = True
-        while moved:
-            moved = False
-            for form in self._forms:
-                at = text.find(form, max(cut - len(form) + 1, 0))
-                if 0 <= at < cut < at + len(form):
-                    cut, moved = at + len(form), True
+    @staticmethod
+    def _cut(spans: Sequence[tuple[int, int]], cut: int) -> int:
+        """`cut`, moved on to the end of each secret (`spans`, merged and in order) that runs
+        across it: what is before it holds every such secret whole, so it is redacted there and
+        no part of one is written plain. It only moves forward, so what is kept back is never
+        more than the end that could start a secret: a run of overlapping secrets (a secret
+        repeated within itself) is never held back whole while more could come."""
+        for left, right in spans:
+            if left < cut < right:
+                cut = right
         return cut
 
     def close(self) -> None:

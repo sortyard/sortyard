@@ -2037,3 +2037,37 @@ def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
         )
         == ""
     )
+
+
+@pytest.mark.parametrize("pieces", [1, 3])
+def test_a_secret_in_escapes_json_need_not_use_is_redacted_in_the_log(pieces: int) -> None:
+    """An answer's JSON may give a secret in escapes JSON does not need (`\\u0053` for `S`, an
+    uppercase hex digit, `\\/`), printed whole or in pieces: none of it reaches the log plain,
+    and an escaped backslash before `u` is not read as an escape (SY-REVIEW-VERDICT-RECORDED)."""
+    secret = "SECRET/VALUE-é-0123456789"
+    escaped = "".join(
+        f"\\u{ord(c):04X}" if c in "SV1é" else "\\/" if c == "/" else c for c in secret
+    )
+    data = f'{{"verdict": "approve", "evidence": ["{escaped}"]}} \\\\u0041\n'.encode()
+    printed = _Printed()
+    log = entry._Log([secret], True, printed)
+    stream = log.stream()
+    step = -(-len(data) // pieces)
+    for at in range(0, len(data), step):
+        stream.write(data[at : at + step])
+    log.close()
+    assert printed.text == '{"verdict": "approve", "evidence": ["***"]} \\\\u0041\n', printed.text
+
+
+def test_a_secret_outside_the_basic_plane_given_as_a_pair_of_escapes_is_redacted_in_the_log() -> (
+    None
+):
+    """A character outside the basic plane is a pair of escapes in JSON: printed a byte at a
+    time, neither half of the pair lets what comes before it reach the log plain."""
+    secret, printed = "ab\U0001f600cdefgh-12345", _Printed()
+    log = entry._Log([secret], True, printed)
+    stream = log.stream()
+    for byte in b"x ab\\ud83d\\uDE00cdefgh-12345 y\n":
+        stream.write(bytes([byte]))
+    log.close()
+    assert printed.text == "x *** y\n", printed.text
