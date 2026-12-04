@@ -946,3 +946,60 @@ def test_a_fresh_key_is_served_while_a_fetch_is_in_flight(issuer: Issuer, clock:
     gate.release.release()
     rotated.join(timeout=10)
     assert issuer.fetches == 2
+
+
+class Scripted(Clock):
+    """A clock that reads `script`'s values in turn, then the last of them from then on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.script: list[float] = []
+
+    def __call__(self) -> float:
+        if self.script:
+            self.now = self.script.pop(0)
+        return self.now
+
+
+def test_a_fetch_s_keys_serve_no_lookup_that_resumes_past_their_lifetime(
+    issuer: Issuer,
+) -> None:
+    clock = Scripted()
+
+    def fetch(url: str) -> Fetched:
+        # Received at once (wall, then delay 0); the lookup resumes two minutes on.
+        clock.script = [clock.now, clock.now, clock.now + 120]
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=60"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    assert refused(provider, issuer.sign(claims())) == "unknown_kid"
+    assert issuer.fetches == 1
+    # A lookup that resumes in time is served.
+    clock.now = NOW
+
+    def prompt(url: str) -> Fetched:
+        clock.script = [clock.now, clock.now, clock.now + 30]
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=60"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=prompt, clock=clock, monotonic=clock)
+    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+
+
+def test_an_empty_key_set_leaves_unknown_kids_on_their_budget(issuer: Issuer, clock: Clock) -> None:
+    published = list(issuer.published)
+    issuer.published.clear()
+
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=600"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    assert refused(provider, token) == "unknown_kid"  # the first fetch: an empty set
+    assert issuer.fetches == 1
+    for _ in range(5):
+        assert refused(provider, forge(token)) == "unknown_kid"
+    assert issuer.fetches == 2  # one fetch for kids the set does not name, per interval
+    issuer.published.extend(published)
+    clock.now += 30
+    assert provider.complete(token).principal.subject == "user-1"
+    assert issuer.fetches == 3

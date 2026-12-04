@@ -368,7 +368,8 @@ class KeySet:
     them. At most one fetch is in flight, made outside the lock: a lookup with a fresh key
     never waits for the network. A lookup that needs the set waits for the next fetch to
     *begin* after it arrived (never one already in flight, whose response may predate it)
-    and is served by that fetch's keys, which serve every lookup waiting on it: so with
+    and is served by that fetch's keys, which serve every lookup waiting on it (while they
+    live, when they have a lifetime: a lookup resuming after it has none): so with
     `no-store` or `no-cache` any number of requests, forged or not, make at most one fetch
     at a time between them, and a valid one is always served by a fetch made for it, never
     held back by a forged one. A fetch for a `kid` the last fetched set did not name (a
@@ -392,7 +393,8 @@ class KeySet:
         """`clock` is monotonic; `wall` is read only to age a response by its `Date`."""
         self._config, self._fetch, self._clock, self._wall = config, fetch, clock, wall
         self._keys: dict[str, dict[str, Any]] = {}
-        self._named: frozenset[str] = frozenset()  # the kids of the last set fetched
+        # The kids of the last set fetched; None until a fetch succeeds (an empty set is a set).
+        self._named: frozenset[str] | None = None
         self._fetched_at: float | None = None  # the last successful fetch
         self._lifetime: float = 0.0  # how long it is trusted
         self._failed_at: float | None = None  # the last failed fetch
@@ -403,6 +405,8 @@ class KeySet:
         self._fetching = False
         self._done = 0  # fetches finished
         self._served: dict[str, dict[str, Any]] = {}  # the keys the latest finished fetch got
+        self._served_at: float = 0.0  # when that fetch began
+        self._served_lifetime: float = 0.0  # and how long from then its keys live
 
     def _download(self, now: float) -> tuple[dict[str, dict[str, Any]], float]:
         """Fetch and read the set (no state touched, no lock held): its keys and lifetime,
@@ -446,10 +450,12 @@ class KeySet:
             self._lock.acquire()
             if outcome is None:
                 self._failed_at, self._served = now, {}
+                self._served_at, self._served_lifetime = now, 0.0
             else:
                 published, lifetime = outcome
                 self._keys, self._named, self._fetched_at = published, frozenset(published), now
                 self._lifetime, self._failed_at, self._served = lifetime, None, published
+                self._served_at, self._served_lifetime = now, lifetime
             self._done, self._fetching = number, False
             self._done_cv.notify_all()
 
@@ -458,7 +464,7 @@ class KeySet:
             now, wait = self._clock(), self._config.jwks_min_refetch_seconds
             recorded = (self._fetched_at, self._failed_at, self._unknown_at)
             if any(t is not None and now < t for t in recorded):
-                self._keys, self._named = {}, frozenset()
+                self._keys, self._named = {}, None
                 self._fetched_at = self._failed_at = self._unknown_at = None
             fresh = self._fetched_at is not None and now - self._fetched_at < self._lifetime
             if not fresh:
@@ -470,8 +476,8 @@ class KeySet:
             # The first fetch to begin after this lookup arrived serves it.
             due = self._started + 1
             # A kid the last set named, or the first fetch, needs no budget; any other may be
-            # a forgery's, and spends only the unknown kids' own.
-            if self._named and kid not in self._named:
+            # a forgery's, and spends only the unknown kids' own (an empty set names none).
+            if self._named is not None and kid not in self._named:
                 if self._unknown_at is not None and now - self._unknown_at < wait:
                     return None
                 self._unknown_at = now
@@ -481,8 +487,14 @@ class KeySet:
                     self._refresh()
                 else:
                     self._done_cv.wait()
-            # Fetched after this lookup arrived, the keys serve it whatever their lifetime;
-            # a lookup that arrives after the fetch began has them only while they live.
+            # Fetched after this lookup arrived, the keys serve it even when they may not be
+            # reused (a lifetime of 0); a lookup that arrives after the fetch began has them
+            # only while they live. Keys with a lifetime serve no lookup past it, however
+            # long that lookup took to resume after the fetch.
+            if self._served_lifetime > 0:
+                elapsed = self._clock() - self._served_at
+                if not 0 <= elapsed < self._served_lifetime:
+                    return None
             return self._served.get(kid)
 
 
