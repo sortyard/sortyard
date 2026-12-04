@@ -843,6 +843,20 @@ def test_redact_removes_every_piece_of_a_secret_and_leaves_short_ones() -> None:
     assert entry.redact("a b c", sorted(entry._pieces("b"), key=len)) == "a b c"
 
 
+def test_redact_removes_a_json_credential_key_as_the_answer_escapes_it() -> None:
+    """A PEM key in a JSON credential is removed whole as the answer's JSON escapes it, and
+    line by line when the reviewer printed its lines apart; so is a secret holding a quote."""
+    pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----"
+    hidden = sorted(entry._pieces(json.dumps({"private_key": pem})), key=len, reverse=True)
+    whole = json.dumps({"evidence": [f"key: {pem}"]})
+    apart = json.dumps({"evidence": pem.splitlines()[1:2]})
+    assert "MIIEvQ" not in entry.redact(whole, hidden)
+    assert "MIIEvQ" not in entry.redact(apart, hidden)
+    quoted = 'pa"ss\\word-SECRET'
+    said = json.dumps({"evidence": [quoted]})
+    assert "SECRET" not in entry.redact(said, [quoted])
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:

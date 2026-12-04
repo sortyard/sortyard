@@ -201,7 +201,8 @@ def scrub(text: str, token: str) -> str:
 
 def _pieces(value: str) -> set[str]:
     """The pieces of a secret's value that are redacted: the value, each of its lines, and when
-    it is JSON (a credentials file) every string in it, as far as each is long enough."""
+    it is JSON (a credentials file) every string in it and each of that string's lines (a PEM
+    key's), as far as each is long enough."""
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
         stack: list[Any] = [json.loads(value)]
@@ -210,7 +211,7 @@ def _pieces(value: str) -> set[str]:
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            found.add(node.strip())
+            found |= {node.strip(), *(line.strip() for line in node.splitlines())}
         elif isinstance(node, Mapping):
             stack.extend(node.values())
         elif isinstance(node, list):
@@ -232,11 +233,18 @@ def _secrets() -> list[str]:
 
 
 def redact(text: str, values: Sequence[str]) -> str:
-    """`text` with every one of `values` in it, plain or base64, replaced by `***`: a review's
-    answer goes into the item's record and is read through the API (SY-REVIEW-VERDICT-RECORDED),
-    which must never show a lane secret or a model credential the reviewer was given."""
+    """`text` with every one of `values` in it, plain, base64 or escaped as in a JSON string
+    (the answer is a JSON line), replaced by `***`: a review's answer goes into the item's
+    record and is read through the API (SY-REVIEW-VERDICT-RECORDED), which must never show a
+    lane secret or a model credential the reviewer was given."""
     for value in values:
-        for hidden in (value, base64.b64encode(value.encode()).decode()):
+        forms = (
+            value,
+            base64.b64encode(value.encode()).decode(),
+            json.dumps(value)[1:-1],
+            json.dumps(value, ensure_ascii=False)[1:-1],
+        )
+        for hidden in dict.fromkeys(forms):
             text = text.replace(hidden, "***")
     return text
 
