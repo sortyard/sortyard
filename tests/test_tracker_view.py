@@ -15,6 +15,7 @@ import itertools
 import json
 import pathlib
 import re
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -331,6 +332,32 @@ def test_an_items_runs_mask_credentials_a_failed_check_printed_into_its_output(a
     assert "AssertionError: expected 3, got 4" in said["log"]
     assert "##[group]Run ./deploy.sh" in said["log"]
     assert "AWS_ACCESS_KEY_ID=***" in said["log"]
+
+
+# Long uninterrupted text a job log can carry, each shaped so a scan restarted at every character
+# of it is quadratic: a name run, a run of credential words, separators, JWT-like and header heads.
+_LONG = 64_000
+_UNBROKEN = {
+    "name run": "a" * _LONG,
+    "dotted name": "a." * (_LONG // 2),
+    "credential words": "token" * (_LONG // 5),
+    "named runs": "x_token-" * (_LONG // 8),
+    "jwt heads": ("eyJ" + "a" * 12 + "-") * (_LONG // 16),
+    "separators": "a=" * (_LONG // 2),
+    "spaced pair": "password" + " " * _LONG,
+    "spaced header": "authorization:" + " " * _LONG,
+    "schemes": "bearer " * (_LONG // 7),
+}
+
+
+@pytest.mark.parametrize("text", list(_UNBROKEN.values()), ids=list(_UNBROKEN))
+def test_masking_a_long_unbroken_log_takes_time_linear_in_it(text: str) -> None:
+    """Masking scans each run of a log once: a 64,000-character run is masked in well under a
+    second (rescanned from each character it took minutes), and a credential after it is masked."""
+    started = time.perf_counter()
+    masked = handlers._masked({"output": {"ci": {"log": text + "\nDB_PASSWORD=hunter2-late"}}})
+    assert time.perf_counter() - started < 2.0
+    assert "hunter2-late" not in masked["output"]["ci"]["log"]
 
 
 def item_state(api: Api) -> tuple[Any, ...]:
