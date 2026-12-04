@@ -326,6 +326,58 @@ def _redact_said(node: Any, values: Sequence[str], field: str = "") -> Any:
     return node
 
 
+# What stands in for each string of an answer not marked redacted (`_skeleton`).
+WITHHELD = "withheld"
+
+
+def _skeleton(answer: str, recorded: Any = None) -> str:
+    """What is kept of an answer that is not marked redacted (a secret the launcher named may
+    still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
+    word in its field (`PROTOCOL`) and a capacity line's reset time as the worker reads it, and
+    of an object's names only those that are no answer's own words: the fields the worker
+    reads, and the recorded findings' keys the brief names. Nothing else the answer said is
+    kept, so none of it is written where another container can read it (fail closed)."""
+    lines = [line for line in answer.replace("\x00", "").splitlines() if line.strip()]
+    try:
+        said = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        said = None
+    if not isinstance(said, Mapping):
+        return ""
+    known = {
+        "verdict",
+        "findings",
+        "fixed",
+        "new",
+        "key",
+        "text",
+        "kind",
+        "outcome",
+        "reason",
+        "capacity",
+        "reset",
+        *APPROVAL_EVIDENCE,
+        *(recorded if isinstance(recorded, list) else ()),
+    }
+
+    def form(node: Any, field: str) -> Any:
+        if isinstance(node, Mapping):
+            return {
+                str(name): form(item, str(name)) for name, item in node.items() if name in known
+            }
+        if isinstance(node, list):
+            return [form(item, field) for item in node]
+        if isinstance(node, str):
+            if node in PROTOCOL.get(field, ()):
+                return node
+            if field == "reset":
+                return _capacity(json.dumps({"capacity": {"reset": node}}), "")["reset"]
+            return WITHHELD
+        return node if node is None or isinstance(node, (bool, int, float)) else None
+
+    return json.dumps(form(said, ""))
+
+
 def redact_answer(answer: str, values: Sequence[str]) -> str:
     """The answer with no secret in it, read the way the worker reads it. Its last line, when
     it is a JSON object, is redacted as parsed data: each string after JSON has decoded it, a
@@ -898,6 +950,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # still hold one of them.
         hidden, redacted = _secrets()
         answer = redact_answer(answer, hidden)
+        if not redacted:
+            # The sentinel is on the volume both containers share: an answer from which a
+            # secret may not have been removed does not go there, only its last line's form.
+            answer = _skeleton(answer, brief.get("recorded"))
         sealed = {
             "status": status,
             "answer": answer,

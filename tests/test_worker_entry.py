@@ -892,6 +892,10 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert sealed["redacted"] is False
+    # The shared sentinel holds the verdict's form alone, none of what the answer said.
+    said = json.loads(sealed["answer"])
+    assert said["verdict"] == "approve"
+    assert set(said["checked"] + said["evidence"]) == {entry.WITHHELD}
 
 
 @pytest.mark.parametrize("files", ["missing", "undecodable", "not-a-list", "colon-separated"])
@@ -931,6 +935,33 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
     assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert sealed["redacted"] is False
+    assert entry.WITHHELD in sealed["answer"] and "readable-secret" not in sealed["answer"]
+
+
+def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
+    """What an answer not marked redacted leaves in the shared sentinel: protocol words, a
+    capacity reset as the worker reads it, the recorded keys of a verify; every other string
+    and every other object name withheld."""
+    answer = "chatter TOKEN-123\n" + json.dumps(
+        {
+            "verdict": "verify",
+            "fixed": {"rec-1": True, "TOKEN-123": True},
+            "new": [{"key": "TOKEN-123", "text": "TOKEN-123", "kind": "security"}],
+            "evidence": ["TOKEN-123"],
+        }
+    )
+    kept = entry._skeleton(answer, ["rec-1"])
+    assert "TOKEN-123" not in kept and "chatter" not in kept
+    said = json.loads(kept)
+    assert said["fixed"] == {"rec-1": True}
+    assert said["new"] == [{"key": entry.WITHHELD, "text": entry.WITHHELD, "kind": "security"}]
+    capacity = json.dumps({"capacity": {"reset": "2026-12-04T10:00:00+01:00"}})
+    assert json.loads(entry._skeleton(capacity)) == {
+        "capacity": {"reset": "2026-12-04T09:00:00+00:00"}
+    }
+    stuck = json.loads(entry._skeleton(json.dumps({"outcome": "stuck", "reason": "TOKEN-123"})))
+    assert stuck == {"outcome": "stuck", "reason": entry.WITHHELD}
+    assert entry._skeleton("no json TOKEN-123") == ""
 
 
 def test_a_sealed_redaction_mark_cannot_be_changed_without_the_key() -> None:
