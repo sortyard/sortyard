@@ -186,12 +186,13 @@ class EvidenceRule:
             raise AuthRefused(MISSING, _missing(claims, "amr"))
         if "mfa" not in amr:
             raise AuthRefused(
-                INSUFFICIENT, f"amr {amr} does not contain mfa, which {self.provider} requires"
+                INSUFFICIENT,
+                f"amr {_methods(amr)} does not contain mfa, which {self.provider} requires",
             )
         if self.provider == "entra" and not ENTRA_FIRST_FACTOR & set(amr):
             raise AuthRefused(
                 INSUFFICIENT,
-                f"amr {amr} has mfa with no first-factor method of its own "
+                f"amr {_methods(amr)} has mfa with no first-factor method of its own "
                 "(the Temporary Access Pass shape): one factor presented as two",
             )
 
@@ -206,7 +207,7 @@ class EvidenceRule:
             if amr is None:
                 raise AuthRefused(MISSING, _missing(claims, "amr"))
             if "mfa" not in amr:
-                raise AuthRefused(INSUFFICIENT, f"amr {amr} does not contain mfa")
+                raise AuthRefused(INSUFFICIENT, f"amr {_methods(amr)} does not contain mfa")
             return SecondFactor(True, "+".join(amr), at, "claim")
         if self.kind == "amr_factor_kinds":
             if amr is None:
@@ -215,7 +216,7 @@ class EvidenceRule:
             if len(kinds) < 2:
                 raise AuthRefused(
                     INSUFFICIENT,
-                    f"amr {amr} names {len(kinds)} factor kind(s) "
+                    f"amr {_methods(amr)} names {len(kinds)} factor kind(s) "
                     f"({', '.join(sorted(kinds)) or 'none'}); two distinct kinds are required",
                 )
             return SecondFactor(True, "+".join(amr), at, "claim")
@@ -224,7 +225,7 @@ class EvidenceRule:
                 raise AuthRefused(MISSING, _missing(claims, "acr"))
             if not isinstance(acr, str) or acr not in self.values:
                 raise AuthRefused(
-                    INSUFFICIENT, f"acr {acr!r} is not in the allow-list {list(self.values)}"
+                    INSUFFICIENT, f"the token's acr is not in the allow-list {list(self.values)}"
                 )
             return SecondFactor(True, acr, at, "claim")
         # kind == "claim"
@@ -235,9 +236,21 @@ class EvidenceRule:
         if not isinstance(seen, str) or seen not in self.values:
             raise AuthRefused(
                 INSUFFICIENT,
-                f"{self.claim} {seen!r} is not an accepted value {list(self.values)}",
+                f"the token's {self.claim} is not an accepted value {list(self.values)}",
             )
         return SecondFactor(True, seen, at, "claim")
+
+
+# Every RFC 8176 method name: the only `amr` values a refusal repeats.
+REGISTERED_METHODS = frozenset(FACTOR_KINDS) | {"mfa", "mca", "geo", "rba", "user", "wia"}
+
+
+def _methods(amr: list[str]) -> str:
+    """A rejected `amr` as a refusal may repeat it: its registered method names, and only the
+    count of any others (a signed claim may echo a submitted credential)."""
+    named = [m for m in amr if m in REGISTERED_METHODS]
+    others = len(amr) - len(named)
+    return f"{named}" + (f" (and {others} unregistered method(s))" if others else "")
 
 
 def _amr(claims: Mapping[str, Any]) -> list[str] | None:

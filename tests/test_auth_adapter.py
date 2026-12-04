@@ -278,7 +278,7 @@ def test_oidc_refuses_an_unlisted_acr(issuer: Issuer) -> None:
     for acr in ("urn:example:mfa:strong", "urn:example:pwd", "2"):
         error = refused(adapter(issuer, ACR), issuer, {"acr": acr})
         assert error.code == "second_factor_insufficient"
-        assert acr in error.reason
+        assert "acr" in error.reason and acr not in error.reason  # a rejected value: not repeated
 
 
 def test_oidc_refuses_an_unnamed_claim(issuer: Issuer) -> None:
@@ -964,3 +964,26 @@ def test_oidc_refusal_never_repeats_an_unverified_header_secret(issuer: Issuer) 
             provider.verify_id_token(f"{encoded}.{body}.{oidc_issuer.b64(b'x')}", nonce="n")
         assert secret not in caught.value.reason
         assert secret not in str(caught.value)
+
+
+def test_an_evidence_refusal_never_repeats_a_rejected_claim_value() -> None:
+    # A signed amr, acr or custom claim may echo a submitted credential: a refusal names only
+    # registered amr methods and never the rejected acr or claim value.
+    secret = "client-SECRET-1234"
+    src = "https://example.test/docs"
+    cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        ({"rule": "amr_mfa", "source": src}, {"amr": ["pwd", secret]}),
+        ({"rule": "amr_factor_kinds"}, {"amr": ["otp", secret]}),
+        ({"rule": "amr_mfa", "provider": "google", "source": src}, {"amr": [secret]}),
+        ({"rule": "amr_mfa", "provider": "entra", "source": src}, {"amr": ["mfa", secret]}),
+        ({"rule": "acr", "source": src, "values": ["phr"]}, {"acr": secret}),
+        ({"rule": "claim", "claim": "ext.mfa", "values": ["yes"]}, {"ext": {"mfa": secret}}),
+        ({"rule": "claim", "claim": "ext.mfa", "values": ["yes"]}, {"ext": {"mfa": [secret]}}),
+    ]
+    for rule, claims in cases:
+        with pytest.raises(AuthRefused) as caught:
+            EvidenceRule.parse(rule).evaluate(claims)
+        assert secret not in caught.value.reason and secret not in str(caught.value)
+    with pytest.raises(AuthRefused) as caught:
+        EvidenceRule.parse({"rule": "amr_mfa", "source": src}).evaluate({"amr": ["pwd", secret]})
+    assert "['pwd'] (and 1 unregistered method(s))" in caught.value.reason
