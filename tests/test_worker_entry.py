@@ -504,6 +504,27 @@ def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> Non
     assert entry._verdict(json.dumps(said), "a" * 40) == {"outcome": "approved", "head": "a" * 40}
 
 
+def test_credential_shaped_text_in_a_verdict_is_masked_before_it_is_printed() -> None:
+    """A credential the agent came by as it ran was named to no redaction: the result is printed
+    and written to the termination message before the lane masks the verdict, so the worker
+    masks credential-shaped text in approval evidence and finding text first, whole before the
+    cut (SY-REVIEW-VERDICT-RECORDED)."""
+    token = "ghp_" + "A1b2" * 10
+    said = {
+        "verdict": "approve",
+        "checked": [f"ran with {token}"],
+        "evidence": ["x" * 589 + " " + token, "password=hunter22"],
+    }
+    result = entry._verdict(json.dumps(said), "a" * 40, None, True)
+    printed = json.dumps(result)
+    assert "ghp_" not in printed and "hunter22" not in printed
+    assert result["checked"] == ["ran with ***"]
+    assert result["evidence"] == ["x" * 589 + " ***", "password=***"]
+    found = {"verdict": "findings", "findings": [{"key": "leak", "text": f"saw {token}"}]}
+    result = entry._verdict(json.dumps(found), "a" * 40, None, True)
+    assert result["findings"][0]["text"] == "saw ***"
+
+
 def test_findings_not_marked_redacted_are_reported_with_nothing_they_said() -> None:
     """Findings from an answer whose secrets were not all redacted (an older launcher named
     none, or a named file could not be read) may hold one in a key or a text: the result is

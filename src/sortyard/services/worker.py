@@ -128,6 +128,8 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from sortyard.lane.mask import masked
+
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
@@ -856,13 +858,16 @@ def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> 
     keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
     trailing entries are dropped (counted in `dropped`) until the result fits its budget. Only
     when `redacted`: otherwise the answer may still hold a secret, and the result is printed and
-    written to the termination message, so it carries the outcome alone (fail closed)."""
+    written to the termination message, so it carries the outcome alone (fail closed). Text shaped
+    like a credential (one the agent came by as it ran, so it was never named to be redacted) is
+    masked too, before the cut: the result is printed and written to the termination message
+    before the lane masks the verdict it keeps, and a cut credential would no longer match."""
     if not redacted:
         return {"outcome": "approved", "head": head}
     said = {
         # A NUL is dropped: PostgreSQL's JSONB cannot hold one, so the item could not record it.
         part: [
-            _no_surrogates(str(entry).replace("\x00", "").strip()[:TEXT_LIMIT])
+            _no_surrogates(masked(str(entry).replace("\x00", "")).strip()[:TEXT_LIMIT])
             for entry in verdict[part]
         ]
         for part in APPROVAL_EVIDENCE
@@ -918,7 +923,7 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     slug = _slug(key) if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": _no_surrogates(text.strip()[:limit])}
+    kept = {"key": slug, "text": _no_surrogates(masked(text).strip()[:limit])}
     if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
         kept["kind"] = finding["kind"]
     return kept
