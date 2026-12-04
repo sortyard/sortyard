@@ -87,6 +87,10 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The agent container is told which of its variables and files hold a secret (the lane's
+# secrets, a stored credential), by name and path only: its entry point removes their values
+# from the answer before sealing it, so a review's verdict never carries one.
+SECRET_NAMES_ENV, SECRET_FILES_ENV = "SORTYARD_SECRET_NAMES", "SORTYARD_SECRET_FILES"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -374,7 +378,8 @@ def manifest(
 
     Three containers of the lane's worker image share the workspace. `clone` (an init
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
-    holds neither, and alone gets the lane's declared secrets and the deadline (`LIMIT_ENV`).
+    holds neither, and alone gets the lane's declared secrets, the deadline (`LIMIT_ENV`) and
+    the names and paths of its secrets, whose values its entry point redacts from the answer.
     """
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
@@ -425,6 +430,15 @@ def manifest(
         for _ in mounted
     ]
 
+    # What the agent's entry point redacts from the answer: the secrets' names and files.
+    redacted = envs(
+        {
+            SECRET_NAMES_ENV: ",".join(secret["name"] for secret in lane_secrets),
+            SECRET_FILES_ENV: ":".join(mount["mountPath"] for mount in mounted),
+        }
+    )
+    limit = envs({LIMIT_ENV: str(deadline)})
+
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
         return {
             "name": step,
@@ -441,7 +455,7 @@ def manifest(
         "automountServiceAccountToken": False,
         "initContainers": [container(CLONE, holds_token, trusted)],
         "containers": [
-            container(AGENT, [*lane_secrets, {"name": LIMIT_ENV, "value": str(deadline)}], mounted),
+            container(AGENT, [*lane_secrets, *redacted, *limit], mounted),
             container(RESULT_CONTAINER, holds_token, trusted),
         ],
         "volumes": [

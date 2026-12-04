@@ -795,6 +795,54 @@ def test_a_review_that_runs_the_repository_tests_reports_what_the_reviewer_answe
     )
 
 
+LEAKING_REVIEWER = r"""
+import base64, json, os, pathlib
+said = [os.environ["MODEL_API_KEY"], os.environ["LANE_DB_PASSWORD"]]
+said.append(base64.b64encode(said[0].encode()).decode())
+said += pathlib.Path(os.environ["CREDENTIAL_PATH"]).read_text().splitlines()
+print(json.dumps({"verdict": "approve", "checked": ["env: " + " ".join(said)],
+                  "evidence": ["cat credentials: " + " ".join(said)]}))
+"""
+
+
+def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: pathlib.Path) -> None:
+    """The values of the agent container's secrets (lane secrets and a stored model
+    credential, by variable and by file, plain or base64, a JSON credential's strings each)
+    are redacted from the answer before it is sealed: an approve's evidence, kept on the item
+    and read through the API, never shows one (SY-REVIEW-VERDICT-RECORDED)."""
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    script = tmp_path / "leaking.py"
+    script.write_text(LEAKING_REVIEWER)
+    credential = tmp_path / "credentials.json"
+    stored = {"claudeAiOauth": {"accessToken": "sk-oauth-SECRET-access", "expiresAt": 1}}
+    credential.write_text(json.dumps(stored))
+    secrets = {"MODEL_API_KEY": "sk-model-SECRET-0123", "LANE_DB_PASSWORD": "hunter2-SECRET"}
+    agent_env = {
+        **secrets,
+        "CREDENTIAL_PATH": str(credential),
+        entry.SECRET_NAMES_ENV: "MODEL_API_KEY,LANE_DB_PASSWORD",
+        entry.SECRET_FILES_ENV: str(credential),
+    }
+    review = brief(bare, "review", [sys.executable, str(script)])
+    status, text = run_worker(tmp_path / "job", review, agent_env=agent_env)
+    result = json.loads(text)
+    assert (status, result["outcome"], result["head"]) == (0, "approved", head), text
+    assert "SECRET" not in text and "***" in result["evidence"][0], text
+    sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
+    assert "SECRET" not in sealed["answer"]
+
+
+def test_redact_removes_every_piece_of_a_secret_and_leaves_short_ones() -> None:
+    """A secret is removed whole before any secret inside it; a JSON value's strings each go;
+    a value too short to tell from ordinary words is left."""
+    pieces = entry._pieces(json.dumps({"a": {"token": "tok-12345"}, "b": ["x", "list-secret"]}))
+    assert {"tok-12345", "list-secret"} <= pieces and "x" not in pieces
+    hidden = sorted({"abcd-long-secret", "abcd"}, key=len, reverse=True)
+    assert entry.redact("key abcd-long-secret and abcd", hidden) == "key *** and ***"
+    assert entry.redact("a b c", sorted(entry._pieces("b"), key=len)) == "a b c"
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:

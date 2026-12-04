@@ -45,6 +45,8 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
+    SECRET_FILES_ENV,
+    SECRET_NAMES_ENV,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -1959,3 +1961,32 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
         brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
         assert brief["history"] == history
         assert "earlier build and fix rounds" in brief["text"]
+
+
+def test_the_agent_container_is_told_which_of_its_variables_and_files_are_secrets() -> None:
+    """The agent container names every secret it holds, by variable (lane secrets and a stored
+    credential set as one) and by file (a stored credential mounted), so its entry point
+    redacts their values from a review's answer (SY-REVIEW-VERDICT-RECORDED); the values
+    themselves are only ever referenced, and the other containers are told nothing."""
+    lane = replace(LANE, secrets=("DEPLOY_TOKEN",))
+    config = WorkerConfig(agents=AGENTS)
+    key = {"slot": "byos/claude/default", "secret": "s", "key": "k", "file": "creds.json"}
+    for credential, names, files in (
+        (
+            {**key, "path": "/home/agent/.claude/creds.json"},
+            "DEPLOY_TOKEN",
+            "/home/agent/.claude/creds.json",
+        ),
+        (
+            {**key, "file": "CLAUDE_CODE_OAUTH_TOKEN", "path": ""},
+            "DEPLOY_TOKEN,CLAUDE_CODE_OAUTH_TOKEN",
+            "",
+        ),
+    ):
+        chosen = {"agent": ["claude"], "secrets": [], "credential": credential}
+        pod = manifest("j", lane, config, 60, chosen=chosen)["spec"]["template"]["spec"]
+        containers = {c["name"]: c for c in [*pod["initContainers"], *pod["containers"]]}
+        told = {e["name"]: e.get("value") for e in containers["agent"]["env"]}
+        assert (told[SECRET_NAMES_ENV], told[SECRET_FILES_ENV]) == (names, files)
+        for other in ("clone", "push"):
+            assert SECRET_NAMES_ENV not in {e["name"] for e in containers[other]["env"]}

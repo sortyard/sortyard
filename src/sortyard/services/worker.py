@@ -33,8 +33,10 @@ GitHub token:
   one line holding a JSON object, `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
   `approved` (carrying the approve's `checked` and `evidence`, cut to fit), or `findings` with
-  the first finding's key as the one finding key. An answer
-  that cannot be read that way is a failed result, never an approval; so is an approve that
+  the first finding's key as the one finding key. The agent container's entry point removes
+  the values of its secrets (named in `SORTYARD_SECRET_NAMES` and `SORTYARD_SECRET_FILES`)
+  from the answer before sealing it, so no verdict carries one. An answer that cannot be
+  read that way is a failed result, never an approval; so is an approve that
   does not say what the reviewer checked (`checked`: the findings it looked for and ruled
   out) and what it ran to see it (`evidence`: commands and what they showed), each a list of
   non-empty text (SORTYARD-196, SY-V3-REVIEW-STEERING: a reviewer steered by the change
@@ -127,6 +129,14 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# The agent container's secrets, by variable name (comma-separated) and file path
+# (colon-separated), as the launcher names them; and the shortest piece of one that is redacted
+# from the answer (a shorter one would cut ordinary words out of it).
+SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
+    "SORTYARD_SECRET_NAMES",
+    "SORTYARD_SECRET_FILES",
+    4,
+)
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -186,6 +196,48 @@ def scrub(text: str, token: str) -> str:
     """`text` without the token, plain or as git sends it."""
     for hidden in (token, _basic(token)) if token else ():
         text = text.replace(hidden, "***")
+    return text
+
+
+def _pieces(value: str) -> set[str]:
+    """The pieces of a secret's value that are redacted: the value, each of its lines, and when
+    it is JSON (a credentials file) every string in it, as far as each is long enough."""
+    found = {value.strip(), *(line.strip() for line in value.splitlines())}
+    try:
+        stack: list[Any] = [json.loads(value)]
+    except ValueError:
+        stack = []
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            found.add(node.strip())
+        elif isinstance(node, Mapping):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return {piece for piece in found if len(piece) >= SECRET_SHORTEST}
+
+
+def _secrets() -> list[str]:
+    """What this container's secrets hold (`SECRET_NAMES_ENV`, `SECRET_FILES_ENV`), longest
+    first, so that a secret containing another is redacted whole."""
+    values = [os.environ.get(name, "") for name in os.environ.get(SECRET_NAMES_ENV, "").split(",")]
+    for path in filter(None, os.environ.get(SECRET_FILES_ENV, "").split(":")):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            values.append(pathlib.Path(path).read_text())
+    found: set[str] = set()
+    for value in values:
+        found |= _pieces(value)
+    return sorted(found, key=len, reverse=True)
+
+
+def redact(text: str, values: Sequence[str]) -> str:
+    """`text` with every one of `values` in it, plain or base64, replaced by `***`: a review's
+    answer goes into the item's record and is read through the API (SY-REVIEW-VERDICT-RECORDED),
+    which must never show a lane secret or a model credential the reviewer was given."""
+    for value in values:
+        for hidden in (value, base64.b64encode(value.encode()).decode()):
+            text = text.replace(hidden, "***")
     return text
 
 
@@ -707,6 +759,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
+        answer = redact(answer, _secrets())  # no secret of this container leaves in the answer
         sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
