@@ -203,7 +203,26 @@ def test_the_algorithm_must_be_on_the_allow_list(issuer: Issuer, clock: Clock) -
     issuer.add("ec1", kind="ec")
     token = issuer.sign(claims(), kid="ec1", alg="ES256")
     assert refused(adapter(issuer, clock), token) == "algorithm_not_allowed"
-    allowed = adapter(issuer, Clock(), algorithms=("RS256", "ES256"))
+    # Firebase's ID tokens are RS256 only; a generic issuer may allow ES256.
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, algorithms=("RS256", "ES256"))
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, algorithms=("ES256",))
+    generic = "https://issuer.example"
+    allowed = TokenVerifyingProvider(
+        TokenConfig(
+            issuer=generic,
+            audience=PROJECT,
+            jwks_url=FIREBASE_JWKS_URL,
+            algorithms=("RS256", "ES256"),
+            second_factor_claim="firebase.sign_in_second_factor",
+            second_factor_values=("totp",),
+        ),
+        fetch=issuer.fetch,
+        clock=Clock(),
+        monotonic=Clock(),
+    )
+    token = issuer.sign(claims(iss=generic), kid="ec1", alg="ES256")
     assert allowed.complete(token).principal.subject == "user-1"
     # An HMAC token made with the public key as its secret is never considered.
     head = b64(json.dumps({"alg": "HS256", "kid": "k1"}).encode())
@@ -394,6 +413,62 @@ def test_firebase_requires_a_string_audience_iat_and_auth_time(
     assert refused(provider, issuer.sign(claims(aud=[PROJECT]))) == "wrong_audience"
     assert refused(provider, issuer.sign(claims(iat=None))) == "missing_claim"
     assert refused(provider, issuer.sign(claims(auth_time=None))) == "missing_claim"
+
+
+def test_firebase_s_auth_time_is_checked_whatever_the_factor_time_claim(
+    issuer: Issuer, clock: Clock
+) -> None:
+    # The factor's time is Firebase's auth_time and nothing else.
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, second_factor_at_claim="iat")
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, second_factor_at_claim=None)
+    provider = adapter(issuer, clock)
+    assert refused(provider, issuer.sign(claims(auth_time=NOW + 3600))) == "not_yet_valid"
+    assert refused(provider, issuer.sign(claims(auth_time="soon"))) == "malformed"
+
+
+def test_a_key_set_fetch_is_all_or_nothing(issuer: Issuer, clock: Clock) -> None:
+    # A huge max-age is no error (taken as 2**31 s, then capped by the configured hour), and
+    # headers that cannot be read leave neither keys nor a reset time behind.
+    headers: dict[str, Any] = {"Cache-Control": "max-age=" + "9" * 400}
+
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), headers)
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+    def fresh(kid: str = "k1") -> str:
+        return issuer.sign(
+            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
+        )
+
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    clock.now += 3599
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == 1
+    clock.now += 1
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    headers = {"Cache-Control": object()}  # unreadable: published as never trusted after
+    assert provider.complete(fresh("k2")).principal.subject == "user-1"
+    assert issuer.fetches == 2
+    assert refused(provider, fresh("k2")) == "unknown_kid"
+    assert refused(provider, fresh()) == "unknown_kid"
+
+
+def test_keys_that_may_not_be_cached_serve_only_the_lookup_that_fetched_them(
+    issuer: Issuer, clock: Clock
+) -> None:
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), {"Cache-Control": "no-store"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    assert provider.complete(token).principal.subject == "user-1"
+    # A second lookup at the same clock reading did not fetch them: it is refused.
+    assert refused(provider, token) == "unknown_kid"
+    assert issuer.fetches == 1
 
 
 def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -> None:
@@ -608,3 +683,8 @@ def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
     assert response_lifetime({"Date": date, "Expires": "0"}) == 0
     # The configured lifetime caps a longer one (checked in KeySet: min of the two).
     assert response_lifetime({"Cache-Control": "max-age=999999"}) == 999999
+    assert response_lifetime({"Cache-Control": "max-age=" + "9" * 400}) == 2**31
+    assert response_lifetime({"Cache-Control": "max-age=999999", "Age": "9" * 400}) == 0
+    # A directive given twice with different values is unreadable: 0.
+    assert response_lifetime({"Cache-Control": "max-age=999999, max-age=60"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=60, max-age=60"}) == 60

@@ -23,8 +23,9 @@ path) and `_SECOND_FACTOR_VALUES` (comma-separated); with either, `_TENANT_CLAIM
 A configuration whose issuer is Firebase's is held to Firebase's rules however it was made
 (`firebase()`, the preset or the generic settings): the ID-token issuer only (the session-cookie
 issuer is never trusted), the project as audience, the `firebase.tenant` claim with trusted
-tenants named, the session-cookie issuer refused by name, `securetoken`'s key set; and its
-tokens must carry the audience as a string, `iat` and `auth_time`.
+tenants named, the session-cookie issuer refused by name, `securetoken`'s key set, RS256
+alone, `auth_time` as the factor's time; and its tokens must carry the audience as a string,
+`iat` and `auth_time`, neither in the future.
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ FIREBASE_ID_TOKEN_HOST = "securetoken.google.com"
 FIREBASE_SESSION_COOKIE_HOST = "session.firebase.google.com"
 FIREBASE_TENANT_CLAIM = "firebase.tenant"
 FIREBASE_SECOND_FACTOR_CLAIM = "firebase.sign_in_second_factor"
+# Firebase signs its ID tokens with RS256 only: no other algorithm is a Firebase ID token's.
+FIREBASE_ALGORITHMS = ("RS256",)
 PREFIX = "SORTYARD_AUTH_TOKEN_"
 
 
@@ -159,6 +162,10 @@ class TokenConfig:
             )
         if self.audience != project:
             raise ConfigError("audience: a Firebase ID token's audience is its project id")
+        if tuple(sorted(set(self.algorithms))) != FIREBASE_ALGORITHMS:
+            raise ConfigError(
+                f"algorithms: Firebase ID tokens are {', '.join(FIREBASE_ALGORITHMS)} only"
+            )
         if self.jwks_url != FIREBASE_JWKS_URL:
             raise ConfigError(f"jwks_url: Firebase ID tokens are signed by {FIREBASE_JWKS_URL}")
         if self.tenant_claim != FIREBASE_TENANT_CLAIM:
@@ -175,6 +182,9 @@ class TokenConfig:
             raise ConfigError(
                 f"second_factor_claim: Firebase's second factor is {FIREBASE_SECOND_FACTOR_CLAIM}"
             )
+        # When the factor was used is the sign-in's `auth_time`, never another claim.
+        if self.second_factor_at_claim != "auth_time":
+            raise ConfigError("second_factor_at_claim: Firebase's sign-in time is auth_time")
         unknown = sorted(set(self.second_factor_values) - set(FIREBASE_SECOND_FACTORS))
         if unknown:
             raise ConfigError(
@@ -197,7 +207,7 @@ def firebase(
         "issuer": f"https://securetoken.google.com/{project}",
         "audience": project,
         "jwks_url": FIREBASE_JWKS_URL,
-        "algorithms": ("RS256",),
+        "algorithms": FIREBASE_ALGORITHMS,
         "second_factor_claim": FIREBASE_SECOND_FACTOR_CLAIM,
         "second_factor_values": second_factor_values,
         "tenant_claim": "firebase.tenant",
@@ -241,32 +251,43 @@ def _fetch(url: str) -> Fetched:
         return Fetched(body, headers)
 
 
+# RFC 9111 §1.2.2: a delta-seconds past 2**31 is taken as 2**31 (and a huge one is no error).
+_MAX_DELTA = 2**31
+
+
 def _seconds(value: str) -> int | None:
     value = value.strip().strip('"')
-    return int(value) if value.isascii() and value.isdigit() else None
+    if not (value.isascii() and value.isdigit()):
+        return None
+    digits = value.lstrip("0")
+    return _MAX_DELTA if len(digits) > 10 else min(int(digits or "0"), _MAX_DELTA)
 
 
 def response_lifetime(headers: Mapping[str, str]) -> float | None:
     """How long the response may be used, from its headers (RFC 9111 §4.2.1, a private cache):
     `no-store` or `no-cache` is 0, else `max-age` less `Age`, else `Expires` less `Date`. A
-    directive that cannot be read is 0, never longer. None: the headers say nothing."""
+    directive that cannot be read, or that is given twice with different values, is 0, never
+    longer. None: the headers say nothing."""
     found = {name.lower(): value for name, value in headers.items()}
-    directives: dict[str, str | None] = {}
+    directives: dict[str, set[str | None]] = {}
     for part in found.get("cache-control", "").split(","):
         name, _, value = part.partition("=")
         if name.strip():
-            directives.setdefault(name.strip().lower(), value if "=" in part else None)
+            directives.setdefault(name.strip().lower(), set()).add(
+                value.strip() if "=" in part else None
+            )
     if "no-store" in directives or "no-cache" in directives:
         return 0.0
     age = _seconds(found.get("age", "0")) or 0
     if "max-age" in directives:
-        max_age = _seconds(directives["max-age"] or "")
+        values = directives["max-age"]
+        max_age = _seconds(next(iter(values)) or "") if len(values) == 1 else None
         return 0.0 if max_age is None else float(max(0, max_age - age))
     if "expires" in found:
         try:
             expires = email.utils.parsedate_to_datetime(found["expires"])
             date = email.utils.parsedate_to_datetime(found.get("date", ""))
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError, OverflowError):
             return 0.0
         if expires.tzinfo is None or date.tzinfo is None:
             return 0.0
@@ -298,28 +319,34 @@ class KeySet:
         self._attempted_at: float | None = None  # the last fetch, successful or not
         self._lock = threading.Lock()
 
-    def _refresh(self, now: float) -> None:
+    def _refresh(self, now: float) -> bool:
+        """Fetch the set again; True when it was fetched and published. The keys, their time
+        and their lifetime are all read first and published together, or none of them is."""
         self._attempted_at = now
         try:
             response = self._fetch(self._config.jwks_url)
             if not isinstance(response, Fetched):
                 response = Fetched(response)
             document = json.loads(response.body)
-        except Exception:  # unreachable or not JSON: the keys we had age out as they would
-            return
-        keys = document.get("keys") if isinstance(document, dict) else None
-        if not isinstance(keys, list):
-            return
-        self._keys = {
-            key["kid"]: key
-            for key in keys
-            if isinstance(key, dict) and isinstance(key.get("kid"), str)
-        }
-        self._fetched_at = now
-        lifetime = response_lifetime(response.headers)
-        self._lifetime = float(self._config.jwks_max_age_seconds)
-        if lifetime is not None:
-            self._lifetime = min(self._lifetime, lifetime)
+            keys = document.get("keys") if isinstance(document, dict) else None
+            if not isinstance(keys, list):
+                return False
+            published = {
+                key["kid"]: key
+                for key in keys
+                if isinstance(key, dict) and isinstance(key.get("kid"), str)
+            }
+            lifetime = float(self._config.jwks_max_age_seconds)
+            try:
+                from_headers = response_lifetime(response.headers)
+            except Exception:  # headers that cannot be read: no longer than this verification
+                from_headers = 0.0
+            if from_headers is not None:
+                lifetime = min(lifetime, from_headers)
+        except Exception:  # unreachable or not a key set: the keys we had age out as they would
+            return False
+        self._keys, self._fetched_at, self._lifetime = published, now, lifetime
+        return True
 
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -331,12 +358,12 @@ class KeySet:
                 self._attempted_at is None
                 or now - self._attempted_at >= config.jwks_min_refetch_seconds
             )
-            if may_fetch and (stale or kid not in self._keys):
-                self._refresh(now)
-            # Fetched just now, the keys serve this verification whatever their lifetime.
-            if self._fetched_at is None or (
-                self._fetched_at != now and now - self._fetched_at >= self._lifetime
-            ):
+            fetched = may_fetch and (stale or kid not in self._keys) and self._refresh(now)
+            # Fetched by this lookup, the keys serve this verification whatever their lifetime;
+            # another lookup, even at the same clock reading, has them only while they live.
+            if fetched:
+                return self._keys.get(kid)
+            if self._fetched_at is None or now - self._fetched_at >= self._lifetime:
                 self._keys = {}
             return self._keys.get(kid)
 
@@ -426,11 +453,14 @@ class TokenVerifyingProvider:
             raise AuthRefused("expired", f"expired at {_at(expires).isoformat()}")
         not_before = _number(claims, "nbf")
         issued = _number(claims, "iat")
+        # Firebase's sign-in time is required and checked here, whatever the factor's time
+        # claim; elsewhere `auth_time` is only checked as that claim.
+        signed_in = _number(claims, "auth_time") if firebase_token else None
         if firebase_token:
-            for name in ("iat", "auth_time"):
-                if _number(claims, name) is None:
+            for name, value in (("iat", issued), ("auth_time", signed_in)):
+                if value is None:
                     raise AuthRefused("missing_claim", name)
-        for name, value in (("nbf", not_before), ("iat", issued)):
+        for name, value in (("nbf", not_before), ("iat", issued), ("auth_time", signed_in)):
             if value is not None and value > now + leeway:
                 raise AuthRefused("not_yet_valid", f"{name} is in the future")
         subject = claims.get("sub")
