@@ -517,6 +517,14 @@ class _Adapter:
     ) -> Observation:
         raise NotImplementedError
 
+    def _red(
+        self, call: Payload, token: Token, target: Target, pull: Pull, names: list[str]
+    ) -> dict[str, Any]:
+        """A red head's finding, failed checks and what they said (a port's `failed_output`)."""
+        read = getattr(self._port, "failed_output", lambda *_: "output unavailable: not read")
+        said = read(token, target.repository, pull.head, names, call)
+        return {"finding": CHECKS_FAILED + ", ".join(names), "failed": names, "output": said}
+
     def _checks(
         self, token: Token, target: Target, pull: Pull
     ) -> tuple[str, list[str], dict[str, bool]]:
@@ -572,12 +580,8 @@ class CiAdapter(_Adapter):
         ):
             return _waiting("red: branch updated from its base", failed=names, **named, **seen)
         if state == "red":
-            # What the failed checks said: a call beyond `GitHub` (services.check_output has it).
-            read = getattr(self._port, "failed_output", lambda *_: "output unavailable: not read")
-            said = read(token, target.repository, pull.head, names, call)
-            finding = CHECKS_FAILED + ", ".join(names)
             return Observation(
-                "red", {**seen, **named, "finding": finding, "failed": names, "output": said}
+                "red", {**seen, **named, **self._red(call, token, target, pull, names)}
             )
         if state == "pending":
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
@@ -589,10 +593,9 @@ class CiAdapter(_Adapter):
 class MergeAdapter(_Adapter):
     """The `merge-adapter` owner of `merging`.
 
-    Nothing waits here on something that cannot clear by itself: a head with new commits
-    answers `moved` (back to checking and review), and what only a change to the pull request
-    can clear answers `conflict` with a finding that is the same on every look, so the fix
-    sees it come back in its history (SY-DEC-034; the repeat-finding limit, to version 6).
+    Nothing waits here on what cannot clear by itself: new commits answer `moved` (back to
+    checking and review); what only a change can clear, `conflict` with a finding the same on
+    every look (SY-DEC-034), and a red head's check output as checking gives it to the fix.
     """
 
     def __init__(
@@ -646,8 +649,7 @@ class MergeAdapter(_Adapter):
         if pull.mergeable is None or pull.mergeable_state == "unknown":
             return _waiting("GitHub has not said yet whether it merges", **seen)
         behind = pull.mergeable_state == "behind"
-        # The refusals counted before this observation; none once it requests a branch update,
-        # whatever GitHub answers to it.
+        # The refusals counted before this look; none once it requests a branch update at all.
         before = stay.get(REFUSALS)
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
             before = {"head": pull.head, "count": 0}
@@ -657,7 +659,9 @@ class MergeAdapter(_Adapter):
                 return _waiting("branch update under way", **seen)
         state, names, named = self._checks(token, target, pull)
         if state == "red":
-            return self._stuck(CHECKS_FAILED + ", ".join(names), **named, **seen)
+            return Observation(
+                "conflict", {**seen, **named, **self._red(call, token, target, pull, names)}
+            )
         if state == "pending":
             return _waiting("checks pending on the head to merge", **seen)
         if pull.mergeable_state not in MERGEABLE_STATES:
@@ -674,11 +678,9 @@ class MergeAdapter(_Adapter):
                 return Observation("merged", {**seen, "sha": now.merge_sha})
             if now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
-            # The same head, refused: the next observation evaluates the pull request from the
-            # start (a conflict, behind, unknown, or clean and merged again). Only the same head
-            # refused REFUSED_LIMIT times in a row, with no branch update between, is a finding.
-            # The count is the stay's (saved by `count`), never this adapter's. Without a store
-            # it is what the call's detail carried, plus this refusal.
+            # The same head refused: the next look starts over. Only REFUSED_LIMIT refusals of it in
+            # a row, no branch update between, are a finding; counted by the stay (`count`), or
+            # without a store from the call's detail, plus this refusal.
             count = self._count(call, REFUSALS, pull.head, error.said)
             if count is None:
                 count = 0
