@@ -262,7 +262,8 @@ def _approval(verdict: Mapping[str, Any], head: str) -> dict[str, Any]:
     keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
     trailing entries are dropped (counted in `dropped`) until the result fits its budget."""
     said = {
-        part: [str(entry).strip()[:TEXT_LIMIT] for entry in verdict[part]]
+        # A NUL is dropped: PostgreSQL's JSONB cannot hold one, so the item could not record it.
+        part: [str(entry).replace("\x00", "").strip()[:TEXT_LIMIT] for entry in verdict[part]]
         for part in APPROVAL_EVIDENCE
     }
     result: dict[str, Any] = {"outcome": "approved", "head": head, **said}
@@ -287,7 +288,7 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
         said = verdict.get(part)
         if not isinstance(said, list) or not said:
             raise WorkerError(f"the review approves with no {part}: it is not an approval")
-        if not all(isinstance(entry, str) and entry.strip() for entry in said):
+        if not all(isinstance(entry, str) and entry.replace("\x00", "").strip() for entry in said):
             raise WorkerError(f"the review approves with an empty {part}: not an approval")
 
 

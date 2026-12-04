@@ -506,15 +506,20 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 
 def _bounded(entries: Any) -> list[Any]:
     """A list of the worker's answer as the item keeps it: at most `VERDICT_ENTRIES` entries,
-    each string in it cut to `VERDICT_TEXT` characters (a finding's key and text too)."""
+    each string in it cut to `VERDICT_TEXT` characters (a finding's key and text too), with no
+    NUL (PostgreSQL's JSONB cannot hold one: the transition carrying it could not be recorded)."""
     if not isinstance(entries, list):
         return []
+
+    def text(value: Any) -> str:
+        return str(value).replace("\x00", "")[:VERDICT_TEXT]
+
     kept: list[Any] = []
     for entry in entries[:VERDICT_ENTRIES]:
         if isinstance(entry, Mapping):
-            kept.append({str(k)[:VERDICT_TEXT]: str(v)[:VERDICT_TEXT] for k, v in entry.items()})
+            kept.append({text(k): text(v) for k, v in entry.items()})
         else:
-            kept.append(str(entry)[:VERDICT_TEXT])
+            kept.append(text(entry))
     return kept
 
 

@@ -1293,6 +1293,11 @@ _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
     "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
+    # The verdict of the item's last closed review, kept on that reviewing stay's run.
+    "       (SELECT v.detail -> 'verdict' FROM sortyard.item_run AS v"
+    "         WHERE (v.workspace_id, v.item_id) = (i.workspace_id, i.id)"
+    "           AND jsonb_typeof(v.detail -> 'verdict') = 'object'"
+    "         ORDER BY v.sequence DESC LIMIT 1) AS review_verdict,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"
     "       ARRAY(SELECT l.item_id FROM sortyard.item_link AS l"

@@ -96,6 +96,31 @@ def _verdict_of(left: Any) -> dict[str, Any]:
     return {"verdict": left["verdict"]} if isinstance(left, Mapping) and "verdict" in left else {}
 
 
+# The current run's provider and model, which the reviewer of a closing review stay ran on.
+_REVIEWER = (
+    "SELECT r.detail ->> 'provider', r.detail ->> 'model' FROM sortyard.item AS i"
+    " JOIN sortyard.item_run AS r"
+    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
+    " WHERE i.workspace_id = %s AND i.id = %s"
+)
+
+
+def _with_reviewer(conn: Conn, transition: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`transition`, its verdict naming the reviewer (`reviewer`: the `provider` and `model`
+    the closing stay's run recorded) when it carries one and the run recorded either."""
+    left = transition.get("left_detail")
+    verdict = left.get("verdict") if isinstance(left, Mapping) else None
+    if not isinstance(verdict, Mapping) or "reviewer" in verdict:
+        return transition
+    row = conn.execute(_REVIEWER, (transition["tenant"], transition["item"])).fetchone()
+    provider, model = row or (None, None)
+    named = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
+    if not named:
+        return transition
+    assert isinstance(left, Mapping)
+    return {**transition, "left_detail": {**left, "verdict": {**verdict, "reviewer": named}}}
+
+
 def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
     """The ledger Event (spec/event.schema.json, less the seq the ledger assigns) of a transition.
 
@@ -185,8 +210,13 @@ class Ledger:
             )
 
     def record(self, transition: Mapping[str, Any]) -> None:
-        """The item workflow's record step: the item row, its runs and its Event, together."""
+        """The item workflow's record step: the item row, its runs and its Event, together.
+
+        A transition that closes a reviewing stay with a verdict names the reviewer on it: the
+        provider and model its run was recorded with, when it was (SY-REVIEW-VERDICT-RECORDED).
+        """
         with self._connect() as conn:
+            transition = _with_reviewer(conn, transition)
             conn.execute(
                 "SELECT sortyard.record_item_transition(%s, %s)",
                 (Jsonb(dict(transition)), Jsonb(event_for(transition))),

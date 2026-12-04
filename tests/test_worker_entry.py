@@ -469,6 +469,11 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
     kept = len(result["checked"]) + len(result["evidence"])
     assert result["dropped"] == 80 - kept
     assert all(len(entry) <= 600 for entry in result["checked"] + result["evidence"])
+    # A NUL cannot be kept in PostgreSQL's JSONB: it is dropped, so the item can record it.
+    nul = {"verdict": "approve", "checked": ["ruled\u0000 out"], "evidence": ["ran\u0000"]}
+    assert entry._verdict(json.dumps(nul), "a" * 40)["checked"] == ["ruled out"]
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(json.dumps({**nul, "evidence": ["\u0000"]}), "a" * 40)
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:

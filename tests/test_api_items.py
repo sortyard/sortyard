@@ -80,13 +80,19 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     start = datetime.now(UTC) - timedelta(hours=2)
     at = [start + timedelta(minutes=n) for n in range(6)]
     enter(ledger, "R", 1, "admitted", None, at[0])
+    assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] is None
     enter(ledger, "R", 2, "reviewing", "admitted", at[1], detail={"head": HEAD})
     left = {"verdict": found}
     enter(ledger, "R", 3, "fixing", "reviewing", at[2], outcome="findings", left_detail=left)
-    enter(ledger, "R", 4, "reviewing", "fixing", at[3], detail={"head": HEAD})
+    named = {"head": HEAD, "provider": "claude", "model": "opus"}  # as the runtime records it
+    enter(ledger, "R", 4, "reviewing", "fixing", at[3], detail=named)
+    # getItem has no verdict until a review closed with one; then the last one's.
+    assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] == found
     closed = {"verdict": approve}
     enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
 
+    # The verdict names the reviewer its stay's run recorded (provider and model).
+    reviewed = {**approve, "reviewer": {"provider": "claude", "model": "opus"}}
     timeline = api.ws("GET", "/items/R/timeline", "viewer")
     assert timeline.status == 200, timeline.body
     said = [
@@ -98,7 +104,7 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
         ("admitted", "reviewing", None),
         ("reviewing", "fixing", found),
         ("fixing", "reviewing", None),
-        ("reviewing", "merging", approve),
+        ("reviewing", "merging", reviewed),
     ]
     # The reviewing stays' runs keep it in their outcome detail too.
     with psycopg.connect(api.conninfo) as conn:
@@ -109,5 +115,8 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
                 (WS, "R"),
             ).fetchall()
         )
-    assert runs[2]["verdict"] == found and runs[4]["verdict"] == approve
+    assert runs[2]["verdict"] == found and runs[4]["verdict"] == reviewed
     assert "verdict" not in (runs[5] or {})
+    item = api.ws("GET", "/items/R", "viewer")
+    assert item.status == 200, item.body
+    assert item.body["review_verdict"] == reviewed and "verdict" not in item.body["detail"]

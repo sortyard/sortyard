@@ -588,6 +588,10 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     assert kept["verdict"] == "findings" and kept["source"] == WORKER_OUTPUT
     assert len(kept["findings"]) == 50
     assert kept["findings"][0] == {"key": "k" * 2000, "text": "t" * 2000, "kind": "security"}
+    # No NUL reaches the detail: PostgreSQL's JSONB could not record the transition.
+    nul = result("approved", checked=["a\u0000b"], evidence=[{"x\u0000": "y\u0000"}])
+    held = outcome_of("reviewing", nul, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert held["checked"] == ["ab"] and held["evidence"] == [{"x": "y"}]
     # A verify round's report carries no verdict of its own: its findings are judged there.
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
