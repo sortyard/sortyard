@@ -442,7 +442,7 @@ function ProviderCard({
                   A subscription named {slug} already exists — pick another name.
                 </span>
               )}
-              {slug !== "" && !taken && slug !== newName.trim() && (
+              {slug !== "" && slug !== newName && (
                 <span className="w-full text-slate-500 dark:text-slate-400">Will be stored as: {slug}</span>
               )}
             </form>

@@ -212,6 +212,9 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
     assert r.status == 201 and r.body["name"] == "upper", r.body
     r = api.ws("PUT", "/credentials/byok/openai/-dash", "admin", body)
     assert r.status == 201 and r.body["name"] == "dash", r.body
+    # A name that is already a stored name is stored as itself, never collapsed.
+    r = api.ws("PUT", "/credentials/byok/openai/team--blue", "admin", body)
+    assert r.status == 201 and r.body["name"] == "team--blue", r.body
     assert "default" not in names(api, "byok/openai")
 
 

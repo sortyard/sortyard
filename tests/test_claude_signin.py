@@ -163,6 +163,7 @@ def test_a_typed_name_is_stored_under_its_slug(api: Api) -> None:
     assert api.ws("POST", START, "admin", {"name": "!!!"}).status == 422
 
 
+@requires_postgres
 def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_stops_the_job(
     api: Api,
 ) -> None:

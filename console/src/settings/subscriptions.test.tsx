@@ -408,9 +408,10 @@ test("another subscription is added under the slug of the typed name, and a take
   fireEvent.click(claude.getByRole("button", { name: "Add another subscription" }));
   const name = claude.getByLabelText("Name of the new subscription");
   const signIn = () => claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement;
-  fireEvent.change(name, { target: { value: "old" } });
+  fireEvent.change(name, { target: { value: "Old" } });
   expect(signIn().disabled).toBe(true);
   expect(claude.getByText("A subscription named old already exists — pick another name.")).toBeTruthy();
+  expect(claude.getByText("Will be stored as: old")).toBeTruthy();
   fireEvent.change(name, { target: { value: "!!!" } });
   expect(signIn().disabled).toBe(true);
   expect(claude.getByText("That name has no letters or digits — type a name with at least one.")).toBeTruthy();

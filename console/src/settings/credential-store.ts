@@ -79,6 +79,7 @@ export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
  * nothing usable remains. A typed name is normalized, never refused for its shape.
  */
 export function slugifyCredentialName(typed: string): string {
+  if (NAME.test(typed)) return typed; // a stored name, addressed unchanged
   let slug = typed
     .trim()
     .toLowerCase()

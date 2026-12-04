@@ -270,7 +270,7 @@ function KindCard({
             {name && !nameOk && (
               <p className="text-sm text-red-600 dark:text-red-400">That name has no letters or digits — type a name with at least one.</p>
             )}
-            {slug !== "" && !exists && slug !== name.trim() && (
+            {slug !== "" && slug !== name && (
               <p className="text-sm text-slate-500 dark:text-slate-400">Will be stored as: {slug}</p>
             )}
             {exists && <p className="text-sm text-red-600 dark:text-red-400">{slug} is set already: use Rotate {slug}.</p>}
