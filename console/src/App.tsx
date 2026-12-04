@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
 import { Overview } from "./shell/Overview";
@@ -35,7 +35,7 @@ export function App() {
   // The stored theme is applied here, at the frame: the sign-in screen renders
   // before the shell exists, so a theme only the shell applies never reaches it.
   // The shell's own effect keeps it current from the toggle.
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.classList.toggle("dark", initialTheme() === "dark");
   }, []);
 

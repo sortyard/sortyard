@@ -30,12 +30,12 @@ import {
 
 const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex (ChatGPT)" };
 const STATE: Record<string, { label: string; className: string }> = {
-  valid: { label: "Working", className: "border-green-300 bg-green-50 text-green-800" },
-  expiring: { label: "Expiring soon", className: "border-amber-300 bg-amber-50 text-amber-800" },
-  "refresh-failed": { label: "Refresh failed", className: "border-red-300 bg-red-50 text-red-800" },
-  expired: { label: "Expired", className: "border-red-300 bg-red-50 text-red-800" },
+  valid: { label: "Working", className: "border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950 dark:text-green-200" },
+  expiring: { label: "Expiring soon", className: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" },
+  "refresh-failed": { label: "Refresh failed", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
+  expired: { label: "Expired", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
   unknown: { label: "Unknown", className: "" },
-  missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800" },
+  missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
 };
 const DEFAULT_NAME = "default";
 // The roles that sign a subscription in and remove one: startCodexSignIn's, startClaudeSignIn's
@@ -92,13 +92,13 @@ function CredentialRow({
         </span>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-        <dt className="text-slate-500">Signed in as</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Signed in as</dt>
         <dd>{c.signed_in_as ?? "—"}</dd>
-        <dt className="text-slate-500">Access until</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Access until</dt>
         <dd>{when(c.access_expires_at)}</dd>
-        <dt className="text-slate-500">Last refresh</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Last refresh</dt>
         <dd>{when(c.last_success)}</dd>
-        <dt className="text-slate-500">Updated</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Updated</dt>
         <dd>
           {when(c.updated_at)}
           {writer !== undefined && ` by ${who(writer)}`}
@@ -106,7 +106,7 @@ function CredentialRow({
       </dl>
       {c.reason && <p className="text-xs text-slate-600 dark:text-slate-300">{c.reason}</p>}
       {c.state === "unknown" && (
-        <p className="text-xs text-slate-500">Set without a sign-in here, so its expiry is not known.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Set without a sign-in here, so its expiry is not known.</p>
       )}
       {error && (
         <Alert variant="destructive">
@@ -256,7 +256,7 @@ function SignInPanel({
               </a>
               , approve, and paste the code it shows here.
             </p>
-            <label htmlFor={codeId} className="text-slate-500">
+            <label htmlFor={codeId} className="text-slate-500 dark:text-slate-400">
               Code from Claude
             </label>
             <Input
@@ -284,8 +284,8 @@ function SignInPanel({
             : "Waiting for the sign-in…"}
         </p>
       )}
-      {note && <p className="text-xs text-amber-700">{note}</p>}
-      <p className="text-xs text-slate-500">Writes the credential {flow.name}. Expires {when(flow.expires_at)}.</p>
+      {note && <p className="text-xs text-amber-700 dark:text-amber-400">{note}</p>}
+      <p className="text-xs text-slate-500 dark:text-slate-400">Writes the credential {flow.name}. Expires {when(flow.expires_at)}.</p>
       <div>
         <Button size="sm" variant="outline" onClick={stop}>
           Cancel sign-in
@@ -419,7 +419,7 @@ function ProviderCard({
               }}
             >
               <span className="flex flex-col gap-1">
-                <label htmlFor={nameId} className="text-slate-500">
+                <label htmlFor={nameId} className="text-slate-500 dark:text-slate-400">
                   Name of the new subscription
                 </label>
                 <Input id={nameId} value={newName} onChange={(e) => setNewName(e.target.value.trim())} />
@@ -431,7 +431,7 @@ function ProviderCard({
                 Back
               </Button>
               {newName && !nameOk && (
-                <span className="w-full text-amber-700">
+                <span className="w-full text-amber-700 dark:text-amber-400">
                   A new name: lowercase letters, digits and hyphens, up to 40.
                 </span>
               )}
@@ -485,7 +485,7 @@ export function Subscriptions({ session }: { session: Session }) {
         </AlertDescription>
       </Alert>
     );
-  if (!data) return <p className="text-sm text-slate-500">Loading…</p>;
+  if (!data) return <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>;
   return (
     <div className="flex flex-col gap-4">
       {error && (
@@ -499,7 +499,7 @@ export function Subscriptions({ session }: { session: Session }) {
         </Alert>
       )}
       {!canEdit && (
-        <p className="text-xs text-slate-500">Only a workspace admin or operator can sign in or remove a subscription.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Only a workspace admin or operator can sign in or remove a subscription.</p>
       )}
       {data.items.map((s) => (
         <ProviderCard

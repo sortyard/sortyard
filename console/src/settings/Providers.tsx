@@ -135,16 +135,16 @@ function StageCard({
               </Select>
             </div>
           </div>
-          {!modelOk && <p className="text-red-600">A model is letters, digits and . _ : / - (up to 128).</p>}
+          {!modelOk && <p className="text-red-600 dark:text-red-400">A model is letters, digits and . _ : / - (up to 128).</p>}
           {entry.applied ? (
-            <p className="text-xs text-slate-500">In effect: worker Jobs of this stage run on it.</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">In effect: worker Jobs of this stage run on it.</p>
           ) : (
             <p className="text-xs text-amber-700 dark:text-amber-400">
               Not in effect{entry.reason ? `: ${entry.reason}` : "."}
             </p>
           )}
           {entry.source === "stored" && entry.updated_at && (
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Updated by {who(entry.updated_by)} at {when(entry.updated_at)}
             </p>
           )}
@@ -204,7 +204,7 @@ export function Providers({ session }: { session: Session }) {
           </Button>
         </Alert>
       )}
-      {!entries && !failed && <p className="text-sm text-slate-500">Loading…</p>}
+      {!entries && !failed && <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>}
       {entries && (
         <div className="grid gap-4 lg:grid-cols-2">
           {entries.map((e) => (

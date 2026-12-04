@@ -186,7 +186,7 @@ export const TextComponent = define("Text", { text: Text }, (p) => (
 
 export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optional() }, (p) => (
   <div className="flex flex-col gap-0.5">
-    <span className="text-xs text-slate-500">
+    <span className="text-xs text-slate-500 dark:text-slate-400">
       <InertText value={p.label} />
     </span>
     <span className="break-words text-2xl font-semibold">
@@ -203,9 +203,9 @@ export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optio
 const TONE_VARIANT = { neutral: "default", info: "outline", success: "default", warning: "default", danger: "destructive" } as const;
 const TONE_CLASS: Record<string, string> = {
   neutral: "",
-  info: "border-sky-200 bg-sky-50 text-sky-800",
-  success: "border-emerald-200 bg-emerald-50 text-emerald-800",
-  warning: "border-amber-200 bg-amber-50 text-amber-900",
+  info: "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-200",
+  success: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+  warning: "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200",
   danger: "",
 };
 
@@ -322,8 +322,8 @@ export const Link = define(
 // --- Timeline: a task's chain on one timeline (DESIGN §6.0). ---
 
 const STATUS_TONE: Record<string, { label: string; variant: "default" | "outline" | "destructive"; cls: string }> = {
-  running: { label: "running", variant: "outline", cls: "border-sky-200 bg-sky-50 text-sky-800" },
-  done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800" },
+  running: { label: "running", variant: "outline", cls: "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-200" },
+  done: { label: "done", variant: "default", cls: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" },
   error: { label: "error", variant: "destructive", cls: "" },
   pending: { label: "pending", variant: "default", cls: "" },
   absent: { label: "not recorded", variant: "outline", cls: "text-slate-500 dark:text-slate-400" },
@@ -591,7 +591,7 @@ function TableView({ p }: { p: Resolved }) {
   const cell = (c: Col, row: Row) => {
     const v = scalar(own(row, c.key));
     if (c.kind === "age") return <InertText value={ageText(v)} />;
-    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-500 dark:text-slate-200"><InertText value={v} /></Badge>;
+    if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-600 dark:text-slate-200"><InertText value={v} /></Badge>;
     if (c.kind === "link" && typeof p.route === "string") {
       const href = routeHref(
         p.route,
