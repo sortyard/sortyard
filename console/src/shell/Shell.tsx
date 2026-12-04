@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { Settings } from "../settings/Settings";
+import { listViews, type ConsoleView } from "../views/api";
+import { consoleSegments, viewTarget } from "../views/runtime";
+import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
   PROJECT_KEY,
@@ -23,15 +26,22 @@ interface Route {
   path: string;
   bad: boolean;
 }
+// The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
+// `/console/board`: views have real paths, which the API answers with the page).
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
 export function routeFromHash(): Route {
-  const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
-  try {
-    const segments = raw.split("/").map(decodeURIComponent);
-    return { segments, path: segments.join("/"), bad: false };
-  } catch {
+  const segments = consoleSegments();
+  if (segments === null) {
+    const raw = window.location.hash.replace(/^#\/*/, "") || window.location.pathname.replace(/^\/console\/?/, "");
     return { segments: raw.split("/"), path: raw, bad: true };
   }
+  const s = segments.length ? segments : [""];
+  return { segments: s, path: s.join("/"), bad: false };
+}
+// Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
+function clearRoute(path?: string) {
+  const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
+  history.pushState(null, "", (path ?? root) + window.location.search);
 }
 const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
 
@@ -51,6 +61,20 @@ export function Shell({
   const [active, setActive] = useState(NAV_ITEMS[0].id);
   const [route, setRoute] = useState(routeFromHash);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
+  const [views, setViews] = useState<ConsoleView[]>([]);
+  const [viewsFailed, setViewsFailed] = useState(false);
+
+  // The navigation lists the workspace's views (listViews); a failed list leaves the fixed screens.
+  useEffect(() => {
+    let live = true;
+    listViews(session.workspace_id).then(
+      (v) => live && Array.isArray(v) && setViews(v),
+      (e) => live && !(e instanceof Unauthorized) && setViewsFailed(true),
+    );
+    return () => {
+      live = false;
+    };
+  }, [session.workspace_id]);
 
   // Following an internal link: a route whose first segment is a view opens it; any other route
   // is reported below, not silently ignored.
@@ -62,8 +86,12 @@ export function Shell({
       if (view) setActive(view.id);
     };
     window.addEventListener("hashchange", onHash);
+    window.addEventListener("popstate", onHash);
     onHash();
-    return () => window.removeEventListener("hashchange", onHash);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("popstate", onHash);
+    };
   }, []);
 
   useEffect(() => {
@@ -99,7 +127,8 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
-  const noView = route.path !== "" && !viewOf(route);
+  const target = route.bad || viewOf(route) ? null : viewTarget(route.segments, views);
+  const noView = route.path !== "" && !viewOf(route) && !target;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -111,17 +140,33 @@ export function Shell({
               key={n.id}
               onClick={() => {
                 setActive(n.id);
-                // Choosing a view leaves a stale fragment (and its no-view state) behind.
+                // Choosing a view leaves a stale fragment or view path (and its no-view state) behind.
                 setRoute({ segments: [""], path: "", bad: false });
-                if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
+                if (window.location.hash || window.location.pathname.startsWith("/console/") && window.location.pathname !== "/console/") clearRoute();
                 contentRef.current?.focus();
               }}
-              aria-current={active === n.id && !noView ? "page" : undefined}
+              aria-current={active === n.id && !noView && !target ? "page" : undefined}
               className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
               {n.label}
             </button>
           ))}
+          {views.length > 0 && <div className="mt-2 text-xs uppercase text-slate-500 dark:text-slate-400">Views</div>}
+          {views.map((v) => (
+            <button
+              key={v.id}
+              onClick={() => {
+                clearRoute(`/console/v/${encodeURIComponent(v.id)}`);
+                setRoute(routeFromHash());
+                contentRef.current?.focus();
+              }}
+              aria-current={target?.viewId === v.id ? "page" : undefined}
+              className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              {v.title || v.id}
+            </button>
+          ))}
+          {viewsFailed && <span className="text-xs text-slate-500 dark:text-slate-400">Views could not be listed.</span>}
         </nav>
         <div className="mt-auto flex flex-col gap-2 text-sm">
           <div>
@@ -174,10 +219,17 @@ export function Shell({
           <section
             ref={contentRef}
             tabIndex={-1}
-            id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
+            id={target ? `view-${target.viewId}` : active}
+            aria-label={target ? (views.find((v) => v.id === target.viewId)?.title ?? target.viewId) : NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
+            {noView ? null : target ? (
+              <ViewPage workspaceId={session.workspace_id} target={target} />
+            ) : active === "settings" ? (
+              <Settings session={session} />
+            ) : (
+              children
+            )}
           </section>
         </main>
       </div>

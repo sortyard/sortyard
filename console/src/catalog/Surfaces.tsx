@@ -91,7 +91,11 @@ function process(messages: unknown[]): MessageProcessor<never> | null {
   }
 }
 
-export function Surfaces({ messages }: { messages: unknown[] }) {
+/**
+ * `messages` build the surfaces; `updates` (updateDataModel messages, the view runtime's binding
+ * answers) are applied to that same processor as they change, so the surfaces keep their state.
+ */
+export function Surfaces({ messages, updates }: { messages: unknown[]; updates?: unknown[] }) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
   useEffect(() => {
@@ -105,6 +109,16 @@ export function Surfaces({ messages }: { messages: unknown[] }) {
       b.unsubscribe();
     };
   }, [processor]);
+  useEffect(() => {
+    if (!processor || !updates?.length) return;
+    for (const u of updates) {
+      try {
+        processor.processMessages(defang([u], 0) as never);
+      } catch {
+        // One update the processor refuses leaves the surface and the other updates as they are.
+      }
+    }
+  }, [processor, updates]);
   return (
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
