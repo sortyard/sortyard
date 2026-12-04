@@ -13,6 +13,8 @@ import base64
 import email.utils
 import hmac
 import json
+import threading
+import time
 from importlib import metadata
 from typing import Any
 
@@ -856,3 +858,91 @@ def test_a_rotated_kid_is_fetched_once_per_interval_while_the_set_is_fresh(
     clock.now += 30
     assert provider.complete(issuer.sign(claims(), kid="k2")).principal.subject == "user-1"
     assert issuer.fetches == 3
+
+
+class GatedFetch:
+    """Serves the issuer's set with `cache_control`; while `gated`, each fetch waits to be let
+    through, and how many are in flight at once is recorded."""
+
+    def __init__(self, issuer: Issuer, cache_control: str) -> None:
+        self.issuer, self.cache_control, self.gated = issuer, cache_control, True
+        self.started = threading.Semaphore(0)
+        self.release = threading.Semaphore(0)
+        self.in_flight = self.most_in_flight = 0
+        self._count = threading.Lock()
+
+    def __call__(self, url: str) -> Fetched:
+        with self._count:
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        try:
+            if self.gated:
+                self.started.release()
+                assert self.release.acquire(timeout=10)
+            return Fetched(self.issuer.fetch(url), {"Cache-Control": self.cache_control})
+        finally:
+            with self._count:
+                self.in_flight -= 1
+
+
+def forge(token: str) -> str:
+    head, body, _ = token.split(".")
+    return f"{head}.{body}.{b64(bytes(256))}"
+
+
+def test_unverified_lookups_share_one_fetch_at_a_time_never_holding_the_cache(
+    issuer: Issuer, clock: Clock
+) -> None:
+    gate = GatedFetch(issuer, "no-store")
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    results: dict[str, list[str]] = {"accepted": [], "refused": []}
+
+    def verify(presented: str) -> None:
+        try:
+            provider.complete(presented)
+            results["accepted"].append(presented)
+        except AuthRefused as refusal:
+            results["refused"].append(refusal.reason)
+
+    first = threading.Thread(target=verify, args=(token,))
+    first.start()
+    assert gate.started.acquire(timeout=10)  # fetch 1 in flight, for `first`
+    # Forged tokens naming the set's own kid, and one valid token, arrive meanwhile.
+    later = [threading.Thread(target=verify, args=(forge(token),)) for _ in range(20)]
+    later.append(threading.Thread(target=verify, args=(token,)))
+    for thread in later:
+        thread.start()
+    time.sleep(0.3)
+    assert issuer.fetches == 0 and gate.in_flight == 1
+    gate.release.release()  # fetch 1 ends; the lookups that came later share fetch 2
+    assert gate.started.acquire(timeout=10)
+    gate.release.release()
+    for thread in [first, *later]:
+        thread.join(timeout=10)
+    assert issuer.fetches == 2 and gate.most_in_flight == 1
+    assert len(results["accepted"]) == 2
+    assert results["refused"] == ["bad_signature"] * 20
+    # Fetched before it arrived, neither fetch serves a lookup that comes after: it fetches.
+    gate.gated = False
+    assert provider.complete(token).principal.subject == "user-1"
+    assert issuer.fetches == 3
+
+
+def test_a_fresh_key_is_served_while_a_fetch_is_in_flight(issuer: Issuer, clock: Clock) -> None:
+    gate = GatedFetch(issuer, "max-age=600")
+    gate.gated = False
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    assert provider.complete(token).principal.subject == "user-1"
+    issuer.add("k2")
+    gate.gated = True
+    rotated = threading.Thread(target=provider.complete, args=(issuer.sign(claims(), kid="k2"),))
+    rotated.start()
+    assert gate.started.acquire(timeout=10)  # k2's fetch is in flight
+    started = time.monotonic()
+    assert provider.complete(token).principal.subject == "user-1"
+    assert time.monotonic() - started < 5
+    gate.release.release()
+    rotated.join(timeout=10)
+    assert issuer.fetches == 2

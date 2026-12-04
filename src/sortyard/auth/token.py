@@ -363,13 +363,18 @@ class KeySet:
     then (unreachable, not a key set, stale), the old keys are dropped and every token is
     refused until a fetch succeeds.
 
-    Fetches are limited so that no unauthenticated request can spend a valid one's: a `kid`
-    is only a claim until its signature is checked, so a fetch for a `kid` the last fetched
-    set did not name (a rotation, or a forgery) is at most one per
-    `jwks_min_refetch_seconds`, a budget of its own. A `kid` the last set named fetches the
-    set whenever it is no longer trusted (with `no-store` or `no-cache`, every verification):
-    such fetches are never held back by the unknown ones. After a fetch fails, none is made
-    for `jwks_min_refetch_seconds`; only the issuer, not a token, makes a fetch fail.
+    A `kid` is only a claim until its signature is checked, and the set must be fetched
+    before it can be, so fetches are bounded however many unauthenticated requests ask for
+    them. At most one fetch is in flight, made outside the lock: a lookup with a fresh key
+    never waits for the network. A lookup that needs the set waits for the next fetch to
+    *begin* after it arrived (never one already in flight, whose response may predate it)
+    and is served by that fetch's keys, which serve every lookup waiting on it: so with
+    `no-store` or `no-cache` any number of requests, forged or not, make at most one fetch
+    at a time between them, and a valid one is always served by a fetch made for it, never
+    held back by a forged one. A fetch for a `kid` the last fetched set did not name (a
+    rotation, or a forgery) is in addition at most one per `jwks_min_refetch_seconds`, a
+    budget of its own that a `kid` the set named never spends. After a fetch fails, none is made for
+    `jwks_min_refetch_seconds`; only the issuer, not a token, makes a fetch fail.
 
     Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
     would make old keys look fresh and a throttled fetch look recent. A clock that still reads
@@ -393,38 +398,60 @@ class KeySet:
         self._failed_at: float | None = None  # the last failed fetch
         self._unknown_at: float | None = None  # the last fetch for a kid not in `_named`
         self._lock = threading.Lock()
+        self._done_cv = threading.Condition(self._lock)
+        self._started = 0  # fetches begun; the latest is in flight while `_fetching`
+        self._fetching = False
+        self._done = 0  # fetches finished
+        self._served: dict[str, dict[str, Any]] = {}  # the keys the latest finished fetch got
 
-    def _refresh(self, now: float) -> bool:
-        """Fetch the set again; True when it was fetched and published. The keys, their time
-        and their lifetime are all read first and published together, or none of them is."""
+    def _download(self, now: float) -> tuple[dict[str, dict[str, Any]], float]:
+        """Fetch and read the set (no state touched, no lock held): its keys and lifetime,
+        or an exception when it is unreachable, not a key set, or stale when received."""
+        response = self._fetch(self._config.jwks_url)
+        received, delay = self._wall(), self._clock() - now
+        if not isinstance(response, Fetched):
+            response = Fetched(response)
+        document = json.loads(response.body)
+        keys = document.get("keys") if isinstance(document, dict) else None
+        if not isinstance(keys, list):
+            raise ValueError("not a key set")
+        published = {
+            key["kid"]: key
+            for key in keys
+            if isinstance(key, dict) and isinstance(key.get("kid"), str)
+        }
         try:
-            response = self._fetch(self._config.jwks_url)
-            received, delay = self._wall(), self._clock() - now
-            if not isinstance(response, Fetched):
-                response = Fetched(response)
-            document = json.loads(response.body)
-            keys = document.get("keys") if isinstance(document, dict) else None
-            if not isinstance(keys, list):
-                raise ValueError("not a key set")
-            published = {
-                key["kid"]: key
-                for key in keys
-                if isinstance(key, dict) and isinstance(key.get("kid"), str)
-            }
+            lifetime = response_lifetime(
+                response.headers, received, delay, float(self._config.jwks_max_age_seconds)
+            )
+        except Exception:  # headers that cannot be read: the response's age is unknown
+            lifetime = EXPIRED
+        if lifetime is None or lifetime < 0:
+            raise ValueError("stale when received")  # not even for this verification
+        return published, lifetime
+
+    def _refresh(self) -> None:
+        """Make fetch number `_started` (the lock held on entry and on return, released while
+        fetching). The keys, their time and their lifetime are published together, or none."""
+        now = self._clock()
+        number = self._started
+        outcome: tuple[dict[str, dict[str, Any]], float] | None = None
+        self._lock.release()
+        try:
             try:
-                lifetime = response_lifetime(
-                    response.headers, received, delay, float(self._config.jwks_max_age_seconds)
-                )
-            except Exception:  # headers that cannot be read: the response's age is unknown
-                lifetime = EXPIRED
-            if lifetime is None or lifetime < 0:
-                raise ValueError("stale when received")  # not even for this verification
-        except Exception:  # unreachable, not a key set or stale: the keys we had age out
-            self._failed_at = now
-            return False
-        self._keys, self._named, self._fetched_at = published, frozenset(published), now
-        self._lifetime, self._failed_at = lifetime, None
-        return True
+                outcome = self._download(now)
+            except Exception:  # unreachable, not a key set or stale: the keys we had age out
+                outcome = None
+        finally:
+            self._lock.acquire()
+            if outcome is None:
+                self._failed_at, self._served = now, {}
+            else:
+                published, lifetime = outcome
+                self._keys, self._named, self._fetched_at = published, frozenset(published), now
+                self._lifetime, self._failed_at, self._served = lifetime, None, published
+            self._done, self._fetching = number, False
+            self._done_cv.notify_all()
 
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -440,15 +467,23 @@ class KeySet:
                 return self._keys[kid]
             if self._failed_at is not None and now - self._failed_at < wait:
                 return None
+            # The first fetch to begin after this lookup arrived serves it.
+            due = self._started + 1
             # A kid the last set named, or the first fetch, needs no budget; any other may be
             # a forgery's, and spends only the unknown kids' own.
             if self._named and kid not in self._named:
                 if self._unknown_at is not None and now - self._unknown_at < wait:
                     return None
                 self._unknown_at = now
-            # Fetched by this lookup, the keys serve this verification whatever their lifetime;
-            # another lookup, even at the same clock reading, has them only while they live.
-            return self._keys.get(kid) if self._refresh(now) else None
+            while self._done < due:
+                if not self._fetching and self._started < due:
+                    self._started, self._fetching = self._started + 1, True
+                    self._refresh()
+                else:
+                    self._done_cv.wait()
+            # Fetched after this lookup arrived, the keys serve it whatever their lifetime;
+            # a lookup that arrives after the fetch began has them only while they live.
+            return self._served.get(kid)
 
 
 def _path(claims: Mapping[str, Any], dotted: str) -> Any:
