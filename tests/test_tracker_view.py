@@ -190,7 +190,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
         "checks": ["ci"],
         "checks_configured": True,
     }
-    reviewed = {"verdict": "changes", "findings": [{"key": "off-by-one", "kind": "correctness"}]}
+    reviewed = {"verdict": "changes", "findings": [{"kind": "security"}]}
     stays: list[tuple[str, str | None, int | None, int | None, str | None, dict[str, Any]]] = [
         ("admitted", None, None, None, None, {}),
         ("building", "admitted", 2, 1, "build", built),
@@ -349,18 +349,30 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
 def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
     """A fixer is briefed with the failed checks' raw output and a reviewer runs the branch's
     code: what either writes (a stuck `reason`, a finding's `text`) can repeat a credential a
-    check printed, in any shape. listItemRuns returns findings as their key and kind only, and
-    no reason, in the stay or its fix history."""
+    check printed, in any shape, and so can a finding's key or a verify report's values.
+    listItemRuns returns findings as their blocking kind only, a `finding` only in a form the CI
+    adapter writes, verify counts only in the worker's shapes, and no reason, in the stay or its
+    fix history."""
     ledger = books(api)
     ledger.create_item(tenant=WS, item="SAID", project="proj-a", title="Echoed by a worker")
     opaque = _PRINTED[0]
-    found = {"key": "leak", "kind": "security", "text": f"the log prints {opaque}", "x": opaque}
+    found = {"key": opaque.lower(), "kind": "security", "text": f"the log prints {opaque}"}
+    noticed = {"key": opaque.lower(), "kind": opaque, "x": opaque}
     stays: list[tuple[str, dict[str, Any]]] = [
-        ("reviewing", {"head": "a" * 40, "finding": "leak", "findings": [found, opaque]}),
+        ("reviewing", {"head": "a" * 40, "finding": opaque.lower(), "findings": [found, opaque]}),
         (
             "reviewing",
-            {"recorded": [found], "new": [found], "noticed": [found], "fixed": {"leak": True}},
+            {
+                "recorded": [found],
+                "new": [found],
+                "noticed": [noticed],
+                "fixed": "10",
+                "dropped": 1,
+            },
         ),
+        ("reviewing", {"fixed": {opaque: True}, "dropped": opaque, "noticed_dropped": [opaque]}),
+        ("checking", {"finding": "no check run started for head " + "c" * 40}),
+        ("merging", {"finding": f"merge refused: {opaque}"}),
         (
             "fixing",
             {
@@ -394,11 +406,14 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
     reply = api.ws("GET", "/items/SAID/runs", "viewer")
     assert reply.status == 200, reply.body
     details = [run["detail"] for run in reply.body["items"]]
-    assert opaque not in json.dumps(details), details
-    shown = {"key": "leak", "kind": "security"}
+    assert opaque.lower() not in json.dumps(details).lower(), details
+    shown, withheld = {"kind": "security"}, handlers.FINDING_WITHHELD
     assert details == [
-        {"head": "a" * 40, "finding": "leak", "findings": [shown]},
-        {"recorded": [shown], "new": [shown], "noticed": [shown], "fixed": {"leak": True}},
+        {"head": "a" * 40, "finding": withheld, "findings": [shown]},
+        {"recorded": [shown], "new": [shown], "noticed": [{}], "fixed": "10", "dropped": 1},
+        {},
+        {"finding": "no check run started for head " + "c" * 40},
+        {"finding": withheld},
         {"head": "b" * 40, "history": [{"state": "fixing", "outcome": "stuck"}]},
     ]
 

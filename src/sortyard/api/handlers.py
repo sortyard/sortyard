@@ -1293,9 +1293,10 @@ def get_item_timeline(req: Request) -> Reply:
 # stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
 # stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
 # pattern recognises, so it is never returned (`_shown`), nor is the prose a worker wrote having
-# read it (a stuck `reason`, a finding's `text`); the finding is, with the failed checks'
-# names where they are configured ones (`_named`). Credential-shaped text left in the other
-# strings is masked as well (`_masked`).
+# read it (a stuck `reason`, a finding's key and `text`, a verify report's values in any other
+# shape than the worker's); a finding is shown as its blocking kind, and a stay's `finding` where
+# the CI adapter wrote it, with the failed checks' names where they are configured ones
+# (`_named`). Credential-shaped text left in the other strings is masked as well (`_masked`).
 _ITEM_RUNS = (
     "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
     "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
@@ -1347,20 +1348,47 @@ def _masked(value: Any) -> Any:
 # what either writes can repeat any credential those printed, in a shape no pattern recognises.
 PRINTED = frozenset({"output", "reason"})
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
-# `recorded` ones a verify round answers): each is shown as its `key` and `kind` only, never its
-# `text` or anything else the reviewer wrote into it.
+# `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
+# is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
+# the reviewer wrote into it, are withheld, as is the `finding` that names one of them.
 FOUND = frozenset({"findings", "new", "noticed", "recorded"})
-FOUND_SHOWN = ("key", "kind")
+BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
+# A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
+# checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
+# key, or text a service or worker returned, and is withheld.
+NO_RUN = re.compile(r"no check run started for head [0-9a-f]{40}(?:[0-9a-f]{24})?")
+FINDING_WITHHELD = "withheld (not a form the CI adapter writes)"
+# What a verify report counts, copied from the worker's termination message as it came: shown
+# only in the shapes the worker gives them, `fixed` one "0" or "1" per recorded finding and the
+# others whole numbers; any other value is withheld.
+BITS = re.compile(r"[01]*")
+COUNTS = frozenset({"dropped", "noticed_dropped"})
+
+
+def _kept(key: str, inner: Any) -> bool:
+    """Whether `inner`, a detail's entry under `key`, is shown at all."""
+    if key in PRINTED:
+        return False
+    if key in COUNTS:
+        return isinstance(inner, int) and not isinstance(inner, bool)
+    if key == "fixed":
+        return isinstance(inner, str) and BITS.fullmatch(inner) is not None
+    return True
 
 
 def _shown(value: Any) -> Any:
-    """`value` (a stored detail) without what a check printed or a worker wrote (`PRINTED`,
-    and all but `FOUND_SHOWN` of each finding under `FOUND`), at any depth."""
+    """`value` (a stored detail) without what a check printed or a worker wrote, at any depth:
+    `PRINTED`, all but a blocking kind of each finding under `FOUND`, a `finding` not in a form
+    the CI adapter writes, and verify counts not in the worker's shapes."""
     if isinstance(value, dict):
         return {
-            key: _found(inner) if key in FOUND else _shown(inner)
+            key: _found(inner)
+            if key in FOUND
+            else _finding(inner)
+            if key == "finding"
+            else _shown(inner)
             for key, inner in value.items()
-            if key not in PRINTED
+            if _kept(key, inner)
         }
     if isinstance(value, list):
         return [_shown(inner) for inner in value]
@@ -1368,14 +1396,21 @@ def _shown(value: Any) -> Any:
 
 
 def _found(value: Any) -> Any:
-    """A list of findings as each one's `FOUND_SHOWN` strings; anything else, as `_shown`."""
+    """A list of findings as each one's blocking `kind`; anything else, as `_shown`."""
     if not isinstance(value, list):
         return _shown(value)
     return [
-        {key: found[key] for key in FOUND_SHOWN if isinstance(found.get(key), str)}
+        {"kind": found["kind"]} if found.get("kind") in BLOCKING else {}
         for found in value
         if isinstance(found, dict)
     ]
+
+
+def _finding(value: Any) -> Any:
+    """A stay's `finding` where the CI adapter wrote it, else `FINDING_WITHHELD`."""
+    if isinstance(value, str) and (value.startswith(CHECKS_FAILED) or NO_RUN.fullmatch(value)):
+        return value
+    return FINDING_WITHHELD
 
 
 # The check names a CI or merge stay records (`failed`, `checks`, and a finding or wait that begins
