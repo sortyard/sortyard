@@ -382,7 +382,7 @@ class Api:
             status, headers = err.code, dict(err.headers)
         answer = Response(status, json.loads(raw) if raw else None, headers)
         if role and token is None and path == "/v1/session/renew" and status == 201:
-            self.tokens[role] = answer.body["token"]  # the renewed token replaces the revoked one
+            self.tokens[role] = answer.body["token"]  # track the fresh token (SY-DEC-035)
         return answer
 
     def ws(self, method: str, rest: str, role: str | None = None, body: Any = None) -> Response:

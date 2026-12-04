@@ -2359,3 +2359,35 @@ the entry's existing spec that this record requires before it is admitted.
 - **Replaces:** the round caps, by history in the fix brief, the fixer's `stuck` outcome and the
   time limits on hung work. **To reverse:** a table version 8 with a round limit again (the
   loader would have to read `repeat-finding` again).
+
+## SY-DEC-035 — A renewal does not revoke the token it renews (2026-12-04)
+
+- **Decision:** `renewSession` issues the fresh filer token and leaves the presented one
+  valid until its own `expires_at`; it no longer sets `revoked_at` on it. Any live filer
+  token may renew, any number of times, and each renewal is audited as before
+  (`token_renewed`, naming the token it replaces). Revocation outright (`revoked_at`),
+  expiry, disabling the operator, and deleting the binding keep their
+  immediate, refusing effect: `authenticate` judges them on every request. Re-roling the binding takes effect on the next request too: the token then holds only the binding's new role, so its filer powers — filing and renewing — end at once.
+- **Why:** origin: owner directive (2026-12-04) after the morning's incident. One token
+  per binding is shared through OpenBao (`kv/sortyard/agent-filer/<project>`,
+  `kv/sortyard/owner-console/admin`): the agent-filer keeper, the owner's outside agent
+  and Juno's monitor client hold copies of the same token. Revoke-on-renew cannot tell
+  the keeper's rotation from a stray renewal by any other copy holder — an agent probing
+  the API renewed the stored sortyard filer token once, the OpenBao copy died in the same
+  transaction (401), and the chain had to be re-seeded by hand. A renewal that silently
+  invalidates the shared stored credential is the defect. The rotation's purpose — a
+  bounded credential lifetime — is already served by expiry itself (12 hours from a renewal, and the same 12 hours from issue at the operator CLI's default), and the compromise response never depended on renewal: disabling
+  the operator or deleting the binding refuses every token of the binding on the next
+  request. The keeper's read → renew → store flow is unchanged, and its worst case
+  softens: a renewed token that cannot be written back no longer loses the chain while
+  the stored token still has life.
+- **Amends:** the renewSession behaviour recorded in `spec/openapi.json`, `README.md` and
+  the `sortyard.api.auth` module docstring since the filer role landed: "the presented
+  one revoked" is superseded.
+- **Checks:** `tests/test_api_permissions.py`: a renewed-from token authenticates until
+  its expiry and is refused there, for reading and for renewing; a second renewal from
+  the same token strands nobody; a token revoked outright is refused at once, before and
+  after a renewal, and revoking one token says nothing about the other;
+  `tests/test_api_contract.py` and `spec/test_openapi.py` hold the operation to the spec.
+- **To reverse:** restore the `revoked_at` update in `renew_filer_token` — and accept
+  that any holder renewing strands every other holder of the same token.

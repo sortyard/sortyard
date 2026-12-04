@@ -17,8 +17,8 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   current role (admin, operator, viewer or filer); changing or deleting the binding takes
   effect on the next request. No token is issued for a disabled operator, and an operator's
   token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
-  and reads) renews itself (``renewSession``): a fresh token of the same binding, the
-  presented one revoked.
+  and reads) renews itself (``renewSession``): a fresh token of the same binding; the
+  presented one is not revoked and stays valid until its own expiry (SY-DEC-035).
 
 A binding whose scope is a project names that project (``scope.ref``; the RoleBinding schema
 refuses one without it at creation). One stored without it, from before that rule or written
@@ -190,9 +190,11 @@ def issue_operator_token(
 def renew_filer_token(
     conn: Conn, principal: Principal, ttl_seconds: int = DEFAULT_TTL_SECONDS
 ) -> Issued:
-    """renewSession: a filer token for a fresh one of the same role binding, and the presented
-    token revoked in the same transaction (the caller's), both written to the AuditLog and the
-    ledger. Refused (401) when the token was revoked or expired meanwhile, or its binding is
+    """renewSession: a filer token for a fresh one of the same role binding, written to the
+    AuditLog and the ledger. The presented token is NOT revoked: one token is shared through
+    the credential store and copies of it are held by more than one holder, so revoking it
+    here would strand the others — it stays valid until its own expiry (SY-DEC-035).
+    Refused (401) when the token was revoked or expired meanwhile, or its binding is
     gone or disabled; the lifetime is the one --issue-operator-token gives by default, capped
     at the server's."""
     refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
@@ -245,9 +247,9 @@ def renew_filer_token(
     ).fetchone()
     if token is None or not token[0]:
         raise refused
-    conn.execute(
-        "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
-    )
+    # SY-DEC-035: no revocation here. The presented token keeps working until its own
+    # expires_at; a token revoked outright, an expired one, a disabled operator or a deleted
+    # binding is still refused at once, by authenticate() on every request.
     issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
     summary = {k: v for k, v in issued.body().items() if k != "token"}
     store.record(
