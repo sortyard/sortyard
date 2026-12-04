@@ -396,6 +396,16 @@ def test_0007_applies_on_top_of_0006_and_view_history_only_grows(
     assert (
         "check" in empty_db.error("UPDATE sortyard.console_view SET route = '/elsewhere'").lower()
     )
+    # A spec with no route, or a JSON null one, is refused too (not let through as NULL).
+    for missing in ("spec - 'route'", "jsonb_set(spec, '{route}', 'null')"):
+        refused = empty_db.error(f"UPDATE sortyard.console_view SET spec = {missing}")
+        assert "check" in refused.lower(), missing
+        refused = empty_db.error(
+            "INSERT INTO sortyard.console_view_version (workspace_id, view_id, version, title,"
+            f" route, spec, written_by) SELECT workspace_id, id, 2, title, route, {missing}, '{{}}'"
+            " FROM sortyard.console_view"
+        )
+        assert "check" in refused.lower(), missing
 
 
 @requires_postgres

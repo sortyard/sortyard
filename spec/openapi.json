@@ -19551,7 +19551,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Every built-in view (packaged with Sortyard, `builtin: true`), by id, then the workspace's stored views, by id. A stored view under a built-in view's id is not listed: the built-in is.",
+        "description": "Every built-in view (packaged with Sortyard, `builtin: true`), by id, then the workspace's stored views, by id. A stored view under a built-in view's id replaces it: the stored view is listed, the built-in is not.",
         "security": [
           {
             "operatorSession": [
@@ -19626,7 +19626,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "A built-in view, else the workspace's stored view of that id.",
+        "description": "The workspace's stored view of that id, else the built-in view of that id.",
         "security": [
           {
             "operatorSession": [

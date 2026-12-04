@@ -5,7 +5,8 @@ catalog and the API reads that fill the surface's data model (`sortyard.console.
 the rules a spec must keep). The two reads answer the workspace's stored views
 (`sortyard.console_view`, migration 0007) and the views Sortyard ships, packaged under
 `src/sortyard/console/views/*.json`, marked `builtin: true`. A built-in view's id is the
-built-in's: a stored row under the same id is not served. Built-in files are checked by the
+workspace's to replace: a stored row under a built-in view's id is served in its place (the
+workspace's own board, say), so every stored row is readable. Built-in files are checked by the
 test suite, not here, so a request never fails on one. Every view is the workspace's, so a
 project-confined token reads them too: a view holds no data, only which reads fill it.
 """
@@ -45,18 +46,20 @@ def list_views(req: Request) -> Reply:
     builtin = views.builtin_views()
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_VIEWS + " ORDER BY id", (req.workspace_id,)).fetchall()
-    stored = [_stored(r) for r in rows if r["id"] not in builtin]
-    return Reply(200, {"items": [*(builtin[k] for k in sorted(builtin)), *stored]})
+    stored = [_stored(r) for r in rows]
+    replaced = {v["id"] for v in stored}
+    shipped = [builtin[k] for k in sorted(builtin) if k not in replaced]
+    return Reply(200, {"items": [*shipped, *stored]})
 
 
 @handles("getView")
 def get_view(req: Request) -> Reply:
     view_id = req.params["view_id"]
-    builtin = views.builtin_views().get(view_id)
-    if builtin is not None:
-        return Reply(200, builtin)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         row = cursor.execute(_VIEWS + " AND id = %s", (req.workspace_id, view_id)).fetchone()
-    if row is None:
+    if row is not None:
+        return Reply(200, _stored(row))
+    builtin = views.builtin_views().get(view_id)
+    if builtin is None:
         raise not_found("view", view_id)
-    return Reply(200, _stored(row))
+    return Reply(200, builtin)
