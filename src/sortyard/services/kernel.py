@@ -285,7 +285,8 @@ def github_apps(settings: Settings) -> Apps[CheckOutput]:
     """The GitHub port: each repository's calls as the App that serves it, else the default."""
 
     def app(app_id: str, key: bytes) -> CheckOutput:
-        return CheckOutput(app_id, key, base_url=settings.github_api_url)
+        connect = functools.partial(psycopg.connect, settings.conninfo)  # runs read once
+        return CheckOutput(app_id, key, base_url=settings.github_api_url, connect=connect)
 
     try:
         default = app(settings.github_app_id, settings.github_app_key)

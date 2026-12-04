@@ -382,6 +382,26 @@ def test_a_running_jobs_token_is_replaced_when_it_is_older_than_the_configured_a
         assert len(w.tokens.minted) == 4 and w.job_secrets() == [other]
 
 
+def test_the_fix_brief_shows_the_failing_tests_and_fixes_a_missing_service_failure_from_them() -> (
+    None
+):
+    """the fix brief shows the failing tests and says a failure needing a missing service is
+    fixed from them (2026-12-01: sy-api-provider-config's fixer could not run CI's Postgres tests
+    and committed nothing)"""
+    test = "tests/test_api_contract.py::test_provider"
+    failure = {"failed_steps": ["pytest tests"], "failed_tests": [{"test": test, "error": "E"}]}
+    output = {"data": "data", "checks": [{"index": 0, "check": "test", "failure": failure}]}
+    detail = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD, "output": output}
+    with world() as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 5, detail=detail))
+        brief = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
+        )
+        assert test in brief["text"] and "pytest tests" in brief["text"]
+        assert "a service this sandbox lacks" in brief["text"]
+        assert "never dismissed as unreproducible" in brief["text"]
+
+
 def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them() -> None:
     """Failed checks reach the brief by name only, so the fixer reproduces them from the
     repository's CI workflow before it changes anything (break-glass sortyard-down, 2026-12-01:
