@@ -505,6 +505,27 @@ def test_oidc_follows_an_issuer_that_moves_its_jwks(issuer: Issuer) -> None:
     assert ("GET", "/jwks", None) not in issuer.hits
 
 
+def test_oidc_drops_cached_keys_when_discovery_names_another_jwks_uri(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA)
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 600, "nonce": "n", "amr": ["mfa"]}
+    old = oidc_issuer.sign(claims)
+    assert provider.verify_id_token(old, nonce="n").second_factor.asserted  # k1 cached
+    # The issuer moves its JWKS and retires k1; the old URL still serves k1.
+    issuer.jwks_moved_to = "/keys/v2"
+    issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]
+    # Discovery is re-read (a sign-in's begin past its TTL, say) before the keys' TTL ends:
+    # the keys fetched from the superseded URI no longer verify anything.
+    assert provider.discovery(refresh=True)["jwks_uri"] == f"{issuer.url}/keys/v2"
+    issuer.hits.clear()
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(old, nonce="n")
+    assert caught.value.code == "unknown_key"
+    assert ("GET", "/keys/v2", None) in issuer.hits
+    assert ("GET", "/jwks", None) not in issuer.hits
+
+
 def test_oidc_rereads_discovery_after_its_ttl(issuer: Issuer) -> None:
     offset = [0.0]
     provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])

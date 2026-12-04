@@ -217,6 +217,7 @@ class OidcProvider:
     _discovery_at: float = field(default=0.0, init=False, repr=False)
     _keys: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
     _keys_at: float = field(default=0.0, init=False, repr=False)
+    _keys_uri: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.evidence is None:
@@ -271,18 +272,27 @@ class OidcProvider:
             methods = document.get("code_challenge_methods_supported")
             if isinstance(methods, list) and "S256" not in methods:
                 raise AuthRefused("issuer_error", "the issuer does not support PKCE S256")
+            if document["jwks_uri"] != self._keys_uri:
+                # The keys fetched from a superseded jwks_uri are not this issuer's any more.
+                self._keys = None
+                self._keys_uri = None
             self._discovery = document
             self._discovery_at = self.clock()
         return self._discovery
 
     def _jwks(self, refresh: bool = False) -> list[dict[str, Any]]:
+        # Discovery first: a re-read that names another jwks_uri drops the cached keys, so
+        # keys from the superseded URI never verify a token after the move.
+        uri = str(self.discovery(refresh=refresh)["jwks_uri"])
         stale = abs(self.clock() - self._keys_at) >= JWKS_TTL
-        if self._keys is None or refresh or stale:
-            document = _http_json(str(self.discovery(refresh=refresh)["jwks_uri"]))
+        if self._keys is None or refresh or stale or uri != self._keys_uri:
+            self._keys = None
+            document = _http_json(uri)
             keys = document.get("keys") if isinstance(document, dict) else None
             if not isinstance(keys, list):
                 raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")
             self._keys = [key for key in keys if isinstance(key, dict)]
+            self._keys_uri = uri
             self._keys_at = self.clock()
         return self._keys
 
