@@ -77,6 +77,10 @@ class Issuer:
     # `client_secret_basic`).
     client_secret: str | None = None
     auth_methods: list[str] | None = None
+    # Where the JWKS has moved to, when set: discovery names it and it serves `keys`, while
+    # the old /jwks keeps serving the keys it had (`old_keys`).
+    jwks_moved_to: str | None = None
+    old_keys: list[dict[str, str]] = field(default_factory=lambda: [jwk(KEY, "k1")])
     # Where /jwks redirects instead of answering, when set.
     jwks_redirect: str | None = None
     # Where /token redirects (with this status) instead of answering, when set.
@@ -174,7 +178,7 @@ def serve() -> Iterator[Issuer]:
                         "issuer": issuer.discovery_issuer or issuer.url,
                         "authorization_endpoint": f"{issuer.url}/authorize",
                         "token_endpoint": f"{issuer.url}/token",
-                        "jwks_uri": f"{issuer.url}/jwks",
+                        "jwks_uri": f"{issuer.url}{issuer.jwks_moved_to or '/jwks'}",
                         "response_types_supported": ["code"],
                         "code_challenge_methods_supported": ["S256"],
                         "id_token_signing_alg_values_supported": ["RS256"],
@@ -185,6 +189,10 @@ def serve() -> Iterator[Issuer]:
                         ),
                     },
                 )
+            elif issuer.jwks_moved_to and path == issuer.jwks_moved_to:
+                self.reply(200, {"keys": issuer.keys})
+            elif path == "/jwks" and issuer.jwks_moved_to:
+                self.reply(200, {"keys": issuer.old_keys})
             elif path == "/jwks" and issuer.jwks_redirect:
                 self.send_response(302)
                 self.send_header("Location", issuer.jwks_redirect)

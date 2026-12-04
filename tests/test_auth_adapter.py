@@ -315,6 +315,38 @@ def test_oidc_refuses_a_workos_shaped_token_with_the_missing_evidence_reason(
         assert "second-factor claims seen: none" in error.reason
 
 
+def test_oidc_workos_refuses_every_token_under_every_rule(issuer: Issuer) -> None:
+    # No claim a WorkOS token carries is evidence: not an identity claim named in a claim
+    # rule, and not an amr or acr either.
+    tokens = (
+        {"email_verified": True, "amr": ["pwd", "otp"], "acr": "urn:example:mfa"},
+        {"amr": ["mfa"], "org_id": "org_01HXYZ"},
+    )
+    for rule in (
+        MFA,
+        KINDS,
+        ACR,
+        {"rule": "claim", "claim": "email_verified", "values": ["True", "true"]},
+        {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]},
+    ):
+        for claims in tokens:
+            error = refused(adapter(issuer, {**rule, "provider": "workos"}), issuer, claims)
+            assert error.code == "second_factor_missing"
+            assert "WorkOS" in error.reason
+
+
+@pytest.mark.parametrize(
+    "url", ["https://api.workos.com/sso/client_01HXYZ", "https://example.authkit.app"]
+)
+def test_oidc_binds_a_workos_issuer_to_the_workos_refusal(url: str) -> None:
+    assert oidc.issuer_profile(url) == "workos"
+    claim = {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]}
+    for rule in (MFA, KINDS, ACR, claim, {**claim, "provider": "okta"}):
+        with pytest.raises(AuthConfigError, match="must name provider 'workos'"):
+            OidcProvider(issuer=url, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule))
+    assert oidc.issuer_profile("https://workos.com.evil.example") is None
+
+
 def test_oidc_entra_refuses_mfa_without_a_first_factor(issuer: Issuer) -> None:
     entra = {**MFA, "provider": "entra"}
     # A Temporary Access Pass: Entra emits mfa alone, or otp with mfa.
@@ -447,6 +479,41 @@ def test_oidc_drops_signing_keys_the_issuer_removed(issuer: Issuer) -> None:
     with pytest.raises(AuthRefused) as caught:
         provider.verify_id_token(token, nonce="n")
     assert caught.value.code == "unknown_key"
+
+
+def test_oidc_follows_an_issuer_that_moves_its_jwks(issuer: Issuer) -> None:
+    offset = [0.0]
+    provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 3 * int(oidc.JWKS_TTL), "nonce": "n", "amr": ["mfa"]}
+    old = oidc_issuer.sign(claims)
+    assert provider.verify_id_token(old, nonce="n").second_factor.asserted
+    # The issuer moves its JWKS and retires k1; the old URL still serves k1.
+    issuer.jwks_moved_to = "/keys/v2"
+    issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]
+    # A token under the new key: the key refresh reads discovery again, so finds the new URL.
+    new = oidc_issuer.sign(claims, OTHER_KEY, "k2")
+    assert provider.verify_id_token(new, nonce="n").second_factor.asserted
+    assert ("GET", "/keys/v2", None) in issuer.hits
+    # Past the TTL, the old URL is never read again: k1 no longer verifies.
+    offset[0] = max(oidc.JWKS_TTL, oidc.DISCOVERY_TTL) + 1
+    issuer.hits.clear()
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(old, nonce="n")
+    assert caught.value.code == "unknown_key"
+    assert ("GET", "/jwks", None) not in issuer.hits
+
+
+def test_oidc_rereads_discovery_after_its_ttl(issuer: Issuer) -> None:
+    offset = [0.0]
+    provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/jwks"
+    issuer.jwks_moved_to = "/keys/v2"
+    offset[0] = oidc.DISCOVERY_TTL - 60
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/jwks"  # still cached
+    offset[0] = oidc.DISCOVERY_TTL + 1
+    assert provider.discovery()["jwks_uri"] == f"{issuer.url}/keys/v2"
 
 
 def test_oidc_refuses_an_insecure_redirect(issuer: Issuer) -> None:

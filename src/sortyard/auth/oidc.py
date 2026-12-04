@@ -20,7 +20,8 @@ Configuration (`from_environ`):
   name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
   (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`). An
-  Entra or Google issuer (`issuer_profile`) is accepted only with a rule naming that provider.
+  Entra, Google or WorkOS issuer (`issuer_profile`) is accepted only with a rule naming that
+  provider; a WorkOS rule refuses every token (WorkOS asserts no second factor).
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
   `SORTYARD_AUTH_OIDC_ALGORITHMS` (default `RS256`), and `SORTYARD_AUTH_OIDC_CLAIMS`: a JSON
   `claims` request parameter (Google: request `amr` this way).
@@ -66,6 +67,10 @@ MAX_BODY = 1 << 20
 # How long fetched signing keys are trusted before the JWKS is fetched again, so a key the
 # issuer removed stops verifying tokens.
 JWKS_TTL = 3600.0
+# The same for the discovery document, so an issuer that moves its JWKS (or another endpoint)
+# is followed, not left at a URL it no longer controls. A key refresh (an unknown `kid`)
+# fetches the discovery document again too.
+DISCOVERY_TTL = JWKS_TTL
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -114,6 +119,9 @@ _ENTRA_HOSTS = frozenset(
 )
 _ENTRA_HOST_SUFFIXES = (".ciamlogin.com",)
 _GOOGLE_HOSTS = frozenset({"accounts.google.com"})
+# WorkOS: its API host and AuthKit domains (a custom AuthKit domain is the deployer's to label).
+_WORKOS_HOSTS = frozenset({"workos.com"})
+_WORKOS_HOST_SUFFIXES = (".workos.com", ".authkit.app")
 
 
 def issuer_profile(issuer: str) -> str | None:
@@ -125,6 +133,8 @@ def issuer_profile(issuer: str) -> str | None:
         return "entra"
     if host in _GOOGLE_HOSTS:
         return "google"
+    if host in _WORKOS_HOSTS or host.endswith(_WORKOS_HOST_SUFFIXES):
+        return "workos"
     return None
 
 
@@ -204,6 +214,7 @@ class OidcProvider:
     trusted_audiences: tuple[str, ...] = ()
     clock: Callable[[], float] = time.time
     _discovery: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _discovery_at: float = field(default=0.0, init=False, repr=False)
     _keys: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
     _keys_at: float = field(default=0.0, init=False, repr=False)
 
@@ -238,8 +249,9 @@ class OidcProvider:
 
     # Discovery and keys.
 
-    def discovery(self) -> dict[str, Any]:
-        if self._discovery is None:
+    def discovery(self, refresh: bool = False) -> dict[str, Any]:
+        stale = abs(self.clock() - self._discovery_at) >= DISCOVERY_TTL
+        if self._discovery is None or refresh or stale:
             url = self.issuer.rstrip("/") + "/.well-known/openid-configuration"
             document = _http_json(url)
             if not isinstance(document, dict) or document.get("issuer") != self.issuer:
@@ -260,12 +272,13 @@ class OidcProvider:
             if isinstance(methods, list) and "S256" not in methods:
                 raise AuthRefused("issuer_error", "the issuer does not support PKCE S256")
             self._discovery = document
+            self._discovery_at = self.clock()
         return self._discovery
 
     def _jwks(self, refresh: bool = False) -> list[dict[str, Any]]:
         stale = abs(self.clock() - self._keys_at) >= JWKS_TTL
         if self._keys is None or refresh or stale:
-            document = _http_json(str(self.discovery()["jwks_uri"]))
+            document = _http_json(str(self.discovery(refresh=refresh)["jwks_uri"]))
             keys = document.get("keys") if isinstance(document, dict) else None
             if not isinstance(keys, list):
                 raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")

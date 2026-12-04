@@ -11,6 +11,7 @@ package, outside core.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import pathlib
 import re
 import tomllib
@@ -84,10 +85,46 @@ PROVIDER_DISTRIBUTIONS = frozenset(
 )
 
 
+IMPORTERS = frozenset({"__import__", "import_module"})
+
+
+def _literal(node: ast.expr | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _dynamic_import(node: ast.Call) -> set[str]:
+    """The dotted names a literal `import_module`/`__import__` call imports, however it is
+    reached (`importlib.import_module`, `builtins.__import__`, a bare name) and however its
+    arguments are passed: `name=` by keyword, a relative name with its `package`, and the
+    `fromlist` of `__import__` (`__import__('azure', fromlist=['identity'])`)."""
+    func = node.func
+    called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    if called not in IMPORTERS:
+        return set()
+    keywords = {k.arg: k.value for k in node.keywords if k.arg}
+    name = _literal(node.args[0] if node.args else keywords.get("name"))
+    if name is None:
+        return set()
+    if called == "import_module" and name.startswith("."):
+        package = _literal(node.args[1] if len(node.args) > 1 else keywords.get("package"))
+        if package is None:
+            return set()
+        try:
+            name = importlib.util.resolve_name(name, package)  # name arithmetic, no import
+        except ImportError:
+            return set()
+    found = {name}
+    if called == "__import__":
+        fromlist = node.args[3] if len(node.args) > 3 else keywords.get("fromlist")
+        if isinstance(fromlist, ast.List | ast.Tuple | ast.Set):
+            found.update(f"{name}.{item}" for e in fromlist.elts if (item := _literal(e)))
+    return found
+
+
 def dotted_imports(source: str) -> set[str]:
     """Every full dotted name a source imports: each name of an `import a, b.c`, the module and
     `module.name` of each `from module import name` (so `from google import auth` names
-    `google.auth`), and the literal argument of `import_module`/`__import__`."""
+    `google.auth`), and the literal names of a dynamic import (`_dynamic_import`)."""
     found: set[str] = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
@@ -95,26 +132,15 @@ def dotted_imports(source: str) -> set[str]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             found.add(node.module)
             found.update(f"{node.module}.{alias.name}" for alias in node.names)
-        elif (
-            isinstance(node, ast.Call)
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-            and (
-                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
-                or (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id in {"__import__", "import_module"}
-                )
-            )
-        ):
-            found.add(node.args[0].value)
+        elif isinstance(node, ast.Call):
+            found |= _dynamic_import(node)
     return found
 
 
 def offenders(source: str) -> set[str]:
-    found = imported_modules(source) & PROVIDER_SDKS
-    for name in dotted_imports(source):
+    names = dotted_imports(source)
+    found = (imported_modules(source) | {name.split(".")[0] for name in names}) & PROVIDER_SDKS
+    for name in names:
         found.update(
             sub for sub in PROVIDER_SUBMODULES if name == sub or name.startswith(sub + ".")
         )
@@ -157,6 +183,14 @@ def test_the_scan_catches_every_import_form() -> None:
         "import importlib\nimportlib.import_module('azure.identity')",
         "from importlib import import_module\nimport_module('google.auth.transport')",
         "__import__('google.oauth2.id_token')",
+        "import importlib\nimportlib.import_module(name='azure.identity')",
+        "import importlib\nimportlib.import_module('.identity', 'azure')",
+        "import importlib\nimportlib.import_module('.identity', package='azure')",
+        "import importlib\nimportlib.__import__('azure.identity')",
+        "import builtins\nbuiltins.__import__('google.auth')",
+        "__import__('azure', fromlist=['identity'])",
+        "__import__('google', globals(), locals(), ['oauth2'])",
+        "__import__(name='jwt')",
     ):
         assert offenders(source), source
     for source in (
@@ -166,5 +200,7 @@ def test_the_scan_catches_every_import_form() -> None:
         "from google import protobuf",
         "import os, azure.storage",
         "import importlib\nimportlib.import_module('azure.storage.blob')",
+        "__import__('azure', fromlist=['storage'])",
+        "import importlib\nimportlib.import_module('.protobuf', 'google')",
     ):
         assert not offenders(source), source

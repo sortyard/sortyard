@@ -23,10 +23,13 @@ row refuses (SY-DEC-028 (1).4, (1).5):
   (the Temporary Access Pass shape: Entra emits `mfa` alone, or `otp` and `mfa`, for a pass, so
   `otp` is not an Entra first factor) are refused.
 - `google`: `amr` missing, or present without `mfa`, is refused.
+- `workos`: every token is refused, with the missing-evidence reason. WorkOS documents no
+  `amr`/`acr` in Connect ID tokens and no MFA claim at all, so no claim it carries (an
+  ordinary identity claim named in a `claim` rule included) is evidence of a second factor.
 
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
-choice for these issuers: the OIDC adapter refuses an Entra or Google issuer whose rule names
-another provider (`sortyard.auth.oidc.issuer_profile`).
+choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
+names another provider (`sortyard.auth.oidc.issuer_profile`).
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ from typing import Any
 from sortyard.auth.ports import AuthConfigError, AuthRefused, SecondFactor
 
 KINDS = ("amr_mfa", "amr_factor_kinds", "acr", "claim")
-PROVIDERS = ("entra", "google", "okta", "keycloak", "generic")
+PROVIDERS = ("entra", "google", "workos", "okta", "keycloak", "generic")
 
 # RFC 8176 methods by factor kind. Methods not listed (`mfa`, `mca`, `geo`, `rba`, `user`,
 # `wia`) are of no kind: they never count towards the two kinds of rule (b).
@@ -133,6 +136,14 @@ class EvidenceRule:
 
     def _provider_refusals(self, claims: Mapping[str, Any], amr: list[str] | None) -> None:
         """The named provider's refusal conditions, which hold under every rule."""
+        if self.provider == "workos":
+            raise AuthRefused(
+                MISSING,
+                _missing(claims, "second-factor")
+                + ": WorkOS documents no amr, acr or MFA claim in its tokens, so no claim it "
+                "carries is trusted as evidence (SY-DEC-028 (1).5); broker the upstream IdP "
+                "directly as its own issuer, or use an adapter that verifies the factor",
+            )
         if self.provider not in AMR_MFA_REQUIRED:
             return
         if amr is None:
