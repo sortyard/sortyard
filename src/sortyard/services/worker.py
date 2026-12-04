@@ -784,6 +784,15 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
     return f"{before}\n{kept}" if last else kept
 
 
+def _after_cut(answer: str, values: Sequence[str]) -> str:
+    """An answer kept only from where its byte limit cut it, without the start that could be
+    the rest of a secret the cut began before (whole, `redact` would find it; its rest alone it
+    cannot): as many characters as the widest form of a secret could span (`_Log`), and one
+    for a character the cut split."""
+    forms = [form for value in values for form in _encodings(value)]
+    return answer[ESCAPED_WIDEST * max((len(form) for form in forms), default=0) + 1 :]
+
+
 def _last_said(answer: str) -> Any:
     """The answer's last non-blank line parsed as JSON, as the worker reads it, else `None`."""
     lines = [line for line in answer.splitlines() if line.strip()]
@@ -1305,6 +1314,7 @@ class AttestedOutput:
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
         self._echoes: dict[tuple[int, ...], Any] = {}
+        self.cut = False  # whether `collect` kept only the end of what the child wrote
 
     @property
     def child_fd(self) -> int:
@@ -1361,7 +1371,9 @@ class AttestedOutput:
                     self._echoes[tuple(writer)] = self._echo()
                 self._echoes[tuple(writer)].write(data)
             if writer == [child.pid]:
-                answer = (answer + data)[-self._limit :]
+                answer = answer + data
+                if len(answer) > self._limit:
+                    answer, self.cut = answer[-self._limit :], True
             left -= len(data) if left > 0 else 0
         for echo in self._echoes.values():
             echo.flush()
@@ -1555,12 +1567,12 @@ class _Errors:
 
 def _run(
     argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str], log: _Log
-) -> tuple[int, str]:
-    """Run the agent command to its exit: its exit status and the end of what the command's own
-    process wrote to its standard output (`AttestedOutput`). Everything written there or to its
-    standard error goes to `log`, which prints it redacted as it comes, each process's pieces
-    on each its own stream: it can hold a secret the command was given; only the command's own
-    pieces are its answer."""
+) -> tuple[int, str, bool]:
+    """Run the agent command to its exit: its exit status, the end of what the command's own
+    process wrote to its standard output (`AttestedOutput`) and whether that is only its end.
+    Everything written there or to its standard error goes to `log`, which prints it redacted
+    as it comes, each process's pieces on each its own stream: it can hold a secret the command
+    was given; only the command's own pieces are its answer."""
     errors = _Errors(log)
     with AttestedOutput(echo=log.stream) as output:
         try:
@@ -1572,7 +1584,7 @@ def _run(
     # A process left holding the socket cannot make this wait: what it writes is read on, and
     # `log.close`, once it is killed, waits for the rest.
     errors.thread.join(timeout=1)
-    return code, answer.decode(errors="replace")
+    return code, answer.decode(errors="replace"), output.cut
 
 
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
@@ -1594,7 +1606,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer = "127", ""
+    status, answer, cut = "127", "", False
     # What the command prints reaches the container's log as it comes, so that a Job killed at
     # its deadline keeps it, but only redacted, and only when every secret was read: otherwise
     # nothing of it does (fail closed).
@@ -1602,7 +1614,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
-        code, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), log)
+        code, answer, cut = _run(argv, text, work / CLONE_DIR, _agent_env(brief), log)
         status = str(code)
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
@@ -1614,6 +1626,8 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # still hold one of them.
         hidden, redacted = _secrets()
         log.close()
+        if cut:
+            answer = _after_cut(answer, hidden)
         answer = redact_answer(answer, hidden, brief.get("recorded"))
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a

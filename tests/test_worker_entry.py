@@ -988,7 +988,7 @@ def test_what_the_agent_command_prints_reaches_the_log_redacted_while_it_runs(
     )
     printed = _Printed()
     log = entry._Log([secret], True, printed)
-    ran: list[tuple[int, str]] = []
+    ran: list[tuple[int, str, bool]] = []
     runner = threading.Thread(
         target=lambda: ran.append(
             entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
@@ -1030,7 +1030,7 @@ def test_what_a_process_left_by_the_command_prints_on_its_errors_reaches_the_log
     )
     printed = _Printed()
     log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
-    code, _ = entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
+    code, *_ = entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
     assert code == 0 and "late" not in printed.text
     log.close()
     assert "late: ***\n" in printed.text and "SECRET" not in printed.text, printed.text
@@ -2164,6 +2164,26 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
             sleeper.wait()
 
 
+def test_an_answer_cut_inside_a_secret_keeps_none_of_its_rest() -> None:
+    """The answer is kept to its byte limit before it is redacted: when the cut falls inside a
+    secret, the rest of it at the start of what is kept is dropped, not left where `redact`,
+    which finds a secret only whole, cannot find it."""
+    secret = "sk-cut-" + "0123456789abcdef" * 4
+    code = f"import sys; sys.stdout.write({secret!r} + '\\nreview notes\\n')"
+    with entry.AttestedOutput(limit=40) as output:
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
+        said = output.collect(child, timeout=60)
+    assert child.wait() == 0 and output.cut
+    assert said.decode().startswith(secret[-26:] + "\n")  # the rest of the secret, alone
+    assert entry.redact(said.decode(), [secret]) == said.decode()  # whole, it is not there
+    kept = entry._after_cut(said.decode(), [secret])
+    assert not any(secret[n:] in kept for n in range(1, len(secret) - 3))
+    with entry.AttestedOutput(limit=1 << 10) as output:
+        child = subprocess.Popen([sys.executable, "-c", "print('short')"], stdout=output.child_fd)
+        assert output.collect(child, timeout=60) == b"short\n"
+    assert child.wait() == 0 and not output.cut
+
+
 def test_another_writers_output_between_does_not_split_a_secret_in_the_log() -> None:
     """Each process writing to the command's output has its own stream in the log: a piece of
     another written in the middle of a secret the child is printing does not leave it plain."""
@@ -2199,7 +2219,7 @@ def test_another_writers_errors_between_do_not_split_a_secret_in_the_log(
     )
     printed = _Printed()
     log = entry._Log(["sk-split-SECRET-tail"], True, printed)
-    code_, _ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
+    code_, *_ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
     assert code_ == 0
     log.close()
     assert "between" in printed.text and "*** done" in printed.text, printed.text
@@ -2240,7 +2260,7 @@ def test_parts_of_a_secret_on_the_output_and_the_errors_are_not_written_whole_in
     )
     printed = _Printed()
     log = entry._Log(["sk-split-SECRET-tail", "SECRET-tail-more"], True, printed)
-    code_, _ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
+    code_, *_ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
     assert code_ == 0
     log.close()
     assert printed.text == "key ***", printed.text
