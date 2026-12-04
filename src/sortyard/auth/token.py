@@ -724,6 +724,8 @@ class KeySet:
                     finally:
                         self._lock.acquire()
                     checked = (candidate, verdict)
+                    if self._done >= due:
+                        break  # the fetch it was due began and ended meanwhile: it serves
                     continue
                 if self._fetching:
                     self._done_cv.wait()

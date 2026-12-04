@@ -886,6 +886,15 @@ class GatedFetch:
                 self.in_flight -= 1
 
 
+def waiting(keys: Any, count: int) -> None:
+    """Return once `count` lookups wait on the key set's fetch in flight (a sleep would not
+    do: a loaded runner may start the threads later than any fixed pause)."""
+    deadline = time.monotonic() + 10
+    while len(keys._done_cv._waiters) < count:
+        assert time.monotonic() < deadline, "the lookups never waited on the fetch"
+        time.sleep(0.01)
+
+
 def forge(token: str) -> str:
     head, body, _ = token.split(".")
     return f"{head}.{body}.{b64(bytes(256))}"
@@ -914,7 +923,7 @@ def test_unverified_lookups_share_one_fetch_at_a_time_never_holding_the_cache(
     later.append(threading.Thread(target=verify, args=(token,)))
     for thread in later:
         thread.start()
-    time.sleep(0.3)
+    waiting(provider._keys, len(later))
     assert issuer.fetches == 0 and gate.in_flight == 1
     gate.release.release()  # fetch 1 ends; the lookups that came later share fetch 2
     assert gate.started.acquire(timeout=10)
@@ -1149,7 +1158,7 @@ def test_lookups_waiting_on_a_fetch_are_admitted_again_when_it_ends(
     assert gate.started.acquire(timeout=10)  # fetch 1 in flight
     for thread in threads[1:]:
         thread.start()
-    time.sleep(0.3)
+    waiting(provider._keys, len(threads) - 1)
     gate.gated = False
     gate.release.release()
     for thread in threads:
@@ -1186,7 +1195,7 @@ def test_lookups_waiting_on_a_failed_fetch_keep_its_cooldown(issuer: Issuer, clo
     assert started.acquire(timeout=10)
     for thread in threads[1:]:
         thread.start()
-    time.sleep(0.3)
+    waiting(provider._keys, len(threads) - 1)
     release.release()
     for thread in threads:
         thread.join(timeout=10)
@@ -1273,14 +1282,19 @@ def test_an_untrusted_token_s_signature_is_never_checked_under_the_cache_lock(
             seen.append(other.is_alive())
         return False
 
-    assert keys.get("k1", accepted) is not None  # spent the unknown kids' budget, fetched
-    # Tried again under the key the other lookup's fetch gave k1, outside the lock again.
-    assert seen == [False, False, False]
+    # The other lookup's fetch began after this one arrived and ended while its token was
+    # tried: it serves this lookup, as it would one that waited on it; no fetch of its own.
+    assert keys.get("k1", accepted) is not None
+    assert seen == [False, False]
+    assert issuer.fetches == 2
+    # A forgery under the same kid is tried outside the lock too, and fetches on the unknown
+    # kids' budget; the next one is refused on it.
+    clock.now += 1
+    assert refused(provider, forge(token)) == "bad_signature"
     assert issuer.fetches == 3
-    # A forgery under the same kid is tried outside the lock too, then refused on the budget.
-    seen.clear()
     clock.now += 1
     assert refused(provider, forge(token)) == "unknown_kid"
+    assert issuer.fetches == 3
 
 
 def test_a_workos_issuer_on_an_authkit_domain_is_refused(issuer: Issuer, clock: Clock) -> None:
@@ -1309,7 +1323,7 @@ def test_waiting_on_a_fetch_spends_no_unknown_kid_budget(issuer: Issuer, clock: 
     clock.now += 40  # past the interval while it is in flight
     second = threading.Thread(target=keys.get, args=("x2",))
     second.start()
-    time.sleep(0.3)  # waiting on the fetch in flight
+    waiting(keys, 1)  # waiting on the fetch in flight
     clock.now += 20
     gate.gated = False
     gate.release.release()
