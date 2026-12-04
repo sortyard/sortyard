@@ -1,0 +1,205 @@
+"""Second-factor evidence rules, per issuer (SY-DEC-028 (1).4).
+
+The deployer must configure one rule; there is no default that accepts anything. A rule reads
+the verified claims of this sign-in's token and answers a `SecondFactor`, or refuses with a
+reason naming what it saw:
+
+- `amr_mfa` (a): `amr` contains `mfa` (RFC 8176), for an issuer documented to emit it only for
+  a multi-factor sign-in; the rule records that documentation (`source`).
+- `amr_factor_kinds` (b): `amr` lists methods of at least two distinct factor kinds
+  (knowledge, possession, inherence). One method alone, or two of one kind (`hwk`+`swk`), is
+  one factor.
+- `acr` (c): `acr` exactly equal to an allow-listed value (OIDC defines no order of `acr`
+  values, so there is no "at or above"), with the documentation (`source`) that the value is
+  emitted solely after a multi-factor sign-in for this request.
+- `claim` (d): a named issuer-specific claim (a dotted path, e.g.
+  `firebase.sign_in_second_factor`) with its accepted values listed.
+
+A named provider's refusal conditions hold under every rule (`provider`): for `entra`, an `amr`
+with `mfa` and no first-factor method of its own (the Temporary Access Pass shape) is refused
+even under `amr_mfa`. A generic rule never overrides a provider-specific refusal.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from sortyard.auth.ports import AuthConfigError, AuthRefused, SecondFactor
+
+KINDS = ("amr_mfa", "amr_factor_kinds", "acr", "claim")
+PROVIDERS = ("entra", "google", "okta", "keycloak", "generic")
+
+# RFC 8176 methods by factor kind. Methods not listed (`mfa`, `mca`, `geo`, `rba`, `user`,
+# `wia`) are of no kind: they never count towards the two kinds of rule (b).
+FACTOR_KINDS: dict[str, str] = {
+    "pwd": "knowledge",
+    "pin": "knowledge",
+    "kba": "knowledge",
+    "otp": "possession",
+    "hwk": "possession",
+    "swk": "possession",
+    "sms": "possession",
+    "tel": "possession",
+    "sc": "possession",
+    "pop": "possession",
+    "fpt": "inherence",
+    "face": "inherence",
+    "iris": "inherence",
+    "retina": "inherence",
+    "vbm": "inherence",
+}
+# A first-factor method of its own (Entra: what `mfa` must stand beside).
+FIRST_FACTOR = frozenset(FACTOR_KINDS)
+
+MISSING = "second_factor_missing"
+INSUFFICIENT = "second_factor_insufficient"
+
+
+@dataclass(frozen=True)
+class EvidenceRule:
+    kind: str
+    provider: str = "generic"
+    source: str | None = None
+    values: tuple[str, ...] = ()
+    claim: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise AuthConfigError(
+                f"second-factor evidence rule {self.kind!r} is unknown; one of {', '.join(KINDS)}"
+            )
+        if self.provider not in PROVIDERS:
+            raise AuthConfigError(
+                f"evidence rule provider {self.provider!r} is unknown; "
+                f"one of {', '.join(PROVIDERS)}"
+            )
+        if self.kind in ("amr_mfa", "acr") and not (self.source or "").strip():
+            raise AuthConfigError(
+                f"evidence rule {self.kind} must record the issuer documentation (source) "
+                "showing the value is emitted only after a multi-factor sign-in"
+            )
+        if self.kind in ("acr", "claim") and not self.values:
+            raise AuthConfigError(f"evidence rule {self.kind} needs its accepted values listed")
+        if self.kind == "claim" and not (self.claim or "").strip():
+            raise AuthConfigError("evidence rule claim needs the claim it reads named")
+        if self.kind == "acr" and self.provider == "entra":
+            # Entra: `acrs` and `acr` are never evidence by themselves, only beside `amr`.
+            raise AuthConfigError("for entra, acr is not evidence on its own; use amr_mfa")
+
+    @classmethod
+    def parse(cls, text: str | Mapping[str, Any] | None) -> EvidenceRule:
+        """A rule from its configuration (JSON text or a mapping); none configured refuses."""
+        if text is None or (isinstance(text, str) and not text.strip()):
+            raise AuthConfigError(
+                "no second-factor evidence rule is configured for the issuer; there is no "
+                "default rule (SY-DEC-028 (1).4)"
+            )
+        try:
+            raw = json.loads(text) if isinstance(text, str) else dict(text)
+        except json.JSONDecodeError as error:
+            raise AuthConfigError(f"second-factor evidence rule is not JSON: {error}") from None
+        if not isinstance(raw, dict):
+            raise AuthConfigError("second-factor evidence rule must be a JSON object")
+        unknown = set(raw) - {"rule", "provider", "source", "values", "claim"}
+        if unknown:
+            raise AuthConfigError(f"evidence rule has unknown keys: {', '.join(sorted(unknown))}")
+        values = raw.get("values") or []
+        if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
+            raise AuthConfigError("evidence rule values must be a list of non-empty strings")
+        return cls(
+            kind=str(raw.get("rule") or ""),
+            provider=str(raw.get("provider") or "generic"),
+            source=raw.get("source"),
+            values=tuple(values),
+            claim=raw.get("claim"),
+        )
+
+    def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
+        """The second factor this sign-in's verified claims assert, or `AuthRefused`."""
+        amr = _amr(claims)
+        acr = claims.get("acr")
+        at = _auth_time(claims)
+        if (
+            self.provider == "entra"
+            and amr is not None
+            and "mfa" in amr
+            and not FIRST_FACTOR & set(amr)
+        ):
+            raise AuthRefused(
+                INSUFFICIENT,
+                f"amr {amr} has mfa with no first-factor method of its own "
+                "(the Temporary Access Pass shape): one factor presented as two",
+            )
+        if self.kind == "amr_mfa":
+            if amr is None:
+                raise AuthRefused(MISSING, _missing(claims, "amr"))
+            if "mfa" not in amr:
+                raise AuthRefused(INSUFFICIENT, f"amr {amr} does not contain mfa")
+            return SecondFactor(True, "+".join(amr), at, "claim")
+        if self.kind == "amr_factor_kinds":
+            if amr is None:
+                raise AuthRefused(MISSING, _missing(claims, "amr"))
+            kinds = {FACTOR_KINDS[m] for m in amr if m in FACTOR_KINDS}
+            if len(kinds) < 2:
+                raise AuthRefused(
+                    INSUFFICIENT,
+                    f"amr {amr} names {len(kinds)} factor kind(s) "
+                    f"({', '.join(sorted(kinds)) or 'none'}); two distinct kinds are required",
+                )
+            return SecondFactor(True, "+".join(amr), at, "claim")
+        if self.kind == "acr":
+            if acr is None:
+                raise AuthRefused(MISSING, _missing(claims, "acr"))
+            if not isinstance(acr, str) or acr not in self.values:
+                raise AuthRefused(
+                    INSUFFICIENT, f"acr {acr!r} is not in the allow-list {list(self.values)}"
+                )
+            return SecondFactor(True, acr, at, "claim")
+        # kind == "claim"
+        assert self.claim is not None
+        seen = _dotted(claims, self.claim)
+        if seen is None:
+            raise AuthRefused(MISSING, _missing(claims, self.claim))
+        if not isinstance(seen, str) or seen not in self.values:
+            raise AuthRefused(
+                INSUFFICIENT,
+                f"{self.claim} {seen!r} is not an accepted value {list(self.values)}",
+            )
+        return SecondFactor(True, seen, at, "claim")
+
+
+def _amr(claims: Mapping[str, Any]) -> list[str] | None:
+    amr = claims.get("amr")
+    if amr is None:
+        return None
+    if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
+        raise AuthRefused(INSUFFICIENT, "amr is not a list of method strings")
+    return list(amr)
+
+
+def _auth_time(claims: Mapping[str, Any]) -> dt.datetime | None:
+    value = claims.get("auth_time", claims.get("iat"))
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return dt.datetime.fromtimestamp(value, dt.UTC)
+    return None
+
+
+def _dotted(claims: Mapping[str, Any], path: str) -> Any:
+    here: Any = claims
+    for part in path.split("."):
+        if not isinstance(here, Mapping) or part not in here:
+            return None
+        here = here[part]
+    return here
+
+
+def _missing(claims: Mapping[str, Any], wanted: str) -> str:
+    seen = [name for name in ("amr", "acr") if name in claims]
+    return (
+        f"the token carries no {wanted} claim, so no second factor is evidenced for this "
+        f"sign-in (second-factor claims seen: {', '.join(seen) or 'none'})"
+    )
