@@ -1290,6 +1290,20 @@ class AttestedOutput:
         return answer
 
 
+def _borders(form: str) -> list[int]:
+    """For each prefix of `form`, the length of its longest proper prefix that is also its end
+    (the prefix function), so that `_Log._started` reads text against `form` in linear time."""
+    borders = [0] * len(form)
+    matched = 0
+    for at in range(1, len(form)):
+        while matched and form[at] != form[matched]:
+            matched = borders[matched - 1]
+        if form[at] == form[matched]:
+            matched += 1
+        borders[at] = matched
+    return borders
+
+
 class _Log:
     """The container's log of what the agent command prints, written as it comes so that a Job
     killed at its deadline keeps what came before: each piece with every secret this container
@@ -1301,6 +1315,7 @@ class _Log:
         self._hidden, self._complete = hidden, complete
         self._out = sys.stdout if out is None else out
         self._forms = [form for value in hidden for form in _encodings(value)]
+        self._borders = [_borders(form) for form in self._forms]
         # What is kept of what was written, to search again with what comes: room for the
         # longest form with each character as a JSON escape (`_unescaped`), a pair for one
         # outside the basic plane.
@@ -1363,13 +1378,19 @@ class _Log:
         return _masked(text, spans, "***", seen, cut)
 
     def _started(self, text: str) -> int:
-        """Where the end of `text` that could be the start of a secret begins."""
+        """Where the end of `text` that could be the start of a secret begins: for each form,
+        the longest end of `text` shorter than it that begins it, found by reading the last
+        characters through the form's prefix automaton (`_borders`) once, in time linear in the
+        form's length, never by comparing a new end at each position."""
         cut = len(text)
-        for form in self._forms:
-            for at in range(max(len(text) - len(form) + 1, 0), cut):
-                if text[at] == form[0] and form.startswith(text[at:]):
-                    cut = at
-                    break
+        for form, borders in zip(self._forms, self._borders, strict=True):
+            matched = 0
+            for char in text[max(len(text) - len(form) + 1, 0) :]:
+                while matched and form[matched] != char:
+                    matched = borders[matched - 1]
+                if form[matched] == char:
+                    matched += 1
+            cut = min(cut, len(text) - matched)
         return cut
 
     @staticmethod
@@ -1519,7 +1540,13 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a
             # secret may not have been removed does not go there, only its last line's form.
+            # A fix's stuck reason (its secrets named redacted already) is kept as it is: the
+            # result reports it whole, as it did before answers were redacted, so an older
+            # launcher naming no secrets does not turn a valid reason into a placeholder.
+            reason = _stuck(answer) if brief.get("mode") == "fix" else ""
             answer = _skeleton(answer, brief.get("recorded"))
+            if reason:
+                answer = json.dumps({"outcome": "stuck", "reason": reason})
         sealed = {
             "status": status,
             "answer": answer,

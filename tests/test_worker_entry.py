@@ -19,6 +19,7 @@ import base64
 import collections.abc
 import hashlib
 import hmac
+import io
 import json
 import os
 import pathlib
@@ -1075,6 +1076,52 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     said = json.loads(sealed["answer"])
     assert said["verdict"] == "approve"
     assert set(said["checked"] + said["evidence"]) == {entry.WITHHELD}
+
+
+def test_a_fix_stuck_with_no_secrets_named_keeps_its_reason(tmp_path: pathlib.Path) -> None:
+    """An older launcher names no secrets, so a fix's answer is not marked redacted: its
+    stuck reason is still the reason the result reports, not a placeholder (SY-DEC-034)."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs a spec change"})
+    fix = brief(
+        bare,
+        "fix",
+        agent_command(tmp_path, "say:" + stuck),
+        finding={"finding": "k"},
+        history=[{"state": "building", "outcome": "built", "head": before}],
+    )
+    trusted, untrusted = worker_env(tmp_path / "job", fix, TOKEN)
+    dropped = (entry.SECRET_NAMES_ENV, entry.SECRET_FILES_ENV)
+    untrusted = {k: v for k, v in untrusted.items() if k not in dropped}
+    for step, env in (("clone", trusted), ("agent", untrusted), ("push", trusted)):
+        done = subprocess.run(
+            [sys.executable, "-m", "sortyard.services.worker", step],
+            env={**env, "SORTYARD_RESULT": str(tmp_path / "job" / f"{step}.json")},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+    result = json.loads((tmp_path / "job" / "push.json").read_text())
+    assert result == {
+        "outcome": "stuck",
+        "head": before,
+        "reason": "the fix needs a spec change",
+    }
+
+
+def test_the_log_finds_a_secret_begun_in_linear_time() -> None:
+    """Where the end of the text could begin a secret is found reading each form once: a
+    long secret with a repetitive start, after text of that start, takes no quadratic time."""
+    secret = "a" * 200000 + "b"
+    log = entry._Log([secret], True, io.StringIO())
+    started = time.monotonic()
+    assert log._started("x" + "a" * 200000) == 1
+    assert log._started("a" * 5 + "c") == 6
+    assert log._started("aab") == 3
+    assert time.monotonic() - started < 2
 
 
 @pytest.mark.parametrize(
