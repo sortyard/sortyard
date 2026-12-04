@@ -249,7 +249,10 @@ def test_only_a_workspace_wide_admin_or_operator_signs_in(api: Api) -> None:
         assert confined.status == 403 and confined.body["reason_code"] == "project_scope"
     with api.db() as conn:
         assert not conn.execute("SELECT 1 FROM sortyard.sign_in_flow WHERE name = 'x'").fetchall()
-    assert api.ws("POST", START, "admin", {"name": "Not_Valid"}).status == 422
+    started = api.ws("POST", START, "admin", {"name": "Not_Valid"})
+    assert started.status == 201 and started.body["name"] == "not-valid", started.body
+    api.ws("DELETE", f"{START}/{started.body['flow_id']}", "admin")
+    assert api.ws("POST", START, "admin", {"name": "!!!"}).status == 422
     assert api.ws("POST", START, "admin", {"name": "x", "extra": 1}).status == 422
     assert api.ws("GET", f"{START}/no-such-flow", "admin").status == 404
 

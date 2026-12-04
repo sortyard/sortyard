@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Input } from "../components/ui/input";
 import { QrCode } from "../components/ui/qr-code";
 import { ApiError, Unauthorized, type Session } from "../shell/session";
-import { NAME, quotaText } from "./credential-store";
+import { quotaText, slugifyCredentialName } from "./credential-store";
 import { who } from "./provider-store";
 import {
   cancel,
@@ -366,7 +366,9 @@ function ProviderCard({
 
   const shown = credentials.filter((c) => !removed.has(c.name));
   const missing = shown.length === 0;
-  const nameOk = NAME.test(newName) && !shown.some((c) => c.name === newName);
+  const slug = slugifyCredentialName(newName);
+  const taken = slug !== "" && shown.some((c) => c.name === slug);
+  const nameOk = slug !== "" && !taken;
   return (
     <Card role="region" aria-label={TITLE[provider]}>
       <CardHeader className="flex-row items-start justify-between gap-3">
@@ -415,14 +417,14 @@ function ProviderCard({
               className="flex flex-wrap items-end gap-2 text-xs"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (nameOk) void begin(newName);
+                if (nameOk) void begin(slug);
               }}
             >
               <span className="flex flex-col gap-1">
                 <label htmlFor={nameId} className="text-slate-500 dark:text-slate-400">
                   Name of the new subscription
                 </label>
-                <Input id={nameId} value={newName} onChange={(e) => setNewName(e.target.value.trim())} />
+                <Input id={nameId} value={newName} onChange={(e) => setNewName(e.target.value)} />
               </span>
               <Button size="sm" type="submit" disabled={!nameOk || starting}>
                 {starting ? "Starting…" : "Sign in"}
@@ -430,10 +432,18 @@ function ProviderCard({
               <Button size="sm" variant="outline" type="button" onClick={() => setAdding(false)}>
                 Back
               </Button>
-              {newName && !nameOk && (
+              {newName && slug === "" && (
                 <span className="w-full text-amber-700 dark:text-amber-400">
-                  A new name: lowercase letters, digits and hyphens, up to 40.
+                  That name has no letters or digits — type a name with at least one.
                 </span>
+              )}
+              {taken && (
+                <span className="w-full text-amber-700 dark:text-amber-400">
+                  A subscription named {slug} already exists — pick another name.
+                </span>
+              )}
+              {slug !== "" && !taken && slug !== newName.trim() && (
+                <span className="w-full text-slate-500 dark:text-slate-400">Will be stored as: {slug}</span>
               )}
             </form>
           ) : (

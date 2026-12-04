@@ -154,6 +154,15 @@ def test_start_shows_the_authorize_url_and_submit_stores_the_token_in_no_api_ans
 
 
 @requires_postgres
+def test_a_typed_name_is_stored_under_its_slug(api: Api) -> None:
+    cluster = cluster_of(api)
+    started = api.ws("POST", START, "admin", {"name": "Hessian"})
+    assert started.status == 201 and started.body["name"] == "hessian", started.body
+    assert api.ws("DELETE", f"{START}/{started.body['flow_id']}", "admin").status == 200
+    launcher(cluster).pass_once()  # the kernel service stops the cancelled flow's Job
+    assert api.ws("POST", START, "admin", {"name": "!!!"}).status == 422
+
+
 def test_a_wrong_code_fails_with_a_fixed_reason_one_runs_at_a_time_and_cancel_stops_the_job(
     api: Api,
 ) -> None:
@@ -397,3 +406,4 @@ def test_authorize_url_refuses_a_legacy_url_with_an_empty_or_renamed_parameter()
     assert claude_signin.authorize_url(empty) is None
     renamed = fake_claude_cli.URL.replace("&state=", "&not_state=") + "\n\n"
     assert claude_signin.authorize_url(renamed) is None
+

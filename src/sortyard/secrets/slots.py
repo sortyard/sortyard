@@ -33,6 +33,30 @@ DEFAULT = "default"
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 
 
+def slugify(name: str) -> str:
+    """The stored form of a credential name a person typed (owner ruling, 2026-12-04).
+
+    A stored name is a slug (NAME above: it is part of a Secret key and of a label name),
+    but a person adding a subscription types a name, not a slug — so the name is normalized
+    instead of refused: trimmed and lower-cased, spaces and underscores become dashes, any
+    other character is dropped, dashes are collapsed and trimmed, and the result is cut to
+    40 characters on a dash boundary where one is in reach. The empty string when nothing
+    usable remains; the caller refuses then, asking for a name with a letter or a digit.
+    Idempotent: a name that already matches NAME comes back unchanged.
+    """
+    slug = re.sub(r"[\s_]+", "-", name.strip().lower())
+    slug = re.sub(r"[^a-z0-9-]", "", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if len(slug) > 40:
+        cut = slug[:40]
+        if slug[40] != "-" and "-" in cut:
+            head = cut[: cut.rfind("-")]
+            if head:
+                cut = head
+        slug = cut.rstrip("-")
+    return slug
+
+
 #: kind -> file names it held before (the byos/claude login file, before the token): a write or
 #: removal of a credential clears them, and a read of a credential that has only those says so.
 RETIRED: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(

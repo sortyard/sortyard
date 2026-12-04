@@ -13,7 +13,7 @@ import pytest
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets import CredentialStoreError, open_store, resolve
 from sortyard.secrets.kubernetes import LABEL, STAMP, STATUS, KubernetesCredentialStore
-from sortyard.secrets.slots import KINDS, default_name, secret_name, split
+from sortyard.secrets.slots import KINDS, NAME, default_name, secret_name, slugify, split
 from tests.fake_jobs import FakeCluster, add_credential_secrets
 
 
@@ -271,3 +271,24 @@ def test_a_claude_credential_of_the_earlier_format_is_cleared_and_read_as_such(
     store.remove("byos/claude/old")
     assert not cluster.get("secret", CLAUDE_SECRET).get("data")
     assert not cluster.violations
+
+
+def test_a_typed_credential_name_is_slugified_never_refused() -> None:
+    cases = {
+        "Hessian": "hessian",
+        "My Team_2": "my-team-2",
+        "  spaced   out ": "spaced-out",
+        "Héllo, World!": "hllo-world",
+        "--lead--trail--": "lead-trail",
+        "team-b": "team-b",
+        "a" * 45: "a" * 40,
+        "ab-" * 15: "-".join(["ab"] * 13),
+        "!!!": "",
+        "": "",
+        "___": "",
+    }
+    for typed, expected in cases.items():
+        assert slugify(typed) == expected, typed
+        # Idempotent, and a stored name comes back unchanged.
+        assert slugify(expected) == expected, typed
+        assert not expected or NAME.fullmatch(expected), typed

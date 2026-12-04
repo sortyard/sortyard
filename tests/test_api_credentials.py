@@ -196,8 +196,6 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
     for rest, bad in (
         ("/credentials/byok/gemini/default", body),
         ("/credentials/byos/anthropic/default", body),
-        ("/credentials/byok/openai/Upper", body),
-        ("/credentials/byok/openai/-dash", body),
         ("/credentials/byok/openai/default", {"files": {"WRONG_KEY": SECRET}}),
         ("/credentials/byok/openai/default", {"files": {"OPENAI_API_KEY": SECRET, "X": "y"}}),
         ("/credentials/byok/openai/default", {"files": {"OPENAI_API_KEY": ""}}),
@@ -209,6 +207,11 @@ def test_only_an_admin_writes_and_unknown_slots_or_keys_are_422(api: Api) -> Non
         assert r.status == 422, (rest, bad, r.body)
         assert SECRET not in json.dumps(r.body)
     assert api.ws("DELETE", "/credentials/byok/gemini/default", "admin").status == 422
+    # A typed name is slugified, not refused: it is stored under its slug.
+    r = api.ws("PUT", "/credentials/byok/openai/Upper", "admin", body)
+    assert r.status == 201 and r.body["name"] == "upper", r.body
+    r = api.ws("PUT", "/credentials/byok/openai/-dash", "admin", body)
+    assert r.status == 201 and r.body["name"] == "dash", r.body
     assert "default" not in names(api, "byok/openai")
 
 
