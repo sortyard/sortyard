@@ -532,7 +532,9 @@ def _bounded(entries: Any) -> list[Any]:
         return []
 
     def text(value: Any) -> str:
-        return str(value).replace("\x00", "")[:VERDICT_TEXT]
+        # A lone surrogate (escaped JSON can give one) is no UTF-8: the record could not hold it.
+        kept = str(value).replace("\x00", "")[:VERDICT_TEXT]
+        return re.sub("[\ud800-\udfff]", "\ufffd", kept)
 
     kept: list[Any] = []
     for entry in entries[:VERDICT_ENTRIES]:

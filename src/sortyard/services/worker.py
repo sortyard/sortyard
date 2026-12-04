@@ -449,21 +449,26 @@ def _fields(recorded: Any = None) -> set[str]:
 
 
 def _redact_said(
-    node: Any, values: Sequence[str], field: str = "", known: frozenset[str] = frozenset()
+    node: Any,
+    values: Sequence[str],
+    field: str = "",
+    known: frozenset[str] = frozenset(),
+    depth: int = 0,
 ) -> Any:
     """The parsed last line of an answer with every string in it redacted, except a protocol
     word in its field (`PROTOCOL`). Each string is redacted as the worker keeps it, so that
     nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
     and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
     a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
-    every other one is redacted, as the answer is written whole to the shared sentinel. A name
-    that redacts to one of `known`, or to a name already kept, is kept under a stand-in name
-    (`_StandIns`): it is no field the worker reads, and must not take the place of one
-    (`verd\\u0000ict` is not `verdict`), nor leave its object emptier than the answer gave it
-    (a findings object with a member is not one with none)."""
+    every other one, which the worker never reads, is a stand-in (`_StandIns`), as the answer
+    is written whole to the shared sentinel and a name could hold a credential no secret read
+    named; it never leaves its object emptier than the answer gave it (a findings object with
+    a member is not one with none). A container deeper than the worker reads is `_collapsed`."""
+    if isinstance(node, (Mapping, list)) and depth >= READ_DEPTH:
+        return _collapsed(node)
     if isinstance(node, Mapping):
         kept = {
-            name: _redact_said(item, values, str(name), known)
+            name: _redact_said(item, values, str(name), known, depth + 1)
             for name, item in node.items()
             if name in known
         }
@@ -471,16 +476,11 @@ def _redact_said(
         for name in kept:
             stand_ins.take(name)
         for name, item in node.items():
-            if name in known:
-                continue
-            renamed = redact(str(name).replace("\x00", ""), values)
-            if renamed in known or renamed in kept:
-                renamed = stand_ins.next()
-            stand_ins.take(renamed)
-            kept[renamed] = _redact_said(item, values, str(name), known)
+            if name not in known:
+                kept[stand_ins.next()] = _redact_said(item, values, str(name), known, depth + 1)
         return kept
     if isinstance(node, list):
-        return [_redact_said(item, values, field, known) for item in node]
+        return [_redact_said(item, values, field, known, depth + 1) for item in node]
     if isinstance(node, str):
         if node in PROTOCOL.get(field, ()):
             return node
@@ -511,6 +511,25 @@ def _redact_said(
 
 # What stands in for each string of an answer not marked redacted (`_skeleton`).
 WITHHELD = "withheld"
+# How deep in an answer's last line the worker reads (a finding's key: the line, `findings`,
+# the finding, its key). A container deeper than that is only ever read as true or false.
+READ_DEPTH = 3
+
+
+def _collapsed(node: Any) -> Any:
+    """A container the worker reads no further (`READ_DEPTH`) as one of its type, as empty or
+    not as it was and holding nothing of it: walked no further, so that an answer nested past
+    what the worker reads is prepared in bounded depth (Python's recursion limit is no limit
+    on a valid verdict), and so that nothing in it reaches the shared sentinel."""
+    if isinstance(node, Mapping):
+        return {WITHHELD: None} if node else {}
+    return [None] if node else []
+
+
+def _no_surrogates(text: str) -> str:
+    """`text` with each lone surrogate (which escaped JSON can give, and UTF-8 cannot encode,
+    so neither can the result nor the item's record) replaced by U+FFFD."""
+    return re.sub("[\ud800-\udfff]", "\ufffd", text)
 
 
 class _StandIns:
@@ -543,7 +562,8 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
     word in its field (`PROTOCOL`), a blank one (empty left empty, any other a space, so that it
     is still no text and still as empty as it was), every number 1 or 0 of its type, and a
-    capacity line's reset time as the worker reads it, and
+    capacity line's reset time as the worker reads it (that line's alone, none elsewhere),
+    every container deeper than the worker reads `_collapsed`, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names; every other one is a stand-in
     (`_StandIns`), so that a findings object with a member is not one with none, and an
@@ -559,20 +579,26 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
         return ""
     known = _fields(recorded)
 
-    def form(node: Any, field: str) -> Any:
+    def form(node: Any, field: str, path: tuple[str, ...] = ()) -> Any:
+        if isinstance(node, (Mapping, list)) and len(path) >= READ_DEPTH:
+            return _collapsed(node)
         if isinstance(node, Mapping):
-            kept = {name: form(item, name) for name, item in node.items() if name in known}
+            kept = {
+                name: form(item, name, (*path, name))
+                for name, item in node.items()
+                if name in known
+            }
             stand_ins = _StandIns(known)
             for name, item in node.items():
                 if name not in known:
-                    kept[stand_ins.next()] = form(item, str(name))
+                    kept[stand_ins.next()] = form(item, str(name), (*path, WITHHELD))
             return kept
         if isinstance(node, list):
-            return [form(item, field) for item in node]
+            return [form(item, field, (*path, "")) for item in node]
         if isinstance(node, str):
             if node in PROTOCOL.get(field, ()):
                 return node
-            if field == "reset":
+            if path == ("capacity", "reset"):  # the one reset the worker reads
                 return _capacity(json.dumps({"capacity": {"reset": node}}), "")["reset"]
             # A blank string stays blank: it shows nothing, and the worker reads it as no text
             # (an approval with a blank entry of evidence is none), as it would the answer. It
@@ -723,7 +749,10 @@ def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> 
         return {"outcome": "approved", "head": head}
     said = {
         # A NUL is dropped: PostgreSQL's JSONB cannot hold one, so the item could not record it.
-        part: [str(entry).replace("\x00", "").strip()[:TEXT_LIMIT] for entry in verdict[part]]
+        part: [
+            _no_surrogates(str(entry).replace("\x00", "").strip()[:TEXT_LIMIT])
+            for entry in verdict[part]
+        ]
         for part in APPROVAL_EVIDENCE
     }
     result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
@@ -777,7 +806,7 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     slug = _slug(key) if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": text.strip()[:limit]}
+    kept = {"key": slug, "text": _no_surrogates(text.strip()[:limit])}
     if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
         kept["kind"] = finding["kind"]
     return kept

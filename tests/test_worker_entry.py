@@ -1089,6 +1089,44 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
     assert entry.WITHHELD in sealed["answer"] and "readable-secret" not in sealed["answer"]
 
 
+@pytest.mark.parametrize("marked", [False, True])
+def test_an_answer_nested_past_what_the_worker_reads_is_prepared_in_bounded_depth(
+    marked: bool,
+) -> None:
+    """A valid approval with deeply nested arrays in a field the worker ignores is still an
+    approval: preparing it for the sentinel walks no deeper than the worker reads."""
+    deep = "[" * 900 + "]" * 900
+    answer = (
+        '{"verdict": "approve", "checked": ["tests"], "evidence": ["ran"], "meta": ' + deep + "}"
+    )
+    kept = entry.redact_answer(answer, ["hunter2-SECRET"]) if marked else entry._skeleton(answer)
+    assert len(kept) < 200
+    result = entry._verdict(kept, "abc", None, marked)
+    assert result["outcome"] == "approved"
+
+
+def test_skeleton_keeps_only_the_capacity_lines_own_reset() -> None:
+    """Of an answer not marked redacted, a time is kept only as the capacity line's reset: one
+    under a field named reset anywhere else (ignored metadata) is withheld like any string."""
+    said = {
+        "verdict": "approve",
+        "meta": {"reset": "2026-12-05T00:00:00Z"},
+        "capacity": {"reset": "2026-12-05T00:00:00Z"},
+    }
+    kept = json.loads(entry._skeleton(json.dumps(said)))
+    assert kept["capacity"]["reset"] == "2026-12-05T00:00:00+00:00"
+    assert kept[entry.WITHHELD] == {"reset": entry.WITHHELD}
+
+
+def test_a_lone_surrogate_in_approval_evidence_does_not_block_the_result() -> None:
+    """Escaped JSON can give a lone surrogate, which UTF-8 cannot encode: an approve's evidence
+    keeps U+FFFD in its place, so the result can be written and the item can record it."""
+    answer = '{"verdict": "approve", "checked": ["\\ud800x"], "evidence": ["ran \\udfff"]}'
+    result = entry._verdict(answer, "abc", None, True)
+    assert (result["checked"], result["evidence"]) == (["\ufffdx"], ["ran \ufffd"])
+    json.dumps(result, ensure_ascii=False).encode()
+
+
 def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
     """What an answer not marked redacted leaves in the shared sentinel: protocol words, a
     capacity reset as the worker reads it, the recorded keys of a verify; every other string
@@ -1201,10 +1239,10 @@ def test_a_secret_of_digits_given_as_a_json_number_is_redacted() -> None:
     """A numeric credential the reviewer echoed as a JSON number is not written to the
     sentinel as it was: the number is kept as its text, redacted. Other numbers stay numbers."""
     pin = "8675309112233"
-    said = {"verdict": "approve", "checked": ["x"], "evidence": ["y"], "n": int(pin), "m": 7}
+    said = {"verdict": "approve", "checked": ["x"], "evidence": ["y", int(pin), 7]}
     kept = entry.redact_answer(json.dumps(said), [pin])
     assert pin not in kept
-    assert json.loads(kept)["m"] == 7
+    assert json.loads(kept)["evidence"][2] == 7
     floated = json.dumps({"verdict": "approve", "f": float(pin)})
     assert pin not in entry.redact_answer(floated, [pin])
 
@@ -1249,9 +1287,10 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
 
-def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -> None:
-    """The redacted answer is written whole to the sentinel both containers share: a secret
-    the reviewer wrote as an object's name is redacted there as any string is, while the names
+def test_an_object_name_the_worker_does_not_read_is_withheld_from_the_answer() -> None:
+    """The redacted answer is written whole to the sentinel both containers share: an object
+    name the worker does not read is a stand-in there (it could hold a credential no secret
+    read named), and what is nested deeper than the worker reads is not kept, while the names
     the worker reads (and a verify round's recorded keys) stay, even one that is a secret's
     value, so that the verdict is read as the answer gave it."""
     hidden = ["hunter2-SECRET", "evidence", "rec-key-1"]
@@ -1260,10 +1299,12 @@ def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -
         "checked": ["tests"],
         "evidence": ["ran"],
         "hunter2-SECRET": {"nested hunter2-SECRET": 1},
+        "UNNAMED-CREDENTIAL": {"deeper": {"UNNAMED-CREDENTIAL-2": [1]}},
     }
     answer = entry.redact_answer(json.dumps(approve), hidden)
-    assert "SECRET" not in answer, answer
-    assert json.loads(answer)["***"] == {"nested ***": 1}
+    assert "SECRET" not in answer and "UNNAMED" not in answer, answer
+    assert json.loads(answer)[entry.WITHHELD] == {entry.WITHHELD: 1}
+    assert json.loads(answer)[f"{entry.WITHHELD}-2"] == {entry.WITHHELD: {entry.WITHHELD: [None]}}
     result = entry._verdict(answer, "abc", None, True)
     assert (result["outcome"], result["evidence"]) == ("approved", ["ran"])
     verify = {"verdict": "verify", "fixed": {"rec-key-1": True}, "evidence": ["ran"]}
@@ -1272,10 +1313,9 @@ def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -
 
 
 def test_an_object_name_that_redacts_to_a_field_the_worker_reads_does_not_replace_it() -> None:
-    """An unread object name is redacted with its NUL dropped: one that becomes a field the
-    worker reads (`verd\\u0000ict`, a secret around `verdict`), or a name already kept, is
-    kept under a stand-in name, never as that field, so the verdict and its evidence are those
-    the answer gave in their own fields."""
+    """An unread object name is kept under a stand-in name, even one that would become a field
+    the worker reads with its NUL dropped (`verd\\u0000ict`), never as that field, so the
+    verdict and its evidence are those the answer gave in their own fields."""
     hidden = ["hunter2-SECRET"]
     approve = {"verdict": "approve", "checked": ["tests"], "evidence": ["ran"]}
     for forged in ("verd\x00ict", "verdict\x00"):
@@ -1288,8 +1328,8 @@ def test_an_object_name_that_redacts_to_a_field_the_worker_reads_does_not_replac
     twice = {"a-hunter2-SECRET": 1, "a-\x00hunter2-SECRET": 2, "verdict": "approve"}
     assert json.loads(entry.redact_answer(json.dumps(twice), hidden)) == {
         "verdict": "approve",
-        "a-***": 1,
-        entry.WITHHELD: 2,
+        entry.WITHHELD: 1,
+        f"{entry.WITHHELD}-2": 2,
     }
 
 

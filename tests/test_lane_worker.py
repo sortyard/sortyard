@@ -2034,3 +2034,13 @@ def test_the_agent_container_is_told_which_of_its_variables_and_files_are_secret
         assert (told[SECRET_NAMES_ENV], told[SECRET_FILES_ENV]) == (names, files)
         for other in ("clone", "push"):
             assert SECRET_NAMES_ENV not in {e["name"] for e in containers[other]["env"]}
+
+
+def test_a_lone_surrogate_in_the_verdict_is_kept_as_a_replacement_character() -> None:
+    """A lone surrogate (escaped JSON can give one) is no UTF-8, so the item could not record
+    the transition carrying it: the verdict's entries keep U+FFFD in its place."""
+    from sortyard.lane.worker import _bounded
+
+    kept = _bounded(["a\ud800b", {"key": "k\udfff", "text": "t"}])
+    assert kept == ["a�b", {"key": "k�", "text": "t"}]
+    json.dumps(kept, ensure_ascii=False).encode()
