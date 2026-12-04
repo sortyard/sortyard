@@ -1292,8 +1292,9 @@ def get_item_timeline(req: Request) -> Reply:
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
 # stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
 # stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
-# pattern recognises, so it is never returned (`_shown`); the finding and the failed checks' names
-# are. Credential-shaped text left in the other strings is masked as well (`_masked`).
+# pattern recognises, so it is never returned (`_shown`); the finding is, with the failed checks'
+# names where they are configured ones (`_named`). Credential-shaped text left in the other
+# strings is masked as well (`_masked`).
 _ITEM_RUNS = (
     "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
     "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
@@ -1352,6 +1353,34 @@ def _shown(value: Any) -> Any:
     return value
 
 
+# The check names a CI or merge stay records (`failed`, `checks`, and a finding or wait that begins
+# `checks failed: `) are shown only where the stay's detail says they are configured ones
+# (`checks_configured`, as sortyard.lane.github records it): with none configured they are the
+# names GitHub reported for the head's runs, text the branch's code chose, so they are withheld,
+# as they are in a detail that does not say (an older stay's, a fix history's round).
+CHECKS_CONFIGURED = "checks_configured"  # sortyard.lane.github.CHECKS_CONFIGURED
+CHECKS_FAILED = "checks failed: "  # sortyard.lane.github.CHECKS_FAILED
+NAMES = frozenset({"failed", "checks"})
+NAMES_WITHHELD = CHECKS_FAILED + "names withheld (reported by GitHub, not configured)"
+
+
+def _named(value: Any) -> Any:
+    """`value` (a stored detail) without check names not marked configured, at any depth."""
+    if isinstance(value, list):
+        return [_named(inner) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get(CHECKS_CONFIGURED) is True:
+        return {key: inner if key in NAMES else _named(inner) for key, inner in value.items()}
+    return {
+        key: NAMES_WITHHELD
+        if isinstance(inner, str) and inner.startswith(CHECKS_FAILED)
+        else _named(inner)
+        for key, inner in value.items()
+        if key not in NAMES
+    }
+
+
 def _when(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -1368,7 +1397,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_shown(row["detail"] or {})),
+            "detail": _masked(_named(_shown(row["detail"] or {}))),
         }
         for row in rows
     ]

@@ -187,7 +187,8 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     built = {
         "branch": "sortyard/r",
         "pull_request": 12,
-        "checks": {"ci": "success"},
+        "checks": ["ci"],
+        "checks_configured": True,
     }
     reviewed = {"verdict": "changes", "findings": [{"file": "a.py", "summary": "off by one"}]}
     stays: list[tuple[str, str | None, int | None, int | None, str | None, dict[str, Any]]] = [
@@ -303,6 +304,7 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
         "AssertionError: expected 3, got 4\n"
     )
     red = {
+        "checks_configured": True,
         "finding": "checks failed: ci",
         "failed": ["ci"],
         "output": {"ci": {"summary": f"token {token} rejected", "log": log}},
@@ -336,10 +338,67 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
     assert run["detail"]["finding"] == "checks failed: ci"
     assert run["detail"]["failed"] == ["ci"]
     assert "output" not in keys(run["detail"]), run["detail"]
-    assert run["detail"]["history"] == [{"state": "building", "finding": "checks failed: ci"}]
+    # A fix history's round does not say whether its names were configured: they are withheld.
+    assert run["detail"]["history"] == [{"state": "building", "finding": handlers.NAMES_WITHHELD}]
     # Credential-shaped text in what is returned is masked too.
     masked = handlers._masked({"summary": f"token {token} rejected"})
     assert masked == {"summary": "token *** rejected"}
+
+
+@requires_postgres
+def test_an_items_runs_withhold_check_names_github_reported_and_none_configured(api: Api) -> None:
+    """With no checks configured (none on the target, none required on the base) the CI and
+    merge adapters take the names GitHub reports for the head's runs, text the branch's code
+    chose; listItemRuns returns none of them (failed, checks, nor a finding or wait listing
+    them), nor any from a stay that does not say its names are configured."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="NAMES", project="proj-a", title="Named by the branch")
+    opaque = _PRINTED[0]
+    stays: list[tuple[str, dict[str, Any]]] = [
+        (
+            "checking",
+            {
+                "checks_configured": False,
+                "pull_request": 7,
+                "finding": f"checks failed: {opaque}",
+                "failed": [opaque],
+            },
+        ),
+        ("checking", {"checks_configured": False, "checks": [opaque], "pull_request": 7}),
+        ("merging", {"checks_configured": False, "waiting": f"checks failed: {opaque}"}),
+        ("checking", {"finding": f"checks failed: {opaque}", "failed": [opaque]}),
+    ]
+    for sequence, (state, detail) in enumerate(stays, 1):
+        declared = shipped().state(state)
+        came_from = None if sequence == 1 else stays[sequence - 2][0]
+        ledger.record(
+            {
+                "item": "NAMES",
+                "tenant": WS,
+                "sequence": sequence,
+                "state": state,
+                "state_kind": declared.kind,
+                "lifecycle": declared.lifecycle,
+                "owner": declared.owner,
+                "limit": declared.limit.text if declared.limit else None,
+                "reason": declared.reason,
+                "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
+                "from_state": came_from,
+                "from_kind": None if came_from is None else shipped().state(came_from).kind,
+                "cause": "start" if sequence == 1 else "outcome",
+                "detail": detail,
+            }
+        )
+    reply = api.ws("GET", "/items/NAMES/runs", "viewer")
+    assert reply.status == 200, reply.body
+    details = [run["detail"] for run in reply.body["items"]]
+    assert opaque not in json.dumps(details), details
+    assert details == [
+        {"checks_configured": False, "pull_request": 7, "finding": handlers.NAMES_WITHHELD},
+        {"checks_configured": False, "pull_request": 7},
+        {"checks_configured": False, "waiting": handlers.NAMES_WITHHELD},
+        {"finding": handlers.NAMES_WITHHELD},
+    ]
 
 
 # Long uninterrupted text a job log can carry, each shaped so a scan restarted at every character
