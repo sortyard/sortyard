@@ -2536,11 +2536,16 @@ the entry's existing spec that this record requires before it is admitted.
   events in the ledger, in a window during which the lane was active — at least one item
   dispatched; an idle lane does not pass. The two event classes are defined against the
   kernel's state table, which has no hand-back transition and no ownerless state. **A
-  hand-back event** is an escalation, or a build outcome of no change, whose recorded cause
-  is an environment or access failure — the class preflight exists to catch before dispatch.
-  (In the legacy conductor this was drive.py's hand_back() to the self-heal lane; the kernel
-  has no such transition, so the count is taken over escalation causes and no-change build
-  outcomes in the ledger.) **A stall event** is an item passing a state limit without its
+  hand-back event** is an item that was dispatched into work and then left work without its
+  outcome — by escalation, or by ending with no change — where the recorded cause is an
+  environment or access failure: a prerequisite the item needed was not there when the work
+  ran. The class is defined over items and their recorded causes, not over any kind of work
+  product — it applies the same whether the item's outcome is a code change, a document
+  change, or anything else its workflow defines — and it is the class preflight exists to
+  catch before dispatch. (In the legacy conductor this was drive.py's hand_back() to the
+  self-heal lane; the kernel has no such transition, so the count is taken over escalation
+  causes and no-change outcomes in the ledger.) **A stall event** is an item passing a
+  state limit without its
   recorded default firing, or a lane slot held past the limit of the Job holding it; the
   state table is validated so every non-terminal state has an owner, a limit and a default,
   so an unbounded stall is excluded by construction, and what is counted is limit overrun
@@ -2558,8 +2563,10 @@ the entry's existing spec that this record requires before it is admitted.
   gate: it remains the pilot-lane verdict, unchanged, measured side by side against the
   legacy system. (Amended 2026-12-04, owner decision recorded as meta-harness intent I109:
   as first written, this gate borrowed §5's pilot measurement window — at least 14 days on
-  the kernel, the last 7 with the full release path, at least 20 merged items.) Platform
-  work that starves the dogfood lane fails this record, however well it matches the
+  the kernel, the last 7 with the full release path, at least 20 merged items.) The
+  hand-back definition above was corrected the same day (intent I110): the class is defined
+  over items and their recorded causes, not over builds. Platform work that starves the
+  dogfood lane fails this record, however well it matches the
   subsystem list.
 - **Agreement with existing records:** SY-DEC-005 (governing scope — restated, not replaced);
   SY-DEC-007 (Temporal behind one engine module); SY-DEC-014 (observers sit outside the kernel
