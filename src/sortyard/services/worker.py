@@ -330,14 +330,22 @@ def _redact_said(
     nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
     and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
     a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
-    every other one is redacted, as the answer is written whole to the shared sentinel."""
+    every other one is redacted, as the answer is written whole to the shared sentinel. A name
+    that redacts to one of `known`, or to a name already kept, is dropped: it is no field the
+    worker reads, and must not take the place of one (`verd\\u0000ict` is not `verdict`)."""
     if isinstance(node, Mapping):
-        return {
-            (name if name in known else redact(str(name).replace("\x00", ""), values)): (
-                _redact_said(item, values, str(name), known)
-            )
+        kept = {
+            name: _redact_said(item, values, str(name), known)
             for name, item in node.items()
+            if name in known
         }
+        for name, item in node.items():
+            if name in known:
+                continue
+            renamed = redact(str(name).replace("\x00", ""), values)
+            if renamed not in known and renamed not in kept:
+                kept[renamed] = _redact_said(item, values, str(name), known)
+        return kept
     if isinstance(node, list):
         return [_redact_said(item, values, field, known) for item in node]
     if isinstance(node, str):

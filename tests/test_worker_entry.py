@@ -1051,6 +1051,26 @@ def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -
     assert entry._verdict(kept, "abc", ["rec-key-1"], True)["fixed"] == "1"
 
 
+def test_an_object_name_that_redacts_to_a_field_the_worker_reads_does_not_replace_it() -> None:
+    """An unread object name is redacted with its NUL dropped: one that becomes a field the
+    worker reads (`verd\\u0000ict`, a secret around `verdict`), or a name already kept, is
+    dropped, so the verdict and its evidence are those the answer gave in their own fields."""
+    hidden = ["hunter2-SECRET"]
+    approve = {"verdict": "approve", "checked": ["tests"], "evidence": ["ran"]}
+    for forged in ("verd\x00ict", "verdict\x00"):
+        answer = entry.redact_answer(json.dumps({**approve, forged: "findings"}), hidden)
+        assert json.loads(answer) == approve
+    said = {"evi\x00dence": ["forged"], **approve}
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    result = entry._verdict(answer, "abc", None, True)
+    assert (result["outcome"], result["evidence"]) == ("approved", ["ran"])
+    twice = {"a-hunter2-SECRET": 1, "a-\x00hunter2-SECRET": 2, "verdict": "approve"}
+    assert json.loads(entry.redact_answer(json.dumps(twice), hidden)) == {
+        "verdict": "approve",
+        "a-***": 1,
+    }
+
+
 def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_keeps_it() -> None:
     """The worker drops a NUL from what it keeps and makes a finding's key a slug: a secret
     split by a NUL, or written in another case or with other separators in a key, is redacted
