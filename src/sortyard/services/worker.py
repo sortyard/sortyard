@@ -372,7 +372,7 @@ def _redact_said(
     a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
     every other one is redacted, as the answer is written whole to the shared sentinel. A name
     that redacts to one of `known`, or to a name already kept, is kept under a stand-in name
-    (`_stand_in`): it is no field the worker reads, and must not take the place of one
+    (`_StandIns`): it is no field the worker reads, and must not take the place of one
     (`verd\\u0000ict` is not `verdict`), nor leave its object emptier than the answer gave it
     (a findings object with a member is not one with none)."""
     if isinstance(node, Mapping):
@@ -381,12 +381,16 @@ def _redact_said(
             for name, item in node.items()
             if name in known
         }
+        stand_ins = _StandIns(known)
+        for name in kept:
+            stand_ins.take(name)
         for name, item in node.items():
             if name in known:
                 continue
             renamed = redact(str(name).replace("\x00", ""), values)
             if renamed in known or renamed in kept:
-                renamed = _stand_in({*known, *kept})
+                renamed = stand_ins.next()
+            stand_ins.take(renamed)
             kept[renamed] = _redact_said(item, values, str(name), known)
         return kept
     if isinstance(node, list):
@@ -423,15 +427,29 @@ def _redact_said(
 WITHHELD = "withheld"
 
 
-def _stand_in(taken: Collection[str]) -> str:
-    """An object name that stands in for one not kept: `WITHHELD`, or `WITHHELD` numbered, the
-    first that is none of `taken`. A member's name is withheld, never the member, so an object
-    of the answer is never emptier than it was: what the worker reads of it is what it said."""
-    name, n = WITHHELD, 1
-    while name in taken:
-        n += 1
-        name = f"{WITHHELD}-{n}"
-    return name
+class _StandIns:
+    """The object names that stand in for those of one object not kept: `WITHHELD`, then
+    `WITHHELD` numbered, each the first that is none of the names taken so far. A member's name
+    is withheld, never the member, so an object of the answer is never emptier than it was:
+    what the worker reads of it is what it said. The names taken and the last number are kept
+    from one stand-in to the next, so an object of many members is renamed in time proportional
+    to its size."""
+
+    def __init__(self, known: Collection[str]) -> None:
+        self.known = known  # not copied: an answer of many objects is not one copy each
+        self.taken: set[str] = set()
+        self.n = 1
+
+    def take(self, name: str) -> None:
+        self.taken.add(name)
+
+    def next(self) -> str:
+        name = WITHHELD if self.n == 1 else f"{WITHHELD}-{self.n}"
+        while name in self.known or name in self.taken:
+            self.n += 1
+            name = f"{WITHHELD}-{self.n}"
+        self.taken.add(name)
+        return name
 
 
 def _skeleton(answer: str, recorded: Any = None) -> str:
@@ -442,7 +460,7 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     capacity line's reset time as the worker reads it, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names; every other one is a stand-in
-    (`_stand_in`), so that a findings object with a member is not one with none, and an
+    (`_StandIns`), so that a findings object with a member is not one with none, and an
     approve that says something under it is still no approval. Nothing else the answer said is
     kept, so none of it is written where another container can read it (fail closed)."""
     # Parsed as the worker reads the answer, a NUL and all: a raw NUL makes a line no JSON.
@@ -458,9 +476,10 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     def form(node: Any, field: str) -> Any:
         if isinstance(node, Mapping):
             kept = {name: form(item, name) for name, item in node.items() if name in known}
+            stand_ins = _StandIns(known)
             for name, item in node.items():
                 if name not in known:
-                    kept[_stand_in({*known, *kept})] = form(item, str(name))
+                    kept[stand_ins.next()] = form(item, str(name))
             return kept
         if isinstance(node, list):
             return [form(item, field) for item in node]

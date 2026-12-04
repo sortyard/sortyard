@@ -1131,6 +1131,23 @@ def test_skeleton_leaves_a_blank_entry_blank_so_it_is_still_no_evidence(blank: s
         entry._verdict(entry._skeleton(verify, ["rec-1"]), "abc", ["rec-1"], redacted=False)
 
 
+def test_an_answer_of_many_unknown_names_is_renamed_in_time_proportional_to_its_width() -> None:
+    """Each unknown name of an object is given its stand-in without gathering the names taken
+    again or counting from the first: a valid answer with a wide object is kept at once, every
+    member under its own name, both when it is marked redacted and when it is not."""
+    import time
+
+    wide: dict[str, object] = {"verdict": "approve", "checked": ["c"], "evidence": ["e"]}
+    wide.update({f"x{n}": n for n in range(20000)})
+    wide.update({"withheld": 0, "withheld-3": 0, "verd\u0000ict": 0})
+    started = time.monotonic()
+    kept = json.loads(entry._skeleton(json.dumps(wide)))
+    said = json.loads(entry.redact_answer(json.dumps(wide), ["x1"]))
+    assert time.monotonic() - started < 5
+    assert len(kept) == len(wide) and kept["verdict"] == "approve"
+    assert len(said) == len(wide) and said["verdict"] == "approve"
+
+
 @pytest.mark.parametrize("blank", ["   ", "\x00", "\n\t"])
 def test_skeleton_keeps_a_blank_findings_value_a_value(blank: str) -> None:
     """An approve whose findings are a blank but nonempty string is no approval: what an
