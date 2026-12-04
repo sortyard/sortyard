@@ -1,88 +1,187 @@
 # Sortyard — Milestone Map
 
-> Historical architecture/planning record. The governing scope is
-> [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment): the workflow kernel plus the
-> tracker view, Postgres only. The [ecosystem requirements baseline](docs/requirements/README.md)
-> is reference. Read this record for provenance; it does not override either or current Plane
-> execution state.
+> Governing scope: [SY-DEC-005](DECISIONS.md#sy-dec-005) (2026-11-23 amendment) — the workflow
+> kernel plus the tracker view, Postgres only — as adopted as the product's architecture by
+> [SY-DEC-036](DECISIONS.md#sy-dec-036) (2026-12-04): deterministic orchestration, state
+> transition, acceptance, and accounting around non-deterministic workers. The
+> [ecosystem requirements baseline](docs/requirements/README.md) is reference. This map is the
+> forward plan from 2026-12-04; the Phase 0–6 map it replaced is kept as provenance at the end
+> of this file and in git history.
 
-Substrate: the core stores to Postgres only per SY-DEC-005; the Appwrite plan of
-[SY-DEC-004](docs/decisions/appwrite-substrate.md) no longer applies to it. Work state is read from Plane;
-phase descriptions below are historical planning, not current task-state evidence.
+Substrate: the core stores to Postgres only per SY-DEC-005. Temporal is the durable-execution
+layer, behind `src/sortyard/engine/_temporal.py` only (SY-DEC-007). Workers are Kubernetes Jobs
+(`src/sortyard/lane/jobs.py`). Tracking is the Sortyard kernel itself (project `sortyard`,
+workspace `ws-estate`); the Plane SORTYARD board is history. Item ids below are kernel item ids;
+an item's spec is the filing of record.
 
-The corpus of groomed work, by milestone. The full task corpus is `CORPUS.md` in this folder (frontier design pass, 2026-11-07); this map is its phase-level view. Tracking is on the Sortyard Plane project (identifier `SORTYARD`,
-https://plane.ts.noncelogic.com/noncelogic/projects/10d493fb-4cef-4ef1-ab70-a0aefca87d59/issues/),
-which has tasks:off and no plan file, so each filed task below is a SORTYARD board item created directly (the item is the filing). Sortyard was migrated off the HARNESS board on 2026-11-09; the identifiers below are SORTYARD board items. Design record: `DESIGN.md` in this folder (draft v6; working copy `~/workspace/harness-reboot/HARNESS-REBOOT-DRAFT-v6.md`), §8 for the original phase definitions. Decisions: `DECISIONS.md` in this folder. Charter: `README.md`.
+## The platform gate (applies to every phase after Phase A)
 
-Phase structure per the corpus reconciliation (2026-11-07): the draft's Phase 1 splits into 1A Foundation / 1B Shadow truth, Phase 3 into 3A Bound execution core / 3B HARNESS cutover, Phase 4 into 4A Cutover factory / 4B one gate per product / 4C Legacy retirement, and Phase 6 into 6A Release candidate / 6B Launch.
+Intent I105 (2026-12-03) records the delivery lane running slower than the legacy platform:
+15 items merged against 76 escalations in 72 hours, bottlenecks unknown. Per SY-DEC-036, a
+phase after Phase A opens when the Sortyard delivery workflow has run 24 consecutive hours
+with zero hand-back events and zero stall events in the ledger, in a window during which
+the lane was active — at least one item dispatched; an idle lane does not pass. There is no
+merge-count minimum and no other calendar condition.
 
-Later phases are named, not groomed into board items yet — filed per tranche as each milestone approaches (corpus R2 rule): under description-level dependencies, a task filed early is a task that can be claimed early, so the corpus files late and grooms early.
+The two event classes are defined against the kernel's state table, which has no hand-back
+transition and no ownerless state. A hand-back event is an item that was dispatched into
+work and then left work without its outcome — by escalation, or by ending with no change —
+where the recorded cause is an environment or access failure: a prerequisite the item
+needed was not there when the work ran. The class is defined over items and their recorded
+causes, not over any kind of work product — it applies the same whether the item's outcome
+is a code change, a document change, or anything else its workflow defines — and it is the
+class preflight exists to catch before dispatch. (In the legacy conductor this was
+drive.py's hand_back() to the self-heal lane; the kernel has no such transition, so the
+count is taken over escalation causes and no-change outcomes in the ledger.) A stall event
+is an item passing a state limit without its recorded default firing, or a lane slot held past the
+limit of the Job holding it; the state table is validated so every non-terminal state has
+an owner, a limit and a default, so an unbounded stall is excluded by construction and what
+is counted is limit overrun without the default.
 
-## Phase 0 — Freeze the model (filed 2026-11-06)
+Limits and defaults are properties of each workflow's state table, which is data, so the
+clean-window rule is stated per workflow: it is recorded here for the Sortyard delivery
+workflow, and other projects state theirs in their own workflow definitions. The rule is
+stated against the state machine as it fully lands — state tables as persisted, versioned
+definitions. Today the kernel runs one delivery state table (`kernel/item_states.toml`)
+with its records persisted in the Postgres ledger, so the 24-hour clean window is measurable
+on the delivery workflow now; per-workflow clean windows, each project stating its own
+limits, defaults and clean window in its own workflow definition, become generally
+available when state tables are managed definitions, which is Phase D of this map.
+Meta-harness `company/HARNESS-V3.md` §5 is not borrowed for this gate: it remains the
+pilot-lane verdict, unchanged, measured side by side against the legacy system. (Amended
+2026-12-04, owner decision recorded as meta-harness intent I109: as first written, this
+gate borrowed §5's pilot measurement window — at least 14 days on the kernel, the last 7
+with the full release path, at least 20 merged items.) The hand-back definition was
+corrected the same day (intent I110), generalised from builds to items and their
+recorded causes. Until Phase C's instrumentation
+lands, the gate is judged from the ledger and the lifecycle events by hand, and the
+judgement is recorded on the phase's first item.
 
-The design becomes a schema + OpenAPI spec. No code moves yet.
+## Phase A — Identity and spec honesty (opens immediately)
 
-- **SORTYARD-1** — Sortyard Phase 0: verify conductor fix-round semantics from product-factory source (high). Status at 2026-11-07: built — PR #244 is in review (tracked as HARNESS-290); the item itself is Todo + self-heal (a later claim handed back: the worker's environment lacked the source/draft — see the item's comments). Completion waits on the PR.
-- **SORTYARD-2** — Sortyard Phase 0: freeze the domain model — JSON Schemas for the §3 objects (high). Status: STALE-STATUS-A — the design draft was not present in the worker environment; schemas not yet written). Next in the Phase 0 chain.
-- **SORTYARD-3** — Sortyard Phase 0: OpenAPI spec for the Sortyard API, incl. the MCP permission matrix (medium; depends on SORTYARD-2). Status: Todo + self-heal, waiting on 287.
-- **SORTYARD-4** — Sortyard Phase 0: create github.com/sortyard/sortyard (private) and seed it from projects/sortyard (medium; depends on SORTYARD-2 + SORTYARD-3). Status: Todo + self-heal by design (operator-side GitHub writes — a lane claiming it hands back, correctly).
+Two independent chains; neither waits on the other.
 
-## Phase 1A — Foundation (groomed + filed 2026-11-07)
+**A1. Identity build-out** — SY-DEC-028's eight build entries, in their recorded order and with
+their recorded dependencies: `sy-auth-adapter-boundary`, `sy-auth-token-adapter`,
+`sy-principals-acting-identities`, `sy-credential-precedence`, `sy-two-party-audit`,
+`sy-bootstrap-first-owner`, `sy-standing-start-authorization`, `sy-session-cutover`.
 
-Repo, data, contract — corpus M1.1–M1.8 + M1.15 in `CORPUS.md`. All build work happens in github.com/sortyard/sortyard, so every item is dependency-held behind SORTYARD-4 plus its internal predecessors — filed visible, held by the description-level dependency convention, by design. Items marked *(added 2026-11-07)* are the reconciliation additions from the frontier corpus; the rest are Juno's original six, which stay as filed.
+**A2. Spec honesty and the API contract** — `sy-spec-honesty`: `spec/openapi.json` (161 paths,
+226 operations at adoption) is reconciled with `src/sortyard/api/permissions.py` (43 operations
+at adoption): every declared operation is implemented or marked design-only in the spec, and a
+contract test holds the declared and implemented counts together. `sy-api-idempotency-contract`:
+every POST operation carries stated idempotency semantics in the spec, with the contract test
+extended to refuse a POST without them. `sy-tracker-model-rule`: the relationship between kernel
+items, backlog entries and Tasks is stated in one decision record and in DESIGN.md, so no API
+client has to guess which model a write belongs to.
 
-1. **SORTYARD-5** — Sortyard Phase 1: repo + chart skeleton — Python package (services as entry points), CI, Helm chart deploying API + Postgres (high). Depends: SORTYARD-4. (Corpus M1.1 + M1.6, filed combined.)
-2. **SORTYARD-6** — Sortyard Phase 1: Postgres schema + event ledger from the §3 JSON Schemas (models generated from schemas, migrations as Jobs) (high). Depends: SORTYARD-5, SORTYARD-2. (Corpus M1.3 + M1.4, filed combined.)
-3. **SORTYARD-14** — Sortyard Phase 1: permission matrix as its own surface — service-account scopes incl. the create+claim refusal, issued and audited as data (medium). Depends: SORTYARD-6. (Corpus M1.5 — *(added 2026-11-07)*, split out of SORTYARD-7.)
-4. **SORTYARD-7** — Sortyard Phase 1: API service — REST surface per the OpenAPI spec, service accounts + §7 permission matrix enforced (medium). Depends: SORTYARD-6, SORTYARD-3. (Corpus M1.7. Scope narrowed at reconciliation to *enforcement of* the matrix SORTYARD-14 defines — recorded by comment on the item, not a silent edit.)
-5. **SORTYARD-12** — Sortyard Phase 1: definitions loader + seed corpus — definitions-in-git loaded, versioned, pinned; the installation's own definitions seeded (medium). Depends: SORTYARD-6. (Corpus M1.2 — *(added 2026-11-07)*.)
-6. **SORTYARD-13** — Sortyard Phase 1: contributor foundation — one-command local replica of the deployment topology + repo brief (AGENTS.md) a zero-context agent can build from (medium). Depends: SORTYARD-5. (The §11 piece of corpus M1.1, pulled forward from launch polish — *(added 2026-11-07)*.)
-7. **SORTYARD-15** — Sortyard Phase 1: MCP server + CLI parity — every API operation reachable as MCP tools and via the sortyardctl CLI, no back doors (medium). Depends: SORTYARD-7. (Corpus M1.8 — *(added 2026-11-07)*.)
-8. **SORTYARD-11** — Sortyard Phase 1: legacy evidence preservation — freeze the current ledger history + battery baseline corpus before any phase modifies the estate they describe (high). Depends: none — and it must land before any Phase 3/4 work. (Corpus M1.15 — *(added 2026-11-07)*. Time-critical: the only corpus item that becomes impossible later.)
-9. **SORTYARD-16** — Sortyard Phase 1: goldfish install + smoke — a zero-context agent installs the chart on a clean cluster and runs the demo workflow, unaided; the report is the deliverable (medium). Depends: SORTYARD-5, SORTYARD-7. (Corpus M1.14, install + smoke scope — *(added 2026-11-07)*.)
+**Exit evidence:** all eight SY-DEC-028 items merged, with people authorizing through
+second-factor-asserted sessions bound to principals and ordinary human operator tokens refused
+on protected routes (SY-DEC-028 item 8's acceptance); the spec/implementation count check green
+in CI with zero unmarked design-only operations; every POST in the spec carrying idempotency
+semantics; the tracker-model record merged.
 
-## Phase 1B — Shadow truth (groomed + filed 2026-11-07)
+## Phase B — Notifications and the durable outbox (gated: platform gate; depends: Phase A)
 
-The conductor, observed before it is trusted — corpus M1.9–M1.13.
+`sy-notify-outbox`: an outbox table written in the same transaction as the ledger event it
+announces, with a delivery record per attempt (target, attempt count, last error, delivered
+at). `sy-notify-design-35` (already in the kernel, escalated) decides the channel port
+(`sortyard.notify_channels`), the built-in adapters and the answer path; its build entries are
+the rest of this phase, in its recorded set: `sy-adapters-loader`, `sy-notify-dispatcher` (a
+service outside the kernel reading the event stream through the API, the SY-DEC-014 pattern),
+`sy-notify-addresses-api`, `sy-notify-answer-api`, `sy-notify-email`, `sy-notify-slack`,
+`sy-notify-telegram`, `sy-notify-webpush`, `sy-console-notify-settings`. The alert lifecycle
+from the spec (list, acknowledge, resolve) is implemented with the outbox, so an alert is a
+record with a delivery trail, not a state a person has to poll. Intent I60's parity condition
+applies before any switch-over from the legacy notifications API.
 
-1. **SORTYARD-8** — Sortyard Phase 1: shadow conductor — replicate the real input path read-only, log would-claim decisions to the DecisionLog (high). Depends: SORTYARD-6. (Corpus M1.9 + M1.10 + M1.11, filed combined.)
-2. **SORTYARD-9** — Sortyard Phase 1: claim-comparison harness — diff shadow vs real drive.py claim decisions, divergence report + eval (medium). Depends: SORTYARD-8. (Corpus M1.12 — its real product is a classified divergence ledger stored as data, not a diff.)
-3. **SORTYARD-10** — Sortyard Phase 1: one-loop latency answer — measure whether one conductor loop can carry claim + chain-advancement; record as a decision (medium). Depends: SORTYARD-8. (Corpus M1.13; the answer lands as SY-DEC-002 in `DECISIONS.md`.)
+**Exit evidence:** an escalation on the dogfood lane produces an outbox row, a delivery by the
+dispatcher through one adapter against its strict fake in CI and against the real channel in
+the deployment, a recorded delivery, and a one-tap answer recorded as a two-party
+`requestItemChange`; the alert list/acknowledge/resolve operations are in the runtime
+permission matrix; a killed dispatcher loses no undelivered outbox rows (restart drains the
+outbox).
 
-**Phase 1 exit is an operation, not a task:** the 1–2 week shadow soak runs SORTYARD-8/314 against the live board, and its divergences are dispositioned (fixed, or accepted with reasons) into a shadow-readiness Decision. Phase 2 may build against early soak data; Phase 3B may not proceed without that Decision. The soak is never filed as a build task — a calendar window is not lane work.
+## Phase C — Observability and cost accounting (gated: platform gate; runs alongside Phase B)
 
-## Phase 2 — Read-only glass over shadow data (sketch — not yet groomed)
+`sy-observability-export`: the API and kernel services export metrics and traces (request and
+operation counts, state-transition counts, time-in-state histograms, dispatch and Job outcomes)
+in the deployment's existing observability format. Cost accounting is SY-DEC-029's build
+entries: `sy-usage-capture`, `sy-usage-identity` (depends on Phase A's principals and
+two-party audit), `sy-usage-api`, `sy-budget-api`, `sy-budget-need` — usage recorded per stay,
+priced from a data file, spend readable per workspace, item and acting identity, a spent budget
+pausing dispatch.
 
-Five of §6's thirteen views — Board, task-detail-is-its-chain (stages, jobs, traces, PR, checks, deploy verdict, evals, cost on one timeline), Pickup Preview, DecisionLog explorer, Eval grid + throughput dashboards — plus the console shell, over shadow data. The operator steers from the new glass while the old system still runs the trains. Policies/Lanes/Extensions/Secrets/Admin *write* surfaces belong with the phases whose machinery they operate (3A, 5), not here. Corpus M2.1–M2.9. Filed per tranche when Phase 1 lands.
+**Exit evidence:** the I105 bottleneck question is answerable from the export for the dogfood
+lane (time per state, per stage, per check, with the slowest decile named); the HARNESS-V3 §5
+win criteria are computable from exported metrics and the ledger without hand assembly; spend
+per merged item on the dogfood lane is a number the API returns.
 
-## Phase 3A — Bound execution core (sketch — not yet groomed)
+## Phase D — Versioned definition registry (gated: platform gate; depends: Phases A–C)
 
-The largest build in the programme — the work the draft's Phase 3 paragraph hid inside the word "cutover": definitions sync controller (git mode), extension registry core, context assembler + packet store, Execution Binding resolver, mirror service + dependency materialisation, worker launcher + chain advancer, credential custody + pool, the fenced integrator, eval runner as its own deployment, self-heal operations. Corpus M3.1–M3.11. Filed per tranche when Phase 2 lands.
+`sy-definitions-registry-store`: workflows, roles, policies, context recipes and archetypes
+stored as versioned definitions in Postgres, each version immutable, each adoption an audited
+API write. `sy-definitions-registry-api`: the definitions are readable and adoptable through
+the API with roles in the permission matrix; the state table and lane capability files become
+registry definitions with their current contents as version 1. `sy-definitions-pinning`: every
+running item records the version of every definition it runs under, and a definition change
+never alters in-flight behaviour (the state table already behaves this way; this item makes it
+universal and tested).
 
-## Phase 3B — HARNESS authority cutover (sketch — not yet groomed)
+**Exit evidence:** the shipped state table is served from the registry as a pinned version;
+adopting a new policy version through the API changes the behaviour of newly admitted items
+only; an item's timeline names the definition versions it ran under. This phase is the
+meta-harness definitions-conformance work (the old Phase 5) pulled forward as a named
+subsystem: meta-harness templates become archetype packs and prose rules become Policy objects
+or minuted retirements, as registry content, after this phase lands.
 
-One project — the harness's own work (HARNESS items), dogfooding literally — switches authority: import from a frozen snapshot, Plane becomes a one-way projection, replica rehearsal, then the switch at a milestone boundary with a hypercare verdict; the register snapshot is kept as the rollback artefact. The authority switch is premise-class: it files as Decision-gated work carrying a Decision reference and surfaces on the depends-on-Joe list when this phase approaches — never as ordinary lane work. Corpus M3.12–M3.14.
+## Phase E — Harness tuning, external (gated: platform gate; depends: Phase D; last)
 
-## Phase 4A — Cutover factory + parity machinery (sketch — not yet groomed)
+`sy-eval-runner`: `services/eval_runner.py` gains its work loop — an eval is a versioned
+definition, run against a candidate definition set, with results recorded as ledger events.
+`sy-tuning-promotion`: the experiment-and-promotion pipeline outside the runtime — candidates
+are proposed, probed by the eval runner, and promoted only as new definition versions adopted
+through the API (intents I16, I48), each promotion reversible by re-adopting the prior version.
+No component of this phase writes live configuration from inside the runtime.
 
-The pilot's steps generalised into a repeatable per-project kit (dry-run difference reports, frozen snapshot, projection check, rollback rehearsal); evidence + baseline import from the Phase 1A preservation snapshot (SORTYARD-11), with gaps recorded as unscored regions; Juno's watches and crons dual-run as Sensors/GroomingPasses and retire per project only after matching; the experiment rig sharing today's control plane gets an explicit fate — separate deployment on the same chart or retirement, by recorded Decision, never silently carried into the product. Corpus M4.1–M4.4.
+**Exit evidence:** one tuning candidate (a context recipe or a policy) travels the full path —
+proposed, evaluated against the recorded baseline, promoted as a new definition version,
+measured on the dogfood lane, and rolled back by re-adoption — with every step in the ledger.
 
-## Phase 4B — Product cutovers, one milestone gate each (sketch — not yet groomed)
+## Cut or deferred (SY-DEC-036 — named so they are not re-filed as gaps)
 
-Rove (corpus M4.5) → Loopmentum (M4.6) → Cortexplane (M4.7) — smallest/safest first, one project at a time, each cutover its own milestone boundary with its own rollback snapshot and hypercare verdict, each inheriting the previous one's kit corrections.
+- A general cron or recurring-work scheduler in the product: **cut**. Temporal schedules and
+  Kubernetes CronJobs cover recurrence.
+- General dashboard authoring through the API: **deferred**. Saved views stay A2UI v1.0
+  read-bound surfaces (SY-DEC-023); the already-filed `sy-console-views-write` item is
+  superseded by SY-DEC-036 and is not part of this sequence.
+- In-runtime self-tuning: **cut permanently** (Phase E is external by design).
+- "A state machine for customer workflows at any level" as a claim: **cut**. Generalization
+  waits for Phase D and a second workflow family that actually exists.
+- Workflow authoring for arbitrary processes: **cut**; Temporal is rented, not rebuilt.
 
-## Phase 4C — Legacy retirement (sketch — not yet groomed)
+## Standing hardening (not a phase)
 
-Dispatcher absorption (mh.py stops launching; one scheduler of record), drive.py + plane_sync retirement (Plane remains only as the optional §5.2-option-C projection/integration), and a one-source-of-truth conformance audit whose defect list must be empty for the phase to be done. Corpus M4.8–M4.10.
+The kernel, scheduler, job runner and credential pool take hardening and throughput work, not
+new features: intent I103 (test-suite pruning to the ~3-minute suite) and the I105 bottleneck
+work, filed as ordinary items on the dogfood lane as the evidence names them. Legacy retirement
+(the old Phase 4C: dispatcher absorption, `drive.py` and `plane_sync` retirement, Plane as an
+optional projection) proceeds under intents I47/I62 on its own evidence, independent of the
+phases above; the release-candidate and launch work (the old Phases 6A/6B) is re-sequenced
+after Phase D, when the definitions it would publish are registry content.
 
-## Phase 5 — Definitions conformance + extension platform (sketch — not yet groomed)
+---
 
-The conformance pass over every meta-harness artefact: templates → archetype packs, workflows + roles → versioned definitions, skills → the extension registry, prose rules → Policy objects or minuted retirements; operator write surfaces; extension SDK + conformance kit; Proposals as ideation's front door; the definitions-repo cutover; and the fork-PR verification lane — landed *before* the Phase 6 launch invites strangers' code. Corpus M5.1–M5.10.
+## Provenance — the Phase 0–6 map this file carried until 2026-12-04
 
-## Phase 6A — Release candidate (sketch — not yet groomed)
-
-Public docs, quickstart and worked examples a stranger's agent can execute; security + supply-chain release pass (including an adversarial review of the binding path); upgrade + compatibility suite; the fresh-cluster release-candidate gauntlet (zero-context agents install from public docs only — the goldfish test at release scale); first external contribution rehearsal. Corpus M6.1–M6.5.
-
-## Phase 6B — Launch (sketch — not yet groomed)
-
-Kept separate from 6A so buildable work never appears blocked by decisions it does not depend on. M6.6: the licence/trademark/governance gate — Joe's decisions, filed as Decision-gated work (standing default: Apache-2.0 + DCO, no CLA; formal trademark search still owed since the name's adoption). M6.7: the launch act itself — repo + chart published at a pinned first release, docs live, roadmap projection and Proposals front door open, with a named rollback/withdraw path.
+The corpus of groomed work by milestone, from the frontier design pass of 2026-11-07
+(`CORPUS.md`), superseded as the forward plan by SY-DEC-036. Phase 0 (freeze the model),
+Phase 1A (foundation), Phase 1B (shadow truth — the shadow conductor and release side were
+removed by SY-DEC-027, 2026-12-03), Phase 2 (read-only glass over shadow data), Phase 3A (bound
+execution core — built: the kernel, admission, scheduler, job runner and credential pool in the
+current tree are this phase's product), Phase 3B (HARNESS authority cutover), Phase 4A (cutover
+factory), Phase 4B (product cutovers: Rove, Loopmentum, Cortexplane), Phase 4C (legacy
+retirement — proceeds independently, above), Phase 5 (definitions conformance — pulled forward
+as Phase D above), Phase 6A (release candidate) and Phase 6B (launch — re-sequenced after
+Phase D). The full text of the replaced map is in this file's git history at the SY-DEC-036
+adoption commit.
