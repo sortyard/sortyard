@@ -156,6 +156,22 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
+def _typed_name(body: Doc) -> str:
+    """The credential name a sign-in writes: what the person typed, slugified.
+
+    A name is typed by a person, not picked from a list, so it is normalized
+    (slots.slugify), never refused for its shape; the one refusal is a name with no
+    letter or digit in it, which has no slug to store under.
+    """
+    name = body.get("name", slots.DEFAULT)
+    if not isinstance(name, str):
+        raise unprocessable("name must be a string")
+    slug = slots.slugify(name)
+    if not slug:
+        raise unprocessable("that name has no letters or digits: type a name with at least one")
+    return slug
+
+
 # --- Codex by device code ---------------------------------------------------------------------
 
 
@@ -167,9 +183,7 @@ def start_codex_sign_in(req: Request) -> Reply:
     if not isinstance(body, dict):
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
-    name = body.get("name", slots.DEFAULT)
-    if not isinstance(name, str) or not slots.NAME.fullmatch(name):
-        raise unprocessable("name must be 1-40 lower-case letters, digits or inner dashes")
+    name = _typed_name(body)
     # One live flow per credential name: concurrent starts queue on this lock.
     req.conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -363,9 +377,7 @@ def start_claude_sign_in(req: Request) -> Reply:
     if not isinstance(body, dict):
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
-    name = body.get("name", slots.DEFAULT)
-    if not isinstance(name, str) or not slots.NAME.fullmatch(name):
-        raise unprocessable("name must be 1-40 lower-case letters, digits or inner dashes")
+    name = _typed_name(body)
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"

@@ -18392,10 +18392,9 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+            "type": "string"
           },
-          "description": "The credential's name within its kind: 1-40 lower-case letters, digits or inner dashes."
+          "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name addresses the same credential. A name with no letters or digits is refused."
         }
       ],
       "put": {
@@ -18828,7 +18827,7 @@
                 "properties": {
                   "name": {
                     "type": "string",
-                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name writes the same credential. A name with no letters or digits is refused.",
                     "x-sortyard-api-defined": true
                   }
                 }
@@ -19222,7 +19221,7 @@
                 "properties": {
                   "name": {
                     "type": "string",
-                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name writes the same credential. A name with no letters or digits is refused.",
                     "x-sortyard-api-defined": true
                   }
                 }
