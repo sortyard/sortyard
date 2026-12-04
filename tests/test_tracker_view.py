@@ -372,6 +372,7 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
             },
         ),
         ("reviewing", {"fixed": {opaque: True}, "dropped": opaque, "noticed_dropped": [opaque]}),
+        ("reviewing", {"new": f"see {opaque}", "noticed": {"x": opaque}, "recorded": [[opaque]]}),
         ("checking", {"finding": "no check run started for head " + "c" * 40}),
         (
             "merging",
@@ -420,6 +421,7 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
         {"head": "a" * 40, "finding": withheld, "findings": [shown]},
         {"recorded": [shown], "new": [shown], "noticed": [{}], "fixed": "10", "dropped": 1},
         {},
+        {"new": [], "noticed": [], "recorded": []},
         {"finding": "no check run started for head " + "c" * 40},
         {
             "finding": withheld,

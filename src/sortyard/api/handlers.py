@@ -1353,7 +1353,8 @@ PRINTED = frozenset({"output", "reason", "said"})
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
 # is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
-# the reviewer wrote into it, are withheld, as is the `finding` that names one of them.
+# the reviewer wrote into it, are withheld, as is the `finding` that names one of them, and
+# whatever such a key holds that is not a list.
 FOUND = frozenset({"findings", "new", "noticed", "recorded"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
@@ -1399,9 +1400,10 @@ def _shown(value: Any) -> Any:
 
 
 def _found(value: Any) -> Any:
-    """A list of findings as each one's blocking `kind`; anything else, as `_shown`."""
+    """A list of findings as each one's blocking `kind`. Anything else is what the worker wrote
+    in place of the list (a verify report's `new` is taken as it came): withheld, as `[]`."""
     if not isinstance(value, list):
-        return _shown(value)
+        return []
     return [
         {"kind": found["kind"]} if found.get("kind") in BLOCKING else {}
         for found in value
