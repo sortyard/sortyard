@@ -262,7 +262,8 @@ def _secrets() -> tuple[list[str], bool]:
     values = [os.environ.get(name, "") for name in os.environ.get(SECRET_NAMES_ENV, "").split(",")]
     try:
         paths = json.loads(os.environ.get(SECRET_FILES_ENV, "[]"))
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Not JSON, or nested deeper than Python parses: no list of files (fail closed).
         paths = None
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         complete, paths = False, []

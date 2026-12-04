@@ -1172,14 +1172,16 @@ def test_the_log_finds_a_secret_begun_in_linear_time() -> None:
 
 
 @pytest.mark.parametrize(
-    "files", ["missing", "undecodable", "not-a-list", "colon-separated", "blank", "whitespace"]
+    "files",
+    ["missing", "undecodable", "not-a-list", "too-deep", "colon-separated", "blank", "whitespace"],
 )
 def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_read(
     tmp_path: pathlib.Path, files: str
 ) -> None:
     """A secret file the entry point cannot read (gone, not text, or named other than as a
-    JSON list) is not redacted from the answer, so the result does not carry the mark and the
-    kernel keeps no verdict from it: redaction fails closed (SY-REVIEW-VERDICT-RECORDED)."""
+    JSON list, a list nested too deep to parse included) is not redacted from the answer, so
+    the result does not carry the mark and the kernel keeps no verdict from it: redaction
+    fails closed (SY-REVIEW-VERDICT-RECORDED)."""
     bare = make_remote(tmp_path)
     head = push_branch(tmp_path, bare, "feature.txt")
     binary = tmp_path / "binary"
@@ -1190,6 +1192,7 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
         "missing": json.dumps([str(readable), str(tmp_path / "gone")]),
         "undecodable": json.dumps([str(binary)]),
         "not-a-list": json.dumps({"path": str(readable)}),
+        "too-deep": "[" * 100_000,
         "colon-separated": f"{readable}:{readable}",
         "blank": "",
         "whitespace": "  ",
