@@ -2229,3 +2229,18 @@ def test_a_secret_in_escapes_json_need_not_use_is_redacted_from_the_answer_s_tex
     assert kept.splitlines() == ['note: {"token": "***"} \\\\u0041', '{"verdict": "approve"}']
     unended = entry.redact_answer(f"{preamble}\nno verdict", [secret])
     assert unended == 'note: {"token": "***"} \\\\u0041\nno verdict'
+
+
+def test_an_answer_nested_too_deep_to_parse_is_no_object_and_does_not_stop_the_worker() -> None:
+    """An answer whose last line is JSON nested deeper than Python parses is read as one that
+    does not end with a JSON object: it is redacted as text and given a skeleton, and a build
+    or fix reads no stuck reason from it, so the sentinel is still written and the work pushed."""
+    deep = "[" * 100_000 + '"deep-SECRET"' + "]" * 100_000
+    answer = f"done\n{deep}"
+    kept = entry.redact_answer(answer, ["deep-SECRET"])
+    assert "deep-SECRET" not in kept
+    assert entry._last_said(kept) is None
+    assert entry._skeleton(answer) == ""
+    assert entry._stuck(answer) == ""
+    with pytest.raises(entry.WorkerError):
+        entry._capacity(answer, "0" * 40)

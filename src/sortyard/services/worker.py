@@ -593,7 +593,7 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         said = None
     if not isinstance(said, Mapping):
         return ""
@@ -652,7 +652,7 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
     last = filled[-1] if filled else -1
     try:
         said = json.loads(lines[last]) if filled else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         said = None
     if not isinstance(said, Mapping):
         kept = redact(answer.replace("\x00", ""), values)
@@ -672,7 +672,7 @@ def _last_said(answer: str) -> Any:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         return json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         return None
 
 
@@ -718,7 +718,7 @@ def _verdict(
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         verdict = None
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
@@ -901,7 +901,7 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         said = None
     capacity = said.get("capacity") if isinstance(said, Mapping) else None
     if not isinstance(capacity, Mapping):
@@ -1476,7 +1476,7 @@ def _stuck(answer: str) -> str:
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # too deep to parse: no object
         return ""
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
