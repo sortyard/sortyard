@@ -402,7 +402,7 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     """What is kept of an answer that is not marked redacted (a secret the launcher named may
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
     word in its field (`PROTOCOL`), a blank one (empty left empty, any other a space, so that it
-    is still no text and still as empty as it was) and a
+    is still no text and still as empty as it was), every number 1 or 0 of its type, and a
     capacity line's reset time as the worker reads it, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names; every other one is a stand-in
@@ -440,7 +440,11 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
             if node.replace("\x00", "").strip():
                 return WITHHELD
             return " " if node else ""
-        return node if node is None or isinstance(node, (bool, int, float)) else None
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            # A number could be a credential no secret read named: kept only as a number of
+            # its type, as true as it was (1 or 0), as `_redact_said` keeps one holding a secret.
+            return type(node)(1 if node else 0)
+        return node if node is None or isinstance(node, bool) else None
 
     return json.dumps(form(said, ""))
 
@@ -1044,15 +1048,18 @@ class _Log:
         return cut
 
     def _cut(self, text: str, cut: int) -> int:
-        """`cut`, moved back until no secret in `text` runs across it: what is before it is
-        redacted as it would be in the whole text."""
+        """`cut`, moved on to the end of each secret in `text` that runs across it, until none
+        does: what is before it holds every such secret whole, so it is redacted there and no
+        part of one is written plain. It only moves forward, so what is kept back is never more
+        than the end that could start a secret: a run of overlapping secrets (a secret repeated
+        within itself) is never held back whole while more could come."""
         moved = True
-        while moved and cut:
+        while moved:
             moved = False
             for form in self._forms:
                 at = text.find(form, max(cut - len(form) + 1, 0))
                 if 0 <= at < cut < at + len(form):
-                    cut, moved = at, True
+                    cut, moved = at + len(form), True
         return cut
 
     def close(self) -> None:

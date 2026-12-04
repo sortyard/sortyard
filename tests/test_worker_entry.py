@@ -917,13 +917,29 @@ def test_what_the_agent_command_prints_reaches_the_log_redacted_while_it_runs(
         runner.join(30)
     log.close()
     assert ran and ran[0][0] == 0
-    assert "SECRET" not in printed.text and "trace: *** done\n" in printed.text, printed.text
-    assert "progress: ***\n" in printed.text, printed.text
+    assert "SECRET" not in printed.text and "progress: ***\n" in printed.text, printed.text
+    # The other stream's line may come between the two pieces of this one.
+    assert "trace: *** done\n" in printed.text.replace("progress: ***\n", ""), printed.text
 
 
 def _pieces(text: str) -> list[str]:
     """What of the two streams of the command above `text` shows, whichever came first."""
     return [piece for piece in ("progress: ***\n", "trace: ") if piece in text]
+
+
+def test_a_run_of_overlapping_secrets_is_not_held_back_while_the_command_prints_more() -> None:
+    """A secret repeated within itself, printed over and over, still reaches the log as it
+    comes: only an end that could start a secret is kept back, never the whole run; and no
+    secret is written plain (SY-REVIEW-VERDICT-RECORDED)."""
+    secret, printed = "ABABABAB", _Printed()
+    log = entry._Log([secret], True, printed)
+    stream = log.stream()
+    for _ in range(200):
+        stream.write(b"AB")
+        assert len(stream.pending) < len(secret), stream.pending
+    assert len(printed.text) > 0 and secret not in printed.text, printed.text
+    log.close()
+    assert secret not in printed.text and printed.text.startswith("***"), printed.text
 
 
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
@@ -1036,6 +1052,9 @@ def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
     stuck = json.loads(entry._skeleton(json.dumps({"outcome": "stuck", "reason": "TOKEN-123"})))
     assert stuck == {"outcome": "stuck", "reason": entry.WITHHELD}
     assert entry._skeleton("no json TOKEN-123") == ""
+    numbers = json.loads(entry._skeleton(json.dumps({"evidence": [12345678, 0.0, 2.5, True]})))
+    assert numbers == {"evidence": [1, 0.0, 1.0, True]}
+    assert "12345678" not in entry._skeleton(json.dumps({"verdict": "approve", "n": 12345678}))
 
 
 @pytest.mark.parametrize("blank", ["", "   ", "\x00", "\n\t"])
@@ -1213,10 +1232,10 @@ def test_a_findings_object_whose_names_are_withheld_is_still_not_an_approval(
         assert len(json.loads(kept)["findings"]) == 1
         with pytest.raises(entry.WorkerError):
             entry._verdict(kept, "abc", redacted=redacted)
-    clash = {"verdict": "approve", "findings": {"withheld": 1, "TOKEN-123": 2}}
+    clash = {"verdict": "approve", "findings": {"withheld": 1, "TOKEN-123": 0}}
     assert json.loads(entry._skeleton(json.dumps(clash)))["findings"] == {
         entry.WITHHELD: 1,
-        f"{entry.WITHHELD}-2": 2,
+        f"{entry.WITHHELD}-2": 0,
     }
 
 
