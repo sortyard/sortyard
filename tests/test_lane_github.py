@@ -264,9 +264,13 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         green = ci(checking)
         assert green is not None and green["outcome"] == "green"
         assert green["detail"]["checks"] == ["docs", "test"]
+        # None configured: the names are GitHub's, and the detail says so (listItemRuns
+        # withholds them).
+        assert green["detail"]["checks_configured"] is False
         w.fake.check(w.repo, pull.head, "docs", "failure")
         red = ci(checking)
         assert red is not None and (red["outcome"], red["detail"]["failed"]) == ("red", ["docs"])
+        assert red["detail"]["checks_configured"] is False
         # A pull request against another base than the item's is not this item's change.
         other = CiAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
         assert other(checking) is None and "main" in other.observe(checking).detail["waiting"]
@@ -281,6 +285,7 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         named = ci(checking)
         assert named is not None and named["outcome"] == "green"
         assert named["detail"]["checks"] == ["build", "test"]
+        assert named["detail"]["checks_configured"] is True
         # The lane says the repository runs no checks on a pull request: green at once.
         w.checks = ()
         bare = w.open("ITEM-2")
