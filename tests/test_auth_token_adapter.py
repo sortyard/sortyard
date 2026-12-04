@@ -10,6 +10,7 @@ refused, and the same `sub` in two tenants is two principals.
 from __future__ import annotations
 
 import base64
+import email.utils
 import hmac
 import json
 from importlib import metadata
@@ -688,3 +689,52 @@ def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
     # A directive given twice with different values is unreadable: 0.
     assert response_lifetime({"Cache-Control": "max-age=999999, max-age=60"}) == 0
     assert response_lifetime({"Cache-Control": "max-age=60, max-age=60"}) == 60
+
+
+def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_is_zero() -> None:
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    at = email.utils.parsedate_to_datetime(date).timestamp()
+    # Received six minutes after its Date, with no Age: six minutes of ten are gone.
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 360) == 240
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": date}, at + 900) == 0
+    assert (
+        response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:10:00 GMT"}, at + 360)
+        == 240
+    )
+    # The larger of the two ages: Age plus the request's delay, or the time since Date.
+    headers = {"Cache-Control": "max-age=600", "Date": date, "Age": "100"}
+    assert response_lifetime(headers, at + 60) == 500
+    assert response_lifetime(headers, at + 60, delay=50) == 450
+    assert response_lifetime(headers, at + 300, delay=50) == 300
+    # A clock behind the Date does not make the response younger than its Age.
+    assert response_lifetime(headers, at - 3600) == 500
+    # An Age or Date that cannot be read, or Ages that disagree: no lifetime at all.
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "ten"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "-1"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 0"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 100"}) == 500
+    assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == 0
+
+
+def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock) -> None:
+    received = clock.now
+
+    def fetch(url: str) -> Fetched:
+        date = email.utils.formatdate(received - 360, usegmt=True)
+        return Fetched(issuer.fetch(url), {"Cache-Control": "max-age=600", "Date": date})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+    def fresh(kid: str = "k1") -> str:
+        return issuer.sign(
+            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
+        )
+
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    # Six minutes old when received: four minutes on, k1 is retired.
+    clock.now += 240
+    received = clock.now
+    assert refused(provider, fresh()) == "unknown_kid"
+    assert issuer.fetches == 2

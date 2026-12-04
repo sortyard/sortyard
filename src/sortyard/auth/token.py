@@ -263,11 +263,22 @@ def _seconds(value: str) -> int | None:
     return _MAX_DELTA if len(digits) > 10 else min(int(digits or "0"), _MAX_DELTA)
 
 
-def response_lifetime(headers: Mapping[str, str]) -> float | None:
-    """How long the response may be used, from its headers (RFC 9111 §4.2.1, a private cache):
-    `no-store` or `no-cache` is 0, else `max-age` less `Age`, else `Expires` less `Date`. A
-    directive that cannot be read, or that is given twice with different values, is 0, never
-    longer. None: the headers say nothing."""
+def _age(value: str) -> int | None:
+    """The Age header's seconds; None when unreadable, or given more than once with different
+    values (the fetch joins repeated headers with commas)."""
+    values = {_seconds(part) for part in value.split(",")}
+    return values.pop() if len(values) == 1 and None not in values else None
+
+
+def response_lifetime(
+    headers: Mapping[str, str], received: float | None = None, delay: float = 0.0
+) -> float | None:
+    """How long the response may be used from when it was requested, from its headers (RFC
+    9111 §4.2, a private cache): `no-store` or `no-cache` is 0, else `max-age`, else `Expires`
+    less `Date`, less the response's age when received (§4.2.3): the larger of its `Age` plus
+    the `delay` between request and response, and `received` (the wall clock then) less its
+    `Date`. A directive, `Age` or `Date` that cannot be read, or that is given twice with
+    different values, is 0, never longer. None: the headers say nothing."""
     found = {name.lower(): value for name, value in headers.items()}
     directives: dict[str, set[str | None]] = {}
     for part in found.get("cache-control", "").split(","):
@@ -278,21 +289,33 @@ def response_lifetime(headers: Mapping[str, str]) -> float | None:
             )
     if "no-store" in directives or "no-cache" in directives:
         return 0.0
-    age = _seconds(found.get("age", "0")) or 0
+    if "max-age" not in directives and "expires" not in found:
+        return None
+    age = _age(found["age"]) if "age" in found else 0
+    if age is None:
+        return 0.0
+    date = None
+    if "date" in found:
+        try:
+            date = email.utils.parsedate_to_datetime(found["date"])
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return 0.0
+        if date.tzinfo is None:
+            return 0.0
+    initial_age = age + max(0.0, delay)
+    if date is not None and received is not None:
+        initial_age = max(initial_age, received - date.timestamp())
     if "max-age" in directives:
         values = directives["max-age"]
         max_age = _seconds(next(iter(values)) or "") if len(values) == 1 else None
-        return 0.0 if max_age is None else float(max(0, max_age - age))
-    if "expires" in found:
-        try:
-            expires = email.utils.parsedate_to_datetime(found["expires"])
-            date = email.utils.parsedate_to_datetime(found.get("date", ""))
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return 0.0
-        if expires.tzinfo is None or date.tzinfo is None:
-            return 0.0
-        return max(0.0, (expires - date).total_seconds() - age)
-    return None
+        return 0.0 if max_age is None else max(0.0, max_age - initial_age)
+    try:
+        expires = email.utils.parsedate_to_datetime(found["expires"])
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return 0.0
+    if expires.tzinfo is None or date is None:
+        return 0.0
+    return max(0.0, (expires - date).total_seconds() - initial_age)
 
 
 class KeySet:
@@ -311,8 +334,15 @@ class KeySet:
     set fetched again.
     """
 
-    def __init__(self, config: TokenConfig, fetch: Fetch, clock: Callable[[], float]) -> None:
-        self._config, self._fetch, self._clock = config, fetch, clock
+    def __init__(
+        self,
+        config: TokenConfig,
+        fetch: Fetch,
+        clock: Callable[[], float],
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        """`clock` is monotonic; `wall` is read only to age a response by its `Date`."""
+        self._config, self._fetch, self._clock, self._wall = config, fetch, clock, wall
         self._keys: dict[str, dict[str, Any]] = {}
         self._fetched_at: float | None = None  # the last successful fetch
         self._lifetime: float = float(config.jwks_max_age_seconds)  # how long it is trusted
@@ -325,6 +355,7 @@ class KeySet:
         self._attempted_at = now
         try:
             response = self._fetch(self._config.jwks_url)
+            received, delay = self._wall(), self._clock() - now
             if not isinstance(response, Fetched):
                 response = Fetched(response)
             document = json.loads(response.body)
@@ -338,7 +369,7 @@ class KeySet:
             }
             lifetime = float(self._config.jwks_max_age_seconds)
             try:
-                from_headers = response_lifetime(response.headers)
+                from_headers = response_lifetime(response.headers, received, delay)
             except Exception:  # headers that cannot be read: no longer than this verification
                 from_headers = 0.0
             if from_headers is not None:
@@ -413,7 +444,7 @@ class TokenVerifyingProvider:
         the key set's age and fetch interval, so a wall clock set back cannot extend them."""
         self.config = config
         self._clock = clock
-        self._keys = KeySet(config, fetch, monotonic)
+        self._keys = KeySet(config, fetch, monotonic, clock)
 
     def begin(self, redirect_uri: str, state: str) -> AuthRequest:
         raise NotInteractive("the token-verifying adapter has no browser flow")
