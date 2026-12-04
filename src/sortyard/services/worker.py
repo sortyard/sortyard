@@ -339,11 +339,18 @@ def _redact_adjacent(items: list[Any], values: Sequence[str], mark: str = "***")
     spans = _secret_spans(joined, lined)
     if not spans:
         return items
-    kept, at = list(items), 0
+    # The spans are in order and apart (`_spans`, `_merged`): one pass over them with the
+    # entries, each entry masked with only the spans it meets, in time proportional to both.
+    kept, at, first = list(items), 0, 0
     for n, item in texts:
         end = at + len(item)
-        if any(left < end and right > at for left, right in spans):
-            kept[n] = _masked(joined, spans, mark, at, end) or mark
+        while first < len(spans) and spans[first][1] <= at:
+            first += 1
+        last = first
+        while last < len(spans) and spans[last][0] < end:
+            last += 1
+        if last > first:
+            kept[n] = _masked(joined, spans[first:last], mark, at, end) or mark
         at = end + 1
     return kept
 
@@ -658,6 +665,11 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
             # (an approval with a blank entry of evidence is none), as it would the answer. It
             # stays as empty as it was too: an empty one empty, any other a space, which is
             # still a value (an approve whose findings are "   " is no approval, here as there).
+            if field == "key" and node.strip() and not _slug(node):
+                # A key with nothing to slug is no key (`_finding`): what is kept of it must
+                # be none either, or a finding the answer did not give would pass. It is kept
+                # as text that slugs to nothing too, never as the placeholder, a valid key.
+                return "-"
             if node.replace("\x00", "").strip():
                 return WITHHELD
             return " " if node else ""

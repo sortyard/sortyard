@@ -1222,6 +1222,25 @@ def test_an_answer_of_many_unknown_names_is_renamed_in_time_proportional_to_its_
     assert len(said) == len(wide) and said["verdict"] == "approve"
 
 
+@pytest.mark.parametrize("key", ["!!!", "--", "\u00e9", "\x00!"])
+def test_skeleton_keeps_a_finding_key_with_nothing_to_slug_no_key(key: str) -> None:
+    """A finding whose key slugs to nothing is no finding: what an answer not marked redacted
+    leaves in the shared sentinel must not give it the placeholder, a valid key, or a verify
+    answer (or a findings verdict) the worker rejects would pass."""
+    verify = json.dumps(
+        {"verdict": "verify", "fixed": {"rec-1": True}, "new": [{"key": key, "text": "t"}]}
+    )
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(verify, "abc", ["rec-1"], redacted=False)
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(entry._skeleton(verify, ["rec-1"]), "abc", ["rec-1"], redacted=False)
+    findings = json.dumps({"verdict": "findings", "findings": [{"key": key, "text": "t"}]})
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(entry._skeleton(findings), "abc", redacted=False)
+    ordinary = json.dumps({"verdict": "findings", "findings": [{"key": "a-b", "text": "t"}]})
+    assert json.loads(entry._skeleton(ordinary))["findings"][0]["key"] == "withheld"
+
+
 @pytest.mark.parametrize("blank", ["   ", "\x00", "\n\t"])
 def test_skeleton_keeps_a_blank_findings_value_a_value(blank: str) -> None:
     """An approve whose findings are a blank but nonempty string is no approval: what an
@@ -2341,3 +2360,17 @@ def test_an_answer_nested_too_deep_to_parse_is_no_object_and_does_not_stop_the_w
     assert entry._stuck(answer) == ""
     with pytest.raises(entry.WorkerError):
         entry._capacity(answer, "0" * 40)
+
+
+def test_a_secret_split_across_many_adjacent_entries_is_redacted_in_time_proportional() -> None:
+    """Each evidence entry is masked with only the spans of secrets it meets, found in one pass
+    over them: a long list of entries that each hold part of a multiline secret is redacted at
+    once, every part masked."""
+    import time
+
+    items: list[object] = ["ab", "cd"] * 20000
+    started = time.monotonic()
+    kept = entry._redact_adjacent(items, ["ab\ncd"])
+    assert time.monotonic() - started < 5
+    assert kept == ["***"] * len(items)
+    assert entry._redact_adjacent(["x ab", "cd y", "ab"], ["ab\ncd"]) == ["x ***", "*** y", "ab"]
