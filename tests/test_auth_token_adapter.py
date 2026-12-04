@@ -315,3 +315,151 @@ def test_the_adapter_has_no_browser_flow_and_is_an_entry_point(
         provider.begin("https://sortyard.example/callback", "state")
     points = metadata.entry_points(group="sortyard.auth_providers")
     assert [p.value for p in points if p.name == "token"] == ["sortyard.auth.token:from_settings"]
+
+
+def test_a_firebase_issuer_is_held_to_firebase_rules_however_configured() -> None:
+    generic = {
+        "SORTYARD_AUTH_TOKEN_ISSUER": ISSUER,
+        "SORTYARD_AUTH_TOKEN_AUDIENCE": PROJECT,
+        "SORTYARD_AUTH_TOKEN_JWKS_URL": FIREBASE_JWKS_URL,
+        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "firebase.sign_in_second_factor",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "totp",
+    }
+    # Without the tenant claim, untrusted tenants would pass and tenants would merge.
+    with pytest.raises(ConfigError):
+        config_from_settings(generic)
+    with pytest.raises(ConfigError):
+        config_from_settings(
+            {
+                **generic,
+                "SORTYARD_AUTH_TOKEN_TENANT_CLAIM": "firebase.tenant",
+                "SORTYARD_AUTH_TOKEN_TRUSTED_TENANTS": '[""]',
+            }
+        )  # still no session-cookie refusal: use the preset
+    cookie = f"https://session.firebase.google.com/{PROJECT}"
+    with pytest.raises(ConfigError):
+        config_from_settings({**generic, "SORTYARD_AUTH_TOKEN_ISSUER": cookie})
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, issuer=cookie)
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, tenant_claim=None, trusted_tenants=())
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, refused_issuers={})
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, audience="other")
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, jwks_url="https://keys.example/jwks")
+
+
+def test_firebase_requires_a_string_audience_iat_and_auth_time(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = adapter(issuer, clock)
+    assert refused(provider, issuer.sign(claims(aud=[PROJECT]))) == "wrong_audience"
+    assert refused(provider, issuer.sign(claims(iat=None))) == "missing_claim"
+    assert refused(provider, issuer.sign(claims(auth_time=None))) == "missing_claim"
+
+
+def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock)
+    deep = b64(b"[" * 100_000 + b"]" * 100_000)
+    head = b64(json.dumps({"alg": "RS256", "kid": "k1"}).encode())
+    assert refused(provider, f"{head}.{deep}.AAAA") == "malformed"
+    assert refused(provider, f"{deep}.{head}.AAAA") == "malformed"
+    nan = b64(b'{"exp": NaN}')
+    assert refused(provider, f"{head}.{nan}.AAAA") == "malformed"
+    for exp in (10**400, 1e300, -1e300):
+        assert refused(provider, issuer.sign(claims(exp=exp))) == "malformed"
+    assert refused(provider, issuer.sign(claims(auth_time=1e300))) == "malformed"
+
+
+def test_the_signature_segment_is_strict_base64url(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock)
+    token = issuer.sign(claims())
+    head, body, signature = token.split(".")
+    # Characters a permissive decoder would discard; four keep the length's padding right.
+    for bad in (signature + "!!!!", signature[:10] + "*~*~" + signature[10:], signature + "=="):
+        assert refused(provider, f"{head}.{body}.{bad}") == "malformed"
+    assert provider.complete(token).principal.subject == "user-1"
+
+
+class Published(Issuer):
+    """An issuer whose published JWKs can be altered."""
+
+    def __init__(self, **extra: Any) -> None:
+        self.extra = extra
+        super().__init__()
+
+    def jwk(self, kid: str) -> dict[str, Any]:
+        return {key: value for key, value in {**super().jwk(kid), **self.extra}.items() if value}
+
+
+def test_a_key_not_for_verifying_verifies_nothing(clock: Clock) -> None:
+    encryption = Published(use=None, key_ops=["encrypt", "wrapKey"])
+    provider = adapter(encryption, clock)
+    assert refused(provider, encryption.sign(claims())) == "bad_signature"
+    verifying = Published(use=None, key_ops=["verify"])
+    assert adapter(verifying, clock).complete(verifying.sign(claims())).principal.subject
+
+
+def test_an_rsa_key_under_2048_bits_verifies_nothing(issuer: Issuer, clock: Clock) -> None:
+    issuer.keys["small"] = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    issuer.published.append("small")
+    with pytest.raises(AuthRefused) as caught:
+        adapter(issuer, clock).complete(issuer.sign(claims(), kid="small"))
+    assert caught.value.reason == "bad_signature"
+    assert "2048" in caught.value.detail
+
+
+def test_keys_are_not_trusted_past_their_age_when_refresh_fails(
+    issuer: Issuer, clock: Clock
+) -> None:
+    down = False
+
+    def fetch(url: str) -> bytes:
+        if down:  # a key set that is not one: a maintenance page
+            issuer.fetches += 1
+            return b"<html>maintenance</html>"
+        return issuer.fetch(url)
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock)
+
+    def fresh() -> dict[str, Any]:
+        return claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
+
+    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
+    down = True
+    for _ in range(5):
+        clock.now += 3600
+        assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
+    # Failed fetches are throttled too.
+    fetches = issuer.fetches
+    refused(provider, issuer.sign(fresh()))
+    assert issuer.fetches == fetches
+    down = False
+    clock.now += 60
+    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
+
+
+def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https() -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from http.client import HTTPMessage
+
+    from sortyard.auth import token as module
+
+    handler = module._HttpsOnlyRedirects()
+    request = urllib.request.Request(FIREBASE_JWKS_URL)
+    headers = HTTPMessage()
+    with pytest.raises(urllib.error.HTTPError):
+        handler.redirect_request(
+            request, io.BytesIO(), 302, "Found", headers, "http://keys.example/jwks"
+        )
+    followed = handler.redirect_request(
+        request, io.BytesIO(), 302, "Found", headers, "https://keys.example/jwks"
+    )
+    assert followed is not None and followed.full_url == "https://keys.example/jwks"
+    with pytest.raises(ValueError):
+        module._fetch("http://keys.example/jwks")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +32,9 @@ _CURVES: dict[str, tuple[str, ec.EllipticCurve, int]] = {
     "ES384": ("P-384", ec.SECP384R1(), 48),
     "ES512": ("P-521", ec.SECP521R1(), 66),
 }
+# RFC 7518 3.3 and 3.5: an RSA key of 2048 bits or more for RS* and PS*.
+MIN_RSA_BITS = 2048
+_B64URL = re.compile(r"[A-Za-z0-9_-]*")
 SUPPORTED = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 )
@@ -45,18 +49,27 @@ class Token:
 
 
 def b64url_decode(text: str) -> bytes:
-    if not isinstance(text, str) or any(c in text for c in "=+/ \n"):
+    """Strict unpadded base64url: only the alphabet, and only the canonical encoding (no
+    characters discarded, no stray bits in the last one)."""
+    if not isinstance(text, str) or not _B64URL.fullmatch(text) or len(text) % 4 == 1:
         raise ValueError("not base64url")
     try:
-        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except (binascii.Error, ValueError) as error:
         raise ValueError("not base64url") from error
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != text:
+        raise ValueError("not base64url")
+    return raw
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
 
 
 def _json_object(raw: bytes, what: str) -> dict[str, Any]:
     try:
-        value = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        value = json.loads(raw, parse_constant=_no_constant)
+    except (ValueError, RecursionError) as error:  # not JSON, NaN, too deep, too long a number
         raise AuthRefused("malformed", f"the {what} is not JSON") from error
     if not isinstance(value, dict):
         raise AuthRefused("malformed", f"the {what} is not a JSON object")
@@ -88,7 +101,8 @@ def verify(token: Token, alg: str, jwk: dict[str, Any]) -> None:
     """Verify `token`'s signature with `jwk` under `alg`; raises `AuthRefused("bad_signature")`.
 
     The key must be of the algorithm's type (and curve); a key that names its own `alg` must
-    name this one, and a key whose `use` is not `sig` signs nothing.
+    name this one; a key whose `use` is not `sig`, or whose `key_ops` does not list `verify`,
+    verifies nothing; an RSA key under 2048 bits verifies nothing.
     """
     if alg not in SUPPORTED:
         raise AuthRefused("algorithm_not_allowed", f"alg {alg!r}")
@@ -96,13 +110,20 @@ def verify(token: Token, alg: str, jwk: dict[str, Any]) -> None:
         raise AuthRefused("bad_signature", f"the key is for {jwk['alg']!r}, the token is {alg!r}")
     if jwk.get("use", "sig") != "sig":
         raise AuthRefused("bad_signature", "the key is not a signing key")
+    if "key_ops" in jwk:
+        ops = jwk["key_ops"]
+        if not isinstance(ops, list) or "verify" not in ops:
+            raise AuthRefused("bad_signature", "the key's key_ops does not include verify")
     kty = jwk.get("kty")
     data, signature = token.signing_input, token.signature
     try:
         if alg[:2] in {"RS", "PS"}:
             if kty != "RSA":
                 raise AuthRefused("bad_signature", f"{alg} needs an RSA key, not {kty!r}")
-            public = rsa.RSAPublicNumbers(_int(jwk, "e"), _int(jwk, "n")).public_key()
+            modulus = _int(jwk, "n")
+            if modulus.bit_length() < MIN_RSA_BITS:
+                raise AuthRefused("bad_signature", f"the RSA key is under {MIN_RSA_BITS} bits")
+            public = rsa.RSAPublicNumbers(_int(jwk, "e"), modulus).public_key()
             digest = _HASHES[alg[2:]]()
             pad: padding.AsymmetricPadding = (
                 padding.PKCS1v15()

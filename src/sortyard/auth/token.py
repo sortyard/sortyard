@@ -18,19 +18,29 @@ Settings (`from_settings`): `SORTYARD_AUTH_TOKEN_PRESET=firebase` with
 `_AUDIENCE`, `_JWKS_URL`, `_ALGORITHMS` (comma-separated), `_SECOND_FACTOR_CLAIM` (a dotted
 path) and `_SECOND_FACTOR_VALUES` (comma-separated); with either, `_TENANT_CLAIM` and
 `_TRUSTED_TENANTS` (a JSON array of tenant ids, `""` for the project-level pool).
+
+A configuration whose issuer is Firebase's is held to Firebase's rules however it was made
+(`firebase()`, the preset or the generic settings): the ID-token issuer only (the session-cookie
+issuer is never trusted), the project as audience, the `firebase.tenant` claim with trusted
+tenants named, the session-cookie issuer refused by name, `securetoken`'s key set; and its
+tokens must carry the audience as a string, `iat` and `auth_time`.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from http.client import HTTPMessage
+from typing import IO, Any
 
 from sortyard.auth import jws
 from sortyard.auth.ports import (
@@ -47,6 +57,9 @@ FIREBASE_JWKS_URL = (
     "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
 )
 FIREBASE_SECOND_FACTORS = ("phone", "totp")
+FIREBASE_ID_TOKEN_HOST = "securetoken.google.com"
+FIREBASE_SESSION_COOKIE_HOST = "session.firebase.google.com"
+FIREBASE_TENANT_CLAIM = "firebase.tenant"
 PREFIX = "SORTYARD_AUTH_TOKEN_"
 
 Fetch = Callable[[str], bytes]
@@ -100,6 +113,43 @@ class TokenConfig:
             raise ConfigError("trusted_tenants: a tenant claim needs the trusted tenant ids")
         if self.trusted_tenants and not self.tenant_claim:
             raise ConfigError("trusted_tenants: set tenant_claim too")
+        self._check_firebase()
+
+    @property
+    def firebase_project(self) -> str | None:
+        """The Firebase project whose ID tokens this configuration verifies, if any."""
+        host = (urllib.parse.urlsplit(self.issuer).hostname or "").lower()
+        if host != FIREBASE_ID_TOKEN_HOST:
+            return None
+        return self.issuer.removeprefix(f"https://{FIREBASE_ID_TOKEN_HOST}/")
+
+    def _check_firebase(self) -> None:
+        host = (urllib.parse.urlsplit(self.issuer).hostname or "").lower()
+        if host == FIREBASE_SESSION_COOKIE_HOST:
+            raise ConfigError("issuer: Firebase session cookies are refused, never trusted")
+        project = self.firebase_project
+        if project is None:
+            return
+        if (
+            self.issuer != f"https://{FIREBASE_ID_TOKEN_HOST}/{project}"
+            or not project
+            or ("/" in project)
+        ):
+            raise ConfigError(
+                f"issuer: a Firebase issuer is https://{FIREBASE_ID_TOKEN_HOST}/<project>"
+            )
+        if self.audience != project:
+            raise ConfigError("audience: a Firebase ID token's audience is its project id")
+        if self.jwks_url != FIREBASE_JWKS_URL:
+            raise ConfigError(f"jwks_url: Firebase ID tokens are signed by {FIREBASE_JWKS_URL}")
+        if self.tenant_claim != FIREBASE_TENANT_CLAIM:
+            raise ConfigError(
+                f"tenant_claim: Firebase needs {FIREBASE_TENANT_CLAIM} and the trusted tenants "
+                '("" for the project-level pool)'
+            )
+        cookie = f"https://{FIREBASE_SESSION_COOKIE_HOST}/{project}"
+        if self.refused_issuers.get(cookie) != "session_cookie":
+            raise ConfigError(f"refused_issuers: Firebase refuses {cookie} as session_cookie")
 
 
 def firebase(
@@ -126,47 +176,81 @@ def firebase(
     return TokenConfig(**{**settings, **overrides})
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect is followed only to another https URL: the keys come over TLS or not at all."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
+            raise urllib.error.HTTPError(newurl, code, "redirect away from https", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HttpsOnlyRedirects)
+
+
 def _fetch(url: str) -> bytes:
+    if urllib.parse.urlsplit(url).scheme.lower() != "https":
+        raise ValueError("the key set is fetched over https only")
     request = urllib.request.Request(url, headers={"User-Agent": "sortyard-auth"})
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with _OPENER.open(request, timeout=10) as response:
         body: bytes = response.read(1 << 20)
         return body
 
 
 class KeySet:
-    """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`."""
+    """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
+
+    Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, never
+    longer: when the set cannot be fetched again by then (unreachable, not a key set), the old
+    keys are dropped and every token is refused until a fetch succeeds. Fetches, successful or
+    not, are at most one per `jwks_min_refetch_seconds`.
+    """
 
     def __init__(self, config: TokenConfig, fetch: Fetch, clock: Callable[[], float]) -> None:
         self._config, self._fetch, self._clock = config, fetch, clock
         self._keys: dict[str, dict[str, Any]] = {}
-        self._fetched_at: float | None = None
+        self._fetched_at: float | None = None  # the last successful fetch
+        self._attempted_at: float | None = None  # the last fetch, successful or not
         self._lock = threading.Lock()
 
-    def _refresh(self) -> None:
-        self._fetched_at = self._clock()
+    def _refresh(self, now: float) -> None:
+        self._attempted_at = now
         try:
             document = json.loads(self._fetch(self._config.jwks_url))
-        except Exception:  # an unreachable or broken key set keeps the keys we had
+        except Exception:  # unreachable or not JSON: the keys we had age out as they would
             return
         keys = document.get("keys") if isinstance(document, dict) else None
-        if isinstance(keys, list):
-            self._keys = {
-                key["kid"]: key
-                for key in keys
-                if isinstance(key, dict) and isinstance(key.get("kid"), str)
-            }
+        if not isinstance(keys, list):
+            return
+        self._keys = {
+            key["kid"]: key
+            for key in keys
+            if isinstance(key, dict) and isinstance(key.get("kid"), str)
+        }
+        self._fetched_at = now
 
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
-            now = self._clock()
-            fetched = self._fetched_at
-            age = None if fetched is None else now - fetched
-            stale = age is None or age >= self._config.jwks_max_age_seconds
-            unknown = kid not in self._keys and (
-                age is None or age >= self._config.jwks_min_refetch_seconds
+            now, config = self._clock(), self._config
+            stale = (
+                self._fetched_at is None or now - self._fetched_at >= config.jwks_max_age_seconds
             )
-            if stale or unknown:
-                self._refresh()
+            may_fetch = (
+                self._attempted_at is None
+                or now - self._attempted_at >= config.jwks_min_refetch_seconds
+            )
+            if may_fetch and (stale or kid not in self._keys):
+                self._refresh(now)
+            if self._fetched_at is None or now - self._fetched_at >= config.jwks_max_age_seconds:
+                self._keys = {}
             return self._keys.get(kid)
 
 
@@ -185,7 +269,14 @@ def _number(claims: Mapping[str, Any], name: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise AuthRefused("malformed", f"{name} is not a number")
-    return float(value)
+    try:
+        seconds = float(value)
+        if not math.isfinite(seconds):
+            raise ValueError(seconds)
+        _at(seconds)
+    except (OverflowError, OSError, ValueError) as error:
+        raise AuthRefused("malformed", f"{name} is not a time") from error
+    return seconds
 
 
 def _at(seconds: float) -> datetime:
@@ -232,7 +323,9 @@ class TokenVerifyingProvider:
         if issuer != config.issuer:
             raise AuthRefused("wrong_issuer", f"issuer {issuer!r}")
         audience = claims.get("aud")
-        audiences = audience if isinstance(audience, list) else [audience]
+        firebase_token = config.firebase_project is not None
+        # A Firebase ID token's audience is the project id, a string; elsewhere a list may hold it.
+        audiences = audience if isinstance(audience, list) and not firebase_token else [audience]
         if config.audience not in audiences:
             raise AuthRefused("wrong_audience", f"audience {audience!r}")
         now, leeway = self._clock(), config.leeway_seconds
@@ -243,6 +336,10 @@ class TokenVerifyingProvider:
             raise AuthRefused("expired", f"expired at {_at(expires).isoformat()}")
         not_before = _number(claims, "nbf")
         issued = _number(claims, "iat")
+        if firebase_token:
+            for name in ("iat", "auth_time"):
+                if _number(claims, name) is None:
+                    raise AuthRefused("missing_claim", name)
         for name, value in (("nbf", not_before), ("iat", issued)):
             if value is not None and value > now + leeway:
                 raise AuthRefused("not_yet_valid", f"{name} is in the future")
