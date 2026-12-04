@@ -480,6 +480,20 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
         entry._verdict(json.dumps({**nul, "evidence": ["\u0000"]}), "a" * 40)
 
 
+def test_a_long_approve_is_cut_to_fit_in_time_proportional_to_its_length() -> None:
+    """Trimming an approve does not serialize what remains for each entry it drops: a valid
+    answer of many entries is cut to its budget at once, keeping as many as fit."""
+    import time
+
+    many = {"verdict": "approve", "checked": ["c" * 600] * 20000, "evidence": ["e"] * 30000}
+    started = time.monotonic()
+    result = entry._verdict(json.dumps(many), "a" * 40, None, True)
+    assert time.monotonic() - started < 5
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    assert result["dropped"] == 50000 - len(result["checked"]) - len(result["evidence"])
+    assert result["checked"] == ["c" * 600] * len(result["checked"]) and result["evidence"]
+
+
 def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> None:
     """An answer whose secrets were not all redacted may hold one: its approve's result is
     printed and written to the termination message, so it carries no `checked` or `evidence`

@@ -623,14 +623,31 @@ def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> 
     }
     result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
     total = sum(len(entries) for entries in said.values())
+    # The result's size is kept as a sum, so dropping an entry costs as little as the entry:
+    # each entry's encoded size (with the ", " before it) is measured once, and only the result
+    # without its lists is serialized again (a long answer is trimmed within the Job's time).
+    sizes = {
+        part: [len(json.dumps(entry).encode()) + 2 for entry in said[part]]
+        for part in APPROVAL_EVIDENCE
+    }
+    listed = {part: sum(sizes[part]) for part in APPROVAL_EVIDENCE}
+
+    def size() -> int:
+        bare = {**result, **{part: [] for part in APPROVAL_EVIDENCE}}
+        # An empty list is "[]"; a list's first entry has no ", " before it.
+        return len(json.dumps(bare).encode()) + sum(
+            listed[part] - 2 for part in APPROVAL_EVIDENCE if result[part]
+        )
+
+    while size() > RESULT_BUDGET and max(len(result[part]) for part in APPROVAL_EVIDENCE) > 1:
+        longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part]))
+        result[longer].pop()
+        listed[longer] -= sizes[longer].pop()
+        result["dropped"] = total - sum(len(result[part]) for part in APPROVAL_EVIDENCE)
 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
-    while not fits() and max(len(result[part]) for part in APPROVAL_EVIDENCE) > 1:
-        longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part]))
-        result[longer].pop()
-        result["dropped"] = total - sum(len(result[part]) for part in APPROVAL_EVIDENCE)
     while not fits():  # one entry each: cut the longer one further
         longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part][0]))
         result[longer][0] = result[longer][0][: len(result[longer][0]) * 9 // 10]
