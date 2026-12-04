@@ -255,6 +255,9 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert [run["detail"] for run in runs] == [{}, built, reviewed, {"branch": "sortyard/r"}]
     for run in runs:
         assert not [key for key in keys(run["detail"]) if _CREDENTIAL.search(key)], run
+        # Nor a value: nothing in it is what a check printed, or credential-shaped.
+        assert "output" not in keys(run["detail"]), run
+        assert handlers._masked(run["detail"]) == run["detail"], run
     # getItem gives the current stay's detail only; the runs give every one.
     assert api.ws("GET", "/items/R", "viewer").body["detail"] == runs[-1]["detail"]
 
@@ -269,8 +272,10 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
 
 
-# Credential values a failed check printed into its job log: none is returned as printed.
+# Credential values a failed check printed into its job log: none is returned as printed. The
+# first is opaque (no prefix, no name before it): no pattern could tell it from other log text.
 _PRINTED = (
+    "Zq9vR2mXo7LpWc4nTb8kYs1d",
     "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
     "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
     "AKIA" + "IOSFODNN7EXAMPLE",
@@ -280,14 +285,16 @@ _PRINTED = (
 
 
 @requires_postgres
-def test_an_items_runs_mask_credentials_a_failed_check_printed_into_its_output(api: Api) -> None:
-    """A red CI stay's detail carries what the failed checks said (detail.output, a job log);
-    a credential a check printed there is masked in listItemRuns, the rest of the log kept."""
+def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api: Api) -> None:
+    """A red CI stay's detail carries what the failed checks said (detail.output, summaries and
+    job logs, stored unredacted for the fix brief); listItemRuns never returns it, so no
+    credential a check printed there is readable once the item moves on, whatever its shape."""
     ledger = books(api)
     ledger.create_item(tenant=WS, item="LOG", project="proj-a", title="Leaky log")
-    token, pat, aws, password, jwt = _PRINTED
+    opaque, token, pat, aws, password, jwt = _PRINTED
     log = (
         "##[group]Run ./deploy.sh\n"
+        f"echo {opaque}\n{opaque}\n"
         f"+ git clone https://x-access-token:{token}@github.com/o/r\n"
         f"curl -H 'Authorization: Bearer {jwt}' https://api.example\n"
         f"export GH_PAT={pat}\n"
@@ -299,6 +306,7 @@ def test_an_items_runs_mask_credentials_a_failed_check_printed_into_its_output(a
         "finding": "checks failed: ci",
         "failed": ["ci"],
         "output": {"ci": {"summary": f"token {token} rejected", "log": log}},
+        "history": [{"state": "building", "finding": "checks failed: ci", "output": log}],
     }
     declared = shipped().state("building")
     ledger.record(
@@ -327,11 +335,11 @@ def test_an_items_runs_mask_credentials_a_failed_check_printed_into_its_output(a
         assert printed not in returned, (printed, run["detail"])
     assert run["detail"]["finding"] == "checks failed: ci"
     assert run["detail"]["failed"] == ["ci"]
-    said = run["detail"]["output"]["ci"]
-    assert said["summary"] == "token *** rejected"
-    assert "AssertionError: expected 3, got 4" in said["log"]
-    assert "##[group]Run ./deploy.sh" in said["log"]
-    assert "AWS_ACCESS_KEY_ID=***" in said["log"]
+    assert "output" not in keys(run["detail"]), run["detail"]
+    assert run["detail"]["history"] == [{"state": "building", "finding": "checks failed: ci"}]
+    # Credential-shaped text in what is returned is masked too.
+    masked = handlers._masked({"summary": f"token {token} rejected"})
+    assert masked == {"summary": "token *** rejected"}
 
 
 # Long uninterrupted text a job log can carry, each shaped so a scan restarted at every character

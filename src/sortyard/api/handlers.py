@@ -1289,10 +1289,11 @@ def get_item_timeline(req: Request) -> Reply:
     return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
 
 
-# Every stay of an item (sortyard.item_run), as stored. `detail` is what the lane runtime
-# recorded on the stay; it records no credentials there by name, but text it carries (a failed
-# check's summary or job log under `output`) is what a check printed, so credential-shaped values
-# in it are masked before it is returned (`_masked`).
+# Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
+# stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
+# stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
+# pattern recognises, so it is never returned (`_shown`); the finding and the failed checks' names
+# are. Credential-shaped text left in the other strings is masked as well (`_masked`).
 _ITEM_RUNS = (
     "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
     "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
@@ -1338,6 +1339,19 @@ def _masked(value: Any) -> Any:
     return value
 
 
+# Keys under which a detail holds text a check or probe printed: withheld from a stay's detail.
+PRINTED = frozenset({"output"})
+
+
+def _shown(value: Any) -> Any:
+    """`value` (a stored detail) without what a check printed (`PRINTED`), at any depth."""
+    if isinstance(value, dict):
+        return {key: _shown(inner) for key, inner in value.items() if key not in PRINTED}
+    if isinstance(value, list):
+        return [_shown(inner) for inner in value]
+    return value
+
+
 def _when(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -1354,7 +1368,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(row["detail"] or {}),
+            "detail": _masked(_shown(row["detail"] or {})),
         }
         for row in rows
     ]
