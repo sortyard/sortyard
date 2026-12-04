@@ -35,9 +35,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
 
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.lane.github import (
@@ -62,7 +65,8 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log, at most
 # `TESTS` of them, each line at most `LINE` characters, with ANSI sequences and C0 and C1 control
 # characters removed. A failure a share cannot hold whole loses its last tests. A check run's
-# reads are kept (the last `READS` runs), so a run seen again is not read again.
+# reads are kept (the last `READS` runs here; every run in the database, migration 0016, when the
+# client has one), so a run seen again, by this kernel or a restarted one, is not read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -268,9 +272,12 @@ def field(entries: list[dict[str, Any]], more: int) -> dict[str, Any]:
 
 
 class CheckOutput(HttpGitHub):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self, *args: Any, connect: Callable[[], psycopg.Connection[Any]] | None = None, **kw: Any
+    ) -> None:
+        super().__init__(*args, **kw)
         self._reads: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
+        self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
 
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
@@ -326,17 +333,47 @@ class CheckOutput(HttpGitHub):
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, dict[str, Any]]:
         """A failed check run's log tail and `failure`, read from its job once (`READS`)."""
-        if (done := self._reads.get((repository, job))) is not None:
-            return done
-        logs = self._logs_token(repository, deadline)
-        said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
-        steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
-        named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
-        whole = self._log(logs, repository, job, deadline)
-        done = self._reads[(repository, job)] = (self._tail(whole), failure(whole, named))
+        if (done := self._reads.get((repository, job)) or self._kept(repository, job)) is None:
+            logs = self._logs_token(repository, deadline)
+            said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
+            steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
+            named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
+            whole = self._log(logs, repository, job, deadline)
+            done = (self._tail(whole), failure(whole, named))
+            self._keep(repository, job, done)
+        self._reads[(repository, job)] = done
         while len(self._reads) > READS:
             self._reads.pop(next(iter(self._reads)))
         return done
+
+    def _kept(self, repository: str, job: int) -> tuple[str, dict[str, Any]] | None:
+        """A run's read kept in the database; none without one, or when it cannot be read."""
+        if self._connect is None:
+            return None
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT tail, failure FROM sortyard.check_run_read"
+                    " WHERE repository = %s AND run_id = %s",
+                    (repository, job),
+                ).fetchone()
+        except psycopg.Error:
+            return None
+        return None if row is None else (str(row[0]), dict(row[1]))
+
+    def _keep(self, repository: str, job: int, done: tuple[str, dict[str, Any]]) -> None:
+        """Keep a run's read in the database (the first one stays); a failed write loses it."""
+        if self._connect is None:
+            return
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO sortyard.check_run_read (repository, run_id, tail, failure)"
+                    " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                    (repository, job, done[0], Jsonb(done[1])),
+                )
+        except psycopg.Error:
+            pass
 
     def _left(self, deadline: float) -> float:
         """The socket timeout of one request: the time left, at most the client's (none: error)."""

@@ -58,7 +58,9 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
 
 TENANT = "acme"
 REPO = "walwarden/app"
@@ -1281,6 +1283,27 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
         assert again is not None and again["detail"]["output"] == red["detail"]["output"]
         assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
+    """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
+    or one whose last `READS` runs no longer hold it, answers a run seen again from it."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            again = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
