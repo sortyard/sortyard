@@ -395,7 +395,7 @@ def _verdict(
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
     if recorded is not None:
-        return _verified(verdict, head, recorded)
+        return _verified(verdict, head, recorded, redacted)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
@@ -507,20 +507,29 @@ def _clip(text: str, share: int) -> str:
     return text[:end]
 
 
-def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) -> dict[str, Any]:
+def _verified(
+    verdict: Mapping[str, Any], head: str, recorded: Sequence[str], redacted: bool = False
+) -> dict[str, Any]:
     """A verify round's result (SY-DEC-024), which fits the termination message by
     construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
     `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
     of `NEW_SHARE` bytes (a unique key and clipped text), the blocking ones first. Blocking ones
     that find no slot are counted in `dropped` and in the last slot, which blocks too (the
     item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
-    The item workflow judges it."""
+    The item workflow judges it. Not `redacted` (a secret the launcher named was not removed
+    from the answer, or none was named), new findings are `WorkerError`, as a full review's are:
+    their keys and text are what the answer said, and could show a secret (fail closed)."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
     if not isinstance(new, list):
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
+    if new and not redacted:
+        raise WorkerError(
+            "the verify answer has new findings, but not every secret the agent held was "
+            "redacted from it: they are not reported"
+        )
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     found = sorted((_finding(f, TEXT_LIMIT) for f in new), key=lambda f: "kind" not in f)
     for finding in _unique(found, recorded):

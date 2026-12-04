@@ -1510,7 +1510,7 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
         {"key": "style", "text": "naming", "kind": "other"},
     ]
     answer = verify_answer({"k1": True, "k2": "yes", "k4": True}, new)
-    result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    result = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"], True)
     assert result == {
         "outcome": "findings",
         "head": "a" * 40,
@@ -1522,8 +1522,14 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
             {"key": "style", "text": "naming"},
         ],
     }
-    every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"])
+    every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"], True)
     assert (every["outcome"], every["fixed"]) == ("approved", "1")
+    # Not marked redacted (no secret named, or a named file not read), new findings could show
+    # a secret, so none leaves: the result fails; with none new, what is fixed still reports.
+    with pytest.raises(entry.WorkerError, match="not every secret"):
+        entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    bare_fixed = entry._verdict(verify_answer({"k1": True}, []), "a" * 40, ["k1"])
+    assert (bare_fixed["outcome"], bare_fixed["new"]) == ("approved", [])
     assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"
     for unreadable in (
         verify_answer({"k1": True}, [], verdict="approve"),
@@ -1534,7 +1540,7 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
         '{"verdict":"approve","checked":["a"],"evidence":["b"]}',
     ):
         with pytest.raises(entry.WorkerError):
-            entry._verdict(unreadable, "a" * 40, ["k1"])
+            entry._verdict(unreadable, "a" * 40, ["k1"], True)
     # Through the entry point: the brief names the recorded keys.
     bare = make_remote(tmp_path)
     head = push_branch(tmp_path, bare, "feature.txt")
@@ -1561,7 +1567,7 @@ def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
         for n in range(count)
     ]
     answer = verify_answer(dict.fromkeys(keys, True), new)
-    result = entry._verdict(answer, "f" * 64, keys)
+    result = entry._verdict(answer, "f" * 64, keys, True)
     # As the entry point writes it to the termination log.
     assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
     assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
@@ -1601,7 +1607,7 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
         "x" * 78 + "-2",
     ]
     leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
-    result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
+    result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"], True)
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
 
 
