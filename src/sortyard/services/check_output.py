@@ -506,7 +506,7 @@ class CheckOutput(HttpGitHub):
         """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
         cut, lines = kept.startswith(CUT), kept.removeprefix(CUT).split("\n")
         cut = cut or len(lines) > LINES
-        return (CUT if cut else "") + "\n".join(lines[-LINES:])
+        return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
     def _log(self, token: Token, repository: str, job: int, deadline: float) -> str:
         """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut): the

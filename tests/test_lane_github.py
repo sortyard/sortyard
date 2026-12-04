@@ -1294,7 +1294,8 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
 def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
     """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
     or one whose last `READS` runs no longer hold it, answers a run seen again from it."""
-    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    # A NUL in the log (Postgres text refuses it) does not keep the read from being kept.
+    log = b"\0=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
     for connect in database():
         with world() as w:
             first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
