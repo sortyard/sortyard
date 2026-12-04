@@ -2342,9 +2342,22 @@ the entry's existing spec that this record requires before it is admitted.
      waits through).
   2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow: the console
      posts a manifest (name, the permissions the lane needs, the API's callback URL) to
-     GitHub, GitHub redirects back with a `code`, and the API exchanges it
-     (`POST /app-manifests/{code}/conversions`) for the user's own App: id, private key, webhook
-     secret. **Store slot.** They are written to the credential store (SY-SECRET-STORE) as a
+     GitHub with a `state`, GitHub redirects back with a `code` and that `state`, and the API
+     exchanges the code (`POST /app-manifests/{code}/conversions`) for the user's own App: id,
+     private key, webhook secret. **Conversion callback trust.** The manifest callback is a
+     second callback, separate from the installation's, and it is checked the same way before
+     anything is exchanged: its `state` must be a single-use value the API issued, for the
+     purpose *manifest*, to the signed-in owner's or admin's session that is making the
+     callback request, and unexpired; it is consumed on first use. A callback with no `state`,
+     an unknown, expired, reused or other-purpose `state` (an installation `state` replayed
+     here, for one), or a `state` issued to another session exchanges nothing and stores
+     nothing: the `code` is never sent to GitHub, so a code a third party obtained (or a link
+     it lures an admin into opening) cannot plant that party's App, key or webhook secret in
+     the workspace's store. The principal the `state` was issued to is the actor audited for
+     the conversion, and the conversion's `owner` is kept with the candidate for check (iii)
+     below. *Rejected:* trusting the `code` alone because GitHub issued it (it is a bearer
+     value in a URL and says nothing about which Sortyard session asked for it); one `state`
+     shared by both callbacks (a replay of one would pass the other). **Store slot.** They are written to the credential store (SY-SECRET-STORE) as a
      new fixed kind `github/app` in `sortyard.secrets.slots.KINDS`, files `APP_ID`,
      `PRIVATE_KEY` and `WEBHOOK_SECRET`, credential name `default` (slot
      `github/app/default`, Secret `sortyard-credential-github-app`, keys `default.<file>`, as
@@ -2378,24 +2391,38 @@ the entry's existing spec that this record requires before it is admitted.
      bring their own. **Store write access.** Kubernetes RBAC cannot restrict `create` by
      resource name, so the store's existing pattern applies unchanged: in manifest mode the
      chart creates `sortyard-credential-github-app` empty, with
-     `helm.sh/resource-policy: keep`, as it does for the four model kinds, and the API's Role
-     gets `get`, `update` and `patch` on that name through `resourceNames`
-     (`charts/sortyard/templates/api.yaml`), never `create` or `delete`; the kernel gets `get`
-     and `patch` on that one name for the router (`patch` only to set the binding's
-     verification mark, below). The router reads the credential through the store (a
+     `helm.sh/resource-policy: keep`, as it does for the four model kinds. Unlike the model
+     kinds, the API's Role gets **only `patch`** on that name through `resourceNames`
+     (`charts/sortyard/templates/api.yaml`): no `get` (Kubernetes RBAC `get` on a Secret
+     returns its data whatever the client asks for, so `get` would let the API read the App
+     key back), no `update`, `create` or `delete`. The store's `put` is already one merge
+     `PATCH` whose answer describes the slot, so the API writes the key and learns it was set
+     without reading the Secret; it never calls `describe`, `list` or `read` on `github/app`.
+     The kernel gets **only `get`** on that one name, for the router to read the key; it
+     writes nothing to the key's Secret. The router reads the credential through the store (a
      Secret filled after start is not mounted). *Rejected:* a namespace-wide `create` on
-     Secrets (lets a compromised API mint any Secret). **Repository binding.** The slot holds
-     App credentials only, and the port's `token` takes a repository, so the repository is
-     bound separately: the connect step records, as non-secret metadata of the slot (a label
-     or annotation on its Secret, as SY-DEC-031's generation label is), the `owner/name` of the
-     repository the App was installed on (the installation GitHub reports back on the
-     callback). **Callback trust.** The callback is not trusted as given, and it carries no
+     Secrets (lets a compromised API mint any Secret); the model kinds' `get`, `update` and
+     `patch` for the API (it could read the key, and could rewrite whatever the kernel keeps
+     beside it); keeping the binding or its verification mark on the key's Secret (whoever
+     may write the key could then forge the kernel's verdict). **Repository binding.** The
+     slot holds App credentials only, and the port's `token` takes a repository, so the
+     repository is bound separately, in two non-secret objects the chart creates (kept, as
+     the Secret is) and neither of which is the key's Secret: the *candidate*
+     (`sortyard-github-app-candidate`, a ConfigMap: the API `get` and `patch` by name, the
+     kernel `get`) holds the `owner/name` of the repository and the `installation_id` the
+     callback reported; the *binding* (`sortyard-github-app-binding`, a ConfigMap: the kernel
+     `get` and `patch` by name, the API `get` only) holds the router's verdict on a candidate
+     (verified or refused, with the reason) and the App id and store generation label it was
+     verified with. Only the kernel can write a verdict, so a compromised API can propose a
+     repository and replace the key, but cannot mark anything verified; a key replaced after
+     verification changes the generation, and the router treats the binding as unverified
+     until it checks again. **Callback trust.** The callback is not trusted as given, and it carries no
      verified installer: GitHub's setup redirect gives an `installation_id` (and
      `setup_action`), and an App JWT authenticates the App and names the installation's target
      account, but neither says which GitHub user installed it. The record therefore claims no
      installer identity and binds on three facts it can check: (i) the `state` parameter is a
-     single-use value the API issued to one signed-in owner's or admin's session and checks on
-     return, so the Sortyard principal who asked for the binding is known and audited;
+     single-use value the API issued, for the purpose *installation*, to one signed-in owner's
+     or admin's session and checks on return as the conversion callback's is checked, so the Sortyard principal who asked for the binding is known and audited;
      (ii) the manifest sets `public: false`, so GitHub lets only the account that owns the App
      (the conversion's `owner`: that user, or an owner or App manager of that organization)
      install it, and an installation of it is GitHub's own proof that someone with that
@@ -2407,13 +2434,13 @@ the entry's existing spec that this record requires before it is admitted.
      `OPERATIONS` (the lane's `token` makes them), so the strict contract still adds only the
      conversion. A callback that fails any of these binds nothing. **Key custody on the
      callback.** The API never reads the key back, so the API does not make check (iii): it
-     checks (i), then writes the callback's repository and `installation_id` to the slot's
-     metadata as an *unverified* candidate; the router (`sortyard.services.github_apps.Apps`,
+     checks (i), then writes the callback's repository and `installation_id` to the candidate
+     ConfigMap (above) as an *unverified* candidate; the router (`sortyard.services.github_apps.Apps`,
      in the kernel process, which already reads the key through the store to serve the port)
      makes check (iii) with the stored key and serves the repository only once it passes,
-     marking the candidate verified (or refused, with the reason) in the same metadata. The
-     API reads only that mark, never the key; the console shows the binding as pending until
-     the mark is set. *Rejected:* the API signing the JWT on the callback (it would read the
+     writing its verdict (verified or refused, with the reason) to the binding ConfigMap, which
+     only the kernel may write. The API reads only that verdict, never the key; the console shows the binding as pending until
+     the verdict is written. *Rejected:* the API signing the JWT on the callback (it would read the
      key back, ending write-only custody); requesting user authorization during installation
      to learn the installer (adds the App's OAuth client secret to the store and a user token
      to custody, for a fact (ii) already gives); trusting `installation_id` alone (anyone could
@@ -2547,6 +2574,18 @@ the entry's existing spec that this record requires before it is admitted.
 Spec amendments each entry needs before it is admitted (the build lead applies them after this
 record merges). Detail an entry settles itself is listed as an open point.
 
+**Identity prerequisites.** Points 2 and 3 need a signed-in owner or admin (the `state` of
+both callbacks is issued to that session, and the connect step's `admitBacklogEntry` binds the
+starter item's runs to that principal), a first owner on a fresh install (SY-DEC-028's claim),
+and audit with `actor` and `on_behalf_of`. These come only from SY-DEC-028's build entries,
+none of which main implements yet: `sy-auth-adapter-boundary` (1, sessions),
+`sy-principals-acting-identities` (3, principals and run binding), `sy-credential-precedence`
+(4, the bound principal's credential), `sy-two-party-audit` (5),
+`sy-bootstrap-first-owner` (6, the first owner's claim) and `sy-session-cutover` (8, people's
+routes on sessions; it depends on 1, 3 and 6). There is no interim path: main has no
+`--on-behalf-of` and no session, so no entry below that needs a signed-in principal is
+admitted until the entries it names here are merged; each entry states its own set.
+
 - **sy-onboard-status-api:** amend its spec to point 4:
   `GET /v1/workspaces/{workspace_id}/onboarding`, the six lines (`repository`, `app_reaches`,
   `credential`, `lane`, `first_item_admitted`, `first_item_merged`), `done` true, false or
@@ -2567,25 +2606,33 @@ record merges). Detail an entry settles itself is listed as an open point.
   `WEBHOOK_SECRET`, name `default`), excluded from model-kind lists (`credentials` of a
   template, capacity, Settings › API keys and Subscriptions); the router reading the store as
   well as `kernel.github.apps`, the file winning on a tie; the chart's manifest mode (kernel
-  starts with no App; empty kept Secret; API Role of get, update and patch by name; kernel
-  `get` and `patch` by name); the manifest's `public: false`; the repository binding stored as
-  slot metadata, written by the API as an unverified candidate after the `state` check and
-  verified by the router in the kernel with the stored key (the repository's installation is
-  the callback's `installation_id` on the conversion's `owner`, and a token for it is
-  granted), the API reading only the verification mark and never the key; no installer
+  starts with no App; empty kept Secret; on the key's Secret the API Role has `patch` only and
+  the kernel `get` only, by name; the candidate and binding ConfigMaps, the API `get`/`patch`
+  and the kernel `get` on the candidate, the kernel `get`/`patch` and the API `get` on the
+  binding); the manifest's `public: false`; both callbacks (manifest conversion and
+  installation) refused unless their single-use, purpose-bound `state` was issued to the
+  calling signed-in owner's or admin's session, the conversion's `code` never exchanged
+  otherwise; the repository candidate written by the API to the candidate ConfigMap after the
+  installation `state` check and verified by the router in the kernel with the stored key (the
+  repository's installation is the callback's `installation_id` on the conversion's `owner`,
+  and a token for it is granted), the verdict written only by the kernel to the binding
+  ConfigMap with the App id and generation it was checked against, the API reading only that
+  verdict and never the key; no installer
   identity is claimed (the setup redirect and the App JWT carry none), and the strict GitHub
   contract adds only the conversion, since the verification uses
   `GET /repos/{owner}/{repo}/installation` and
   `POST /app/installations/{installation_id}/access_tokens`, already in `OPERATIONS`; the
   conversion an admin's (403 `role` for an operator, `project_scope` for a confined token) and
   audited. It depends on sy-secret-store (merged, #127), and on SY-DEC-028's
-  `sy-auth-adapter-boundary` (the signed-in session the `state` is issued to) and
-  `sy-two-party-audit` (`actor` and `on_behalf_of` on the audit). Open: the manifest's
+  `sy-auth-adapter-boundary` (the signed-in session both `state`s are issued to),
+  `sy-two-party-audit` (`actor` and `on_behalf_of` on the audit), `sy-bootstrap-first-owner`
+  (on a fresh install the admin who converts is the claimed first owner) and
+  `sy-session-cutover` (the conversion and callback routes take a person's session). Open: the manifest's
   permission list, the callback route, the state parameter's storage and lifetime, how the
   API learns the router's verification mark and probe answer (the channel from API to the
   kernel process), when the router re-reads the store (per call or on change), the error
-  codes when the code is expired or reused or the verification fails, the metadata's exact
-  label or annotation names.
+  codes when the code is expired or reused, the `state` fails or the verification fails, the
+  ConfigMaps' exact key names.
 - **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
   App's installation on the repository (GitHub's own install page, the link the console shows),
   and then check (b) of point 4; it is an owner's or admin's action, and it is the starter
@@ -2598,9 +2645,10 @@ record merges). Detail an entry settles itself is listed as an open point.
   entry `open` with the reason on the checklist, and the console offers the admit again. Drop
   any wording about a hand-made App, a personal access token or an `--on-behalf-of` interim
   binding. It depends on sy-onboard-github-app-manifest and sy-onboard-first-item, and on
-  SY-DEC-028's `sy-principals-acting-identities` (run binding to the principal),
-  `sy-bootstrap-first-owner` (the first owner exists to act) and `sy-session-cutover` (the
-  signed-in session that makes the call). Open: how the connected repository's declaration
+  SY-DEC-028's `sy-auth-adapter-boundary` (sessions), `sy-principals-acting-identities` (run
+  binding to the principal), `sy-two-party-audit` (the binding, probe and admission audited
+  with `actor` and `on_behalf_of`), `sy-bootstrap-first-owner` (the first owner exists to act)
+  and `sy-session-cutover` (the signed-in session that makes the call). Open: how the connected repository's declaration
   in the starter lane reaches both the API and the kernel, which today load Helm-managed lane
   files from a read-only ConfigMap mount at start (options to weigh: the console asking the
   user to run `helm upgrade` with the repository added, which counts against the bar; a lane
@@ -2613,7 +2661,10 @@ record merges). Detail an entry settles itself is listed as an open point.
   changes nothing else; its checks are the repository's own; it is admitted from a backlog
   entry (SY-DEC-021) at the lowest risk tier; the starter lane's provider templates name
   their credential kinds (SY-DEC-031), so it runs on the stored subscription or key with no
-  lane secret. Drop the dependency on a worker config that references one model slot. Open:
+  lane secret. Drop the dependency on a worker config that references one model slot. Its
+  runs bind to the principal whose `admitBacklogEntry` admitted it, so it depends on
+  SY-DEC-028's `sy-principals-acting-identities` (run binding) and, for its credential
+  resolution by that principal, `sy-credential-precedence`. Open:
   the file's text, the item id scheme, what happens if `SORTYARD.md` already exists
   (proposed: the entry is not made and the checklist's line says why). The supported CI
   conditions: the repository's checks either run on a Markdown change and pass, or are
@@ -2628,8 +2679,8 @@ record merges). Detail an entry settles itself is listed as an open point.
   (SY-DEC-033) and Settings › API keys. It also shows the state before any App (manifest
   mode) and a binding pending until the router's verification mark is set. It depends on
   sy-onboard-status-api, sy-onboard-github-app-manifest and sy-onboard-connect-repo, on
-  SY-DEC-028's `sy-session-cutover` (the owner or admin it shows the flow to is a signed-in
-  session), and on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
+  SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover` (the owner or admin it
+  shows the flow to is a signed-in session, the first owner on a fresh install), and on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
 - **sy-onboard-quickstart-doc:** amend its spec: one page, written to point 1's four steps and
   stating the 15-minute bar as provisional until sy-onboard-goldfish; it links
   `docs/install.md` and does not repeat it; it starts from an install with no App (manifest
