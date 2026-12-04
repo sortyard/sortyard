@@ -942,6 +942,27 @@ def test_a_run_of_overlapping_secrets_is_not_held_back_while_the_command_prints_
     assert secret not in printed.text and printed.text.startswith("***"), printed.text
 
 
+def test_overlapping_secrets_are_redacted_whole_not_one_after_another() -> None:
+    """Two secrets that overlap are redacted as one run: replacing one first never breaks up
+    the other and leaves the rest of it plain (SY-REVIEW-VERDICT-RECORDED)."""
+    first, second = "AAAA-1111-BBBB", "1111-BBBB-CCCC"
+    for values in ([first, second], [second, first]):
+        assert entry.redact("x AAAA-1111-BBBB-CCCC y", values) == "x *** y"
+
+
+def test_a_secret_overlapping_one_already_logged_is_redacted_when_its_end_comes() -> None:
+    """A secret that begins inside one already written to the log, its end printed later, is
+    found whole when its end comes: no part of it reaches the log plain."""
+    first, second, printed = "AAAA-1111-BBBB", "1111-BBBB-CCCC", _Printed()
+    log = entry._Log([first, second], True, printed)
+    stream = log.stream()
+    stream.write(b"x AAAA-1111-BBBB")
+    stream.write(b"-CCCC y\n")
+    log.close()
+    assert "CCCC" not in printed.text and "1111" not in printed.text, printed.text
+    assert printed.text.startswith("x ***") and printed.text.endswith(" y\n"), printed.text
+
+
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
     printed = _Printed()
     log = entry._Log(["SECRET-VALUE-0123456789"], False, printed)

@@ -283,10 +283,43 @@ def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
     `mark`: a review's answer goes into the item's record and is read through the API
     (SY-REVIEW-VERDICT-RECORDED), which must never show a lane secret or a model credential
     the reviewer was given."""
-    for value in values:
-        for hidden in _encodings(value):
-            text = text.replace(hidden, mark)
-    return text
+    forms = [form for value in values for form in _encodings(value)]
+    return _masked(text, _spans(text, forms), mark)
+
+
+def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
+    """Where each of `forms` is in `text`, every occurrence (overlapping ones too), with each
+    run of overlapping occurrences made one span: redacting the spans, not one form after
+    another, so that a form replaced first never breaks up another it overlaps and leaves part
+    of that one plain."""
+    found = []
+    for form in dict.fromkeys(forms):
+        at = text.find(form)
+        while at >= 0:
+            found.append((at, at + len(form)))
+            at = text.find(form, at + 1)
+    spans: list[tuple[int, int]] = []
+    for start, end in sorted(found):
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    return spans
+
+
+def _masked(
+    text: str, spans: Sequence[tuple[int, int]], mark: str, start: int = 0, end: int | None = None
+) -> str:
+    """`text[start:end]` with each of `spans` (positions in `text`) in it replaced by `mark`."""
+    end = len(text) if end is None else end
+    pieces, at = [], start
+    for left, right in spans:
+        left, right = max(left, start), min(right, end)
+        if left >= right:
+            continue
+        pieces += [text[at:left], mark]
+        at = right
+    return "".join(pieces) + text[at:end]
 
 
 # The words of an answer's last line that are its protocol, by the field that holds them: a
@@ -1013,6 +1046,7 @@ class _Log:
         self._hidden, self._complete = hidden, complete
         self._out = sys.stdout if out is None else out
         self._forms = [form for value in hidden for form in _encodings(value)]
+        self._longest = max((len(form) for form in self._forms), default=0)
         self._lock, self._streams = threading.Lock(), list[_Stream]()
         if not complete:
             self._emit("the agent command's output is withheld: not every secret was read\n")
@@ -1032,10 +1066,18 @@ class _Log:
         if not self._complete:
             return
         with self._lock:
-            text = stream.pending + stream.decoder.decode(data, final=final).replace("\x00", "")
-            cut = len(text) if final else self._cut(text, self._started(text))
+            # What was written already is searched again with what is new (`seen`), never
+            # written again: a secret that began in it and ends in what is new is found whole.
+            seen = len(stream.written)
+            text = (
+                stream.written
+                + stream.pending
+                + stream.decoder.decode(data, final=final).replace("\x00", "")
+            )
+            cut = len(text) if final else max(self._cut(text, self._started(text)), seen)
             stream.pending = text[cut:]
-            self._emit(redact(text[:cut], self._hidden))
+            stream.written = text[:cut][-self._longest :] if self._longest else ""
+            self._emit(_masked(text, _spans(text, self._forms), "***", seen, cut))
 
     def _started(self, text: str) -> int:
         """Where the end of `text` that could be the start of a secret begins."""
@@ -1072,7 +1114,7 @@ class _Stream:
     """One stream of what the agent command prints, written to its `_Log`."""
 
     def __init__(self, log: _Log) -> None:
-        self.log, self.pending = log, ""
+        self.log, self.pending, self.written = log, "", ""
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def write(self, data: bytes) -> None:
