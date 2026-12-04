@@ -19538,6 +19538,139 @@
           "operator"
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/views": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listViews",
+        "summary": "The console views: built-in and stored",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every built-in view (packaged with Sortyard, `builtin: true`), by id, then the workspace's stored views, by id. A stored view under a built-in view's id is not listed: the built-in is.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConsoleView"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/views/{view_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "view_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getView",
+        "summary": "Read one console view",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A built-in view, else the workspace's stored view of that id.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -20105,6 +20238,119 @@
                 "format": "date-time"
               }
             }
+          }
+        }
+      },
+      "ConsoleView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A console view (owner intent I96): an A2UI v1.0 surface the console renders at a route, with the API reads that fill its data model. Built-in views are packaged with Sortyard (`builtin: true`; version, created_by and updated_at null); stored views are the workspace's (sortyard.console_view). The spec's rules are src/sortyard/console/views.py's: the a2ui messages are A2UI v1.0 createSurface and updateComponents messages against Sortyard's catalog (console-catalog.schema.json), and every binding names a GET operation a viewer may call, with only that operation's parameters.",
+        "required": [
+          "id",
+          "title",
+          "route",
+          "spec",
+          "version",
+          "builtin",
+          "created_by",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "route": {
+            "type": "string",
+            "description": "The console route template the view answers, e.g. /board or /items/{item_id}: spec.route."
+          },
+          "spec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "route",
+              "a2ui"
+            ],
+            "properties": {
+              "route": {
+                "type": "string"
+              },
+              "a2ui": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object"
+                },
+                "description": "A2UI v1.0 createSurface and updateComponents messages (spec/a2ui/v1_0/agent_to_renderer.json), components from Sortyard's catalog."
+              },
+              "bindings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "path",
+                    "operation"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "A JSON pointer into the surface's data model, where the operation's response is put."
+                    },
+                    "operation": {
+                      "type": "string",
+                      "description": "The operationId of a GET operation whose roles include viewer."
+                    },
+                    "params": {
+                      "type": "object",
+                      "description": "The operation's parameters (the workspace excepted): a literal, or '{name}' for a parameter of the view's route.",
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number"
+                        ]
+                      }
+                    },
+                    "refresh_seconds": {
+                      "type": "integer",
+                      "minimum": 5,
+                      "maximum": 86400,
+                      "description": "How often the console reads it again; absent: once."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "1 for the first write, one more for each later one; null for a built-in view."
+          },
+          "builtin": {
+            "type": "boolean",
+            "description": "Packaged with Sortyard (src/sortyard/console/views/*.json), not stored."
+          },
+          "created_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The actor that first wrote it; null for a built-in view."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was last written; null for a built-in view."
           }
         }
       }

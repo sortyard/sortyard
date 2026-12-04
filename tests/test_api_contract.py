@@ -191,6 +191,7 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "source": "byok",
         "provider": "anthropic",
         "name": "contract",
+        "view_id": "board",
     }
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
@@ -351,6 +352,8 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("cancelCodexSignIn", "admin", 200),  # likewise
     ("setCredential", "admin", 201),
     ("listCredentials", "viewer", 200),
+    ("listViews", "viewer", 200),
+    ("getView", "operator", 200),
     ("removeCredential", "admin", 204),
     ("startClaudeSignIn", "admin", 201),
     ("pollClaudeSignIn", "admin", 200),  # run after the loop, on the flow started in it

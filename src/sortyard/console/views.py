@@ -1,0 +1,404 @@
+"""Console views: what a saved view's spec may hold (owner intent I96; SY-DEC-023).
+
+A view is an A2UI v1.0 surface the console renders at one of its routes, with the API reads
+that fill the surface's data model. Its spec is::
+
+    {"route": "/items/{item_id}",            # a console route template
+     "a2ui": [...],                          # A2UI v1.0 createSurface / updateComponents messages
+     "bindings": [{"path": "/item",          # a JSON pointer into the data model
+                   "operation": "getItem",   # an operationId the API routes
+                   "params": {"item_id": "{item_id}"},   # literals, or "{route param}"
+                   "refresh_seconds": 30}]}  # optional: how often the console reads again
+
+`errors` names every way a spec breaks these rules (empty when it holds):
+
+- each a2ui message is valid against A2UI's v1.0 message schema (vendored under
+  spec/a2ui/v1_0 with its source commit) with the components resolved to Sortyard's catalog
+  (spec/console-catalog.schema.json), so a component outside the catalog is refused; only
+  createSurface and updateComponents are taken (the data model comes from the bindings), a
+  surface names the catalog, and components go to a surface created earlier in the list;
+- each binding names a GET operation of `permissions.OPERATIONS` whose roles include viewer
+  (a view is read by whoever opens it, so it may only read what a viewer may), gives every
+  path parameter of that operation and no parameter the operation does not take; the
+  workspace is the view's own and is never a parameter.
+
+The installed API holds no spec/ directory, so the schemas and each operation's query
+parameters are read from the packaged bundle ``schemas.json`` beside this module.
+``python -m sortyard.console.views`` rewrites it from spec/; tests/test_api_views.py fails
+when the bundle and spec/ differ.
+
+The views Sortyard ships are ``views/*.json`` beside this module: ``{id, title, spec}`` each.
+They are checked by the test suite, not when they are served: a built-in file that breaks the
+rules fails the tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Sequence
+from importlib import resources
+from typing import Any
+
+import jsonschema  # type: ignore[import-untyped]
+from referencing import Registry, Resource
+
+from sortyard.api import permissions
+
+CATALOG_ID = "https://sortyard.ai/spec/console-catalog.schema.json"
+A2UI_BASE = "https://a2ui.org/specification/v1_0/"
+MESSAGE_ID = A2UI_BASE + "agent_to_renderer.json"
+#: Where the A2UI message schema looks for components (`catalog.json#/$defs/anyComponent`).
+CATALOG_SLOT = A2UI_BASE + "catalog.json"
+MESSAGE_KINDS = ("createSurface", "updateComponents")
+SPEC_KEYS = {"route", "a2ui", "bindings"}
+BINDING_KEYS = {"path", "operation", "params", "refresh_seconds"}
+REFRESH_MIN, REFRESH_MAX = 5, 86400
+#: A view id: the same rule as the console_view table's (migration 0007).
+VIEW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
+
+_SEGMENT = r"(?:[a-z0-9][a-z0-9-]*|\{[a-z][a-z0-9_]*\})"
+ROUTE = re.compile(rf"/|(?:/{_SEGMENT})+")
+_PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+#: A JSON pointer below the root, with no segment the console's data model refuses.
+_POINTER = re.compile(r"(?:/(?:[^/~]|~[01])*)+")
+_REFUSED_SEGMENTS = {"__proto__", "constructor", "prototype"}
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+SPEC = ROOT / "spec"
+BUNDLE = pathlib.Path(__file__).with_name("schemas.json")
+BUILTIN_DIR = "views"
+
+
+# --- the bundle -----------------------------------------------------------------------------
+
+
+def _parameter_names(
+    openapi: dict[str, Any], params: list[dict[str, Any]]
+) -> list[tuple[str, str]]:
+    out = []
+    for p in params:
+        if "$ref" in p:
+            p = openapi["components"]["parameters"][p["$ref"].rsplit("/", 1)[1]]
+        out.append((p["name"], p["in"]))
+    return out
+
+
+def build_bundle(spec: pathlib.Path = SPEC) -> str:
+    """The packaged ``schemas.json``: the catalog, A2UI's v1.0 message schemas (keyed by
+    ``$id``), and the query parameters of every GET operation of the OpenAPI spec."""
+    schemas = {}
+    for path in (
+        spec / "console-catalog.schema.json",
+        spec / "a2ui" / "v1_0" / "agent_to_renderer.json",
+        spec / "a2ui" / "v1_0" / "common_types.json",
+    ):
+        doc = json.loads(path.read_text())
+        schemas[doc["$id"]] = doc
+    openapi = json.loads((spec / "openapi.json").read_text())
+    query: dict[str, list[str]] = {}
+    for item in openapi["paths"].values():
+        shared = item.get("parameters", [])
+        op = item.get("get")
+        if op is None:
+            continue
+        names = _parameter_names(openapi, shared + op.get("parameters", []))
+        query[op["operationId"]] = sorted(n for n, where in names if where == "query")
+    doc = {"schemas": schemas, "query_parameters": dict(sorted(query.items()))}
+    return json.dumps(doc, sort_keys=True, indent=1, ensure_ascii=False) + "\n"
+
+
+@functools.cache
+def _bundle() -> dict[str, Any]:
+    text = resources.files("sortyard.console").joinpath("schemas.json").read_text()
+    doc: dict[str, Any] = json.loads(text)
+    return doc
+
+
+_XID = {"[\\p{XID_Start}_]": "[^\\W\\d]", "[\\p{XID_Continue}]": "\\w"}
+
+
+def python_pattern(pattern: str) -> str:
+    """An ECMA 262 ``pattern`` (the dialect JSON Schema names) as Python's ``re`` reads it the
+    same way: an unescaped ``$`` outside a class ends the string only (``\\Z``; Python's ``$``
+    also matches before a trailing newline), and the identifier classes of the A2UI rule
+    (UAX #31: ``\\p{XID_Start}``, ``\\p{XID_Continue}``, which ``re`` cannot read) become
+    Python's Unicode word classes. Those are close to XID, not equal (Python's tables and
+    rules differ at the edges); the console's runtime applies the exact rule when it renders."""
+    for ecma, python in _XID.items():
+        pattern = pattern.replace(ecma, python)
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        out.append("\\Z" if c == "$" and not in_class else c)
+        i += 1
+    return "".join(out)
+
+
+def _for_python(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_for_python(v) for v in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "pattern" and isinstance(value, str):
+            out[key] = python_pattern(value)
+        elif key == "patternProperties" and isinstance(value, dict):
+            out[key] = {python_pattern(k): _for_python(v) for k, v in value.items()}
+        else:
+            out[key] = _for_python(value)
+    return out
+
+
+@functools.cache
+def _message_validator() -> Any:
+    schemas = {uri: _for_python(doc) for uri, doc in _bundle()["schemas"].items()}
+    slot = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": CATALOG_SLOT,
+        "description": "A2UI's catalog slot, filled by Sortyard's catalog.",
+        "$defs": {"anyComponent": {"$ref": CATALOG_ID}},
+    }
+    registry: Registry[Any] = Registry().with_resources(
+        (uri, Resource.from_contents(doc)) for uri, doc in {**schemas, CATALOG_SLOT: slot}.items()
+    )
+    return jsonschema.Draft202012Validator(schemas[MESSAGE_ID], registry=registry)
+
+
+# --- the rules ------------------------------------------------------------------------------
+
+
+def route_params(route: str) -> list[str]:
+    return _PLACEHOLDER.findall(route)
+
+
+def _path_params(operation: permissions.Operation) -> set[str]:
+    return set(_PLACEHOLDER.findall(operation.path)) - {"workspace_id"}
+
+
+@functools.cache
+def catalog_components() -> frozenset[str]:
+    """The component names Sortyard's catalog declares (its top-level oneOf)."""
+    catalog = _bundle()["schemas"][CATALOG_ID]
+    return frozenset(b["$ref"].removeprefix("#/$defs/") for b in catalog["oneOf"])
+
+
+def _outside_catalog(where: str, body: Any) -> list[str]:
+    components = body.get("components") if isinstance(body, dict) else None
+    if not isinstance(components, list):
+        return []
+    return [
+        f"{where}/components/{i}: component {c['component']!r} is not in Sortyard's catalog"
+        for i, c in enumerate(components)
+        if isinstance(c, dict)
+        and isinstance(c.get("component"), str)
+        and c["component"] not in catalog_components()
+    ]
+
+
+def _message_errors(i: int, message: Any, surfaces: set[str]) -> list[str]:
+    where = f"a2ui/{i}"
+    if not isinstance(message, dict):
+        return [f"{where}: a message is an object"]
+    kinds = [k for k in message if k != "version"]
+    if len(kinds) != 1 or kinds[0] not in MESSAGE_KINDS:
+        return [f"{where}: a view's messages are createSurface or updateComponents, got {kinds}"]
+    out = _outside_catalog(where, message[kinds[0]])
+    found = sorted(_message_validator().iter_errors(message), key=lambda e: list(e.path))
+    if found:
+        for e in found:
+            # oneOf over the message kinds: report the branch of the message's own kind.
+            leaves = [c for c in (e.context or []) if kinds[0] in list(c.absolute_path)[:1]]
+            for leaf in leaves or [e]:
+                path = "/".join(map(str, leaf.absolute_path))
+                out.append(f"{where}{'/' + path if path else ''}: {leaf.message}")
+        return sorted(set(out))
+    body = message[kinds[0]]
+    surface = body["surfaceId"]
+    if kinds[0] == "createSurface":
+        if body.get("catalogId") != CATALOG_ID:
+            return [f"{where}: a surface names Sortyard's catalog, catalogId {CATALOG_ID!r}"]
+        if surface in surfaces:
+            return [f"{where}: surface {surface!r} is created twice"]
+        surfaces.add(surface)
+    elif surface not in surfaces:
+        return [f"{where}: surface {surface!r} is not created by an earlier message"]
+    return []
+
+
+def _binding_errors(i: int, binding: Any, params_of_route: set[str]) -> list[str]:
+    where = f"bindings/{i}"
+    if not isinstance(binding, dict):
+        return [f"{where}: a binding is an object"]
+    out = []
+    unknown = sorted(set(binding) - BINDING_KEYS)
+    if unknown:
+        out.append(f"{where}: unknown keys {unknown}")
+    path = binding.get("path")
+    if not isinstance(path, str) or _POINTER.fullmatch(path) is None:
+        out.append(f"{where}/path: a JSON pointer below the data model's root, e.g. /items")
+    elif _REFUSED_SEGMENTS & set(path.split("/")):
+        out.append(f"{where}/path: {path!r} has a segment the data model refuses")
+    refresh = binding.get("refresh_seconds")
+    if refresh is not None and (
+        isinstance(refresh, bool)
+        or not isinstance(refresh, int)
+        or not REFRESH_MIN <= refresh <= REFRESH_MAX
+    ):
+        out.append(f"{where}/refresh_seconds: an integer from {REFRESH_MIN} to {REFRESH_MAX}")
+    name = binding.get("operation")
+    operation = permissions.OPERATIONS.get(name) if isinstance(name, str) else None
+    if operation is None:
+        return [*out, f"{where}/operation: {name!r} is not an operation the API routes"]
+    if operation.method != "GET":
+        return [*out, f"{where}/operation: {name} is a {operation.method}; a view only reads"]
+    if "viewer" not in operation.roles:
+        return [*out, f"{where}/operation: a viewer may not call {name}; a view reads as one"]
+    params = binding.get("params", {})
+    if not isinstance(params, dict):
+        return [*out, f"{where}/params: an object of parameter values"]
+    path_params = _path_params(operation)
+    taken = path_params | set(_bundle()["query_parameters"].get(name, []))
+    for key in sorted(set(params) - taken):
+        out.append(f"{where}/params: {name} takes no parameter {key!r} (it takes {sorted(taken)})")
+    for key in sorted(path_params - set(params)):
+        out.append(f"{where}/params: {name} needs its path parameter {key!r}")
+    for key, value in sorted(params.items()):
+        if isinstance(value, bool) or not isinstance(value, str | int | float):
+            out.append(f"{where}/params/{key}: a string, a number or '{{route param}}'")
+            continue
+        if isinstance(value, str) and value.startswith("{") and value.endswith("}"):
+            ref = value[1:-1]
+            if ref not in params_of_route:
+                out.append(f"{where}/params/{key}: the route has no parameter {ref!r}")
+        elif key in path_params and (value == "" or str(value) in (".", "..")):
+            out.append(f"{where}/params/{key}: an empty, . or .. path segment")
+    return out
+
+
+def errors(spec: Any) -> list[str]:
+    """Every way ``spec`` breaks the view rules; empty when it holds."""
+    if not isinstance(spec, dict):
+        return ["(root): a view's spec is an object"]
+    out = []
+    unknown = sorted(set(spec) - SPEC_KEYS)
+    if unknown:
+        out.append(f"(root): unknown keys {unknown}")
+    route = spec.get("route")
+    params_of_route: set[str] = set()
+    if not isinstance(route, str) or ROUTE.fullmatch(route) is None:
+        out.append("route: a console route template such as /board or /items/{item_id}")
+    else:
+        names = route_params(route)
+        if len(names) != len(set(names)):
+            out.append(f"route: {route!r} repeats a parameter")
+        params_of_route = set(names)
+    messages = spec.get("a2ui")
+    if not isinstance(messages, list) or not messages:
+        out.append("a2ui: a non-empty list of A2UI v1.0 messages")
+    else:
+        surfaces: set[str] = set()
+        for i, message in enumerate(messages):
+            out += _message_errors(i, message, surfaces)
+    bindings = spec.get("bindings", [])
+    if not isinstance(bindings, list):
+        out.append("bindings: a list")
+    else:
+        paths: set[str] = set()
+        for i, binding in enumerate(bindings):
+            out += _binding_errors(i, binding, params_of_route)
+            path = binding.get("path") if isinstance(binding, dict) else None
+            if isinstance(path, str):
+                if path in paths:
+                    out.append(f"bindings/{i}/path: {path!r} is bound twice")
+                paths.add(path)
+    return out
+
+
+# --- built-in views -------------------------------------------------------------------------
+
+
+def builtin_files() -> list[Any]:
+    """The packaged built-in view files, by name."""
+    folder = resources.files("sortyard.console").joinpath(BUILTIN_DIR)
+    return sorted((f for f in folder.iterdir() if f.name.endswith(".json")), key=lambda f: f.name)
+
+
+@functools.cache
+def builtin_views() -> dict[str, dict[str, Any]]:
+    """The built-in views by id, as listed (``builtin: true``). Read as packaged; the test
+    suite checks them (`builtin_errors`)."""
+    views = {}
+    for f in builtin_files():
+        doc = json.loads(f.read_text())
+        views[doc["id"]] = {
+            "id": doc["id"],
+            "title": doc["title"],
+            "route": doc["spec"]["route"],
+            "spec": doc["spec"],
+            "version": None,
+            "builtin": True,
+            "created_by": None,
+            "updated_at": None,
+        }
+    return views
+
+
+def builtin_errors() -> list[str]:
+    """Every way a built-in view file is wrong: unreadable, not {id, title, spec}, an id that
+    is not a view id or is repeated, or a spec `errors` refuses."""
+    out = []
+    seen: set[str] = set()
+    for f in builtin_files():
+        try:
+            doc = json.loads(f.read_text())
+        except ValueError as exc:
+            out.append(f"{f.name}: not JSON ({exc})")
+            continue
+        if not isinstance(doc, dict) or set(doc) != {"id", "title", "spec"}:
+            out.append(f"{f.name}: a built-in view is exactly {{id, title, spec}}")
+            continue
+        vid, title = doc["id"], doc["title"]
+        if not isinstance(vid, str) or VIEW_ID.fullmatch(vid) is None:
+            out.append(f"{f.name}: id {vid!r} is not a view id")
+        elif vid in seen:
+            out.append(f"{f.name}: id {vid!r} is used by another built-in view")
+        elif f.name != f"{vid}.json":
+            out.append(f"{f.name}: a built-in view's file is named <id>.json")
+        else:
+            seen.add(vid)
+        if not isinstance(title, str) or not title:
+            out.append(f"{f.name}: title is a non-empty string")
+        out += [f"{f.name}: spec/{e}" for e in errors(doc["spec"])]
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m sortyard.console.views", description=__doc__)
+    parser.add_argument("--check", action="store_true", help="exit 1 if the bundle has drifted")
+    args = parser.parse_args(argv)
+    text = build_bundle()
+    if args.check:
+        if not BUNDLE.exists() or BUNDLE.read_text() != text:
+            print(f"{BUNDLE} differs from spec/: run python -m sortyard.console.views")
+            return 1
+        return 0
+    BUNDLE.write_text(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
