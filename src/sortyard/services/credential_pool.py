@@ -26,7 +26,7 @@ from typing import Any
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
 from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
-from sortyard.secrets.store import CredentialStoreError, RetiredCredential
+from sortyard.secrets.store import RetiredCredential
 
 
 class StoreCredentialPool:
@@ -66,14 +66,12 @@ class StoreCredentialPool:
 
     def _retired(self, slot: str) -> bool:
         """Whether the store says `slot` holds only files of its kind's earlier format. The
-        value read is dropped at once; any other failure of the read keeps the credential, as
-        before this check (a Job on it fails as it would have)."""
+        value read is dropped at once. Any other failure of the read is raised, as a failure of
+        the store's list is: a credential the read could not tell is never chosen."""
         try:
             self._store.read(slot)
         except RetiredCredential:
             return True
-        except CredentialStoreError:
-            return False
         return False
 
     def exhaust(self, slot: str, marker: str, until: str) -> None:

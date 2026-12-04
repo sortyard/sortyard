@@ -1540,15 +1540,16 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
         assert (made["provider"], made["model"]) == ("claude", "opus")
 
 
-def _retire(w: World, slot: str) -> None:
+def _retire(w: World, slot: str, login: bytes = b"legacy-login") -> None:
     """Make the stored byos/claude credential `slot` what an earlier release wrote: only the
-    retired `.credentials.json`, under the same stamp."""
+    retired `.credentials.json` (`login`, which the earlier store took even empty), under the
+    same stamp."""
     from sortyard.secrets.slots import data_key, secret_name, split
 
     kind, name = split(slot)
     data = w.cluster.objects[("secret", secret_name(kind))]["data"]
     del data[data_key(name, "CLAUDE_CODE_OAUTH_TOKEN")]
-    data[data_key(name, ".credentials.json")] = base64.b64encode(b"legacy-login").decode()
+    data[data_key(name, ".credentials.json")] = base64.b64encode(login).decode()
 
 
 def _allow_claude_reads(w: World) -> None:
@@ -1616,6 +1617,68 @@ def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
         assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
             "claude-code-oauth-token"
         )
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
+    capacity_db: Any,
+) -> None:
+    """A zero-byte `.credentials.json`, which the earlier store accepted, is the retired format
+    still: the token credential after it is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        _retire(w, "byos/claude/default", login=b"")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) -> None:
+    """A read of a byos/claude credential that fails after its list answered (a 503 of the
+    Secret's data) raises from the choice, as a failed list does: the retired-only `default`
+    is not chosen ahead of the token credential, at a first pick or a failover."""
+    from sortyard.secrets.store import CredentialStoreError
+    from sortyard.services.credential_pool import StoreCredentialPool
+
+    class Failing:
+        def __init__(self, store: Any) -> None:
+            self.store = store
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self.store, attr)
+
+        def read(self, slot: str) -> dict[str, bytes]:
+            raise CredentialStoreError("GET secret answered 503")
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        _retire(w, "byos/claude/default")
+        good = w.pool
+        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.pool.usable(["byos/claude"])
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().launch(call("ITEM-0", "building", 1))
+        assert ("job", job_name(TENANT, "ITEM-0", 1)) not in w.cluster.objects
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().observe(stay)
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+        w.pool = good  # the store answers again: the failover runs on the token credential
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
         _allow_claude_reads(w)
 
 

@@ -143,7 +143,7 @@ class KubernetesCredentialStore:
         if (
             name
             and None in wanted.values()
-            and any(data.get(data_key(name, k)) for k in RETIRED.get(kind, ()))
+            and any(data_key(name, k) in data for k in RETIRED.get(kind, ()))  # even empty
         ):
             raise RetiredCredential(
                 f"credential {kind}/{name} holds only a file of an earlier format "
