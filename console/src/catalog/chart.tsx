@@ -16,7 +16,7 @@ class ChartLoadBoundary extends Component<{ children: ReactNode }, { failed: boo
     return { failed: true };
   }
   render() {
-    return this.state.failed ? <p className="text-sm text-slate-500">Chart unavailable</p> : this.props.children;
+    return this.state.failed ? <p className="text-sm text-slate-500 dark:text-slate-400">Chart unavailable</p> : this.props.children;
   }
 }
 
@@ -47,12 +47,12 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
     // charts that fit side by side share a line. In a Column or a Card it is full width as a block.
     <figure className="flex min-w-64 flex-1 flex-col gap-1">
       {literal(label) !== "" ? (
-        <figcaption className="break-words text-xs text-slate-600">
+        <figcaption className="break-words text-xs text-slate-600 dark:text-slate-300">
           <InertText value={label} />
         </figcaption>
       ) : null}
       {points.length === 0 ? (
-        <p className="text-sm text-slate-500">No data</p>
+        <p className="text-sm text-slate-500 dark:text-slate-400">No data</p>
       ) : (
         <ChartLoadBoundary>
           <Suspense fallback={<div className="h-60" />}>
@@ -61,12 +61,12 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
         </ChartLoadBoundary>
       )}
       {total > points.length ? (
-        <p className="text-xs text-slate-500">
+        <p className="text-xs text-slate-500 dark:text-slate-400">
           Showing the first {points.length} of {total} points
         </p>
       ) : null}
       {literal(xLabel) !== "" ? (
-        <span className="break-words text-center text-xs text-slate-500">
+        <span className="break-words text-center text-xs text-slate-500 dark:text-slate-400">
           <InertText value={xLabel} />
         </span>
       ) : null}

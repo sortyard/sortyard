@@ -35,13 +35,13 @@ export function SignIn({
               autoComplete="off"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              className="rounded border border-slate-300 px-2 py-1 text-slate-900"
+              className="rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
             />
-            {error && <p role="alert" className="text-red-600">{error}</p>}
+            {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
             <button
               type="submit"
               disabled={busy}
-              className="rounded bg-slate-900 px-3 py-1.5 text-white disabled:opacity-50"
+              className="rounded bg-slate-900 px-3 py-1.5 text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
             >
               Sign in
             </button>
