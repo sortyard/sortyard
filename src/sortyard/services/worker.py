@@ -333,7 +333,8 @@ WITHHELD = "withheld"
 def _skeleton(answer: str, recorded: Any = None) -> str:
     """What is kept of an answer that is not marked redacted (a secret the launcher named may
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
-    word in its field (`PROTOCOL`) and a capacity line's reset time as the worker reads it, and
+    word in its field (`PROTOCOL`), a blank one (left empty, so that it is still no text) and a
+    capacity line's reset time as the worker reads it, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names. Nothing else the answer said is
     kept, so none of it is written where another container can read it (fail closed)."""
@@ -372,7 +373,9 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
                 return node
             if field == "reset":
                 return _capacity(json.dumps({"capacity": {"reset": node}}), "")["reset"]
-            return WITHHELD
+            # A blank string stays blank: it shows nothing, and the worker reads it as no text
+            # (an approval with a blank entry of evidence is none), as it would the answer.
+            return WITHHELD if node.replace("\x00", "").strip() else ""
         return node if node is None or isinstance(node, (bool, int, float)) else None
 
     return json.dumps(form(said, ""))

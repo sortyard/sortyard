@@ -964,6 +964,23 @@ def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
     assert entry._skeleton("no json TOKEN-123") == ""
 
 
+@pytest.mark.parametrize("blank", ["", "   ", "\x00", "\n\t"])
+def test_skeleton_leaves_a_blank_entry_blank_so_it_is_still_no_evidence(blank: str) -> None:
+    """A blank entry of an approval's evidence is no evidence: what an answer not marked
+    redacted leaves in the shared sentinel must not make it a nonempty one, or an approval the
+    answer did not give would pass."""
+    answer = json.dumps({"verdict": "approve", "checked": ["tests"], "evidence": [blank]})
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(answer, "abc", redacted=False)
+    kept = entry._skeleton(answer)
+    assert json.loads(kept)["evidence"] == [""]
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(kept, "abc", redacted=False)
+    verify = json.dumps({"verdict": "verify", "fixed": {"rec-1": True}, "evidence": [blank]})
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(entry._skeleton(verify, ["rec-1"]), "abc", ["rec-1"], redacted=False)
+
+
 def test_a_sealed_redaction_mark_cannot_be_changed_without_the_key() -> None:
     """The mark is sealed with the answer: flipped, the digest no longer matches."""
     assert entry._digest("k", "0", "a", True) != entry._digest("k", "0", "a", False)
