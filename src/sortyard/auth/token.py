@@ -492,6 +492,14 @@ _AT_ONCE = 1.0
 it was fetched for: the one second of `Date`'s resolution, as `response_freshness` allows."""
 
 
+@dataclass(frozen=True)
+class _Check:
+    """`KeySet._admit`'s answer when the token must first be tried under `key`, the last set's
+    key for its `kid`: done with the lock released, never holding it."""
+
+    key: dict[str, Any]
+
+
 class KeySet:
     """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
 
@@ -519,7 +527,8 @@ class KeySet:
     for its claims: expired, another audience...), is in addition at most one per
     `jwks_min_refetch_seconds`, a budget of its own that only a token the set's key would
     accept never spends: so a forged or replayed token, whatever `kid` it names, does not
-    fetch freely.
+    fetch freely. That trial of an untrusted token's signature is made outside the lock, as a
+    fetch is: no lookup, however costly its token is to check, holds up another.
     After a fetch fails, none is made for `jwks_min_refetch_seconds`; only the issuer, not a
     token, makes a fetch fail.
     A lookup is admitted (fresh keys, the failure cooldown, the unknown kids' budget) when it
@@ -617,12 +626,19 @@ class KeySet:
             self._done_cv.notify_all()
 
     def _admit(
-        self, kid: str, accepted: Callable[[dict[str, Any]], bool] | None, spent: bool
-    ) -> dict[str, Any] | bool | None:
+        self,
+        kid: str,
+        checked: tuple[dict[str, Any], bool] | None,
+        spent: bool,
+        check: bool = False,
+    ) -> dict[str, Any] | bool | _Check | None:
         """Whether a lookup may fetch (the lock held): its fresh key, or None when it is refused
         (a fetch failed lately, or the unknown kids' budget is spent), or True or False, may
-        fetch, having spent the unknown kids' budget or not. A lookup is admitted on arrival
-        and again before it begins any fetch, however long it waited for one in flight."""
+        fetch, having spent the unknown kids' budget or not, or a `_Check`: the token must
+        first be tried under the last set's key for its `kid`, which the caller does with the
+        lock released, then asks again with `checked`, that key and whether it was accepted.
+        A lookup is admitted on arrival and again before it begins any fetch, however long it
+        waited for one in flight."""
         now, wait = self._clock(), self._config.jwks_min_refetch_seconds
         recorded = (self._fetched_at, self._failed_at, self._unknown_at)
         if any(t is not None and now < t for t in recorded):
@@ -643,7 +659,11 @@ class KeySet:
         named = self._named
         if spent or named is None:
             return spent
-        if kid not in named or (accepted is not None and not accepted(named[kid])):
+        if kid in named and checked is not None and checked[0] is not named[kid]:
+            checked = None  # tried under a key the set no longer gives this kid
+        if kid in named and check and checked is None:
+            return _Check(named[kid])
+        if kid not in named or (checked is not None and not checked[1]):
             if self._unknown_at is not None and now - self._unknown_at < wait:
                 return None
             self._unknown_at = now
@@ -662,10 +682,24 @@ class KeySet:
             # The first fetch to begin after this lookup arrived serves it.
             due = self._started + 1
             spent = False  # whether this lookup has spent the unknown kids' budget
+            # The last set's key for `kid` this lookup's token was tried under, and the verdict.
+            checked: tuple[dict[str, Any], bool] | None = None
             while True:
-                admitted = self._admit(kid, accepted, spent)
+                admitted = self._admit(kid, checked, spent, accepted is not None)
                 if admitted is None or isinstance(admitted, dict):
                     return admitted
+                if isinstance(admitted, _Check):
+                    # An untrusted token's signature is never checked under the lock: other
+                    # lookups, fresh keys and fetches go on while it is. Then admitted again,
+                    # whatever changed meanwhile (a key replaced under the kid is tried anew).
+                    candidate = admitted.key
+                    self._lock.release()
+                    try:
+                        verdict = accepted(candidate) if accepted is not None else True
+                    finally:
+                        self._lock.acquire()
+                    checked = (candidate, verdict)
+                    continue
                 spent = admitted
                 if self._fetching:
                     self._done_cv.wait()

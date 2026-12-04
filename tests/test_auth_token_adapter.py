@@ -1248,3 +1248,36 @@ def test_named_providers_refusals_hold_however_configured(issuer: Issuer, clock:
         claims(iss="https://accounts.google.com", aud="app", firebase=None, amr=["pwd"])
     )
     assert refused(google, signed) == "no_second_factor"
+
+
+def test_an_untrusted_token_s_signature_is_never_checked_under_the_cache_lock(
+    issuer: Issuer, clock: Clock
+) -> None:
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), {"Cache-Control": "no-store"})
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+    token = issuer.sign(claims())
+    assert provider.complete(token).principal.subject == "user-1"
+    keys = provider._keys
+    seen: list[bool] = []
+
+    def accepted(candidate: dict[str, Any]) -> bool:
+        # While one lookup's token is tried, another lookup takes the lock, fetches and is
+        # answered.
+        seen.append(keys._lock.locked())
+        if len(seen) == 1:
+            other = threading.Thread(target=keys.get, args=("k1",))
+            other.start()
+            other.join(timeout=5)
+            seen.append(other.is_alive())
+        return False
+
+    assert keys.get("k1", accepted) is not None  # spent the unknown kids' budget, fetched
+    # Tried again under the key the other lookup's fetch gave k1, outside the lock again.
+    assert seen == [False, False, False]
+    assert issuer.fetches == 3
+    # A forgery under the same kid is tried outside the lock too, then refused on the budget.
+    seen.clear()
+    clock.now += 1
+    assert refused(provider, forge(token)) == "unknown_kid"
