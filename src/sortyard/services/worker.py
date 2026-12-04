@@ -425,15 +425,17 @@ def _verdict(
 def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> dict[str, Any]:
     """An approve's result: what the reviewer checked and its evidence go with it, so the item
     keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
-    trailing entries are dropped (counted in `dropped`) until the result fits its budget."""
+    trailing entries are dropped (counted in `dropped`) until the result fits its budget. Only
+    when `redacted`: otherwise the answer may still hold a secret, and the result is printed and
+    written to the termination message, so it carries the outcome alone (fail closed)."""
+    if not redacted:
+        return {"outcome": "approved", "head": head}
     said = {
         # A NUL is dropped: PostgreSQL's JSONB cannot hold one, so the item could not record it.
         part: [str(entry).replace("\x00", "").strip()[:TEXT_LIMIT] for entry in verdict[part]]
         for part in APPROVAL_EVIDENCE
     }
-    result: dict[str, Any] = {"outcome": "approved", "head": head, **said}
-    if redacted:
-        result[REDACTED] = True
+    result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
     total = sum(len(entries) for entries in said.values())
 
     def fits() -> bool:

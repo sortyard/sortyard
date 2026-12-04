@@ -466,7 +466,7 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
         "redacted": True,
     }
     many = {"verdict": "approve", "checked": ["漢" * 900] * 40, "evidence": ["e" * 900] * 40}
-    result = entry._verdict(json.dumps(many), "a" * 40)
+    result = entry._verdict(json.dumps(many), "a" * 40, None, True)
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
     assert result["outcome"] == "approved" and result["checked"] and result["evidence"]
     kept = len(result["checked"]) + len(result["evidence"])
@@ -474,9 +474,17 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
     assert all(len(entry) <= 600 for entry in result["checked"] + result["evidence"])
     # A NUL cannot be kept in PostgreSQL's JSONB: it is dropped, so the item can record it.
     nul = {"verdict": "approve", "checked": ["ruled\u0000 out"], "evidence": ["ran\u0000"]}
-    assert entry._verdict(json.dumps(nul), "a" * 40)["checked"] == ["ruled out"]
+    assert entry._verdict(json.dumps(nul), "a" * 40, None, True)["checked"] == ["ruled out"]
     with pytest.raises(entry.WorkerError):
         entry._verdict(json.dumps({**nul, "evidence": ["\u0000"]}), "a" * 40)
+
+
+def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> None:
+    """An answer whose secrets were not all redacted may hold one: its approve's result is
+    printed and written to the termination message, so it carries no `checked` or `evidence`
+    (SY-REVIEW-VERDICT-RECORDED)."""
+    said = {"verdict": "approve", "checked": ["token hunter2"], "evidence": ["ran hunter2"]}
+    assert entry._verdict(json.dumps(said), "a" * 40) == {"outcome": "approved", "head": "a" * 40}
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
@@ -868,7 +876,7 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
         assert done.returncode == 0, done.stderr
     result = json.loads((tmp_path / "job" / "push.json").read_text())
     assert (result["outcome"], result["head"]) == ("approved", head)
-    assert "redacted" not in result
+    assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert sealed["redacted"] is False
 
@@ -907,7 +915,7 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
         assert done.returncode == 0, done.stderr
     result = json.loads((tmp_path / "job" / "push.json").read_text())
     assert (result["outcome"], result["head"]) == ("approved", head)
-    assert "redacted" not in result
+    assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert sealed["redacted"] is False
 
@@ -966,7 +974,7 @@ def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_kee
     as it would be kept, so neither step can join it again (SY-REVIEW-VERDICT-RECORDED)."""
     hidden = ["hunter2-SECRET"]
     approve = {"verdict": "approve", "checked": ["a hunter2-SEC\x00RET"], "evidence": ["ran"]}
-    result = entry._verdict(entry.redact_answer(json.dumps(approve), hidden), "abc")
+    result = entry._verdict(entry.redact_answer(json.dumps(approve), hidden), "abc", None, True)
     assert result["checked"] == ["a ***"], result
     raw = entry.redact_answer("hunter2-\x00SECRET\n" + json.dumps(approve), hidden)
     assert "SECRET" not in raw.replace("\x00", ""), raw
