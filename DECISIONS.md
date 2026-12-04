@@ -2518,8 +2518,9 @@ the entry's existing spec that this record requires before it is admitted.
      subscription signed in at step three (SY-DEC-033) or a key an admin sets reaches the build
      and review Jobs by `secretKeyRef`, with no lane secret. The credential chosen follows
      SY-DEC-028 (3).3's precedence for the bound principal (personal, then workspace-shared),
-     within the kinds the template names. Line (c) is therefore done only when that resolution
-     yields a usable credential that is not marked out of capacity (SY-DEC-031). **CI
+     within the kinds the template names. Line (c) of point 4 reports that resolution only
+     within what its reader may see of it (point 4 says how), since a principal's personal
+     credential is that principal's alone. **CI
      eligibility.** "Cannot break the repository" holds only where the repository's checks
      run on a Markdown file or are absent by path filter in a way the lane accepts; see the
      open points under sy-onboard-first-item. *Rejected:* a README edit (the file exists, so
@@ -2535,8 +2536,21 @@ the entry's existing spec that this record requires before it is admitted.
      `kernel.github.apps`, names it); (b) the App reaches it (the router mints a token for
      that one repository now, by the port's `token`; the API reports only whether it could);
      (c) a subscription or key set (the credential store's `describe`/`list` for the kinds the
-     starter lane's templates name, resolved as point 3 says, with SY-DEC-031's capacity
-     state: whether usable, never a value); (d) a lane exists (a lane declares the repository,
+     starter lane's templates name, with SY-DEC-031's capacity state: whether usable, never a
+     value), resolved as point 3 says but **only over credentials the reader may see**:
+     the workspace-shared ones (on SY-DEC-028 (2)'s "credential list without secrets", which
+     every viewing role sees) and the reader's *own* personal ones, never another principal's
+     (SY-DEC-028 (2): no role acts on another principal's personal credential, and reporting
+     whether it exists, is usable or is out of capacity is acting on it). So the line is
+     computed for the principal whose run it concerns only when that principal is the reader:
+     before the starter item is admitted it resolves for the reader (who would be the one to
+     admit it, point 3); after, for the item's bound principal when the reader is that
+     principal; for any other reader it resolves over the shared credentials alone, and when
+     no shared one is usable it is `done: null` with a `detail` that says the answer depends on
+     the bound principal's own credentials, never `false` or `true`, and never naming whether
+     that principal has one, its kind or its capacity. Until SY-DEC-028's personal scope lands
+     (`sy-credential-precedence`; SY-DEC-028 (3).7 ships workspace-level first) only shared
+     credentials exist and every reader gets the same answer. (d) a lane exists (a lane declares the repository,
      from the kernel's lane capability files); (e) the first item admitted (the starter backlog
      entry is in the `admitted` state, recorded by its `admit` ledger Event; this stays true
      once the item runs, merges or ends, since the kernel's merged state is terminal and is
@@ -2551,7 +2565,15 @@ the entry's existing spec that this record requires before it is admitted.
      and main confines such a token to its own project's items and backlog entries. The read
      is audited as a read (SY-DEC-028 (4)). *Rejected for scope:* filtering the checklist to
      the token's project (the onboarding path is the workspace's, run by an owner or admin;
-     a filtered answer would report "not connected" for a repository that is). The console renders the list
+     a filtered answer would report "not connected" for a repository that is). *Rejected for
+     line (c):* resolving it for the starter run's bound principal whatever the reader (any
+     workspace viewer would learn whether that principal has a usable or out-of-capacity
+     personal subscription or key, which SY-DEC-028 keeps to its owner); reporting `false` to
+     other readers when no shared credential is usable (wrong whenever the bound principal's
+     own credential would run the item, and its flip to `true` would still disclose it);
+     restricting the whole read to owners and admins (they may not see another principal's
+     personal credential either, and viewers lose the rest of the checklist for no reason).
+     The console renders the list
      and holds none of it. Because nothing is stored, nothing can be out of step with what the
      user did by hand. *Rejected:* an `onboarding` table or flags (a second copy that drifts
      when a user connects by file or deletes an item); the console's own local state (lost on
@@ -2611,8 +2633,16 @@ admitted until the entries it names here are merged; each entry states its own s
   not a running item state, so it stays true after the merge. Add the operation to
   `spec/openapi.json` and its role row to PERMISSIONS.md. It reads the verified repository
   binding of point 2 and asks the router for check (b); it never reads the key. Line (c) uses
-  SY-DEC-031's capacity state. It depends on no identity entry (it reads with today's tokens
-  and is audited as other reads are). Open: the exact `detail` text and the `item_run`
+  SY-DEC-031's capacity state and resolves only over credentials the reader may see: shared
+  ones and the reader's own personal ones (before admission the reader is the one it
+  concerns); after admission, for a reader who is not the starter item's bound principal, it
+  reads shared credentials alone and is
+  `done: null`, with a `detail` that names no personal credential, when none is usable; a
+  test reads the checklist as another viewer while the bound principal's personal credential
+  is set, unset and out of capacity, and gets the same answer each time. It depends on no
+  identity entry (it reads with today's tokens, where only shared credentials exist, and is
+  audited as other reads are); the per-reader personal step lands with SY-DEC-028's
+  `sy-credential-precedence`. Open: the exact `detail` text and the `item_run`
   field that says merged; how one repository is chosen when several are connected (proposed:
   the newest).
 - **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
