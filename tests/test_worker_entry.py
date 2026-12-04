@@ -1940,6 +1940,28 @@ def test_another_writers_output_between_does_not_split_a_secret_in_the_log() -> 
     assert "sk-split" not in printed.text and "SECRET" not in printed.text, printed.text
 
 
+def test_another_writers_errors_between_do_not_split_a_secret_in_the_log(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Each process writing to the command's standard error has its own stream in the log: a
+    piece of a descendant written in the middle of a secret the command is printing there does
+    not leave it plain."""
+    code = (
+        "import subprocess, sys\n"
+        "sys.stderr.write('key sk-split-'); sys.stderr.flush()\n"
+        "subprocess.run([sys.executable, '-c',\n"
+        "    'import sys; print(\"between\", file=sys.stderr)'])\n"
+        "print('SECRET-tail done', file=sys.stderr, flush=True)\n"
+    )
+    printed = _Printed()
+    log = entry._Log(["sk-split-SECRET-tail"], True, printed)
+    code_, _ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
+    assert code_ == 0
+    log.close()
+    assert "between" in printed.text and "*** done" in printed.text, printed.text
+    assert "sk-split" not in printed.text and "SECRET" not in printed.text, printed.text
+
+
 def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(
     tmp_path: pathlib.Path,
 ) -> None:

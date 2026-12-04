@@ -1306,7 +1306,7 @@ class _Log:
         until = time.monotonic() + DRAIN_SECONDS
         for reader in self.readers:
             reader.join(max(until - time.monotonic(), 0))
-        for stream in self._streams:
+        for stream in list(self._streams):
             self._put(stream, b"", final=True)
 
 
@@ -1324,18 +1324,45 @@ class _Stream:
         pass
 
 
-def _drain(stream: Any, into: _Stream) -> threading.Thread:
-    """A thread copying `stream` into `into` until every holder of it has closed it."""
+class _Errors:
+    """The standard error of the agent command and of every process that holds it, each
+    process's pieces to its own stream of `log`: one end of a Unix socket pair with
+    `SO_PASSCRED`, as `AttestedOutput` is, so the kernel names the writer of each piece read and
+    never joins two writers' pieces in one read. A piece of another process written in the
+    middle of a secret one is printing never splits it, so no part of it is written plain.
+    Read on until every holder has closed it: `_Log.close` waits for the rest."""
 
-    def copy() -> None:
-        with contextlib.suppress(OSError, ValueError):
-            for data in iter(lambda: stream.read1(65536), b""):
-                into.write(data)
+    def __init__(self, log: _Log) -> None:
+        self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        self._log, self._streams = log, dict[tuple[int, ...], _Stream]()
+        self.thread = threading.Thread(target=self._copy, daemon=True)
 
-    thread = threading.Thread(target=copy, daemon=True)
-    thread.start()
-    into.log.readers.append(thread)  # `_Log.close` waits for what is still to be read
-    return thread
+    @property
+    def child_fd(self) -> int:
+        """The descriptor to give the child as its standard error."""
+        return self._theirs.fileno()
+
+    def started(self) -> None:
+        """Close our copy of the child's end, once the child holds it, and read on."""
+        self._theirs.close()
+        self.thread.start()
+        self._log.readers.append(self.thread)  # `_Log.close` waits for what is still to be read
+
+    def _copy(self) -> None:
+        with self._ours, contextlib.suppress(OSError, ValueError):
+            while True:
+                data, extra, _, _ = self._ours.recvmsg(65536, CREDENTIALS)
+                if not data:
+                    break  # every holder closed it: nothing more can come
+                writer = tuple(
+                    struct.unpack("i", body[:4])[0]
+                    for level, kind, body in extra
+                    if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
+                )
+                if writer not in self._streams:
+                    self._streams[writer] = self._log.stream()
+                self._streams[writer].write(data)
 
 
 def _run(
@@ -1343,16 +1370,20 @@ def _run(
 ) -> tuple[int, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there or to its
-    standard error goes to `log`, which prints it redacted as it comes: it can hold a secret the
-    command was given; only the command's own pieces are its answer."""
+    standard error goes to `log`, which prints it redacted as it comes, each process's pieces
+    on each its own stream: it can hold a secret the command was given; only the command's own
+    pieces are its answer."""
+    errors = _Errors(log)
     with AttestedOutput(echo=log.stream) as output:
-        child = _start(argv, text, cwd, output.child_fd, env, stderr=subprocess.PIPE)
-        errors = _drain(child.stderr, log.stream())
+        try:
+            child = _start(argv, text, cwd, output.child_fd, env, stderr=errors.child_fd)
+        finally:
+            errors.started()
         answer = output.collect(child)
     code = child.wait()
-    # A process left holding the pipe cannot make this wait: what it writes is read on, and
+    # A process left holding the socket cannot make this wait: what it writes is read on, and
     # `log.close`, once it is killed, waits for the rest.
-    errors.join(timeout=1)
+    errors.thread.join(timeout=1)
     return code, answer.decode(errors="replace")
 
 
