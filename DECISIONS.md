@@ -2366,8 +2366,8 @@ the entry's existing spec that this record requires before it is admitted.
   valid until its own `expires_at`; it no longer sets `revoked_at` on it. Any live filer
   token may renew, any number of times, and each renewal is audited as before
   (`token_renewed`, naming the token it replaces). Revocation outright (`revoked_at`),
-  expiry, disabling the operator, and deleting or re-roling the binding keep their
-  immediate effect: `authenticate` judges them on every request.
+  expiry, disabling the operator, and deleting the binding keep their
+  immediate, refusing effect: `authenticate` judges them on every request. Re-roling the binding takes effect on the next request too: the token then holds only the binding's new role, so its filer powers — filing and renewing — end at once.
 - **Why:** origin: owner directive (2026-12-04) after the morning's incident. One token
   per binding is shared through OpenBao (`kv/sortyard/agent-filer/<project>`,
   `kv/sortyard/owner-console/admin`): the agent-filer keeper, the owner's outside agent
@@ -2376,8 +2376,7 @@ the entry's existing spec that this record requires before it is admitted.
   the API renewed the stored sortyard filer token once, the OpenBao copy died in the same
   transaction (401), and the chain had to be re-seeded by hand. A renewal that silently
   invalidates the shared stored credential is the defect. The rotation's purpose — a
-  bounded credential lifetime — is already served by expiry itself (24 hours from issue,
-  12 from a renewal), and the compromise response never depended on renewal: disabling
+  bounded credential lifetime — is already served by expiry itself (12 hours from a renewal, and the same 12 hours from issue at the operator CLI's default), and the compromise response never depended on renewal: disabling
   the operator or deleting the binding refuses every token of the binding on the next
   request. The keeper's read → renew → store flow is unchanged, and its worst case
   softens: a renewed token that cannot be written back no longer loses the chain while

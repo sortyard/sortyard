@@ -572,3 +572,24 @@ def test_a_renewal_is_audited_and_ledgered(api: Api) -> None:
         ).fetchone()
     assert audited is not None and audited[0] == 1
     assert ledgered is not None and ledgered[0] >= 1
+
+
+@requires_postgres
+def test_a_reroled_bindings_tokens_lose_the_filer_role_at_once(api: Api) -> None:
+    """SY-DEC-035: the overlap is no shelter from a re-role. The moment the binding grants
+    another role, every live token of it — the original and its renewal alike — holds only
+    that role: the session names it, and renewing is refused as the new role."""
+    old = filer_token(api, "filer-rr", "proj-a")
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    new = renewed.body["token"]
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.role_binding SET doc = jsonb_set(doc, '{role}', '\"viewer\"')"
+            " WHERE id = 'rb-filer-rr'"
+        )
+    for each in (old, new):
+        session = api.call("GET", "/v1/session", token=each)
+        assert session.status == 200
+        assert session.body["role"] == "viewer"
+        assert api.call("POST", "/v1/session/renew", token=each).status == 403
