@@ -1,0 +1,113 @@
+"""Acceptance (SY-REVIEW-VERDICT-RECORDED): the review's verdict is kept on the item.
+
+The reviewing stay's outcome detail holds the verdict the launcher read from the worker
+(`sortyard.lane.worker.review_verdict`); the transition that closes the stay carries it as
+`left_detail`, the stay's run keeps it, and its Event carries it, so getItemTimeline returns it
+on the reviewing stay.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import shipped
+from sortyard.lane.worker import WORKER_OUTPUT
+from tests.api_harness import WS, Api, running_api
+from tests.pg import requires_postgres
+
+HEAD = "ab" * 20
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    yield from running_api()
+
+
+def enter(
+    ledger: Ledger,
+    item: str,
+    sequence: int,
+    state: str,
+    after: str | None,
+    entered: datetime,
+    **more: Any,
+) -> None:
+    """Record that `item` entered `state` from `after`, as its workflow would."""
+    declared, before = shipped().state(state), shipped().state(after) if after else None
+    ledger.record(
+        {
+            "item": item,
+            "tenant": WS,
+            "sequence": sequence,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": entered.isoformat(),
+            "from_state": after,
+            "from_kind": before.kind if before else None,
+            "cause": "start" if after is None else "outcome",
+            **more,
+        }
+    )
+
+
+@requires_postgres
+def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_reviewing_stay(
+    api: Api,
+) -> None:
+    """The approve's checked and evidence, and a findings verdict's findings, are on the Event
+    that closes each reviewing stay, and on that stay's run; other Events carry none."""
+    ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="Reviewed")
+    findings = [{"key": "edge", "text": "an edge case is not handled"}]
+    found = {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT}
+    approve = {
+        "verdict": "approve",
+        "checked": ["no injection in the new query"],
+        "evidence": ["pytest tests/test_query.py: 12 passed"],
+        "source": WORKER_OUTPUT,
+    }
+    start = datetime.now(UTC) - timedelta(hours=2)
+    at = [start + timedelta(minutes=n) for n in range(6)]
+    enter(ledger, "R", 1, "admitted", None, at[0])
+    enter(ledger, "R", 2, "reviewing", "admitted", at[1], detail={"head": HEAD})
+    left = {"verdict": found}
+    enter(ledger, "R", 3, "fixing", "reviewing", at[2], outcome="findings", left_detail=left)
+    enter(ledger, "R", 4, "reviewing", "fixing", at[3], detail={"head": HEAD})
+    closed = {"verdict": approve}
+    enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
+
+    timeline = api.ws("GET", "/items/R/timeline", "viewer")
+    assert timeline.status == 200, timeline.body
+    said = [
+        (e["transition"]["from"], e["transition"]["to"], e["facts"].get("verdict"))
+        for e in timeline.body["items"]
+    ]
+    assert said == [
+        (None, "admitted", None),
+        ("admitted", "reviewing", None),
+        ("reviewing", "fixing", found),
+        ("fixing", "reviewing", None),
+        ("reviewing", "merging", approve),
+    ]
+    # The reviewing stays' runs keep it in their outcome detail too.
+    with psycopg.connect(api.conninfo) as conn:
+        runs: dict[int, Any] = dict(
+            conn.execute(
+                "SELECT sequence, detail FROM sortyard.item_run"
+                " WHERE workspace_id = %s AND item_id = %s",
+                (WS, "R"),
+            ).fetchall()
+        )
+    assert runs[2]["verdict"] == found and runs[4]["verdict"] == approve
+    assert "verdict" not in (runs[5] or {})

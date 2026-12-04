@@ -91,11 +91,17 @@ def _timestamp(value: str) -> str:
 _WHEN_GIVEN = ("owner", "limit", "outcome", "default", "action", "decision", "request")
 
 
+def _verdict_of(left: Any) -> dict[str, Any]:
+    """`{"verdict": ...}` when a transition's `left_detail` holds a review verdict, else {}."""
+    return {"verdict": left["verdict"]} if isinstance(left, Mapping) and "verdict" in left else {}
+
+
 def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
     """The ledger Event (spec/event.schema.json, less the seq the ledger assigns) of a transition.
 
     It carries the state left, the state entered, the owner, the limit and the typed reason,
-    and for an item that ended without merging what it left (`left_open`, as its row has it).
+    for an item that ended without merging what it left (`left_open`, as its row has it), and
+    for one leaving a review the review's verdict (`verdict`, kept on the reviewing run too).
     Its id is fixed by the tenant, the item and the transition's sequence, so recording a
     transition twice appends one Event. The tenant and the item go into the id as a digest: both
     may contain every character an id allows, so no separator could keep two tenants' ids apart.
@@ -107,6 +113,8 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
         **{key: transition[key] for key in ("left_open",) if key in transition},
+        # The review verdict of the reviewing stay this transition closes, as kept on its run.
+        **_verdict_of(transition.get("left_detail")),
         "lifecycle": {"record_type": LIFECYCLE_RECORD_TYPE, "kind": lifecycle_kind(transition)},
     }
     return {

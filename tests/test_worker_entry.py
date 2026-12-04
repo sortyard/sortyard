@@ -250,7 +250,7 @@ def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_wi
 
     fixed = push_branch(tmp_path, bare, "fix.txt")
     status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": fixed})
+    assert (status, json.loads(text)) == (0, approval(fixed))
     assert remote_head(bare, BRANCH) == fixed  # a review pushes nothing
 
 
@@ -450,6 +450,25 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     assert result["finding"] == "k" and result["dropped"] == 1
     assert 100 < len(result["findings"][0]["text"]) < 600
     assert set(result["findings"][0]["text"]) == {"漢"}
+
+
+def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_message() -> None:
+    """An approve's `checked` and `evidence` go with its result (SY-REVIEW-VERDICT-RECORDED):
+    each entry cut to 600 characters, trailing entries dropped and counted until it fits."""
+    said = {"verdict": "approve", "checked": [" ruled out x "], "evidence": ["pytest: 3 passed"]}
+    assert entry._verdict(json.dumps(said), "a" * 40) == {
+        "outcome": "approved",
+        "head": "a" * 40,
+        "checked": ["ruled out x"],
+        "evidence": ["pytest: 3 passed"],
+    }
+    many = {"verdict": "approve", "checked": ["漢" * 900] * 40, "evidence": ["e" * 900] * 40}
+    result = entry._verdict(json.dumps(many), "a" * 40)
+    assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
+    assert result["outcome"] == "approved" and result["checked"] and result["evidence"]
+    kept = len(result["checked"]) + len(result["evidence"])
+    assert result["dropped"] == 80 - kept
+    assert all(len(entry) <= 600 for entry in result["checked"] + result["evidence"])
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
@@ -707,6 +726,17 @@ def gone(pid: int) -> bool:
     return not pathlib.Path(f"/proc/{pid}").exists()
 
 
+def approval(head: str) -> dict[str, Any]:
+    """The result of the harness reviewer's approve: it carries what it checked and its
+    evidence, for the item to keep (SY-REVIEW-VERDICT-RECORDED)."""
+    return {
+        "outcome": "approved",
+        "head": head,
+        "checked": ["fix.txt is added"],
+        "evidence": ["ls: fix.txt"],
+    }
+
+
 def real_findings(head: str) -> dict[str, Any]:
     return {
         "outcome": "findings",
@@ -754,7 +784,10 @@ def test_a_review_that_runs_the_repository_tests_reports_what_the_reviewer_answe
     assert (status, json.loads(text)) == (0, real_findings(head))
     fixed = push_branch(tmp_path, bare, "fix.txt")
     status, text = run_worker(tmp_path / "job2", review)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": fixed})
+    assert (status, json.loads(text)) == (
+        0,
+        {**approval(fixed), "checked": ["the spec is met"], "evidence": ["pytest: 1 passed"]},
+    )
 
 
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
@@ -1231,7 +1264,7 @@ def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_br
     assert seen(tmp_path)["head"] == green and "fix.txt" not in seen(tmp_path)["files"]
     unpinned = brief(bare, "review", agent_command(tmp_path, "review"))
     status, text = run_worker(tmp_path / "job-v3", unpinned)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": tip})
+    assert (status, json.loads(text)) == (0, approval(tip))
     # Pushed over: the commit is on no branch of the remote, and is fetched by its id.
     git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
     status, text = run_worker(tmp_path / "job2", review)

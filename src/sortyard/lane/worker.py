@@ -34,9 +34,12 @@ A stage runs its provider's template (`providers`), else `agents`; with neither 
 
 `push` reports the result as its termination message; `observe` trusts it as far as the state
 can use it: an outcome the state has, a head commit, for findings one key, for a verify round
-`fixed` and keyed `new` findings. Anything else, a failed or a vanished Job, is no reply: the
-state's limit and default apply. `capacity` (the model account is out of capacity) carries its
-reset time, which sets the wait on model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
+`fixed` and keyed `new` findings. A full review's verdict (an approve's `checked` and
+`evidence`, the findings) goes with it as `verdict`, bounded and marked as worker output
+(`review_verdict`); the item keeps it on the reviewing stay. Anything else, a failed or a
+vanished Job, is no reply: the state's limit and default apply. `capacity` (the model account
+is out of capacity) carries its reset time, which sets the wait on model-capacity
+(`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
 `probes` gives the preflight its `secret`, `service` and `worker-image` probes.
 """
 
@@ -89,6 +92,10 @@ CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/terminatio
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
+# A review's verdict as the reviewing stay keeps it: an approve's parts, the most entries of a
+# list and characters of a string, and the mark that says it is the worker's output.
+VERDICT_PARTS, VERDICT_ENTRIES, VERDICT_TEXT = ("checked", "evidence"), 50, 2000
+WORKER_OUTPUT = "worker-output"
 
 # The variables a model agent reads its credential from, by the stored kinds that stand in for
 # them (SY-DEC-031): with a stored credential chosen none of them reaches the Job from a lane or
@@ -487,11 +494,41 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail["verdict"] = review_verdict(result)
+    elif result["outcome"] == "approved" and any(part in result for part in VERDICT_PARTS):
+        detail["verdict"] = review_verdict(result)
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
     return {"outcome": result["outcome"], "detail": detail}
+
+
+def _bounded(entries: Any) -> list[Any]:
+    """A list of the worker's answer as the item keeps it: at most `VERDICT_ENTRIES` entries,
+    each string in it cut to `VERDICT_TEXT` characters (a finding's key and text too)."""
+    if not isinstance(entries, list):
+        return []
+    kept: list[Any] = []
+    for entry in entries[:VERDICT_ENTRIES]:
+        if isinstance(entry, Mapping):
+            kept.append({str(k)[:VERDICT_TEXT]: str(v)[:VERDICT_TEXT] for k, v in entry.items()})
+        else:
+            kept.append(str(entry)[:VERDICT_TEXT])
+    return kept
+
+
+def review_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The review's verdict as the reviewing stay keeps it (SY-REVIEW-VERDICT-RECORDED): for an
+    approve what the reviewer checked and its evidence, for findings the findings; bounded, and
+    marked as the worker's output (what an agent wrote, not something Sortyard checked)."""
+    if result.get("outcome") == "approved":
+        said = {"verdict": "approve", **{k: _bounded(result.get(k)) for k in VERDICT_PARTS}}
+    else:
+        said = {"verdict": "findings", "findings": _bounded(result.get("findings"))}
+    if isinstance(result.get("dropped"), int) and result["dropped"]:
+        said["dropped"] = result["dropped"]
+    return {**said, "source": WORKER_OUTPUT}
 
 
 class Launcher:

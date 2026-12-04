@@ -49,6 +49,7 @@ from sortyard.lane.worker import (
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    WORKER_OUTPUT,
     CredentialPool,
     Launcher,
     Provider,
@@ -540,6 +541,7 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
                 "finding": "missing-fix-txt",
                 "findings": findings,
                 "dropped": 0,
+                "verdict": {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT},
             },
         }
         assert launcher.observe(keyless) is None
@@ -553,6 +555,43 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
+
+
+def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach_the_reviewing_stays_outcome_detail_bounded() -> (  # noqa: E501
+    None
+):
+    """The review's verdict reaches the reviewing stay's outcome detail as `verdict`
+    (SY-REVIEW-VERDICT-RECORDED): {verdict, checked, evidence} for an approve, {verdict,
+    findings} for findings, marked as worker output, each string cut to 2000 characters and
+    each list to 50 entries. The kernel keeps it on the reviewing stay as that stay closes."""
+    approve = result("approved", checked=["no injection"], evidence=["pytest: ok"])
+    assert outcome_of("reviewing", approve, 0.0) == {
+        "outcome": "approved",
+        "detail": {
+            "head": HEAD,
+            "verdict": {
+                "verdict": "approve",
+                "checked": ["no injection"],
+                "evidence": ["pytest: ok"],
+                "source": WORKER_OUTPUT,
+            },
+        },
+    }
+    huge = result("approved", checked=["c" * 5000] * 80, evidence=["e" * 9000], dropped=3)
+    said = outcome_of("reviewing", huge, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert len(said["checked"]) == 50 and {len(entry) for entry in said["checked"]} == {2000}
+    assert [len(entry) for entry in said["evidence"]] == [2000] and said["dropped"] == 3
+    findings = [{"key": "k" * 3000, "text": "t" * 3000, "kind": "security"}] * 60
+    found = outcome_of("reviewing", result("findings", finding="k", findings=findings), 0.0)
+    assert found is not None
+    kept = found["detail"]["verdict"]
+    assert kept["verdict"] == "findings" and kept["source"] == WORKER_OUTPUT
+    assert len(kept["findings"]) == 50
+    assert kept["findings"][0] == {"key": "k" * 2000, "text": "t" * 2000, "kind": "security"}
+    # A verify round's report carries no verdict of its own: its findings are judged there.
+    report = result("approved", fixed="1", new=[], noticed_dropped=0)
+    verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
+    assert "verdict" not in outcome_of("reviewing", report, 0.0, verifying)["detail"]  # type: ignore[index]
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501

@@ -32,7 +32,8 @@ GitHub token:
   branch is at that head. For a review nothing is pushed: the agent's answer must end with
   one line holding a JSON object, `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
-  `approved`, or `findings` with the first finding's key as the one finding key. An answer
+  `approved` (carrying the approve's `checked` and `evidence`, cut to fit), or `findings` with
+  the first finding's key as the one finding key. An answer
   that cannot be read that way is a failed result, never an approval; so is an approve that
   does not say what the reviewer checked (`checked`: the findings it looked for and ruled
   out) and what it ran to see it (`evidence`: commands and what they showed), each a list of
@@ -234,7 +235,7 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
-        return {"outcome": "approved", "head": head}
+        return _approval(verdict, head)
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
@@ -253,6 +254,30 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         result["dropped"] = len(findings) - len(kept)
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
+    return result
+
+
+def _approval(verdict: Mapping[str, Any], head: str) -> dict[str, Any]:
+    """An approve's result: what the reviewer checked and its evidence go with it, so the item
+    keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
+    trailing entries are dropped (counted in `dropped`) until the result fits its budget."""
+    said = {
+        part: [str(entry).strip()[:TEXT_LIMIT] for entry in verdict[part]]
+        for part in APPROVAL_EVIDENCE
+    }
+    result: dict[str, Any] = {"outcome": "approved", "head": head, **said}
+    total = sum(len(entries) for entries in said.values())
+
+    def fits() -> bool:
+        return len(json.dumps(result).encode()) <= RESULT_BUDGET
+
+    while not fits() and max(len(result[part]) for part in APPROVAL_EVIDENCE) > 1:
+        longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part]))
+        result[longer].pop()
+        result["dropped"] = total - sum(len(result[part]) for part in APPROVAL_EVIDENCE)
+    while not fits():  # one entry each: cut the longer one further
+        longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part][0]))
+        result[longer][0] = result[longer][0][: len(result[longer][0]) * 9 // 10]
     return result
 
 
