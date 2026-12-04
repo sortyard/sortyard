@@ -69,12 +69,18 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     that closes each reviewing stay, and on that stay's run; other Events carry none."""
     ledger = Ledger(functools.partial(psycopg.connect, api.conninfo))
     ledger.create_item(tenant=WS, item="R", project="proj-a", title="Reviewed")
-    findings = [{"key": "edge", "text": "an edge case is not handled"}]
+    findings = [
+        {"key": "edge", "text": "an edge case is not handled"},
+        {"key": "leak", "kind": "security", "text": "it logs the value of TOKEN"},
+    ]
     found = {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT}
+    # What the API returns of it: as a stay's detail is shown, the findings as their blocking
+    # kind only, since the reviewer ran the branch's code and its text can hold any secret.
+    found_shown = {**found, "findings": [{}, {"kind": "security"}]}
     approve = {
         "verdict": "approve",
         "checked": ["no injection in the new query"],
-        "evidence": ["pytest tests/test_query.py: 12 passed"],
+        "evidence": ["pytest tests/test_query.py: 12 passed", "api_key=abc123secret"],
         "source": WORKER_OUTPUT,
     }
     start = datetime.now(UTC) - timedelta(hours=2)
@@ -87,12 +93,15 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     named = {"head": HEAD, "provider": "claude", "model": "opus"}  # as the runtime records it
     enter(ledger, "R", 4, "reviewing", "fixing", at[3], detail=named)
     # getItem has no verdict until a review closed with one; then the last one's.
-    assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] == found
+    assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] == found_shown
     closed = {"verdict": approve}
     enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
 
     # The verdict names the reviewer its stay's run recorded (provider and model).
     reviewed = {**approve, "reviewer": {"provider": "claude", "model": "opus"}}
+    # Credential-shaped text in what the reviewer wrote is masked where the API returns it.
+    masked = ["pytest tests/test_query.py: 12 passed", "api_key=***"]
+    reviewed_shown = {**reviewed, "evidence": masked}
     timeline = api.ws("GET", "/items/R/timeline", "viewer")
     assert timeline.status == 200, timeline.body
     said = [
@@ -102,9 +111,9 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     assert said == [
         (None, "admitted", None),
         ("admitted", "reviewing", None),
-        ("reviewing", "fixing", found),
+        ("reviewing", "fixing", found_shown),
         ("fixing", "reviewing", None),
-        ("reviewing", "merging", reviewed),
+        ("reviewing", "merging", reviewed_shown),
     ]
     # The reviewing stays' runs keep it in their outcome detail too.
     with psycopg.connect(api.conninfo) as conn:
@@ -119,4 +128,4 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     assert "verdict" not in (runs[5] or {})
     item = api.ws("GET", "/items/R", "viewer")
     assert item.status == 200, item.body
-    assert item.body["review_verdict"] == reviewed and "verdict" not in item.body["detail"]
+    assert item.body["review_verdict"] == reviewed_shown and "verdict" not in item.body["detail"]

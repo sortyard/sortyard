@@ -1286,7 +1286,24 @@ def load_item(req: Request) -> str:
 @handles("getItemTimeline")
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
-    return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+    events = ledger.timeline(req.conn, req.workspace_id, item_id) or []
+    return Reply(200, {"items": [_event_shown(event) for event in events]})
+
+
+def _event_shown(event: Any) -> Any:
+    """An item Event with the review verdict in its facts as `_verdict_shown` gives it."""
+    facts = event.get("facts") if isinstance(event, dict) else None
+    if not isinstance(facts, dict) or "verdict" not in facts:
+        return event
+    return {**event, "facts": {**facts, "verdict": _verdict_shown(facts["verdict"])}}
+
+
+def _verdict_shown(verdict: Any) -> Any:
+    """A review verdict (sortyard.lane.worker.review_verdict) as getItem and getItemTimeline
+    return it: the reviewer wrote it after running the branch's code, and its worker redacts only
+    the secrets it was named, so it gets what a stay's detail gets (`_ITEM_RUNS`): its findings
+    as their blocking kind only, and credential-shaped text in what is left masked."""
+    return None if verdict is None else _masked(_named(_shown(verdict)))
 
 
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
@@ -1654,6 +1671,7 @@ def get_item(req: Request) -> Reply:
             **found,
             "entered_at": entered.isoformat() if entered else None,
             "detail": found["detail"] or {},
+            "review_verdict": _verdict_shown(found["review_verdict"]),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )
