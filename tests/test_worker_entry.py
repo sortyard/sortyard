@@ -1900,7 +1900,7 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
         "print('mine again', flush=True)\n"
     )
     echo = tmp_path / "echo"
-    with echo.open("wb") as copy, entry.AttestedOutput(echo=copy) as output:
+    with echo.open("wb") as copy, entry.AttestedOutput(echo=lambda: copy) as output:
         child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
         said = output.collect(child, timeout=60)
     assert child.wait() == 0
@@ -1918,6 +1918,26 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
         finally:
             sleeper.kill()
             sleeper.wait()
+
+
+def test_another_writers_output_between_does_not_split_a_secret_in_the_log() -> None:
+    """Each process writing to the command's output has its own stream in the log: a piece of
+    another written in the middle of a secret the child is printing does not leave it plain."""
+    code = (
+        "import subprocess, sys\n"
+        "sys.stdout.write('key sk-split-'); sys.stdout.flush()\n"
+        "subprocess.run([sys.executable, '-c', 'print(\"between\", flush=True)'])\n"
+        "print('SECRET-tail done', flush=True)\n"
+    )
+    printed = _Printed()
+    log = entry._Log(["sk-split-SECRET-tail"], True, printed)
+    with entry.AttestedOutput(echo=log.stream) as output:
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
+        output.collect(child, timeout=60)
+    assert child.wait() == 0
+    log.close()
+    assert "between" in printed.text and "*** done" in printed.text, printed.text
+    assert "sk-split" not in printed.text and "SECRET" not in printed.text, printed.text
 
 
 def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(

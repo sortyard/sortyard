@@ -123,7 +123,7 @@ import termios
 import threading
 import time
 import urllib.parse
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -1130,7 +1130,9 @@ class AttestedOutput:
     read and never joins two writers' pieces in one read, and a writer can claim another's pid
     only with CAP_SYS_ADMIN over our pid namespace. Only the child's own pieces are kept; what
     other processes write there (ones the child gave the socket to, or that took it) goes to
-    `echo` if one is given, and is never part of what `collect` returns.
+    `echo` too if one is given, and is never part of what `collect` returns. `echo` makes a
+    writer for each process that writes (each its own, so a piece of one written between never
+    splits another's, a secret it is printing say), every piece of that process going to it.
 
         with AttestedOutput() as output:
             child = subprocess.Popen(argv, stdout=output.child_fd, ...)
@@ -1143,10 +1145,11 @@ class AttestedOutput:
     not given to another process while its output is read.
     """
 
-    def __init__(self, echo: Any = None, limit: int = ANSWER_LIMIT) -> None:
+    def __init__(self, echo: Callable[[], Any] | None = None, limit: int = ANSWER_LIMIT) -> None:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
+        self._echoes: dict[tuple[int, ...], Any] = {}
 
     @property
     def child_fd(self) -> int:
@@ -1199,12 +1202,14 @@ class AttestedOutput:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
             ]
             if self._echo is not None:
-                self._echo.write(data)
+                if tuple(writer) not in self._echoes:
+                    self._echoes[tuple(writer)] = self._echo()
+                self._echoes[tuple(writer)].write(data)
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
             left -= len(data) if left > 0 else 0
-        if self._echo is not None:
-            self._echo.flush()
+        for echo in self._echoes.values():
+            echo.flush()
         return answer
 
 
@@ -1340,7 +1345,7 @@ def _run(
     process wrote to its standard output (`AttestedOutput`). Everything written there or to its
     standard error goes to `log`, which prints it redacted as it comes: it can hold a secret the
     command was given; only the command's own pieces are its answer."""
-    with AttestedOutput(echo=log.stream()) as output:
+    with AttestedOutput(echo=log.stream) as output:
         child = _start(argv, text, cwd, output.child_fd, env, stderr=subprocess.PIPE)
         errors = _drain(child.stderr, log.stream())
         answer = output.collect(child)
