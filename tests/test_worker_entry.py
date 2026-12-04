@@ -973,12 +973,28 @@ def test_skeleton_leaves_a_blank_entry_blank_so_it_is_still_no_evidence(blank: s
     with pytest.raises(entry.WorkerError):
         entry._verdict(answer, "abc", redacted=False)
     kept = entry._skeleton(answer)
-    assert json.loads(kept)["evidence"] == [""]
+    assert json.loads(kept)["evidence"] == ["" if blank == "" else " "]
     with pytest.raises(entry.WorkerError):
         entry._verdict(kept, "abc", redacted=False)
     verify = json.dumps({"verdict": "verify", "fixed": {"rec-1": True}, "evidence": [blank]})
     with pytest.raises(entry.WorkerError):
         entry._verdict(entry._skeleton(verify, ["rec-1"]), "abc", ["rec-1"], redacted=False)
+
+
+@pytest.mark.parametrize("blank", ["   ", "\x00", "\n\t"])
+def test_skeleton_keeps_a_blank_findings_value_a_value(blank: str) -> None:
+    """An approve whose findings are a blank but nonempty string is no approval: what an
+    answer not marked redacted leaves in the shared sentinel must not empty that string into
+    one with no findings, or an approval the answer did not give would pass."""
+    answer = json.dumps(
+        {"verdict": "approve", "findings": blank, "checked": ["tests"], "evidence": ["ran"]}
+    )
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(answer, "abc", redacted=False)
+    kept = entry._skeleton(answer)
+    assert json.loads(kept)["findings"] == " "
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(kept, "abc", redacted=False)
 
 
 def test_a_sealed_redaction_mark_cannot_be_changed_without_the_key() -> None:

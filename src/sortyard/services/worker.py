@@ -383,7 +383,8 @@ def _stand_in(taken: Collection[str]) -> str:
 def _skeleton(answer: str, recorded: Any = None) -> str:
     """What is kept of an answer that is not marked redacted (a secret the launcher named may
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
-    word in its field (`PROTOCOL`), a blank one (left empty, so that it is still no text) and a
+    word in its field (`PROTOCOL`), a blank one (empty left empty, any other a space, so that it
+    is still no text and still as empty as it was) and a
     capacity line's reset time as the worker reads it, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names; every other one is a stand-in
@@ -414,8 +415,12 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
             if field == "reset":
                 return _capacity(json.dumps({"capacity": {"reset": node}}), "")["reset"]
             # A blank string stays blank: it shows nothing, and the worker reads it as no text
-            # (an approval with a blank entry of evidence is none), as it would the answer.
-            return WITHHELD if node.replace("\x00", "").strip() else ""
+            # (an approval with a blank entry of evidence is none), as it would the answer. It
+            # stays as empty as it was too: an empty one empty, any other a space, which is
+            # still a value (an approve whose findings are "   " is no approval, here as there).
+            if node.replace("\x00", "").strip():
+                return WITHHELD
+            return " " if node else ""
         return node if node is None or isinstance(node, (bool, int, float)) else None
 
     return json.dumps(form(said, ""))
