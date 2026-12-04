@@ -145,7 +145,7 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   A `filer` binding is for an agent that files ad-hoc work: its token creates backlog entries
   and reads backlog entries, items and timelines (in its project, if the binding is
   project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
-  a fresh token of the same binding, the presented one revoked.
+  a fresh token of the same binding; the presented one is not revoked and stays valid until its own expiry (SY-DEC-035), because copies of one token are shared through the credential store.
 
 Every mutation writes an AuditLog entry and a ledger event.
 

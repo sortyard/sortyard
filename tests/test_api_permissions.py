@@ -405,15 +405,25 @@ def test_a_filer_files_and_reads_in_its_project_and_nothing_else(api: Api) -> No
 
 
 @requires_postgres
-def test_a_filer_renews_itself_and_the_old_token_stops_working(api: Api) -> None:
+def test_a_filer_renews_itself_and_the_old_token_lives_until_its_expiry(api: Api) -> None:
+    """SY-DEC-035: a renewal issues a fresh token and leaves the presented one valid until
+    its own expiry — copies of one token are shared through the credential store, so one
+    holder's renewal must not strand the others."""
     old = filer_token(api, "filer-r", "proj-a")
     renewed = api.call("POST", "/v1/session/renew", token=old)
     assert renewed.status == 201, renewed.body
     assert set(renewed.body) == {"token", "expires_at"}
     new = renewed.body["token"]
     assert new != old
-    assert api.call("GET", "/v1/session", token=old).status == 401
-    assert api.call("POST", "/v1/session/renew", token=old).status == 401
+    # The presented token still authenticates, and a second holder renewing the same
+    # stored token succeeds the same way: nobody is stranded by either renewal.
+    assert api.call("GET", "/v1/session", token=old).status == 200
+    renewed_again = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed_again.status == 201, renewed_again.body
+    newest = renewed_again.body["token"]
+    assert newest not in (old, new)
+    for each in (old, new, newest):
+        assert api.call("GET", "/v1/session", token=each).status == 200
     session = api.call("GET", "/v1/session", token=new)
     assert session.status == 200
     assert (session.body["role"], session.body["project_id"]) == ("filer", "proj-a")
@@ -428,7 +438,43 @@ def test_a_filer_renews_itself_and_the_old_token_stops_working(api: Api) -> None
             "SELECT count(*) FILTER (WHERE revoked_at IS NULL), count(*) FROM sortyard.api_token"
             " WHERE role_binding_id = 'rb-filer-r'"
         ).fetchone()
-    assert rows == (1, 2)
+    assert rows == (3, 3)
+    # The renewed-from token dies at its own expiry, not before: age it past expiry and it
+    # is refused, for reading and for renewing, while its successors live on.
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET expires_at = now() - interval '1 second'"
+            " WHERE token_sha256 = %s",
+            [auth.hash_token(old)],
+        )
+    assert api.call("GET", "/v1/session", token=old).status == 401
+    assert api.call("POST", "/v1/session/renew", token=old).status == 401
+    assert api.call("GET", "/v1/session", token=new).status == 200
+
+
+@requires_postgres
+def test_a_token_revoked_outright_is_refused_at_once_renewed_or_not(api: Api) -> None:
+    """SY-DEC-035: the overlap covers renewal only. A token revoked outright — the
+    compromise response — stops working immediately, and so does a fresh token revoked
+    after its renewal; revoking one says nothing about the other."""
+    old = filer_token(api, "filer-x", "proj-a")
+    renewed = api.call("POST", "/v1/session/renew", token=old)
+    assert renewed.status == 201, renewed.body
+    new = renewed.body["token"]
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+            [auth.hash_token(new)],
+        )
+    assert api.call("GET", "/v1/session", token=new).status == 401
+    assert api.call("POST", "/v1/session/renew", token=new).status == 401
+    assert api.call("GET", "/v1/session", token=old).status == 200
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.api_token SET revoked_at = now() WHERE token_sha256 = %s",
+            [auth.hash_token(old)],
+        )
+    assert api.call("GET", "/v1/session", token=old).status == 401
 
 
 @requires_postgres
