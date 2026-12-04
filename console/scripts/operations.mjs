@@ -1,5 +1,7 @@
-// Writes src/views/get-operations.json: every GET operation of spec/openapi.json, operationId to
-// path template. The view runtime reads it to turn a binding's operation into the one URL it reads,
+// Writes src/views/get-operations.json: every GET operation of spec/openapi.json a viewer may call
+// (x-sortyard-roles; the API's view validator holds bindings to the same rule), operationId to path
+// template. Admin- or operator-only GETs (the sign-in polls, which write sign-in state and
+// credentials) are left out, so a stored view is never read through them. The view runtime reads it to turn a binding's operation into the one URL it reads,
 // and nothing else (a binding naming no GET operation is never called). `--check` exits 1 when the
 // file differs from the spec; src/views/operations.test.ts runs the same comparison.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -11,7 +13,7 @@ const consoleDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 export function getOperations(openapi) {
   const out = {};
   for (const [path, item] of Object.entries(openapi.paths)) {
-    if (item.get?.operationId) out[item.get.operationId] = path;
+    if (item.get?.operationId && item.get["x-sortyard-roles"]?.includes("viewer")) out[item.get.operationId] = path;
   }
   return Object.fromEntries(Object.entries(out).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }

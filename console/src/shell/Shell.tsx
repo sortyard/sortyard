@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { consoleSegments, viewTarget } from "../views/runtime";
+import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -127,8 +127,20 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
-  const target = route.bad || viewOf(route) ? null : viewTarget(route.segments, views);
-  const noView = route.path !== "" && !viewOf(route) && !target;
+  // A fixed screen's own path (`settings`) opens it; a longer path a saved view's route matches
+  // (`settings/history`) opens that view rather than the fixed screen its first segment names.
+  const saved = route.bad ? null : viewTarget(route.segments, views);
+  const fixed = viewOf(route) && !(saved && route.segments.length > 1) ? viewOf(route) : undefined;
+  const target = fixed ? null : saved;
+  const noView = route.path !== "" && !fixed && !target;
+  // A view's navigation entry carries the route parameters the shell knows (project_id: the
+  // project picked above); one whose route needs a parameter the shell lacks cannot be opened here.
+  const navPath = (v: ConsoleView): string | null => {
+    const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
+    const known: Record<string, string> = project ? { project_id: project } : {};
+    if (!names.every((n) => Object.hasOwn(known, n))) return null;
+    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  };
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -152,20 +164,26 @@ export function Shell({
             </button>
           ))}
           {views.length > 0 && <div className="mt-2 text-xs uppercase text-slate-500 dark:text-slate-400">Views</div>}
-          {views.map((v) => (
+          {views.map((v) => {
+            const path = navPath(v);
+            return (
             <button
               key={v.id}
+              disabled={path === null}
+              title={path === null ? "Pick a project to open this view" : undefined}
               onClick={() => {
-                clearRoute(`/console/v/${encodeURIComponent(v.id)}`);
+                if (path === null) return;
+                clearRoute(path);
                 setRoute(routeFromHash());
                 contentRef.current?.focus();
               }}
               aria-current={target?.viewId === v.id ? "page" : undefined}
-              className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
+              className="rounded px-2 py-1 text-left hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-slate-700"
             >
               {v.title || v.id}
             </button>
-          ))}
+            );
+          })}
           {viewsFailed && <span className="text-xs text-slate-500 dark:text-slate-400">Views could not be listed.</span>}
         </nav>
         <div className="mt-auto flex flex-col gap-2 text-sm">

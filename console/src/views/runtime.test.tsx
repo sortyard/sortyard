@@ -9,7 +9,7 @@ import { render as renderOperations } from "../../scripts/operations.mjs";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
-import { bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
+import { BindingError, bindingUrl, consoleSegments, refreshMs, viewErrors, viewTarget } from "./runtime";
 import { ViewPage } from "./ViewPage";
 
 const create = { version: "1.0", createSurface: { surfaceId: "project", catalogId: CATALOG_ID } };
@@ -150,6 +150,94 @@ describe("a view's bindings", () => {
     render(<App />);
     expect(await screen.findByText("answer 2")).toBeTruthy();
   });
+
+  test("a nav entry carries the picked project into its route; a saved route beats a fixed screen's prefix", async () => {
+    const settingsView = { id: "history", title: "History", spec: { route: "/settings/history", a2ui: [create, components()], bindings: [] } };
+    const fn = mockApi(VIEW, (u) =>
+      u.endsWith("/item-projects")
+        ? Response.json({ items: [{ project_id: "p 1", count: 1 }], total: 3 })
+        : u === "/v1/workspaces/ws-1/views"
+          ? Response.json({ items: [VIEW, settingsView] })
+          : u === "/v1/workspaces/ws-1/views/history"
+            ? Response.json(settingsView)
+            : undefined,
+    );
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    const entry = await within(nav).findByText("Project");
+    expect((entry as HTMLButtonElement).disabled).toBe(true); // no project picked: no project_id
+    sessionStorage.setItem("sortyard.project", "p 1");
+    cleanup();
+    render(<App />);
+    const again = await within(await screen.findByRole("navigation", { name: "Main" })).findByText("Project");
+    await waitFor(() => expect((again as HTMLButtonElement).disabled).toBe(false));
+    await act(async () => void (again as HTMLButtonElement).click());
+    expect(window.location.pathname).toBe("/console/v/project/p%201");
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+    cleanup();
+    history.replaceState(null, "", "/console/settings/history");
+    render(<App />);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/history"));
+  });
+});
+
+describe("binding answers", () => {
+  test("a failed refresh removes the stale value and shows its error inside the surface", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    let fail = false;
+    mockApi(VIEW, (u) => (fail && u.includes("/items?") ? Response.json({ detail: "gone" }, { status: 500 }) : undefined));
+    const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+    fail = true;
+    await act(async () => void vi.advanceTimersByTime(5000));
+    const alert = await screen.findByRole("alert");
+    expect(alert.getAttribute("data-binding")).toBe("/items");
+    expect(alert.closest("[data-surface]")?.getAttribute("data-surface")).toBe("project");
+    await waitFor(() => expect(screen.queryByText("answer 1")).toBeNull());
+    expect(container.textContent).toContain("Items");
+  });
+
+  test("new route parameters start a new surface; nothing from the old ones stays", async () => {
+    mockApi(VIEW, (u) => (u.includes("/projects/p%202/") ? Response.json({ detail: "nope" }, { status: 404 }) : undefined));
+    const { rerender } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+    rerender(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 2" } }} />);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByText("answer 1")).toBeNull();
+  });
+
+  test("only the newest read of a binding is applied, however the answers arrive", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const pending: ((r: Response) => void)[] = [];
+    mockApi(VIEW);
+    const fn = vi.mocked(fetch);
+    const base = fn.getMockImplementation()!;
+    fn.mockImplementation(async (url, init) =>
+      String(url).includes("/items?") ? new Promise<Response>((r) => pending.push(r)) : base(url as string, init),
+    );
+    render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => void vi.advanceTimersByTime(5000));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[1](Response.json({ items: [{ title: "newer" }] })));
+    expect(await screen.findByText("newer")).toBeTruthy();
+    await act(async () => pending[0](Response.json({ detail: "late" }, { status: 504 })));
+    expect(screen.getByText("newer")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("every surface gets the bindings' answers", async () => {
+    const second = { version: "1.0", createSurface: { surfaceId: "side", catalogId: CATALOG_ID } };
+    const sideComponents = {
+      version: "1.0",
+      updateComponents: { surfaceId: "side", components: [{ id: "root", component: "Stat", label: "Total", value: { "@path": "/projects/total" } }] },
+    };
+    const view = { ...VIEW, spec: { ...VIEW.spec, a2ui: [create, components(), second, sideComponents] } };
+    mockApi(view);
+    const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    await waitFor(() => expect(container.querySelector('[data-surface="side"]')?.textContent).toContain("3"));
+  });
 });
 
 describe("a view outside the catalog", () => {
@@ -170,6 +258,9 @@ describe("a view outside the catalog", () => {
     expect(viewErrors({ ...VIEW.spec, a2ui: [{ version: "1.0", createSurface: { surfaceId: "project", catalogId: "basic" } }] })[0]).toMatch(/catalogId/);
     expect(viewErrors({ ...VIEW.spec, a2ui: [create, { version: "1.0", updateDataModel: { surfaceId: "project", path: "/", value: 1 } }] })[0]).toMatch(/only createSurface/);
     expect(viewErrors({ ...VIEW.spec, a2ui: [components()] })[0]).toMatch(/not created first/);
+    // Components carried inline by createSurface are held to the catalog too.
+    const inline = { version: "1.0", createSurface: { ...create.createSurface, components: [{ id: "root", component: "Marquee" }] } };
+    expect(viewErrors({ ...VIEW.spec, a2ui: [inline] })[0]).toMatch(/"Marquee" \(root\) is outside the catalog/);
   });
 });
 
@@ -189,6 +280,12 @@ describe("the runtime's rules", () => {
     expect(bindingUrl({ path: "/v", operation: "getView", params: { view_id: "a/b" } }, "w s", {})).toBe("/v1/workspaces/w%20s/views/a%2Fb");
     expect(() => bindingUrl({ path: "/v", operation: "listViews", params: { workspace_id: "x" } }, "w", {})).toThrow(/workspace/);
     expect(() => bindingUrl({ path: "/v", operation: "toString" }, "w", {})).toThrow(/not an operation/);
+    // A dot segment from the route would resolve to another API path: it is never sent.
+    for (const dots of ["..", ".", "%2e%2E", ""])
+      expect(() => bindingUrl({ path: "/v", operation: "getView", params: { view_id: "{id}" } }, "w", { id: dots })).toThrow(BindingError);
+    // GETs a viewer may not call (the sign-in polls write sign-in state) are not readable.
+    expect(() => bindingUrl({ path: "/v", operation: "pollCodexSignIn", params: { flow_id: "f" } }, "w", {})).toThrow(/not an operation/);
+    expect(() => bindingUrl({ path: "/v", operation: "pollClaudeSignIn", params: { flow_id: "f" } }, "w", {})).toThrow(/not an operation/);
     expect(refreshMs({ path: "/", operation: "x", refresh_seconds: 0 })).toBe(5000);
     expect(refreshMs({ path: "/", operation: "x", refresh_seconds: 60 })).toBe(60000);
     expect(refreshMs({ path: "/", operation: "x" })).toBeNull();

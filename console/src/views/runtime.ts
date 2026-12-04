@@ -40,10 +40,11 @@ export function viewErrors(spec: unknown): string[] {
     if (kinds[0] === "createSurface") {
       if (body.catalogId !== CATALOG_ID) out.push(`${where}/createSurface: catalogId must be ${CATALOG_ID}`);
       surfaces.add(body.surfaceId);
-      return;
-    }
-    if (!surfaces.has(body.surfaceId)) out.push(`${where}/updateComponents: surface ${JSON.stringify(body.surfaceId)} is not created first`);
-    if (!Array.isArray(body.components)) return void out.push(`${where}/updateComponents: a list of components`);
+      // A surface may carry its first components inline: they are held to the catalog the same way.
+      if (body.components === undefined) return;
+    } else if (!surfaces.has(body.surfaceId))
+      out.push(`${where}/updateComponents: surface ${JSON.stringify(body.surfaceId)} is not created first`);
+    if (!Array.isArray(body.components)) return void out.push(`${where}/${kinds[0]}: a list of components`);
     body.components.forEach((c, j) => {
       const name = isObject(c) ? c.component : undefined;
       const id = isObject(c) && typeof c.id === "string" ? c.id : `#${j}`;
@@ -132,6 +133,10 @@ export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<
   const path = template.replace(/\{([^}]+)\}/g, (_, name: string) => {
     if (!Object.hasOwn(values, name)) throw new BindingError(`${b.operation} needs its parameter ${name}`);
     used.add(name);
+    // A dot segment ("." or "..", also when percent-encoded) would let the browser resolve the
+    // request to another path than the named operation's, so such a value is never sent.
+    if (values[name] === "" || /^(\.|%2e){1,2}$/i.test(values[name]))
+      throw new BindingError(`${b.operation}: ${JSON.stringify(values[name])} is not a value for ${name}`);
     return encodeURIComponent(values[name]);
   });
   const query = new URLSearchParams(Object.entries(values).filter(([k]) => !used.has(k))).toString();

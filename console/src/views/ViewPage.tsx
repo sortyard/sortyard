@@ -3,7 +3,7 @@
 // written at its data-model path (updateDataModel), read again every refresh_seconds (minimum 5)
 // while the page is visible. A binding that fails shows its error in place of its data; the others
 // still render. Only GET reads a binding names are made, through apiGet: nothing is ever written.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
@@ -54,29 +54,46 @@ export function ViewPage({ workspaceId, target }: { workspaceId: string; target:
       </div>
     );
   const params = target.params ?? paramsFromPositional(load.view.spec.route, target.positional ?? []);
-  return <ViewSurface key={load.view.id} view={load.view} workspaceId={workspaceId} params={params} />;
+  // A new set of route parameters starts a new surface: nothing read for the old ones stays on screen.
+  return <ViewSurface key={`${load.view.id} ${JSON.stringify(params)}`} view={load.view} workspaceId={workspaceId} params={params} />;
 }
 
 type Answer = { ok: true; value: unknown } | { ok: false; error: string };
+type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefined>;
+
+/** Every data-model path a surface's components bind to (`{"@path": ...}`), at any depth. */
+function boundPaths(v: unknown, out = new Set<string>()): Set<string> {
+  if (Array.isArray(v)) v.forEach((x) => boundPaths(x, out));
+  else if (typeof v === "object" && v !== null)
+    for (const [k, x] of Object.entries(v)) {
+      if (k === "@path" && typeof x === "string") out.add(x);
+      else boundPaths(x, out);
+    }
+  return out;
+}
+const under = (path: string, binding: string) => path === binding || path.startsWith(binding + "/");
 
 function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspaceId: string; params: Record<string, string> }) {
   const bindings = useMemo(() => view.spec.bindings ?? [], [view]);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
-  const paramsKey = JSON.stringify(params);
 
   useEffect(() => {
     let live = true;
-    setAnswers({});
+    // Each binding's reads are numbered; only the newest one's answer is applied, so a slow earlier
+    // read (or its timeout) never replaces a newer answer.
+    const latest = bindings.map(() => 0);
+    const answer = (i: number, a: Answer) => setAnswers((all) => ({ ...all, [i]: a }));
     const read = (b: Binding, i: number) => {
+      const n = ++latest[i];
       let url: string;
       try {
         url = bindingUrl(b, workspaceId, params);
       } catch (e) {
-        return setAnswers((a) => ({ ...a, [i]: { ok: false, error: describe(e) } }));
+        return answer(i, { ok: false, error: describe(e) });
       }
       apiGet<unknown>(url).then(
-        (value) => live && setAnswers((a) => ({ ...a, [i]: { ok: true, value } })),
-        (e) => live && !(e instanceof Unauthorized) && setAnswers((a) => ({ ...a, [i]: { ok: false, error: describe(e) } })),
+        (value) => live && n === latest[i] && answer(i, { ok: true, value }),
+        (e) => live && n === latest[i] && !(e instanceof Unauthorized) && answer(i, { ok: false, error: describe(e) }),
       );
     };
     const visible = () => document.visibilityState !== "hidden";
@@ -93,34 +110,57 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       timers.forEach((t) => t !== undefined && clearInterval(t));
       document.removeEventListener("visibilitychange", onVisible);
     };
+    // The key of this component holds the view and the route parameters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bindings, workspaceId, paramsKey]);
+  }, [bindings, workspaceId]);
 
-  const surfaceId = useMemo(() => {
-    const create = view.spec.a2ui.find((m) => (m as { createSurface?: unknown }).createSurface) as { createSurface: { surfaceId: string } } | undefined;
-    return create?.createSurface.surfaceId ?? "";
+  // Each surface has its own data model; the paths its components bind to say which bindings it shows.
+  const surfaces = useMemo(() => {
+    const paths = new Map<string, Set<string>>();
+    for (const m of view.spec.a2ui as Msg[]) {
+      const body = m.createSurface ?? m.updateComponents;
+      if (typeof body?.surfaceId !== "string") continue;
+      const set = paths.get(body.surfaceId) ?? new Set<string>();
+      boundPaths(body.components, set);
+      paths.set(body.surfaceId, set);
+    }
+    return paths;
   }, [view]);
+  // A binding's answer goes to every surface; a failed one removes what it wrote before, so a stale
+  // value never stays on screen beside its error.
   const updates = useMemo(
     () =>
-      bindings.flatMap((b, i) => {
-        const a = answers[i];
-        return a?.ok ? [{ version: "1.0", updateDataModel: { surfaceId, path: b.path, value: a.value } }] : [];
-      }),
-    [answers, bindings, surfaceId],
+      [...surfaces.keys()].flatMap((surfaceId) =>
+        bindings.flatMap((b, i) => {
+          const a = answers[i];
+          if (!a) return [];
+          return [{ version: "1.0", updateDataModel: a.ok ? { surfaceId, path: b.path, value: a.value } : { surfaceId, path: b.path } }];
+        }),
+      ),
+    [answers, bindings, surfaces],
   );
-  const failed = bindings.flatMap((b, i) => {
-    const a = answers[i];
-    return a && !a.ok ? [{ b, error: a.error }] : [];
-  });
+  // A failed binding's error is shown inside each surface that renders it (or the first surface,
+  // when none binds its path), where its data would have been.
+  const notices = useMemo(() => {
+    const out: Record<string, ReactNode> = {};
+    const first = [...surfaces.keys()][0];
+    bindings.forEach((b, i) => {
+      const a = answers[i];
+      if (!a || a.ok) return;
+      const shown = [...surfaces].filter(([, paths]) => [...paths].some((p) => under(p, b.path))).map(([id]) => id);
+      for (const id of shown.length ? shown : first !== undefined ? [first] : []) {
+        out[id] = (
+          <>
+            {out[id]}
+            <p key={b.path} role="alert" data-binding={b.path} className="rounded border border-red-300 px-2 py-1 text-sm text-red-700 dark:text-red-300">
+              {b.path} ({b.operation}): {a.error}
+            </p>
+          </>
+        );
+      }
+    });
+    return out;
+  }, [answers, bindings, surfaces]);
 
-  return (
-    <div className="flex flex-col gap-3">
-      {failed.map(({ b, error }) => (
-        <p key={b.path} role="alert" data-binding={b.path} className="rounded border border-red-300 px-2 py-1 text-sm text-red-700 dark:text-red-300">
-          {b.path} ({b.operation}): {error}
-        </p>
-      ))}
-      <Surfaces messages={view.spec.a2ui} updates={updates} />
-    </div>
-  );
+  return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} />;
 }

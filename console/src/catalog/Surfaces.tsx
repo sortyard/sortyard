@@ -3,7 +3,7 @@
 // every message shape the MessageProcessor accepts is held to the same rules.
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -95,7 +95,16 @@ function process(messages: unknown[]): MessageProcessor<never> | null {
  * `messages` build the surfaces; `updates` (updateDataModel messages, the view runtime's binding
  * answers) are applied to that same processor as they change, so the surfaces keep their state.
  */
-export function Surfaces({ messages, updates }: { messages: unknown[]; updates?: unknown[] }) {
+export function Surfaces({
+  messages,
+  updates,
+  notices,
+}: {
+  messages: unknown[];
+  updates?: unknown[];
+  /** Shown inside a surface, above its components, by surface id (a failed binding's error). */
+  notices?: Record<string, ReactNode>;
+}) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
   useEffect(() => {
@@ -122,7 +131,10 @@ export function Surfaces({ messages, updates }: { messages: unknown[]; updates?:
   return (
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
-        <A2uiSurface key={s.id} surface={s as never} />
+        <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
+          {notices?.[s.id]}
+          <A2uiSurface surface={s as never} />
+        </div>
       ))}
     </div>
   );

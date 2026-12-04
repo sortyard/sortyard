@@ -114,8 +114,6 @@
  "listWorkflowVersions": "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions",
  "listWorkflows": "/v1/workspaces/{workspace_id}/workflows",
  "listWorkspaces": "/v1/workspaces",
- "pollClaudeSignIn": "/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}",
- "pollCodexSignIn": "/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}",
  "previewContextRecipe": "/v1/workspaces/{workspace_id}/context-recipes/{context_recipe_id}/preview",
  "streamEvents": "/v1/workspaces/{workspace_id}/events/stream"
 }
