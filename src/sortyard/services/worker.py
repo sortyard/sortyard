@@ -285,9 +285,17 @@ def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
     """`text` with every one of `values` in it, in any of its `_encodings`, replaced by
     `mark`: a review's answer goes into the item's record and is read through the API
     (SY-REVIEW-VERDICT-RECORDED), which must never show a lane secret or a model credential
-    the reviewer was given."""
+    the reviewer was given. A secret given in escapes JSON need not use (`\\u0053ECRET`) is
+    found too (`_unescaped`), and redacted where it is: a line of the answer before its last,
+    or an answer that ends with no JSON object, is text a reader could still decode."""
     forms = [form for value in values for form in _encodings(value)]
-    return _masked(text, _spans(text, forms), mark)
+    if not forms:
+        return text
+    spans = _spans(text, forms)
+    if "\\" in text:
+        plain, starts, ends = _unescaped(text)
+        spans = _merged([*spans, *((starts[a], ends[b - 1]) for a, b in _spans(plain, forms))])
+    return _masked(text, spans, mark)
 
 
 def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:

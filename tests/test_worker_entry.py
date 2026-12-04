@@ -2071,3 +2071,26 @@ def test_a_secret_outside_the_basic_plane_given_as_a_pair_of_escapes_is_redacted
         stream.write(bytes([byte]))
     log.close()
     assert printed.text == "x *** y\n", printed.text
+
+
+def test_a_secret_in_escapes_json_need_not_use_is_redacted_from_the_answer_s_text_lines() -> None:
+    """A line of the answer before its last, and an answer that ends with no JSON object, are
+    redacted as text: a secret given there in escapes JSON need not use (`\\u0053`, `\\/`, a
+    pair for a character outside the basic plane) is removed too, and an escaped backslash
+    before `u` is not read as an escape (SY-REVIEW-VERDICT-RECORDED)."""
+    secret = "SECRET/VALUE-\U0001f600-0123"
+    escaped = "".join(
+        "\\ud83d\\ude00"
+        if c == "\U0001f600"
+        else f"\\u{ord(c):04X}"
+        if c in "SV1"
+        else "\\/"
+        if c == "/"
+        else c
+        for c in secret
+    )
+    preamble = f'note: {{"token": "{escaped}"}} \\\\u0041'
+    kept = entry.redact_answer(f'{preamble}\n{{"verdict": "approve"}}', [secret])
+    assert kept.splitlines() == ['note: {"token": "***"} \\\\u0041', '{"verdict": "approve"}']
+    unended = entry.redact_answer(f"{preamble}\nno verdict", [secret])
+    assert unended == 'note: {"token": "***"} \\\\u0041\nno verdict'
