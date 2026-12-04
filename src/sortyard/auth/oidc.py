@@ -482,7 +482,10 @@ class OidcProvider:
             claims, _ = jws.verify(token, self._jwks(refresh=True), self.algorithms)
         now = self.clock()
         if claims.get("iss") != self.issuer:
-            raise AuthRefused("issuer_mismatch", f"token issuer {claims.get('iss')!r} is not ours")
+            # Neither the token's issuer nor its other audiences are repeated: the claims are
+            # the issuer's to fill, and one that echoes a submitted credential into them would
+            # put it in the refusal and every log that records it.
+            raise AuthRefused("issuer_mismatch", f"the token's issuer is not {self.issuer!r}")
         audience = claims.get("aud")
         audiences = audience if isinstance(audience, list) else [audience]
         if self.client_id not in audiences:
@@ -492,7 +495,8 @@ class OidcProvider:
         ]
         if untrusted:
             raise AuthRefused(
-                "audience_mismatch", f"the token also names untrusted audiences {untrusted!r}"
+                "audience_mismatch",
+                f"the token also names {len(untrusted)} audience(s) this client does not trust",
             )
         if len(audiences) > 1 and claims.get("azp") != self.client_id:
             raise AuthRefused("audience_mismatch", "a token for several audiences names no azp")

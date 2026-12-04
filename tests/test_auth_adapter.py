@@ -463,6 +463,11 @@ def test_oidc_refuses_a_token_it_cannot_verify(issuer: Issuer) -> None:
         ({**good, "nbf": "soon"}, "invalid_token"),
     ):
         assert refused(provider, issuer, claims).code == code
+    # A rejected issuer or audience is not repeated: it may echo a submitted credential.
+    secret = "client-SECRET-1234"
+    for claims in ({**good, "iss": secret}, {**good, "aud": [CLIENT_ID, secret], "azp": CLIENT_ID}):
+        error = refused(provider, issuer, claims)
+        assert secret not in error.reason and secret not in str(error)
     issuer.signing_key = OTHER_KEY  # signed by a key not in the JWKS under the same kid
     assert refused(provider, issuer, good).code == "invalid_signature"
     issuer.signing_kid = "k9"  # a kid not in the JWKS, even after fetching it again
