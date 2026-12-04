@@ -47,7 +47,7 @@ export function ChartBody({ kind, data, x, y, label, xLabel }: Record<string, un
     // charts that fit side by side share a line. In a Column or a Card it is full width as a block.
     <figure className="flex min-w-64 flex-1 flex-col gap-1">
       {literal(label) !== "" ? (
-        <figcaption className="break-words text-xs text-slate-600">
+        <figcaption className="break-words text-xs text-slate-600 dark:text-slate-300">
           <InertText value={label} />
         </figcaption>
       ) : null}

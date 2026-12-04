@@ -83,9 +83,9 @@ function CredentialRow({
     }
   }
   return (
-    <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3">
+    <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3 dark:border-slate-700">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-mono text-slate-900">{c.name}</span>
+        <span className="font-mono text-slate-900 dark:text-slate-100">{c.name}</span>
         <span className="flex flex-wrap items-center gap-2">
           {quotaText(c) && <Badge variant="destructive">{quotaText(c)}</Badge>}
           <StateBadge state={c.state} />
@@ -104,7 +104,7 @@ function CredentialRow({
           {writer !== undefined && ` by ${who(writer)}`}
         </dd>
       </dl>
-      {c.reason && <p className="text-xs text-slate-600">{c.reason}</p>}
+      {c.reason && <p className="text-xs text-slate-600 dark:text-slate-300">{c.reason}</p>}
       {c.state === "unknown" && (
         <p className="text-xs text-slate-500">Set without a sign-in here, so its expiry is not known.</p>
       )}
@@ -220,7 +220,7 @@ function SignInPanel({
   }
 
   return (
-    <div role="group" aria-label="Sign-in" aria-live="polite" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3">
+    <div role="group" aria-label="Sign-in" aria-live="polite" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3 dark:border-slate-600">
       {flow.provider === "codex" && flow.user_code && flow.verification_url ? (
         <div className="flex flex-wrap items-start gap-4">
           <ol className="flex min-w-0 flex-1 list-decimal flex-col gap-2 pl-5 text-xs">
@@ -234,7 +234,7 @@ function SignInPanel({
             <li className="flex flex-col gap-1">
               Enter this code:
               <span className="flex items-center gap-2">
-                <code aria-label="User code" className="select-all font-mono text-2xl tracking-widest text-slate-900">
+                <code aria-label="User code" className="select-all font-mono text-2xl tracking-widest text-slate-900 dark:text-slate-100">
                   {flow.user_code}
                 </code>
                 <Button size="sm" variant="outline" onClick={() => copy(flow.user_code ?? "")}>

@@ -95,7 +95,7 @@ function StageCard({
         <form onSubmit={save} className="flex flex-col gap-3">
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-provider`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-provider`} className="font-medium text-slate-700 dark:text-slate-200">
                 Provider
               </label>
               <Select id={`${ids}-provider`} value={provider} disabled={locked} onChange={(e) => setProvider(e.target.value)}>
@@ -107,7 +107,7 @@ function StageCard({
               </Select>
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-model`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-model`} className="font-medium text-slate-700 dark:text-slate-200">
                 Model
               </label>
               <Input
@@ -122,7 +122,7 @@ function StageCard({
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-effort`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-effort`} className="font-medium text-slate-700 dark:text-slate-200">
                 Effort
               </label>
               <Select id={`${ids}-effort`} value={effort} disabled={locked} onChange={(e) => setEffort(e.target.value)}>

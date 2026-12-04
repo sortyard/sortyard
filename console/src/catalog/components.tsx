@@ -179,7 +179,7 @@ export const Heading = define("Heading", { text: Text, level: z.number().optiona
 });
 
 export const TextComponent = define("Text", { text: Text }, (p) => (
-  <p className="whitespace-pre-wrap break-words text-sm text-slate-700">
+  <p className="whitespace-pre-wrap break-words text-sm text-slate-700 dark:text-slate-200">
     <InertText value={p.text} />
   </p>
 ));
@@ -193,7 +193,7 @@ export const Stat = define("Stat", { label: Text, value: Text, delta: Text.optio
       <InertText value={p.value} />
     </span>
     {literal(p.delta) !== "" ? (
-      <span className="break-words text-xs text-slate-600">
+      <span className="break-words text-xs text-slate-600 dark:text-slate-300">
         <InertText value={p.delta} />
       </span>
     ) : null}
@@ -447,7 +447,7 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
   );
   // Times and fields are always visible; only the body is behind the expansion.
   const meta = (
-    <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4">
+    <div className="ml-1 flex flex-col gap-1 border-l border-slate-200 py-1 pl-4 dark:border-slate-700">
       <div className="flex flex-wrap gap-x-4 text-xs text-slate-600 dark:text-slate-300">
         <span>started: {started ? <InertText value={entry.started_at} /> : NOT_RECORDED}</span>
         <span>ended: {ended ? <InertText value={entry.ended_at} /> : NOT_RECORDED}</span>
