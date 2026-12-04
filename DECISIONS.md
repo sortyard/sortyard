@@ -2381,22 +2381,45 @@ the entry's existing spec that this record requires before it is admitted.
      `helm.sh/resource-policy: keep`, as it does for the four model kinds, and the API's Role
      gets `get`, `update` and `patch` on that name through `resourceNames`
      (`charts/sortyard/templates/api.yaml`), never `create` or `delete`; the kernel gets `get`
-     on that one name for the router. The router reads the credential through the store (a
+     and `patch` on that one name for the router (`patch` only to set the binding's
+     verification mark, below). The router reads the credential through the store (a
      Secret filled after start is not mounted). *Rejected:* a namespace-wide `create` on
      Secrets (lets a compromised API mint any Secret). **Repository binding.** The slot holds
      App credentials only, and the port's `token` takes a repository, so the repository is
      bound separately: the connect step records, as non-secret metadata of the slot (a label
      or annotation on its Secret, as SY-DEC-031's generation label is), the `owner/name` of the
      repository the App was installed on (the installation GitHub reports back on the
-     callback). **Callback trust.** The callback is not trusted as given: the `state`
-     parameter is a single-use value the API issued to that signed-in session and checked on
-     return; the binding is recorded only after the API, as the new App (its own JWT), reads
-     the installation and finds it on the account that owns the repository and the repository
-     among the installation's repositories, and after GitHub's reported installer is checked
-     to be the account that created the App (the conversion's `owner`) or, for an
-     organization's App, a member of it. A callback that fails any of these binds nothing.
-     That binding is the authority the router and the checklist read; it is not a second
-     table and holds no secret. **Probe.** Check (b) of point 4 is made by the router (it holds
+     callback). **Callback trust.** The callback is not trusted as given, and it carries no
+     verified installer: GitHub's setup redirect gives an `installation_id` (and
+     `setup_action`), and an App JWT authenticates the App and names the installation's target
+     account, but neither says which GitHub user installed it. The record therefore claims no
+     installer identity and binds on three facts it can check: (i) the `state` parameter is a
+     single-use value the API issued to one signed-in owner's or admin's session and checks on
+     return, so the Sortyard principal who asked for the binding is known and audited;
+     (ii) the manifest sets `public: false`, so GitHub lets only the account that owns the App
+     (the conversion's `owner`: that user, or an owner or App manager of that organization)
+     install it, and an installation of it is GitHub's own proof that someone with that
+     account's authority installed it; (iii) as the App (its own JWT), the repository's
+     installation (`GET /repos/{owner}/{repo}/installation`) is read and must be the callback's
+     `installation_id` on the conversion's `owner` account, and a token minted for that
+     installation (`POST /app/installations/{installation_id}/access_tokens`, scoped to that
+     repository) must be granted. Both calls are already in `tests/contracts/github`'s
+     `OPERATIONS` (the lane's `token` makes them), so the strict contract still adds only the
+     conversion. A callback that fails any of these binds nothing. **Key custody on the
+     callback.** The API never reads the key back, so the API does not make check (iii): it
+     checks (i), then writes the callback's repository and `installation_id` to the slot's
+     metadata as an *unverified* candidate; the router (`sortyard.services.github_apps.Apps`,
+     in the kernel process, which already reads the key through the store to serve the port)
+     makes check (iii) with the stored key and serves the repository only once it passes,
+     marking the candidate verified (or refused, with the reason) in the same metadata. The
+     API reads only that mark, never the key; the console shows the binding as pending until
+     the mark is set. *Rejected:* the API signing the JWT on the callback (it would read the
+     key back, ending write-only custody); requesting user authorization during installation
+     to learn the installer (adds the App's OAuth client secret to the store and a user token
+     to custody, for a fact (ii) already gives); trusting `installation_id` alone (anyone could
+     post a callback naming another installation). That binding, once verified, is the
+     authority the router and the checklist read; it is not a second table and holds no
+     secret. **Probe.** Check (b) of point 4 is made by the router (it holds
      the key inside the kernel process), by minting a token for the bound repository through
      the port; the API returns only `done` and a `detail` without the key. **Port
      signature:** one added method, `convert_manifest(code: str) -> AppCredentials`, where
@@ -2424,15 +2447,29 @@ the entry's existing spec that this record requires before it is admitted.
      the one path and says to change nothing else. **Lane and admission.** Admission requires
      a lane that declares the connected repository (`src/sortyard/kernel/admission.py`). The
      chart ships one starter lane in manifest mode (`kernel.lanes`, with the build and review
-     roles the item needs); the connect step adds the repository to its declared repositories,
-     as the operator would, and the entry names that lane. The transition to a running item is
-     made by the kernel's own admission pass (SY-DEC-021), not by the console or the user; if
-     no lane declares the repository the entry stays in the backlog and checklist line (d) is
-     false, saying so. **Run binding.** The connect step is a human action by a signed-in owner
-     or admin, and it is the starter item's authorized start: the item's runs are bound to
-     that principal (SY-DEC-028 (3).4), so the starter item needs no standing start
-     authorization; later items do, as SY-DEC-028 says. Until SY-DEC-028's session cutover
-     lands, the binding is the operator token's `--on-behalf-of` human. **Model credential.**
+     roles the item needs), and the connected repository must become one of its declared
+     repositories in both processes that read lanes. Today both the API and the kernel load
+     the Helm-managed lane files from a read-only ConfigMap mount at start
+     (`charts/sortyard/templates/api.yaml`, `kernel.yaml`, `/etc/sortyard/lanes`), so the
+     console cannot add it by writing a file; how the declaration reaches both processes is an
+     open point under sy-onboard-connect-repo, and until it is settled the entry names that
+     lane and admission refuses it with the reason. **Admission trigger.** There is no
+     automatic admission pass: main admits a backlog entry only through the explicit
+     `admitBacklogEntry` operation (SY-DEC-021, SORTYARD-274; admin's or operator's), and an
+     entry merely created stays `open`. The connect step therefore, once check (b) passes,
+     creates the entry and then calls `admitBacklogEntry` on it, in the same request and as the
+     same signed-in principal; that call is the admission. If admission is refused (no lane
+     declares the repository, for one) the entry stays `open`, line (d) or (e) is false and
+     its `detail` carries the refusal, and the console offers the admit again; the user never
+     writes the entry. **Run binding.** The connect step is a human action by a signed-in
+     owner or admin, and its `admitBacklogEntry` call is the starter item's authorized start:
+     the principal who made that call is the one the item's runs are bound to (SY-DEC-028
+     (3).4), so the starter item needs no standing start authorization; later items do, as
+     SY-DEC-028 says. There is no interim path: the signed-in session, the first-owner claim
+     and run binding come from SY-DEC-028's `sy-auth-adapter-boundary`,
+     `sy-principals-acting-identities`, `sy-bootstrap-first-owner` and `sy-session-cutover`
+     (main does not implement `--on-behalf-of` today), and the build entries below that need
+     them depend on them. **Model credential.**
      SY-DEC-031 already carries a stored credential to the Job: the starter lane's provider
      templates name their kinds in `kernel.worker.providers.<p>.credentials` (Claude first:
      `["byos/claude", "byok/anthropic"]`; Codex: `["byos/codex", "byok/openai"]`), so a
@@ -2452,18 +2489,27 @@ the entry's existing spec that this record requires before it is admitted.
   4. **Onboarding state is computed, never stored.** A read,
      `GET /v1/workspaces/{workspace_id}/onboarding` (answered only for the credential
      workspace, as the credential API is), answers a checklist from existing records:
-     (a) repository connected (the `github/app` binding of point 2, or an entry of
+     (a) repository connected (the verified `github/app` binding of point 2, or an entry of
      `kernel.github.apps`, names it); (b) the App reaches it (the router mints a token for
      that one repository now, by the port's `token`; the API reports only whether it could);
      (c) a subscription or key set (the credential store's `describe`/`list` for the kinds the
      starter lane's templates name, resolved as point 3 says, with SY-DEC-031's capacity
      state: whether usable, never a value); (d) a lane exists (a lane declares the repository,
-     from the kernel's lane capability files); (e) the first item admitted (an item, past its
-     backlog entry, in a running state: the kernel's admission pass has run it); (f) the first
-     item merged (that item's pull request merged, from its `item_run`). Each line is
+     from the kernel's lane capability files); (e) the first item admitted (the starter backlog
+     entry is in the `admitted` state, recorded by its `admit` ledger Event; this stays true
+     once the item runs, merges or ends, since the kernel's merged state is terminal and is
+     not a running state); (f) the first item merged (that item's pull request merged, from
+     its `item_run`). Each line is
      `{id, done, detail}`, where `detail` never carries a credential value; a line that cannot
-     be read (GitHub down) is `done: null`, not false. Any role that can view the workspace
-     may read it; the read is audited as a read (SY-DEC-028 (4)). The console renders the list
+     be read (GitHub down) is `done: null`, not false. Any workspace-wide role that can view
+     the workspace may read it; a project-confined token (sensor, grooming agent,
+     project-scoped operator or admin) is refused 403 `project_scope`, as for every
+     workspace-wide object (`workspace_wide` in `src/sortyard/api/handlers.py`), because the
+     read selects a repository and reports a starter entry and item whatever their project,
+     and main confines such a token to its own project's items and backlog entries. The read
+     is audited as a read (SY-DEC-028 (4)). *Rejected for scope:* filtering the checklist to
+     the token's project (the onboarding path is the workspace's, run by an owner or admin;
+     a filtered answer would report "not connected" for a repository that is). The console renders the list
      and holds none of it. Because nothing is stored, nothing can be out of step with what the
      user did by hand. *Rejected:* an `onboarding` table or flags (a second copy that drifts
      when a user connects by file or deletes an item); the console's own local state (lost on
@@ -2480,7 +2526,8 @@ the entry's existing spec that this record requires before it is admitted.
      following the docs (carries context the docs omit); a scripted smoke test alone (the
      replica's smoke test already proves the install; it cannot find a missing sentence).
 - **Agrees with:** SY-DEC-022 (the router and its refusal rule are unchanged; it gains a second
-  source of Apps); SY-DEC-021 (the starter item is admitted from a backlog entry); SY-DEC-024
+  source of Apps); SY-DEC-021 (the starter item is admitted from a backlog entry, by an explicit
+  `admitBacklogEntry` call); SY-DEC-024
   (a one-file diff keeps the item's review short); SY-DEC-010 and SY-DEC-026 (the router stays
   outside the counted packages, and no line budget applies); SY-DEC-027 (the replica's smoke
   test stays the proof of install); SY-DEC-028 (workspace-shared credential, admin's write,
@@ -2503,10 +2550,15 @@ record merges). Detail an entry settles itself is listed as an open point.
 - **sy-onboard-status-api:** amend its spec to point 4:
   `GET /v1/workspaces/{workspace_id}/onboarding`, the six lines (`repository`, `app_reaches`,
   `credential`, `lane`, `first_item_admitted`, `first_item_merged`), `done` true, false or
-  null, computed from existing records, no new table; readable by any viewing role, audited as
-  a read. Add the operation to `spec/openapi.json` and its role row to PERMISSIONS.md. It reads
-  the repository binding of point 2 and asks the router for check (b); it never reads the key.
-  Line (c) uses SY-DEC-031's capacity state. Open: the exact `detail` text and the `item_run`
+  null, computed from existing records, no new table; readable by any workspace-wide viewing
+  role, a project-confined token refused 403 `project_scope` (`workspace_wide`), so no
+  repository or starter entry or item of another project is selected or reported; audited as
+  a read. Line (e) is the starter backlog entry's `admitted` state (its `admit` ledger Event),
+  not a running item state, so it stays true after the merge. Add the operation to
+  `spec/openapi.json` and its role row to PERMISSIONS.md. It reads the verified repository
+  binding of point 2 and asks the router for check (b); it never reads the key. Line (c) uses
+  SY-DEC-031's capacity state. It depends on no identity entry (it reads with today's tokens
+  and is audited as other reads are). Open: the exact `detail` text and the `item_run`
   field that says merged; how one repository is chosen when several are connected (proposed:
   the newest).
 - **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
@@ -2516,24 +2568,47 @@ record merges). Detail an entry settles itself is listed as an open point.
   template, capacity, Settings › API keys and Subscriptions); the router reading the store as
   well as `kernel.github.apps`, the file winning on a tie; the chart's manifest mode (kernel
   starts with no App; empty kept Secret; API Role of get, update and patch by name; kernel
-  `get` by name); the repository binding stored as slot metadata; the conversion an admin's
-  (403 `role` for an operator, `project_scope` for a confined token) and audited. It depends on
-  sy-secret-store (merged, #127). Open: the manifest's permission list, the callback route,
-  the state parameter's storage and lifetime, how the installer's login and organization
-  membership are read for the callback-trust check, when the router re-reads the store (per
-  call or on change), the error codes when the code is expired or reused, the metadata's exact
-  label or annotation name.
+  `get` and `patch` by name); the manifest's `public: false`; the repository binding stored as
+  slot metadata, written by the API as an unverified candidate after the `state` check and
+  verified by the router in the kernel with the stored key (the repository's installation is
+  the callback's `installation_id` on the conversion's `owner`, and a token for it is
+  granted), the API reading only the verification mark and never the key; no installer
+  identity is claimed (the setup redirect and the App JWT carry none), and the strict GitHub
+  contract adds only the conversion, since the verification uses
+  `GET /repos/{owner}/{repo}/installation` and
+  `POST /app/installations/{installation_id}/access_tokens`, already in `OPERATIONS`; the
+  conversion an admin's (403 `role` for an operator, `project_scope` for a confined token) and
+  audited. It depends on sy-secret-store (merged, #127), and on SY-DEC-028's
+  `sy-auth-adapter-boundary` (the signed-in session the `state` is issued to) and
+  `sy-two-party-audit` (`actor` and `on_behalf_of` on the audit). Open: the manifest's
+  permission list, the callback route, the state parameter's storage and lifetime, how the
+  API learns the router's verification mark and probe answer (the channel from API to the
+  kernel process), when the router re-reads the store (per call or on change), the error
+  codes when the code is expired or reused or the verification fails, the metadata's exact
+  label or annotation names.
 - **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
   App's installation on the repository (GitHub's own install page, the link the console shows),
   and then check (b) of point 4; it is an owner's or admin's action, and it is the starter
   item's authorized start (the item's runs bind to that principal, SY-DEC-028 (3).4). It
   enables the first repository from the stored credential (the install on the repository, the
-  binding), adds the repository to the starter lane's declared repositories, makes the starter
-  backlog entry of point 3 only when the repository is connected, and names that lane in the
-  entry; the kernel's admission pass (SY-DEC-021) admits it. Drop any wording about a
-  hand-made App or a personal access token. Open: the repository's base branch and risk-tier
-  defaults, how a repository with branch protection that requires a review is handled, how
-  the start binding is carried on the backlog entry before admission.
+  binding), makes the starter backlog entry of point 3 only when the repository is connected,
+  names the starter lane in the entry, and then calls `admitBacklogEntry` on it in the same
+  request as the same signed-in principal: that explicit call is the admission and carries
+  the authorized start (no automatic admission pass exists); a refused admission leaves the
+  entry `open` with the reason on the checklist, and the console offers the admit again. Drop
+  any wording about a hand-made App, a personal access token or an `--on-behalf-of` interim
+  binding. It depends on sy-onboard-github-app-manifest and sy-onboard-first-item, and on
+  SY-DEC-028's `sy-principals-acting-identities` (run binding to the principal),
+  `sy-bootstrap-first-owner` (the first owner exists to act) and `sy-session-cutover` (the
+  signed-in session that makes the call). Open: how the connected repository's declaration
+  in the starter lane reaches both the API and the kernel, which today load Helm-managed lane
+  files from a read-only ConfigMap mount at start (options to weigh: the console asking the
+  user to run `helm upgrade` with the repository added, which counts against the bar; a lane
+  source the processes re-read from the store or database; a starter lane that admits any
+  repository with a verified `github/app` binding), and whether either process needs a
+  restart to see it; the project the starter entry is made in; the repository's base branch
+  and risk-tier defaults; how a repository with branch protection that requires a review is
+  handled.
 - **sy-onboard-first-item:** amend its spec to point 3: the item adds `SORTYARD.md` and
   changes nothing else; its checks are the repository's own; it is admitted from a backlog
   entry (SY-DEC-021) at the lowest risk tier; the starter lane's provider templates name
@@ -2551,18 +2626,21 @@ record merges). Detail an entry settles itself is listed as an open point.
   manifest flow (a form post to GitHub, shown to an owner or admin only), holds no onboarding
   state, and handles `done: null` as "cannot tell"; line (c) links to Settings › Subscriptions
   (SY-DEC-033) and Settings › API keys. It also shows the state before any App (manifest
-  mode). It depends on sy-onboard-status-api and sy-onboard-github-app-manifest, and on
-  SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
+  mode) and a binding pending until the router's verification mark is set. It depends on
+  sy-onboard-status-api, sy-onboard-github-app-manifest and sy-onboard-connect-repo, on
+  SY-DEC-028's `sy-session-cutover` (the owner or admin it shows the flow to is a signed-in
+  session), and on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
 - **sy-onboard-quickstart-doc:** amend its spec: one page, written to point 1's four steps and
   stating the 15-minute bar as provisional until sy-onboard-goldfish; it links
   `docs/install.md` and does not repeat it; it starts from an install with no App (manifest
-  mode) and includes the first owner's sign-in (SY-DEC-028's claim code). Open: whether to say
+  mode) and includes the first owner's sign-in (SY-DEC-028's claim code), so it depends on
+  SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover` being merged. Open: whether to say
   to pre-pull images (the clock still includes them); which provider the page leads with.
 - **sy-onboard-goldfish:** amend its spec to point 5: the run follows only the public docs,
   records per-step time, total continuous wall time from `helm install` returning to the merge
   and which of met, missed or not reached it is, and friction, and writes
   `docs/goldfish/onboarding.md`; it is the last of the seven and depends on all the others
-  merged. Its finding states the measured figure, and the bar is replaced by it in a
+  merged, and on SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover`. Its finding states the measured figure, and the bar is replaced by it in a
   follow-on record. Open: which agent and model, the cluster to use, the fresh test
   repository's setup (CI conditions of sy-onboard-first-item), the identity provider the
   first-owner sign-in uses on a fresh install.
