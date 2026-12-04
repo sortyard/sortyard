@@ -71,6 +71,7 @@ from sortyard.lane.jobs import (
     TOKEN_KEY,
     Jobs,
 )
+from sortyard.lane.mask import masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -545,14 +546,16 @@ def _bounded(entries: Any) -> list[Any]:
 def review_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
     """The review's verdict as the reviewing stay keeps it (SY-REVIEW-VERDICT-RECORDED): for an
     approve what the reviewer checked and its evidence, for findings the findings; bounded, and
-    marked as the worker's output (what an agent wrote, not something Sortyard checked)."""
+    marked as the worker's output (what an agent wrote, not something Sortyard checked). The
+    worker redacts only the secrets it was named, so credential-shaped text left in it (one the
+    agent came by as it ran) is masked here too, before the item, its Event or an API keeps it."""
     if result.get("outcome") == "approved":
         said = {"verdict": "approve", **{k: _bounded(result.get(k)) for k in VERDICT_PARTS}}
     else:
         said = {"verdict": "findings", "findings": _bounded(result.get("findings"))}
     if isinstance(result.get("dropped"), int) and result["dropped"]:
         said["dropped"] = result["dropped"]
-    return {**said, "source": WORKER_OUTPUT}
+    return {**masked(said), "source": WORKER_OUTPUT}
 
 
 class Launcher:

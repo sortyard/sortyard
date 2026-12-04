@@ -618,6 +618,11 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     nul = result("approved", checked=["a\u0000b"], evidence=[{"x\u0000": "y\u0000"}], redacted=True)
     held = outcome_of("reviewing", nul, 0.0)["detail"]["verdict"]  # type: ignore[index]
     assert held["checked"] == ["ab"] and held["evidence"] == [{"x": "y"}]
+    # A credential the worker was not named (one the agent came by as it ran) is masked too.
+    leaked = "ghp_" + "a" * 36
+    shown = result("approved", checked=[f"token={leaked}"], evidence=[leaked], redacted=True)
+    masked = outcome_of("reviewing", shown, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert leaked not in json.dumps(masked) and masked["evidence"] == ["***"]
     # A result without the mark that its worker redacted the answer (a lane pinned to a worker
     # image from before redaction) has its outcome observed, but no verdict kept: it could
     # show a lane secret or a model credential through the API.
