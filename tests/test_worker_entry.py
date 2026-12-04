@@ -1387,6 +1387,8 @@ def test_a_verdict_word_with_a_nul_in_it_is_not_made_an_approval(redacted: bool)
         json.dumps({"verdict": "approve", **evidence}).replace("approve", "appr\x00ove"),
         json.dumps({"verdict": "approve", **evidence}).replace(",", ",\x00", 1),
         json.dumps({"verdict": "approve", **evidence}) + "\n\x00\n",
+        json.dumps({"verdict": "approve", "findings": "\x00\x00", **evidence}),
+        json.dumps({"verdict": "approve", "findings": ["\x00"], **evidence}),
         json.dumps({"verdict": "verify", "fixed": {}, "new": [], "evidence": ["ran"]}).replace(
             "verify", "ver\x00ify"
         ),

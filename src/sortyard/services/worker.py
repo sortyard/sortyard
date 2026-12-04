@@ -484,7 +484,11 @@ def _redact_said(
     if isinstance(node, str):
         if node in PROTOCOL.get(field, ()):
             return node
-        node = node.replace("\x00", "")
+        given, node = node, node.replace("\x00", "")
+        if given and not node:
+            # A string of NULs alone is still text the worker reads as a value (an approve
+            # whose findings are "\u0000" is no approval): it never becomes an empty one.
+            return WITHHELD
         if node in PROTOCOL.get(field, ()):
             # Not the word as the answer gave it (`appr\u0000ove` is no verdict): what the
             # worker reads of the answer must not become one by redaction.
