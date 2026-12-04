@@ -942,3 +942,20 @@ def test_a_claim_rule_cannot_name_a_registered_token_claim() -> None:
             EvidenceRule.parse(
                 {"rule": "claim", "provider": "workos", "claim": claim, "values": ["x"]}
             )
+
+
+def test_oidc_refusal_never_repeats_an_unverified_header_secret(issuer: Issuer) -> None:
+    # A token endpoint may echo a submitted credential into the ID token's header: neither an
+    # unregistered alg nor any kid is repeated in the refusal.
+    provider = adapter(issuer, MFA)
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now, "exp": now + 60}
+    claims |= {"nonce": "n", "amr": ["mfa"]}
+    secret = "auth-code-SECRET-1234"
+    body = oidc_issuer.b64(json.dumps(claims).encode())
+    for header in ({"alg": secret, "kid": "k1"}, {"alg": "RS256", "kid": secret}):
+        encoded = oidc_issuer.b64(json.dumps(header).encode())
+        with pytest.raises(AuthRefused) as caught:
+            provider.verify_id_token(f"{encoded}.{body}.{oidc_issuer.b64(b'x')}", nonce="n")
+        assert secret not in caught.value.reason
+        assert secret not in str(caught.value)

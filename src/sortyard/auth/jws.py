@@ -26,6 +26,13 @@ _DIGESTS: dict[str, tuple[str, bytes]] = {
     "RS512": ("sha512", bytes.fromhex("3051300d060960864801650304020305000440")),
 }
 SUPPORTED = frozenset(_DIGESTS)
+# The JWS algorithm names RFC 7518 section 3.1 registers. A token header is unverified and the
+# issuer's token endpoint may echo a submitted credential into it, so a refusal repeats its `alg`
+# only when it is one of these names and never repeats its `kid`.
+REGISTERED_ALGORITHMS = frozenset(
+    {"none"}
+    | {f"{family}{bits}" for family in ("HS", "RS", "ES", "PS") for bits in ("256", "384", "512")}
+)
 MIN_RSA_BITS = 2048
 
 
@@ -110,9 +117,12 @@ def verify(
     alg = header.get("alg")
     allowed = set(algorithms) & SUPPORTED
     if not isinstance(alg, str) or alg not in allowed:
+        named = (
+            repr(alg) if isinstance(alg, str) and alg in REGISTERED_ALGORITHMS else "(unregistered)"
+        )
         raise AuthRefused(
             "invalid_token",
-            f"token algorithm {alg!r} is not allowed ({', '.join(sorted(allowed))})",
+            f"token algorithm {named} is not allowed ({', '.join(sorted(allowed))})",
         )
     if "crit" in header:
         raise AuthRefused("invalid_token", "the token names critical header parameters")
@@ -127,7 +137,9 @@ def verify(
         and (kid is None or key.get("kid") == kid)
     ]
     if not candidates:
-        raise AuthRefused("unknown_key", f"no signing key in the issuer's key set for kid {kid!r}")
+        raise AuthRefused(
+            "unknown_key", "no signing key in the issuer's key set for the token's kid"
+        )
     if kid is None and len(candidates) > 1:
         raise AuthRefused("invalid_token", "the token names no kid and the key set has several")
     if not rsa_verify(alg, candidates[0], signing_input, signature):
