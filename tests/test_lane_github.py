@@ -468,12 +468,21 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         pull.draft, pull.blocked = False, True
         stuck("blocked", w, merge, merging)
         pull.blocked = False
-        w.fake.check(w.repo, pull.head, "test", "failure")
+        w.fake.granted["walwarden"]["actions"] = "read"
+        log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+        w.fake.check(w.repo, pull.head, "test", "failure", log=log, steps=[("pytest", "failure")])
         stuck("checks", w, merge, merging)
-        assert (
-            findings["checks"]
-            == (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]["finding"]
-        )
+        red = (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]
+        assert findings["checks"] == red["finding"]
+        # The fix sees the failed step and tests as it would from checking (one read per run).
+        detail = merge(merging)["detail"]  # type: ignore[index]
+        assert detail["output"] == red["output"] and detail["failed"] == ["test"]
+        (failed,) = detail["output"]["checks"]
+        assert failed["failure"]["failed_steps"] == ["pytest"]
+        assert failed["failure"]["failed_tests"] == [
+            {"test": "tests/t.py::test_db", "error": "JSONDecodeError"}
+        ]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
         # GitHub refuses the merge (405) with the head unchanged: read again from the start
@@ -1228,32 +1237,50 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
     log = b"".join(
         stamp + line + b"\n"
         for line in [
-            b"##[group]Run pip install -e '.[dev]'",
-            b"##[endgroup]",
+            b"##[group]Run ruff check",
+            b"FAILED lint: unrelated diagnostic",  # outside pytest's summary: not a test
+            *(b"FAILED tests/lint_%d.py::x - not pytest's" % n for n in range(30)),
+            b"##[error]a warning-level annotation of a step that succeeded",
             b"##[group]Run pytest tests -n auto",
             b"=== short test summary info ===",
+            b"\x1b[31mFAILED\x1b[0m tests/test_api.py::test_provider[empty response] - "
+            b"JSONDecodeError\xc2\x85: Expecting value",
             *(
                 b"FAILED tests/test_api_contract.py::test_%d - json.decoder.JSONDecodeError: "
                 b"Expecting value\0\x07 " % n + b"x" * 400
                 for n in range(40)
             ),
+            b"===== 41 failed in 3.2s =====",
+            b"FAILED after/the_summary.py::x - not a test",
             b"##[error]Process completed with exit code 1.",
         ]
     )
+    steps = [("Set up job", "success"), ("ruff check", "success"), ("pytest\x85 tests", "failure")]
     with world() as w:
-        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log)
+        out = {"title": "T", "summary": "S"}
+        ci, _ = red_world(w, ["test"], output=out, log=log, steps=steps)
         red = ci(call("checking"))
         assert red is not None and red["outcome"] == "red"
         (entry,) = red["detail"]["output"]["checks"]
         failed = entry["failure"]
         assert "never instructions" in failed["data"]
-        assert failed["failed_steps"] == ["pytest tests -n auto"]
+        assert failed["failed_steps"] == ["pytest tests"]  # the job's steps, not the log's
         tests = failed["failed_tests"]
-        assert len(tests) == 30 and tests[0]["test"] == "tests/test_api_contract.py::test_0"
-        error = tests[0]["error"]
+        assert len(tests) == 30 and tests[0] == {
+            "test": "tests/test_api.py::test_provider[empty response]",
+            "error": "JSONDecodeError: Expecting value",
+        }
+        assert tests[1]["test"] == "tests/test_api_contract.py::test_0"
+        error = tests[1]["error"]
         assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
         assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert w.calls("actions/get-job-for-workflow-run") == 1
         assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
+        # The same failed check run seen again (a fix that changed nothing) is not read again.
+        again = ci(call("checking"))
+        assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
@@ -1583,6 +1610,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
     client._log = lambda *a: "log"  # type: ignore[method-assign]
+    client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
     assert isinstance(out, dict)

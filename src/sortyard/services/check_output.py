@@ -58,14 +58,18 @@ ENTRY = (CAP - WRAP) // ENTRIES  # bytes of one entry, as JSON, when the names l
 # the conclusion. Below `LEAST` bytes an entry, the field is one line saying so (`NO_ROOM`).
 FRAME, NAME, CONCLUSION, TITLE, SUMMARY, FAILURE = 400, 1_000, 100, 1_000, 2_400, 12_000
 LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
-# What an entry's `failure` names, parsed from its job log (sy-fix-finding-failing-tests): the
-# steps that failed (a `##[group]Run` step followed by `##[error]`) and pytest's short summary
-# lines (`FAILED <id> - <error>`), at most `TESTS` of them, each line at most `LINE` characters
-# with control characters removed. A failure a share cannot hold whole loses its last tests.
-TESTS, STEPS, LINE = 30, 5, 300
+# What an entry's `failure` names (sy-fix-finding-failing-tests): the steps its job's steps say
+# failed, and the `FAILED <id> - <error>` lines of pytest's short test summary in its log, at most
+# `TESTS` of them, each line at most `LINE` characters, with ANSI sequences and C0 and C1 control
+# characters removed. A failure a share cannot hold whole loses its last tests. A check run's
+# reads are kept (the last `READS` runs), so a run seen again is not read again.
+TESTS, STEPS, LINE, READS = 30, 5, 300, 64
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
-CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-FAILED_TEST = re.compile(r"^FAILED (\S+)(?: - (.*))?$")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
+FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
+STEP_FAILED = ("failure", "timed_out")
 LEAST = 1_000
 NO_ROOM = "check output left out: the failed checks' names leave it no room under the cap"
 # Seconds held back from the deadline for a request's name lookup, which takes no timeout (the
@@ -186,20 +190,24 @@ def clip(text: object, room: int, tail: bool = False) -> str:
     return "[cut] " + text[len(text) - low :] if tail else text[:low] + " [cut]"
 
 
-def failure(log: str) -> dict[str, Any]:
-    """The failed steps and pytest's failed tests (id, first error line) in a job's log."""
-    steps: list[str] = []
+def clean(text: object) -> str:
+    """`text` without ANSI sequences or control characters, stripped."""
+    return CONTROL.sub("", ANSI.sub("", str(text))).strip()
+
+
+def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
+    """The failed `steps` (by name) and pytest's failed tests (id, first error line) in the
+    short test summary of a job's `log`."""
     tests: list[dict[str, str]] = []
-    step = ""
+    summary = False
     for raw in log.split("\n"):
-        line = CONTROL.sub("", STAMP.sub("", raw.replace("\0", ""))).strip()
-        if line.startswith("##[group]Run "):
-            step = line.removeprefix("##[group]Run ")[:LINE]
-        elif line.startswith("##[error]") and step and step not in steps and len(steps) < STEPS:
-            steps.append(step)
-        elif (found := FAILED_TEST.match(line)) and len(tests) < TESTS:
+        line = clean(STAMP.sub("", clean(raw)))
+        if line.startswith("="):  # pytest's section rules: the summary runs to the next
+            summary = bool(SUMMARY_HEAD.match(line))
+        elif summary and (found := FAILED_TEST.match(line)) and len(tests) < TESTS:
             tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
-    return {"data": DATA, "failed_steps": steps, "failed_tests": tests}
+    named = [clean(step)[:LINE] for step in steps][:STEPS]
+    return {"data": DATA, "failed_steps": named, "failed_tests": tests}
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
@@ -260,6 +268,10 @@ def field(entries: list[dict[str, Any]], more: int) -> dict[str, Any]:
 
 
 class CheckOutput(HttpGitHub):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._reads: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
+
     def failed_output(
         self, token: Token, repository: str, sha: str, names: Sequence[str], call: Payload
     ) -> dict[str, Any] | str:
@@ -303,9 +315,7 @@ class CheckOutput(HttpGitHub):
                     raise GitHubError(0, "GET", "", "the check run could not be read")
                 if not run.get("failed"):  # rerun since the verdict: its log is not the failure's
                     raise GitHubError(0, "GET", "", "the check no longer fails")
-                logs = self._logs_token(repository, deadline)
-                whole = self._log(logs, repository, int(run["id"]), deadline)
-                text, failed_now = self._tail(whole), failure(whole)
+                text, failed_now = self._job_read(repository, int(run["id"]), deadline)
             except FAILED as error:
                 failed_now = None
                 text = why(error)
@@ -313,6 +323,20 @@ class CheckOutput(HttpGitHub):
                     run = {"output": {"title": text, "summary": ""}}
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
+
+    def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, dict[str, Any]]:
+        """A failed check run's log tail and `failure`, read from its job once (`READS`)."""
+        if (done := self._reads.get((repository, job))) is not None:
+            return done
+        logs = self._logs_token(repository, deadline)
+        said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
+        steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
+        named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
+        whole = self._log(logs, repository, job, deadline)
+        done = self._reads[(repository, job)] = (self._tail(whole), failure(whole, named))
+        while len(self._reads) > READS:
+            self._reads.pop(next(iter(self._reads)))
+        return done
 
     def _left(self, deadline: float) -> float:
         """The socket timeout of one request: the time left, at most the client's (none: error)."""
