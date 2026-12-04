@@ -1260,6 +1260,7 @@ class _Log:
         # outside the basic plane.
         self._longest = ESCAPED_WIDEST * max((len(form) for form in self._forms), default=0)
         self._lock, self._streams = threading.Lock(), list[_Stream]()
+        self._whole = _Stream(self)  # the log as written: every stream's pieces in order
         self.readers = list[threading.Thread]()
         if not complete:
             self._emit("the agent command's output is withheld: not every secret was read\n")
@@ -1279,33 +1280,41 @@ class _Log:
         if not self._complete:
             return
         with self._lock:
-            # What was written already is searched again with what is new (`seen`), never
-            # written again: a secret that began in it and ends in what is new is found whole.
-            seen = len(stream.written)
-            text = (
-                stream.written
-                + stream.pending
-                + stream.decoder.decode(data, final=final).replace("\x00", "")
+            redacted = self._redacted(
+                stream, stream.decoder.decode(data, final=final).replace("\x00", ""), final
             )
-            plain, starts, ends = _unescaped(text)
-            escaped = [(starts[a], ends[b - 1]) for a, b in _spans(plain, self._forms)]
-            spans = _merged([*_spans(text, self._forms), *escaped])
-            if final:
-                cut = len(text)
-            else:
-                # An escape still to be completed holds back what before it could start a
-                # secret together with the character it will be.
-                begun = _escape_begun(text, starts)
-                before = starts.index(begun)
-                started = min(
-                    self._started(text),
-                    starts[self._started(plain)],
-                    starts[self._started(plain[:before])],
-                )
-                cut = max(self._cut(spans, started), seen)
-            stream.pending = text[cut:]
-            stream.written = text[:cut][-self._longest :] if self._longest else ""
-            self._emit(_masked(text, spans, "***", seen, cut))
+            # What each stream lets through is searched again as the log has it, every
+            # stream's pieces in the order they are written (`_whole`): parts of a secret from
+            # two processes, each plain in its own stream, are never written next to each other
+            # whole. It is ended only once every stream is (`close`).
+            self._emit(self._redacted(self._whole, redacted, False))
+
+    def _redacted(self, stream: _Stream, new: str, final: bool) -> str:
+        """`new`, come on `stream`, with what of it and of what the stream held back can now
+        be written, every secret in it masked; the rest is held back on `stream`."""
+        # What was written already is searched again with what is new (`seen`), never
+        # written again: a secret that began in it and ends in what is new is found whole.
+        seen = len(stream.written)
+        text = stream.written + stream.pending + new
+        plain, starts, ends = _unescaped(text)
+        escaped = [(starts[a], ends[b - 1]) for a, b in _spans(plain, self._forms)]
+        spans = _merged([*_spans(text, self._forms), *escaped])
+        if final:
+            cut = len(text)
+        else:
+            # An escape still to be completed holds back what before it could start a
+            # secret together with the character it will be.
+            begun = _escape_begun(text, starts)
+            before = starts.index(begun)
+            started = min(
+                self._started(text),
+                starts[self._started(plain)],
+                starts[self._started(plain[:before])],
+            )
+            cut = max(self._cut(spans, started), seen)
+        stream.pending = text[cut:]
+        stream.written = text[:cut][-self._longest :] if self._longest else ""
+        return _masked(text, spans, "***", seen, cut)
 
     def _started(self, text: str) -> int:
         """Where the end of `text` that could be the start of a secret begins."""
@@ -1339,6 +1348,9 @@ class _Log:
             reader.join(max(until - time.monotonic(), 0))
         for stream in list(self._streams):
             self._put(stream, b"", final=True)
+        if self._complete:
+            with self._lock:
+                self._emit(self._redacted(self._whole, "", True))
 
 
 class _Stream:

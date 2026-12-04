@@ -1994,6 +1994,46 @@ def test_another_writers_errors_between_do_not_split_a_secret_in_the_log(
     assert "sk-split" not in printed.text and "SECRET" not in printed.text, printed.text
 
 
+def test_parts_of_a_secret_from_two_writers_are_not_written_whole_in_the_log() -> None:
+    """Each stream is redacted on its own, and the log as written (every stream's pieces in
+    order) again: the start of a secret one process prints and its end another prints, each
+    held back as what could start a secret until the streams end, are not written next to each
+    other plain."""
+    code = (
+        "import subprocess, sys\n"
+        "sys.stdout.write('key sk-split-'); sys.stdout.flush()\n"
+        "subprocess.run([sys.executable, '-c',\n"
+        "    'import sys; sys.stdout.write(\"SECRET-tail\"); sys.stdout.flush()'])\n"
+    )
+    printed = _Printed()
+    log = entry._Log(["sk-split-SECRET-tail", "SECRET-tail-more"], True, printed)
+    with entry.AttestedOutput(echo=log.stream) as output:
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
+        output.collect(child, timeout=60)
+    assert child.wait() == 0
+    log.close()
+    assert printed.text == "key ***", printed.text
+
+
+def test_parts_of_a_secret_on_the_output_and_the_errors_are_not_written_whole_in_the_log(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The start of a secret printed to the command's errors and its end to its output, each
+    held back until the streams end, are not written next to each other plain in the log they
+    share."""
+    code = (
+        "import sys, time\n"
+        "sys.stderr.write('key sk-split-'); sys.stderr.flush(); time.sleep(0.5)\n"
+        "sys.stdout.write('SECRET-tail'); sys.stdout.flush()\n"
+    )
+    printed = _Printed()
+    log = entry._Log(["sk-split-SECRET-tail", "SECRET-tail-more"], True, printed)
+    code_, _ = entry._run([sys.executable, "-c", code], "", tmp_path, dict(os.environ), log)
+    assert code_ == 0
+    log.close()
+    assert printed.text == "key ***", printed.text
+
+
 def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_branch_has(
     tmp_path: pathlib.Path,
 ) -> None:
