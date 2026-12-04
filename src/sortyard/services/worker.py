@@ -209,13 +209,21 @@ def scrub(text: str, token: str) -> str:
     return text
 
 
+def _member_values(pairs: list[tuple[str, Any]]) -> list[Any]:
+    """A JSON object read as its members' values, each one a duplicate name gives included."""
+    return [value for _, value in pairs]
+
+
 def _pieces(value: str) -> set[str]:
     """The pieces of a secret's value that are redacted: the value, each of its lines, and when
     it is JSON (a credentials file) every string in it and each of that string's lines (a PEM
-    key's) and every number in it, as far as each is long enough."""
+    key's) and every number in it, under a member name given twice each value it is given, as far
+    as each is long enough."""
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
-        stack: list[Any] = [json.loads(value)]
+        # Every member's value, a duplicate name's earlier ones too: a reader of the file may
+        # take any of them, so none is dropped as a dict would drop it.
+        stack: list[Any] = [json.loads(value, object_pairs_hook=_member_values)]
     except (ValueError, RecursionError):
         # Not JSON, or nested deeper than Python parses: it is redacted as text (its lines).
         stack = []

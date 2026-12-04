@@ -1384,6 +1384,11 @@ def test_a_numeric_credential_in_a_secret_file_is_inventoried() -> None:
     assert "8675309112233" in entry._pieces(json.dumps({"pin": 8675309112233, "f": 1.5}))
 
 
+def test_every_value_of_a_member_name_a_credentials_file_repeats_is_inventoried() -> None:
+    pieces = entry._pieces('{"token": "first-secret-1", "token": "second-secret-2", "n": 4242}')
+    assert {"first-secret-1", "second-secret-2", "4242"} <= pieces
+
+
 def test_a_lone_surrogate_in_a_credentials_file_does_not_stop_the_worker(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
