@@ -232,7 +232,7 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert green["detail"]["head"] == landed and pull.updates == 1
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
-        # changed nothing is told apart by the repeat-finding limit of fixing.
+        # changed nothing sees that finding come back in its history (SY-DEC-034).
         w.fake.check(w.repo, landed, "pr-tests", "failure")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
@@ -987,8 +987,8 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
 def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
     """The item workflow takes the adapters' answers: a look that found nothing leaves the stay
-    open for a later report, an approval is merged once, and a red that repeats ends in a
-    decision."""
+    open for a later report, an approval is merged once, and a red that repeats after a fix
+    ends in a decision, by the fixer's stuck (SY-DEC-034)."""
     events: list[Mapping[str, Any]] = []
     calls: list[Mapping[str, Any]] = []
 
@@ -1001,6 +1001,11 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             if asked["state"] == "building":
                 w.open(asked["item"])
                 return {"outcome": "built"}
+            # A fixer that ends the loop on evidence: once its fix was followed by the finding
+            # it is given again, it is stuck (SY-DEC-034).
+            now = asked["detail"].get("finding")
+            if any(r["state"] == "fixing" and r.get("finding") == now for r in asked["history"]):
+                return {"outcome": "stuck", "detail": {"reason": "the same red after a fix"}}
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
             w.fake.check(w.repo, head, "test", "failure")
@@ -1126,8 +1131,8 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert states("ITEM-1")[-4:] == ["checking", "reviewing", "merging", "merged"]
         assert one.merged and one.merges == 1 and again is not None and again["outcome"] == "merged"
         assert one.merge_sha in w.repo.commits
-        # ITEM-2: red, a fix, the same red: the second stay in fixing dispatched no one and
-        # went to the decision, on the finding the adapter gave.
+        # ITEM-2: red, a fix, the same red: the second fix saw the first in its history,
+        # answered stuck, and the item went to the decision with its reason.
         assert states("ITEM-2")[3:] == [
             "checking",
             "fixing",
@@ -1137,7 +1142,10 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             "waiting",
         ]
         fixes = [c for c in calls if c["item"] == "ITEM-2" and c["state"] == "fixing"]
-        assert len(fixes) == 1 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert len(fixes) == 2 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "fixed"]
+        (stuck,) = [e for e in events if e["item"] == "ITEM-2" and e["cause"] == "decision"]
+        assert stuck["decision"]["question"]["detail"]["reason"] == "the same red after a fix"
         assert not w.repo.pull_of("sortyard/ITEM-2").merged
         # ITEM-3: `moved` took it from merging back to checking, as the state table says.
         assert states("ITEM-3")[3:] == [
