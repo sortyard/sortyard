@@ -877,6 +877,25 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
 
+def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_keeps_it() -> None:
+    """The worker drops a NUL from what it keeps and makes a finding's key a slug: a secret
+    split by a NUL, or written in another case or with other separators in a key, is redacted
+    as it would be kept, so neither step can join it again (SY-REVIEW-VERDICT-RECORDED)."""
+    hidden = ["hunter2-SECRET"]
+    approve = {"verdict": "approve", "checked": ["a hunter2-SEC\x00RET"], "evidence": ["ran"]}
+    result = entry._verdict(entry.redact_answer(json.dumps(approve), hidden), "abc")
+    assert result["checked"] == ["a ***"], result
+    raw = entry.redact_answer("hunter2-\x00SECRET\n" + json.dumps(approve), hidden)
+    assert "SECRET" not in raw.replace("\x00", ""), raw
+    said = {
+        "verdict": "findings",
+        "findings": [{"key": "x" * 75 + " HUNTER2_secret", "text": "t\x00"}],
+    }
+    result = entry._verdict(entry.redact_answer(json.dumps(said), hidden), "abc")
+    assert "hunter2" not in json.dumps(result).lower(), result
+    assert result["findings"][0]["key"].startswith("x" * 75 + "-red"), result
+
+
 def test_redact_removes_a_secret_inside_encoded_text() -> None:
     """A secret inside a larger base64 text (a Basic header), percent-encoded or as hex is
     removed too."""

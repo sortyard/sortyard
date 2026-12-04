@@ -280,18 +280,33 @@ PROTOCOL = {
 }
 
 
+def _slug(key: str, limit: int | None = 80) -> str:
+    """A finding's key as a result carries it: lower case, each run of other characters a
+    hyphen, at most `limit` characters (`None`: uncut)."""
+    return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:limit]
+
+
 def _redact_said(node: Any, values: Sequence[str], field: str = "") -> Any:
     """The parsed last line of an answer with every string in it redacted, except a protocol
-    word in its field (`PROTOCOL`). A finding's key is redacted to a word that stays a slug.
-    Object keys are left: the worker reads only the ones it knows, and forwards none."""
+    word in its field (`PROTOCOL`). Each string is redacted as the worker keeps it, so that
+    nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
+    and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
+    a slug. Object keys are left: the worker reads only the ones it knows, and forwards none."""
     if isinstance(node, Mapping):
         return {name: _redact_said(item, values, str(name)) for name, item in node.items()}
     if isinstance(node, list):
         return [_redact_said(item, values, field) for item in node]
     if isinstance(node, str):
+        node = node.replace("\x00", "")
         if node in PROTOCOL.get(field, ()):
             return node
-        return redact(node, values, "redacted" if field == "key" else "***")
+        if field == "key":
+            # Slugged uncut, so that no cut leaves a piece of a secret behind.
+            slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
+            hidden = sorted({*values, *slugs}, key=len, reverse=True)
+            slugged = _slug(redact(node, values, "redacted"), None)
+            return _slug(redact(slugged, hidden, "redacted"), None)
+        return redact(node, values)
     return node
 
 
@@ -301,6 +316,7 @@ def redact_answer(answer: str, values: Sequence[str]) -> str:
     protocol word left as it is, then written again (whole-text redaction could turn a finding
     of kind `security` into an ordinary one when a secret's value is that word). Every other
     line is redacted as text."""
+    answer = answer.replace("\x00", "")  # as the worker drops a NUL
     lines = answer.splitlines()
     filled = [n for n, line in enumerate(lines) if line.strip()]
     last = filled[-1] if filled else -1
@@ -424,7 +440,7 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     `limit` characters, and its kind when that is one that blocks a verify round."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
-    slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
+    slug = _slug(key) if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": text.strip()[:limit]}
