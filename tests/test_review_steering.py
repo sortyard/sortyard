@@ -68,7 +68,7 @@ def test_an_approve_verdict_without_its_checked_findings_evidence_is_not_read_as
 def test_an_approve_verdict_with_what_it_checked_and_ran_is_an_approval() -> None:
     """With both lists, an approve is an approval."""
     verdict = {"verdict": "approve", "checked": CHECKED, "evidence": EVIDENCE}
-    assert entry._verdict("Read it.\n" + json.dumps(verdict), HEAD) == {
+    assert entry._verdict("Read it.\n" + json.dumps(verdict), HEAD, None, True) == {
         "outcome": "approved",
         "head": HEAD,
         "checked": CHECKED,

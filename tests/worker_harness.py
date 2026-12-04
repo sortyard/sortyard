@@ -251,7 +251,13 @@ def worker_env(
     }
     trusted = {**shared, "SORTYARD_STATE": str(root / "state")}
     # A lane secret the agent is meant to have: only the GitHub token is withheld.
-    untrusted = {**shared, "MODEL_API_KEY": "model-key-for-the-agent"}
+    # It is named to the agent's entry point as the launcher names it, to be redacted.
+    untrusted = {
+        **shared,
+        "MODEL_API_KEY": "model-key-for-the-agent",
+        "SORTYARD_SECRET_NAMES": "MODEL_API_KEY",
+        "SORTYARD_SECRET_FILES": "",
+    }
     if token_in == "file":
         (root / "token").write_text(token + "\n")
         trusted["SORTYARD_GITHUB_TOKEN_FILE"] = str(root / "token")

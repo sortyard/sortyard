@@ -367,9 +367,13 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
     return done.stdout.strip()
 
 
-def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> dict[str, Any]:
+def _verdict(
+    answer: str, head: str, recorded: Sequence[str] | None = None, redacted: bool = False
+) -> dict[str, Any]:
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
-    keys of the recorded findings (a verify round's brief names them) it is a verify result."""
+    keys of the recorded findings (a verify round's brief names them) it is a verify result.
+    It carries `REDACTED` only when `redacted`: the answer had the secrets the launcher named
+    removed from it (a launcher from before redaction names none)."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
@@ -382,7 +386,7 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
-        return _approval(verdict, head)
+        return _approval(verdict, head, redacted)
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
@@ -391,8 +395,9 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
-        REDACTED: True,
     }
+    if redacted:
+        result[REDACTED] = True
 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
@@ -405,7 +410,7 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
     return result
 
 
-def _approval(verdict: Mapping[str, Any], head: str) -> dict[str, Any]:
+def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> dict[str, Any]:
     """An approve's result: what the reviewer checked and its evidence go with it, so the item
     keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
     trailing entries are dropped (counted in `dropped`) until the result fits its budget."""
@@ -414,7 +419,9 @@ def _approval(verdict: Mapping[str, Any], head: str) -> dict[str, Any]:
         part: [str(entry).replace("\x00", "").strip()[:TEXT_LIMIT] for entry in verdict[part]]
         for part in APPROVAL_EVIDENCE
     }
-    result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
+    result: dict[str, Any] = {"outcome": "approved", "head": head, **said}
+    if redacted:
+        result[REDACTED] = True
     total = sum(len(entries) for entries in said.values())
 
     def fits() -> bool:
@@ -641,8 +648,8 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str) -> str:
-    sealed = json.dumps([status, answer]).encode()
+def _digest(key: str, status: str, answer: str, redacted: bool = False) -> str:
+    sealed = json.dumps([status, answer, redacted]).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -858,14 +865,23 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         answer = redact_answer(
             answer, _secrets()
         )  # no secret of this container leaves in the answer
-        sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
+        # Redacted only when the launcher named this container's secrets: one from before
+        # redaction names none, and the answer could still hold one of them.
+        redacted = all(name in os.environ for name in (SECRET_NAMES_ENV, SECRET_FILES_ENV))
+        sealed = {
+            "status": status,
+            "answer": answer,
+            "redacted": redacted,
+            "digest": _digest(key, status, answer, redacted),
+        }
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
-    """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them. Anything else at that path is `WorkerError`."""
+def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, bool]:
+    """Wait for the sentinel; the exit status and the answer in it, and whether the answer had
+    secrets the launcher named redacted from it, when the entry point of the agent container
+    sealed them. Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -876,15 +892,19 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
+        redacted = sealed.get("redacted", False)
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer).encode()):
+        if not isinstance(redacted, bool):
+            raise ValueError("not a mark")
+        expected = _digest(key, status, answer, redacted)
+        if not hmac.compare_digest(digest.encode(), expected.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer
+    return status, answer, redacted
 
 
 def _stuck(answer: str) -> str:
@@ -905,7 +925,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     """Wait for the agent to end, then report: push its commits, or read its review."""
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     record = json.loads((state / RECORD).read_text())
-    status, answer = _sealed(work, str(record["key"]))
+    status, answer, redacted = _sealed(work, str(record["key"]))
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
@@ -916,7 +936,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if tip != [before]:  # the verdict would be for a commit no longer the head: none
             return {"outcome": "moved", "head": before}
     if mode == "review":
-        return _verdict(answer, before, brief.get("recorded"))
+        return _verdict(answer, before, brief.get("recorded"), redacted)
     if mode == "fix" and "history" in brief and (reason := _stuck(answer)):
         # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
         # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and

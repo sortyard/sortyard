@@ -458,7 +458,7 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
     """An approve's `checked` and `evidence` go with its result (SY-REVIEW-VERDICT-RECORDED):
     each entry cut to 600 characters, trailing entries dropped and counted until it fits."""
     said = {"verdict": "approve", "checked": [" ruled out x "], "evidence": ["pytest: 3 passed"]}
-    assert entry._verdict(json.dumps(said), "a" * 40) == {
+    assert entry._verdict(json.dumps(said), "a" * 40, None, True) == {
         "outcome": "approved",
         "head": "a" * 40,
         "checked": ["ruled out x"],
@@ -836,6 +836,45 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     assert "SECRET" not in text and "***" in result["evidence"][0], text
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
     assert "SECRET" not in sealed["answer"]
+
+
+@pytest.mark.parametrize("missing", ["names", "files", "both"])
+def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
+    tmp_path: pathlib.Path, missing: str
+) -> None:
+    """A launcher from before redaction tells the agent container nothing of its secrets, so
+    its entry point redacts nothing: the result does not carry the mark, and the kernel keeps
+    no verdict from it (SY-REVIEW-VERDICT-RECORDED)."""
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    review = brief(bare, "review", agent_command(tmp_path, f"say:{APPROVE}"))
+    trusted, untrusted = worker_env(tmp_path / "job", review, TOKEN)
+    dropped = {
+        "names": [entry.SECRET_NAMES_ENV],
+        "files": [entry.SECRET_FILES_ENV],
+        "both": [entry.SECRET_NAMES_ENV, entry.SECRET_FILES_ENV],
+    }[missing]
+    untrusted = {k: v for k, v in untrusted.items() if k not in dropped}
+    for step, env in (("clone", trusted), ("agent", untrusted), ("push", trusted)):
+        done = subprocess.run(
+            [sys.executable, "-m", "sortyard.services.worker", step],
+            env={**env, "SORTYARD_RESULT": str(tmp_path / "job" / f"{step}.json")},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+    result = json.loads((tmp_path / "job" / "push.json").read_text())
+    assert (result["outcome"], result["head"]) == ("approved", head)
+    assert "redacted" not in result
+    sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
+    assert sealed["redacted"] is False
+
+
+def test_a_sealed_redaction_mark_cannot_be_changed_without_the_key() -> None:
+    """The mark is sealed with the answer: flipped, the digest no longer matches."""
+    assert entry._digest("k", "0", "a", True) != entry._digest("k", "0", "a", False)
 
 
 def test_redact_removes_every_piece_of_a_secret_and_leaves_short_ones() -> None:
