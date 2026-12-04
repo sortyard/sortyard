@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -854,7 +855,35 @@ def test_redact_removes_a_json_credential_key_as_the_answer_escapes_it() -> None
     assert "MIIEvQ" not in entry.redact(apart, hidden)
     quoted = 'pa"ss\\word-SECRET'
     said = json.dumps({"evidence": [quoted]})
-    assert "SECRET" not in entry.redact(said, [quoted])
+    assert "SECRET" not in entry.redact_answer(said, [quoted])
+
+
+def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
+    """A secret whose value is `security` (or `findings`) is not redacted where the answer's
+    last line uses it as its protocol: the blocking finding stays blocking, the verdict stays
+    findings. Everywhere else it, and every other secret, is redacted, a finding's key to a
+    word that stays a slug."""
+    hidden = ["hunter2-SECRET", "findings", "security"]
+    said = {
+        "verdict": "findings",
+        "findings": [
+            {"key": "leak hunter2-SECRET", "text": "security: hunter2-SECRET", "kind": "security"}
+        ],
+    }
+    answer = entry.redact_answer(f"I saw security here\n{json.dumps(said)}\n", hidden)
+    assert "SECRET" not in answer and answer.splitlines()[0] == "I saw *** here"
+    result = entry._verdict(answer, "abc")
+    assert result["outcome"] == "findings"
+    assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
+
+
+def test_redact_removes_a_secret_inside_encoded_text() -> None:
+    """A secret inside a larger base64 text (a Basic header), percent-encoded or as hex is
+    removed too."""
+    secret = "pass/word SECRET"
+    basic = base64.b64encode(f"x-access-token:{secret}".encode()).decode()
+    for shown in (basic, urllib.parse.quote(secret, safe=""), secret.encode().hex()):
+        assert entry.redact(shown, [secret]) != shown, shown
 
 
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(

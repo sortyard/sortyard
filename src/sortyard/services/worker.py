@@ -121,6 +121,7 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -232,21 +233,87 @@ def _secrets() -> list[str]:
     return sorted(found, key=len, reverse=True)
 
 
-def redact(text: str, values: Sequence[str]) -> str:
-    """`text` with every one of `values` in it, plain, base64 or escaped as in a JSON string
-    (the answer is a JSON line), replaced by `***`: a review's answer goes into the item's
-    record and is read through the API (SY-REVIEW-VERDICT-RECORDED), which must never show a
-    lane secret or a model credential the reviewer was given."""
+def _encodings(value: str) -> list[str]:
+    """The forms a secret is redacted in: plain, escaped as in a JSON string, percent-encoded,
+    hex, and base64 (standard and URL-safe) at each of its three alignments, so that a secret
+    inside a larger encoded text (an `Authorization: Basic` header) is found too. An aligned
+    form keeps only the characters the secret alone decides."""
+    raw = value.encode()
+    forms = [
+        value,
+        json.dumps(value)[1:-1],
+        json.dumps(value, ensure_ascii=False)[1:-1],
+        urllib.parse.quote(value, safe=""),
+        raw.hex(),
+        raw.hex().upper(),
+    ]
+    for shift in range(3):
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            whole = encode(b"\x00" * shift + raw).decode()
+            start = (shift * 8 + 5) // 6  # the first character no padding byte reaches
+            end = (shift + len(raw)) * 8 // 6  # the last whole character of the secret's bits
+            if shift == 0:
+                forms.append(whole)
+            forms.append(whole[start:end])
+    return [form for form in dict.fromkeys(forms) if len(form) >= SECRET_SHORTEST]
+
+
+def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
+    """`text` with every one of `values` in it, in any of its `_encodings`, replaced by
+    `mark`: a review's answer goes into the item's record and is read through the API
+    (SY-REVIEW-VERDICT-RECORDED), which must never show a lane secret or a model credential
+    the reviewer was given."""
     for value in values:
-        forms = (
-            value,
-            base64.b64encode(value.encode()).decode(),
-            json.dumps(value)[1:-1],
-            json.dumps(value, ensure_ascii=False)[1:-1],
-        )
-        for hidden in dict.fromkeys(forms):
-            text = text.replace(hidden, "***")
+        for hidden in _encodings(value):
+            text = text.replace(hidden, mark)
     return text
+
+
+# The words of an answer's last line that are its protocol, by the field that holds them: a
+# secret that happens to be one of them is never redacted there, or redaction would change
+# what the answer says (a blocking finding's kind, the verdict itself). They show nothing of a
+# secret: they are the same words in every answer.
+PROTOCOL = {
+    "verdict": {"approve", "findings", "verify"},
+    "kind": set(BLOCKING),
+    "outcome": {"stuck"},
+}
+
+
+def _redact_said(node: Any, values: Sequence[str], field: str = "") -> Any:
+    """The parsed last line of an answer with every string in it redacted, except a protocol
+    word in its field (`PROTOCOL`). A finding's key is redacted to a word that stays a slug.
+    Object keys are left: the worker reads only the ones it knows, and forwards none."""
+    if isinstance(node, Mapping):
+        return {name: _redact_said(item, values, str(name)) for name, item in node.items()}
+    if isinstance(node, list):
+        return [_redact_said(item, values, field) for item in node]
+    if isinstance(node, str):
+        if node in PROTOCOL.get(field, ()):
+            return node
+        return redact(node, values, "redacted" if field == "key" else "***")
+    return node
+
+
+def redact_answer(answer: str, values: Sequence[str]) -> str:
+    """The answer with no secret in it, read the way the worker reads it. Its last line, when
+    it is a JSON object, is redacted as parsed data: each string after JSON has decoded it, a
+    protocol word left as it is, then written again (whole-text redaction could turn a finding
+    of kind `security` into an ordinary one when a secret's value is that word). Every other
+    line is redacted as text."""
+    lines = answer.splitlines()
+    filled = [n for n, line in enumerate(lines) if line.strip()]
+    last = filled[-1] if filled else -1
+    try:
+        said = json.loads(lines[last]) if filled else None
+    except ValueError:
+        said = None
+    if not isinstance(said, Mapping):
+        return redact(answer, values)
+    return "\n".join(
+        json.dumps(_redact_said(said, values)) if n == last else redact(line, values)
+        for n, line in enumerate(lines)
+    )
 
 
 def _without_token() -> dict[str, str]:
@@ -767,7 +834,9 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        answer = redact(answer, _secrets())  # no secret of this container leaves in the answer
+        answer = redact_answer(
+            answer, _secrets()
+        )  # no secret of this container leaves in the answer
         sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
