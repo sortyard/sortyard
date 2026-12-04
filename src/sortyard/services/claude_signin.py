@@ -53,6 +53,7 @@ KIND = "byos/claude"
 # A token counts only as a whole line the CLI finished printing (the newline after it).
 TOKEN = re.compile(r"(sk-ant-oat01-[A-Za-z0-9_-]+)[ \t]*\n")
 URL = re.compile(r"https://[^\s\"']*oauth/authorize[^\s\"']*")
+# The parameters the authorize URL carried up to Claude Code 2.1.x.
 URL_PARAMS = ("code=", "client_id=", "redirect_uri=", "code_challenge=", "state=")
 REFUSED = re.compile(r"OAuth error|Invalid code")
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]")
@@ -219,6 +220,17 @@ def clean(raw: bytes) -> str:
     return ANSI.sub("", text)
 
 
+def _complete(url: str) -> bool:
+    """The whole authorize URL, not a prefix of it. The CLI printed the OAuth
+    parameters (URL_PARAMS) up to 2.1.x; 2.1.331 prints one opaque query token
+    instead — no parameters, no `&`, no `=` — so either shape counts, whole,
+    and a prefix of either does not."""
+    if all(p in url for p in URL_PARAMS):
+        return True
+    query = url.partition("?")[2]
+    return bool(query) and "&" not in query and "=" not in query
+
+
 def authorize_url(text: str) -> str | None:
     """The authorize URL the CLI printed, rejoined when the terminal wrapped it; None until it
     is complete: ended by a blank line or a space or quote after it, never by the end of what
@@ -231,7 +243,14 @@ def authorize_url(text: str) -> str | None:
     )
     if not ended:
         return None
-    if all(p in found.group(0) for p in URL_PARAMS):
+    # A match the terminal wrapped continues on the next line; only an
+    # unwrapped match can be taken as it stands.
+    wrapped = (
+        found.end() < len(text)
+        and text[found.end()] == "\n"
+        and text[found.end() + 1 : found.end() + 2] not in ("", "\n")
+    )
+    if not wrapped and _complete(found.group(0)):
         return found.group(0)
     joined, i = [], found.start()
     while i < len(text) and text[i] not in " \t\"'":
@@ -242,7 +261,7 @@ def authorize_url(text: str) -> str | None:
             joined.append(text[i])
         i += 1
     url = "".join(joined)
-    return url if all(p in url for p in URL_PARAMS) else None
+    return url if _complete(url) else None
 
 
 class Terminal:
