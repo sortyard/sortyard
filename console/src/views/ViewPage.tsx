@@ -4,6 +4,7 @@
 // while the page is visible. A binding that fails shows its error in place of its data; the others
 // still render. Only GET reads a binding names are made, through apiGet: nothing is ever written.
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { boundPaths, overlaps, type FailedBinding } from "../catalog/components";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
@@ -61,27 +62,22 @@ export function ViewPage({ workspaceId, target }: { workspaceId: string; target:
 type Answer = { ok: true; value: unknown } | { ok: false; error: string };
 type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefined>;
 
-/** Every data-model path a surface's components bind to (`{"@path": ...}`), at any depth. */
-function boundPaths(v: unknown, out = new Set<string>()): Set<string> {
-  if (Array.isArray(v)) v.forEach((x) => boundPaths(x, out));
-  else if (typeof v === "object" && v !== null)
-    for (const [k, x] of Object.entries(v)) {
-      if (k === "@path" && typeof x === "string") out.add(x);
-      else boundPaths(x, out);
-    }
-  return out;
-}
-const under = (path: string, binding: string) => path === binding || path.startsWith(binding + "/");
-
 function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspaceId: string; params: Record<string, string> }) {
   const bindings = useMemo(() => view.spec.bindings ?? [], [view]);
   const [answers, setAnswers] = useState<Record<number, Answer>>({});
 
   useEffect(() => {
     let live = true;
-    // Each binding's reads are numbered; only the newest one's answer is applied, so a slow earlier
-    // read (or its timeout) never replaces a newer answer.
+    // Each binding's reads are numbered; an answer is applied unless a later read's answer already
+    // was, so a slow earlier read (or its timeout) never replaces a newer answer, and reads slower
+    // than the refresh period still land as they settle.
     const latest = bindings.map(() => 0);
+    const applied = bindings.map(() => 0);
+    const settle = (i: number, n: number) => {
+      if (!live || n <= applied[i]) return false;
+      applied[i] = n;
+      return true;
+    };
     const answer = (i: number, a: Answer) => setAnswers((all) => ({ ...all, [i]: a }));
     const read = (b: Binding, i: number) => {
       const n = ++latest[i];
@@ -92,8 +88,8 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
         return answer(i, { ok: false, error: describe(e) });
       }
       apiGet<unknown>(url).then(
-        (value) => live && n === latest[i] && answer(i, { ok: true, value }),
-        (e) => live && n === latest[i] && !(e instanceof Unauthorized) && answer(i, { ok: false, error: describe(e) }),
+        (value) => settle(i, n) && answer(i, { ok: true, value }),
+        (e) => !(e instanceof Unauthorized) && settle(i, n) && answer(i, { ok: false, error: describe(e) }),
       );
     };
     const visible = () => document.visibilityState !== "hidden";
@@ -126,41 +122,46 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     }
     return paths;
   }, [view]);
-  // A binding's answer goes to every surface; a failed one removes what it wrote before, so a stale
-  // value never stays on screen beside its error.
+  // A binding's answer goes to every surface; a failed one deletes what it wrote before (A2UI:
+  // an explicit null value), so a stale value never stays on screen beside its error.
   const updates = useMemo(
     () =>
       [...surfaces.keys()].flatMap((surfaceId) =>
         bindings.flatMap((b, i) => {
           const a = answers[i];
           if (!a) return [];
-          return [{ version: "1.0", updateDataModel: a.ok ? { surfaceId, path: b.path, value: a.value } : { surfaceId, path: b.path } }];
+          return [{ version: "1.0", updateDataModel: a.ok ? { surfaceId, path: b.path, value: a.value } : { surfaceId, path: b.path, value: null } }];
         }),
       ),
     [answers, bindings, surfaces],
   );
-  // A failed binding's error is shown inside each surface that renders it (or the first surface,
-  // when none binds its path), where its data would have been.
+  // A failed binding's error is shown by each component bound to its path, in place of that
+  // component's data; one no component binds shows it at the top of the first surface.
+  const failed = useMemo<FailedBinding[]>(
+    () =>
+      bindings.flatMap((b, i) => {
+        const a = answers[i];
+        if (!a || a.ok) return [];
+        return [{ path: b.path, error: <BindingAlert key={b.path} binding={b} error={a.error} /> }];
+      }),
+    [answers, bindings],
+  );
   const notices = useMemo(() => {
     const out: Record<string, ReactNode> = {};
     const first = [...surfaces.keys()][0];
-    bindings.forEach((b, i) => {
-      const a = answers[i];
-      if (!a || a.ok) return;
-      const shown = [...surfaces].filter(([, paths]) => [...paths].some((p) => under(p, b.path))).map(([id]) => id);
-      for (const id of shown.length ? shown : first !== undefined ? [first] : []) {
-        out[id] = (
-          <>
-            {out[id]}
-            <p key={b.path} role="alert" data-binding={b.path} className="rounded border border-red-300 px-2 py-1 text-sm text-red-700 dark:text-red-300">
-              {b.path} ({b.operation}): {a.error}
-            </p>
-          </>
-        );
-      }
-    });
+    if (first === undefined) return out;
+    const unbound = failed.filter((f) => ![...surfaces.values()].some((paths) => [...paths].some((p) => overlaps(p, f.path))));
+    if (unbound.length) out[first] = <>{unbound.map((f) => f.error)}</>;
     return out;
-  }, [answers, bindings, surfaces]);
+  }, [failed, surfaces]);
 
-  return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} />;
+  return <Surfaces messages={view.spec.a2ui} updates={updates} notices={notices} failed={failed} />;
+}
+
+function BindingAlert({ binding, error }: { binding: Binding; error: string }) {
+  return (
+    <p role="alert" data-binding={binding.path} className="rounded border border-red-300 px-2 py-1 text-sm text-red-700 dark:text-red-300">
+      {binding.path} ({binding.operation}): {error}
+    </p>
+  );
 }

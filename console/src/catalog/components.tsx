@@ -8,7 +8,7 @@
 // operations). Every model-written string is a Text prop rendered through <InertText>; a URL is a
 // Url prop rendered through safeHttpUrl; neither passes through markdown or a raw-HTML sink.
 import { createComponentImplementation } from "@a2ui/react";
-import { useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { z } from "zod";
 import { $defs } from "../../../spec/console-catalog.schema.json";
 import { Badge } from "../components/ui/badge";
@@ -151,10 +151,42 @@ function define(
       const raw: Resolved = { id: model.id, component: model.type };
       for (const k of keys) if (Object.hasOwn(model.properties as object, k)) raw[k] = (model.properties as Resolved)[k];
       const rawOk = isValidComponent(raw);
-      return rawOk ? render(declared, buildChild, raw) : invalid(declared);
+      // A component bound to a failed binding shows that binding's error in its place.
+      return <Guarded raw={raw}>{rawOk ? render(declared, buildChild, raw) : invalid(declared)}</Guarded>;
     }) as never,
   );
   return { ...impl, tagName: `sortyard-console-${name.toLowerCase()}`, element: class extends PlainHost {} };
+}
+
+/**
+ * The data-model paths whose binding failed, each with the error to show (the view runtime's
+ * failed reads). A component bound to one of them renders that error where its data would be.
+ */
+export interface FailedBinding {
+  path: string;
+  error: ReactNode;
+}
+export const FailedBindings = createContext<readonly FailedBinding[]>([]);
+
+/** Every absolute data-model path a component's raw props bind to (`{"@path": "/..."}`), at any depth. */
+export function boundPaths(v: unknown, out = new Set<string>()): Set<string> {
+  if (Array.isArray(v)) v.forEach((x) => boundPaths(x, out));
+  else if (typeof v === "object" && v !== null)
+    for (const [k, x] of Object.entries(v)) {
+      if (k === "@path" && typeof x === "string") out.add(x);
+      else boundPaths(x, out);
+    }
+  return out;
+}
+/** Whether two data-model paths overlap: one is the other or lies below it. */
+export const overlaps = (a: string, b: string) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+
+function Guarded({ raw, children }: { raw: Resolved; children: ReactNode }) {
+  const failed = useContext(FailedBindings);
+  if (!failed.length) return children;
+  const paths = [...boundPaths(raw)].filter((p) => p.startsWith("/"));
+  const hit = failed.filter((f) => paths.some((p) => overlaps(p, f.path)));
+  return hit.length ? <>{hit.map((f) => f.error)}</> : children;
 }
 
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);

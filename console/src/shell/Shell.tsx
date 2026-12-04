@@ -25,6 +25,8 @@ interface Route {
   segments: string[];
   path: string;
   bad: boolean;
+  /** A fixed screen chosen in the navigation: shown whatever saved view the console root is. */
+  screen?: string;
 }
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
@@ -63,13 +65,23 @@ export function Shell({
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
   const [views, setViews] = useState<ConsoleView[]>([]);
   const [viewsFailed, setViewsFailed] = useState(false);
+  // Until listViews settles, a path cannot be told apart from a saved route, so none is opened.
+  const [viewsSettled, setViewsSettled] = useState(false);
 
   // The navigation lists the workspace's views (listViews); a failed list leaves the fixed screens.
   useEffect(() => {
     let live = true;
     listViews(session.workspace_id).then(
-      (v) => live && Array.isArray(v) && setViews(v),
-      (e) => live && !(e instanceof Unauthorized) && setViewsFailed(true),
+      (v) => {
+        if (!live) return;
+        if (Array.isArray(v)) setViews(v);
+        setViewsSettled(true);
+      },
+      (e) => {
+        if (!live || e instanceof Unauthorized) return;
+        setViewsFailed(true);
+        setViewsSettled(true);
+      },
     );
     return () => {
       live = false;
@@ -127,12 +139,14 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
-  // A fixed screen's own path (`settings`) opens it; a longer path a saved view's route matches
-  // (`settings/history`) opens that view rather than the fixed screen its first segment names.
-  const saved = route.bad ? null : viewTarget(route.segments, views);
-  const fixed = viewOf(route) && !(saved && route.segments.length > 1) ? viewOf(route) : undefined;
-  const target = fixed ? null : saved;
-  const noView = route.path !== "" && !fixed && !target;
+  // A fixed screen chosen in the navigation is shown as chosen. Otherwise a saved view's route
+  // (`/settings`, `/`, `/v/board`) opens that view before a fixed screen of the same path, and a
+  // fixed screen's own path opens it only when no saved route takes it.
+  const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
+  const pending = !chosen && !route.bad && !viewsSettled;
+  const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
+  const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
+  const noView = !pending && route.path !== "" && !fixed && !target;
   // A view's navigation entry carries the route parameters the shell knows (project_id: the
   // project picked above); one whose route needs a parameter the shell lacks cannot be opened here.
   const navPath = (v: ConsoleView): string | null => {
@@ -153,7 +167,7 @@ export function Shell({
               onClick={() => {
                 setActive(n.id);
                 // Choosing a view leaves a stale fragment or view path (and its no-view state) behind.
-                setRoute({ segments: [""], path: "", bad: false });
+                setRoute({ segments: [""], path: "", bad: false, screen: n.id });
                 if (window.location.hash || window.location.pathname.startsWith("/console/") && window.location.pathname !== "/console/") clearRoute();
                 contentRef.current?.focus();
               }}
@@ -241,8 +255,12 @@ export function Shell({
             aria-label={target ? (views.find((v) => v.id === target.viewId)?.title ?? target.viewId) : NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : target ? (
-              <ViewPage workspaceId={session.workspace_id} target={target} />
+            {pending ? (
+              <p role="status">Loading…</p>
+            ) : noView ? null : target ? (
+              // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
+              // and its surface never reads with the new route's parameters.
+              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} />
             ) : active === "settings" ? (
               <Settings session={session} />
             ) : (

@@ -4,6 +4,7 @@
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { FailedBindings, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -99,11 +100,14 @@ export function Surfaces({
   messages,
   updates,
   notices,
+  failed = NO_FAILURES,
 }: {
   messages: unknown[];
   updates?: unknown[];
-  /** Shown inside a surface, above its components, by surface id (a failed binding's error). */
+  /** Shown inside a surface, above its components, by surface id (a failed binding no component binds). */
   notices?: Record<string, ReactNode>;
+  /** Failed bindings: each component bound to one shows its error in place of its data. */
+  failed?: readonly FailedBinding[];
 }) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
@@ -129,6 +133,7 @@ export function Surfaces({
     }
   }, [processor, updates]);
   return (
+    <FailedBindings.Provider value={failed}>
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
         <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
@@ -137,5 +142,7 @@ export function Surfaces({
         </div>
       ))}
     </div>
+    </FailedBindings.Provider>
   );
 }
+const NO_FAILURES: readonly FailedBinding[] = [];

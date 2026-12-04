@@ -4,8 +4,6 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../App";
-// @ts-expect-error: a plain .mjs script with no type declarations
-import { render as renderOperations } from "../../scripts/operations.mjs";
 import { CATALOG_ID } from "../catalog/registry";
 import openapi from "../../../spec/openapi.json";
 import operations from "./get-operations.json";
@@ -180,6 +178,61 @@ describe("a view's bindings", () => {
     render(<App />);
     await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/history"));
   });
+
+  test("a saved route beats a fixed screen and /v/<id>; a saved view at / leaves the fixed screens reachable", async () => {
+    const at = (id: string, route: string) => ({ id, title: id, spec: { route, a2ui: [create, components()], bindings: [] } });
+    const saved = [at("mysettings", "/settings"), at("vboard", "/v/board"), at("home", "/")];
+    const fn = mockApi(VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: saved });
+      const hit = saved.find((v) => u === `/v1/workspaces/ws-1/views/${v.id}`);
+      return hit ? Response.json(hit) : undefined;
+    });
+    history.replaceState(null, "", "/console/settings");
+    render(<App />);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/mysettings"));
+    cleanup();
+    history.replaceState(null, "", "/console/v/board");
+    render(<App />);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/vboard"));
+    expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/board");
+    cleanup();
+    history.replaceState(null, "", "/console/");
+    render(<App />);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/home"));
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    await act(async () => void (within(nav).getByText("Overview") as HTMLButtonElement).click());
+    expect(within(nav).getByText("Overview").getAttribute("aria-current")).toBe("page");
+    expect(document.getElementById("view-home")).toBeNull();
+  });
+
+  test("switching views never shows the previous view under the new route", async () => {
+    const other = { id: "other", title: "Other", spec: { route: "/other", a2ui: [create, components()], bindings: [] } };
+    let release: (() => void) | undefined;
+    mockApi(VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: [VIEW, other] });
+      return undefined;
+    });
+    const fn = vi.mocked(fetch);
+    const base = fn.getMockImplementation()!;
+    fn.mockImplementation(async (url, init) =>
+      String(url) === "/v1/workspaces/ws-1/views/other"
+        ? new Promise<Response>((r) => (release = () => r(Response.json(other))))
+        : base(url as string, init),
+    );
+    history.replaceState(null, "", "/console/v/project/p%201");
+    render(<App />);
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+    const before = itemReads(fn);
+    await act(async () => {
+      history.pushState(null, "", "/console/v/other/p%202");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(screen.queryByText("answer 1")).toBeNull();
+    expect(await screen.findByText("Loading view…")).toBeTruthy();
+    expect(urls(fn).some((u) => u.includes("p%202"))).toBe(false);
+    expect(itemReads(fn)).toBe(before);
+    await act(async () => release?.());
+  });
 });
 
 describe("binding answers", () => {
@@ -196,6 +249,30 @@ describe("binding answers", () => {
     expect(alert.closest("[data-surface]")?.getAttribute("data-surface")).toBe("project");
     await waitFor(() => expect(screen.queryByText("answer 1")).toBeNull());
     expect(container.textContent).toContain("Items");
+    // The error stands where the table's rows would be: no empty table beside it.
+    expect(container.textContent).not.toContain("No items yet");
+    expect(screen.getByText("Projects")).toBeTruthy();
+  });
+
+  test("reads slower than the refresh period still land, in the order they settle", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const pending: ((r: Response) => void)[] = [];
+    mockApi(VIEW);
+    const fn = vi.mocked(fetch);
+    const base = fn.getMockImplementation()!;
+    fn.mockImplementation(async (url, init) =>
+      String(url).includes("/items?") ? new Promise<Response>((r) => pending.push(r)) : base(url as string, init),
+    );
+    render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => void vi.advanceTimersByTime(5000));
+    await waitFor(() => expect(pending).toHaveLength(2));
+    await act(async () => pending[0](Response.json({ items: [{ title: "first" }] })));
+    expect(await screen.findByText("first")).toBeTruthy();
+    await act(async () => void vi.advanceTimersByTime(5000));
+    await waitFor(() => expect(pending).toHaveLength(3));
+    await act(async () => pending[1](Response.json({ detail: "slow" }, { status: 504 })));
+    expect((await screen.findByRole("alert")).textContent).toContain("HTTP 504: slow");
   });
 
   test("new route parameters start a new surface; nothing from the old ones stays", async () => {
@@ -291,7 +368,14 @@ describe("the runtime's rules", () => {
     expect(refreshMs({ path: "/", operation: "x" })).toBeNull();
   });
 
-  test("get-operations.json is spec/openapi.json's GET operations (node scripts/operations.mjs)", () => {
-    expect(JSON.stringify(operations, null, 1) + "\n").toBe(renderOperations(openapi));
+  // get-operations.json is the server's viewer GETs (python console/scripts/operations.py; pytest
+  // tests/test_console_view_operations.py holds it to permissions.OPERATIONS and the view validator).
+  test("get-operations.json names only viewer GETs of spec/openapi.json, and none the server does not route", () => {
+    const paths = openapi.paths as Record<string, { get?: { operationId?: string; "x-sortyard-roles"?: string[] } }>;
+    for (const [name, path] of Object.entries(operations)) {
+      expect(paths[path]?.get?.operationId).toBe(name);
+      expect(paths[path]?.get?.["x-sortyard-roles"]).toContain("viewer");
+    }
+    expect(() => bindingUrl({ path: "/p", operation: "getProject", params: { project_id: "p" } }, "w", {})).toThrow(/not an operation/);
   });
 });

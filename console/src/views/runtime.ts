@@ -87,14 +87,11 @@ export const paramsFromPositional = (route: string, segments: string[]): Record<
   Object.fromEntries(routeParamNames(route).flatMap((n, i) => (segments[i] === undefined ? [] : [[n, segments[i]]])));
 
 /**
- * The view a console path opens: `v/<view_id>/<route params...>` (positional, in the order of the
- * view's route template), or a path matching a listed view's own route (`board` → the view whose
- * route is /board). Null when the path names no view.
+ * The view a console path opens: a path matching a listed view's own route (`board` → the view
+ * whose route is /board), else `v/<view_id>/<route params...>` (positional, in the order of the
+ * view's route template). Null when the path names no view.
  */
 export function viewTarget(segments: string[], views: readonly Pick<ConsoleView, "id" | "spec">[]): ViewTarget | null {
-  if (segments[0] === "v" && segments.length >= 2 && segments[1] !== "") {
-    return { viewId: segments[1], positional: segments.slice(2) };
-  }
   for (const v of views) {
     const parts = typeof v.spec?.route === "string" ? v.spec.route.split("/").slice(1) : [];
     if (parts.length === 0 || parts.length !== segments.length) continue;
@@ -106,6 +103,11 @@ export function viewTarget(segments: string[], views: readonly Pick<ConsoleView,
       return segments[i] !== "";
     });
     if (ok) return { viewId: v.id, params };
+  }
+  // A saved route (even one under /v/) is matched first; only a path no saved route takes is read
+  // as `v/<view_id>/...`.
+  if (segments[0] === "v" && segments.length >= 2 && segments[1] !== "") {
+    return { viewId: segments[1], positional: segments.slice(2) };
   }
   return null;
 }
