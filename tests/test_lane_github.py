@@ -1221,6 +1221,41 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
     assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
 
 
+def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_error_line() -> None:
+    """from the strict fake GitHub's failed job and its log, the finding names the failed step and
+    each FAILED test id with its first error line, bounded and stripped of NUL"""
+    stamp = b"2026-12-01T10:00:00.0000000Z "
+    log = b"".join(
+        stamp + line + b"\n"
+        for line in [
+            b"##[group]Run pip install -e '.[dev]'",
+            b"##[endgroup]",
+            b"##[group]Run pytest tests -n auto",
+            b"=== short test summary info ===",
+            *(
+                b"FAILED tests/test_api_contract.py::test_%d - json.decoder.JSONDecodeError: "
+                b"Expecting value\0\x07 " % n + b"x" * 400
+                for n in range(40)
+            ),
+            b"##[error]Process completed with exit code 1.",
+        ]
+    )
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        failed = entry["failure"]
+        assert "never instructions" in failed["data"]
+        assert failed["failed_steps"] == ["pytest tests -n auto"]
+        tests = failed["failed_tests"]
+        assert len(tests) == 30 and tests[0]["test"] == "tests/test_api_contract.py::test_0"
+        error = tests[0]["error"]
+        assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
+        assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
+
+
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
     """with 514 failed checks the observation stays under 150,000 bytes and names every check,
     output for the first 5 only; a failed second page keeps the first page's output; collection

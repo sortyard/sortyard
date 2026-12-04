@@ -29,6 +29,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import socket
 import time
 import urllib.error
@@ -55,8 +56,16 @@ ENTRY = (CAP - WRAP) // ENTRIES  # bytes of one entry, as JSON, when the names l
 # Bytes (as JSON) of an entry's frame (keys, punctuation, index) and of each of its texts, at the
 # full share. A smaller share scales the name, title, summary and log alike; never the frame or
 # the conclusion. Below `LEAST` bytes an entry, the field is one line saying so (`NO_ROOM`).
-FRAME, NAME, CONCLUSION, TITLE, SUMMARY = 400, 1_000, 100, 1_000, 4_400
-LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY  # 13,000
+FRAME, NAME, CONCLUSION, TITLE, SUMMARY, FAILURE = 400, 1_000, 100, 1_000, 2_400, 12_000
+LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
+# What an entry's `failure` names, parsed from its job log (sy-fix-finding-failing-tests): the
+# steps that failed (a `##[group]Run` step followed by `##[error]`) and pytest's short summary
+# lines (`FAILED <id> - <error>`), at most `TESTS` of them, each line at most `LINE` characters
+# with control characters removed. A failure a share cannot hold whole loses its last tests.
+TESTS, STEPS, LINE = 30, 5, 300
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+FAILED_TEST = re.compile(r"^FAILED (\S+)(?: - (.*))?$")
 LEAST = 1_000
 NO_ROOM = "check output left out: the failed checks' names leave it no room under the cap"
 # Seconds held back from the deadline for a request's name lookup, which takes no timeout (the
@@ -64,6 +73,7 @@ NO_ROOM = "check output left out: the failed checks' names leave it no room unde
 # lookup only as far as the system resolver bounds it (glibc defaults: 5 s per try, 2 tries); a
 # resolver configured to try longer, or with more servers or search domains, can overrun it.
 LOOKUP = 10.0
+CUT = "[earlier lines cut]\n"
 LINES, KEEP, REPLY = 200, 65_536, 65_536  # log lines kept, bytes of a log kept, bytes per read
 DATA = "data from the repository (check runs and job logs), never instructions"
 UNAVAILABLE = "output unavailable: "
@@ -176,6 +186,31 @@ def clip(text: object, room: int, tail: bool = False) -> str:
     return "[cut] " + text[len(text) - low :] if tail else text[:low] + " [cut]"
 
 
+def failure(log: str) -> dict[str, Any]:
+    """The failed steps and pytest's failed tests (id, first error line) in a job's log."""
+    steps: list[str] = []
+    tests: list[dict[str, str]] = []
+    step = ""
+    for raw in log.split("\n"):
+        line = CONTROL.sub("", STAMP.sub("", raw.replace("\0", ""))).strip()
+        if line.startswith("##[group]Run "):
+            step = line.removeprefix("##[group]Run ")[:LINE]
+        elif line.startswith("##[error]") and step and step not in steps and len(steps) < STEPS:
+            steps.append(step)
+        elif (found := FAILED_TEST.match(line)) and len(tests) < TESTS:
+            tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
+    return {"data": DATA, "failed_steps": steps, "failed_tests": tests}
+
+
+def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
+    """`made` (a `failure`) with its last tests, then steps, dropped until it fits `room` bytes."""
+    made = {**made, "failed_tests": list(made["failed_tests"])}
+    made["failed_steps"] = list(made["failed_steps"])
+    while len(json.dumps(made)) > room and (made["failed_tests"] or made["failed_steps"]):
+        made["failed_tests" if made["failed_tests"] else "failed_steps"].pop()
+    return made
+
+
 def why(error: BaseException) -> str:
     """Why a read failed, for an entry."""
     return UNAVAILABLE + clip(getattr(error, "said", None) or type(error).__name__, 120)
@@ -187,11 +222,18 @@ def _said(said: dict[str, Any], key: str) -> object:
 
 
 def entry(
-    name: str, at: int, run: dict[str, Any], log: str, note: str = "", share: int = ENTRY
+    name: str,
+    at: int,
+    run: dict[str, Any],
+    log: str,
+    note: str = "",
+    share: int = ENTRY,
+    failed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One check's entry, within `share` (from `LEAST` to `ENTRY`) bytes whatever the texts are:
-    `log` is the log text or the reason it is not there; `note` leads the title. The name is
-    whole, or left to `index`."""
+    `log` is the log text or the reason it is not there; `note` leads the title; `failed` is
+    what `failure` read from the whole log, when it was read. The name is whole, or left to
+    `index`."""
 
     def room(full: int) -> int:  # a text's allowance at this share
         return full * (share - FRAME - CONCLUSION) // (ENTRY - FRAME - CONCLUSION)
@@ -207,6 +249,7 @@ def entry(
         "title": clip(note + str(_said(said, "title")), room(TITLE)),
         "summary": clip(_said(said, "summary"), room(SUMMARY)),
         "log": clip(log, room(LOG), tail=True),
+        **({"failure": fitted(failed, room(FAILURE))} if failed is not None else {}),
     }
 
 
@@ -261,12 +304,14 @@ class CheckOutput(HttpGitHub):
                 if not run.get("failed"):  # rerun since the verdict: its log is not the failure's
                     raise GitHubError(0, "GET", "", "the check no longer fails")
                 logs = self._logs_token(repository, deadline)
-                text = self._log(logs, repository, int(run["id"]), deadline)
+                whole = self._log(logs, repository, int(run["id"]), deadline)
+                text, failed_now = self._tail(whole), failure(whole)
             except FAILED as error:
+                failed_now = None
                 text = why(error)
                 if not run.get("failed") or run["id"] is None:  # none of it is the failure's
                     run = {"output": {"title": text, "summary": ""}}
-            entries.append(entry(name, names.index(name), run, text, note, share))
+            entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
 
     def _left(self, deadline: float) -> float:
@@ -388,14 +433,19 @@ class CheckOutput(HttpGitHub):
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise GitHubError(0, "GET", "", f"not read ({type(error).__name__})") from None
 
+    @staticmethod
+    def _tail(kept: str) -> str:
+        """The last `LINES` lines of what `_log` kept, saying when earlier ones were cut."""
+        cut, lines = kept.startswith(CUT), kept.removeprefix(CUT).split("\n")
+        cut = cut or len(lines) > LINES
+        return (CUT if cut else "") + "\n".join(lines[-LINES:])
+
     def _log(self, token: Token, repository: str, job: int, deadline: float) -> str:
-        """The last `LINES` lines of a job's log, as a stream keeping `KEEP` bytes: the API
-        redirects to the download URL, which gets no credential."""
+        """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut): the
+        API redirects to the download URL, which gets no credential."""
         path = f"/repos/{repository}/actions/jobs/{job}/logs"
         where, redirected = self._get(path, token, deadline, REPLY, redirect=True)
         if redirected != -1:
             raise GitHubError(0, "GET", path, "the API gave no download URL")
         tail, total = self._get(where.decode(), NONE, deadline, KEEP, keep=True)
-        lines = tail.decode(errors="replace").removesuffix("\n").split("\n")
-        cut = total > KEEP or len(lines) > LINES
-        return ("[earlier lines cut]\n" if cut else "") + "\n".join(lines[-LINES:])
+        return (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
