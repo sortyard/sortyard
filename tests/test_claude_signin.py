@@ -406,4 +406,3 @@ def test_authorize_url_refuses_a_legacy_url_with_an_empty_or_renamed_parameter()
     assert claude_signin.authorize_url(empty) is None
     renamed = fake_claude_cli.URL.replace("&state=", "&not_state=") + "\n\n"
     assert claude_signin.authorize_url(renamed) is None
-
