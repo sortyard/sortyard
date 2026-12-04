@@ -20,11 +20,11 @@ Built on the port:
   it answers `merged` without merging again when it is already merged. A branch that is
   behind is updated at once. A head with other new commits answers `moved`. What cannot clear
   by itself (GitHub reports a conflict, the pull request is closed, a draft, missing, on
-  another base, blocked) answers `conflict` with a finding. A merge GitHub refuses (405, 422)
-  with the head unchanged waits, and the next observation looks at the pull request from the
+  another base, blocked) answers `conflict` with a finding. A merge GitHub refuses (405, 409,
+  422) with the head unchanged waits, and the next observation looks at the pull request from the
   start; the same head refused three times in a row with no branch update between answers
   `conflict` ("merge refused"). That count is kept in the stay's detail (`refusals`), saved
-  by the adapter's `keep` and read back from the call, so it survives a restart.
+  by the adapter's `count` and read back from the call, so it survives a restart.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
   workflow-files asks for, and checks it was given, the workflows permission.
@@ -433,9 +433,12 @@ class Target:
 TargetLookup = Callable[[str, str], Target]
 # The CI provider's status: true when down, false when operational, none when it was not read.
 Outage = Callable[[], bool | None]
-# Save keys into the detail of the open stay a call describes (tenant, item, dispatch), so the
-# next observation reads them back in the call's detail.
-Keep = Callable[[Payload, Mapping[str, Any]], None]
+# Count in the detail of the open stay a call describes (tenant, item, dispatch), under a key:
+# `count(call, key, head, said)` adds one refusal of `head` (another head starts again at one),
+# or resets the count to zero when `said` is None, in one step of the store, so observations of
+# one stay at once each count; it answers the count saved, which the next observation reads back
+# in the call's detail, or None when nothing was saved (no store, or the stay was left).
+Count = Callable[[Payload, str, str, str | None], int | None]
 
 
 def branch_of(item: str) -> str:
@@ -586,21 +589,15 @@ class MergeAdapter(_Adapter):
         target_of: TargetLookup,
         *,
         method: str = "squash",
-        keep: Keep = lambda call, detail: None,
+        count: Count = lambda call, key, head, said: None,
     ) -> None:
         super().__init__(port, target_of)
-        self._method, self._keep = method, keep
-
-    def _count(self, call: Payload, refusals: Mapping[str, Any]) -> dict[str, Any]:
-        """Save the refusal count on the stay, before anything else is done on GitHub."""
-        kept = {REFUSALS: dict(refusals)}
-        self._keep(call, kept)
-        return kept
+        self._method, self._count = method, count
 
     def _update(self, call: Payload, token: Token, repository: str, pull: Pull) -> bool:
         """A branch update, with the refusal count reset when it is requested: a response
         that comes late cannot leave a streak from before it."""
-        self._count(call, {"head": pull.head, "count": 0})
+        self._count(call, REFUSALS, pull.head, None)
         return self._updated(token, repository, pull)
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
@@ -637,7 +634,11 @@ class MergeAdapter(_Adapter):
         if pull.mergeable is None or pull.mergeable_state == "unknown":
             return _waiting("GitHub has not said yet whether it merges", **seen)
         behind = pull.mergeable_state == "behind"
+        # The refusals counted before this observation; none once it requests a branch update,
+        # whatever GitHub answers to it.
+        before = stay.get(REFUSALS)
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
+            before = {"head": pull.head, "count": 0}
             if self._update(call, token, repository, pull):
                 return _waiting("branch updated from its base", **seen)
             if behind:
@@ -659,23 +660,28 @@ class MergeAdapter(_Adapter):
             now = self._port.find_pull(token, repository, branch_of(call["item"]))
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
-            if error.status == 409 or now is None or now.head != pull.head:
+            if now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
             # The same head, refused: the next observation evaluates the pull request from the
             # start (a conflict, behind, unknown, or clean and merged again). Only the same head
             # refused REFUSED_LIMIT times in a row, with no branch update between, is a finding.
-            # The count is the stay's (saved by `keep`), never this adapter's.
-            before = stay.get(REFUSALS)
-            count = 0
-            if isinstance(before, Mapping) and before.get("head") == pull.head:
-                with suppress(TypeError, ValueError):
-                    count = max(0, int(before.get("count") or 0))
-            count += 1
+            # The count is the stay's (saved by `count`), never this adapter's. Without a store
+            # it is what the call's detail carried, plus this refusal.
+            count = self._count(call, REFUSALS, pull.head, error.said)
+            if count is None:
+                count = 0
+                if isinstance(before, Mapping) and before.get("head") == pull.head:
+                    with suppress(TypeError, ValueError):
+                        count = max(0, int(before.get("count") or 0))
+                count += 1
+            refusals = {REFUSALS: {"head": pull.head, "count": count, "said": error.said}}
             if count >= REFUSED_LIMIT:
-                refused = {REFUSALS: {"head": pull.head, "count": count}}
-                return self._stuck(f"merge refused: {error.said}", **seen, **refused)
-            kept = self._count(call, {"head": pull.head, "count": count, "said": error.said})
-            return _waiting("merge refused; the pull request is read again next", **seen, **kept)
+                # The same finding on every look, however many refusals the stay has counted.
+                refusals[REFUSALS]["count"] = REFUSED_LIMIT
+                return self._stuck(f"merge refused: {error.said}", **seen, **refusals)
+            return _waiting(
+                "merge refused; the pull request is read again next", **seen, **refusals
+            )
         return Observation("merged", {**seen, "sha": merged})
 
 

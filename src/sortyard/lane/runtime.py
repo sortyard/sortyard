@@ -194,7 +194,11 @@ def build(
     # The merge adapter's refusal count lives in the merging stay's saved detail.
     ci, merge = (
         CiAdapter(github, target, ci_outage),
-        MergeAdapter(github, target, keep=lambda stay, kept: items.keep_detail(stay, kept)),
+        MergeAdapter(
+            github,
+            target,
+            count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+        ),
     )
 
     def worked(stay: Payload) -> Payload | None:

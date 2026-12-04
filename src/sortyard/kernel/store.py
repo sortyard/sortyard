@@ -14,7 +14,6 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import astuple, dataclass
 from typing import Any
@@ -75,15 +74,19 @@ class Items:
                 (list(OPEN_KINDS),),
             ).fetchall()
 
-    def keep_detail(self, stay: Mapping[str, Any], kept: Mapping[str, Any]) -> None:
-        """Merge `kept` into the detail of the open stay `stay` names (tenant, item, dispatch),
-        so the next `open_stays` reads it back (migration 0015). A stay the item has left is
-        not changed."""
+    def count_in_stay(
+        self, stay: Mapping[str, Any], key: str, head: str, said: str | None
+    ) -> int | None:
+        """Add one to the count of `head` under `key` in the detail of the open stay `stay`
+        names (tenant, item, dispatch), or reset it to zero when `said` is None; the count
+        saved, which the next `open_stays` reads back (migration 0015). One statement, so two
+        observations at once each count. None when the item has left that stay."""
         with self._connect() as conn:
-            conn.execute(
-                "SELECT sortyard.keep_stay_detail(%s, %s, %s, %s::jsonb)",
-                (str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), json.dumps(kept)),
-            )
+            row = conn.execute(
+                "SELECT sortyard.count_in_stay(%s, %s, %s, %s, %s, %s)",
+                (str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), key, head, said),
+            ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
 
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""

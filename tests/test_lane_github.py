@@ -479,7 +479,7 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         # GitHub refuses the merge (405) with the head unchanged: read again from the start
         # twice, and the third refusal of the same head in a row is the finding.
         stays = Stays()
-        keeping = MergeAdapter(w.port, w.target_of, keep=stays.keep)
+        keeping = MergeAdapter(w.port, w.target_of, count=stays.count)
         assert keeping(stays.read(merging)) is None and keeping(stays.read(merging)) is None
         stuck("method", w, keeping, stays.read(merging))
         assert w.calls("pulls/merge") == 4 and not pull.merged
@@ -608,9 +608,17 @@ class Stays:
     def __init__(self) -> None:
         self.saved: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
 
-    def keep(self, call: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
+    def count(self, call: Mapping[str, Any], name: str, head: str, said: str | None) -> int:
+        """As sortyard.count_in_stay: one more refusal of `head`, or zero when `said` is None."""
         key = (call["tenant"], call["item"], call["dispatch"])
-        self.saved[key] = {**self.saved.get(key, dict(call.get("detail") or {})), **detail}
+        saved = self.saved.get(key, dict(call.get("detail") or {}))
+        before = saved.get(name) or {}
+        count = (
+            0 if said is None else (before.get("count", 0) if before.get("head") == head else 0) + 1
+        )
+        value = {"head": head, "count": count, **({} if said is None else {"said": said})}
+        self.saved[key] = {**saved, name: value}
+        return count
 
     def read(self, call: Mapping[str, Any]) -> dict[str, Any]:
         key = (call["tenant"], call["item"], call["dispatch"])
@@ -651,7 +659,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, keep=stays.keep)
+        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, count=stays.count)
         first = adapter.observe(stays.read(merging))
         assert first.outcome is None and first.detail["refusals"]["count"] == 1
         merged = adapter.observe(stays.read(merging))
@@ -662,7 +670,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, keep=stays.keep)
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, count=stays.count)
         assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
         assert adapter.observe(stays.read(merging)).outcome is None
@@ -673,7 +681,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         stays = Stays()
         merging = call("merging", head=pull.head)
         port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
-        adapter = MergeAdapter(port, w.target_of, keep=stays.keep)
+        adapter = MergeAdapter(port, w.target_of, count=stays.count)
         assert adapter.observe(stays.read(merging)).outcome is None  # refused
         unknown = adapter.observe(stays.read(merging))
         assert unknown.outcome is None and "has not said" in unknown.detail["waiting"]
@@ -685,7 +693,7 @@ def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_rep
         stays = Stays()
         merging = call("merging", head=pull.head)
         always = _RefusesAlways(w.port)
-        adapter = MergeAdapter(always, w.target_of, keep=stays.keep)
+        adapter = MergeAdapter(always, w.target_of, count=stays.count)
         assert adapter(stays.read(merging)) is None
         assert adapter(stays.read(merging)) is None
         third = adapter(stays.read(merging))
@@ -707,15 +715,39 @@ def test_the_refusal_count_survives_a_restart() -> None:
         stays = Stays()
         merging = call("merging", head=pull.head)
         for _ in range(2):
-            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
             assert gone(stays.read(merging)) is None
         saved = json.loads(json.dumps(stays.read(merging)["detail"]))  # as the database has it
         assert saved["refusals"]["head"] == pull.head and saved["refusals"]["count"] == 2
         assert saved["head"] == pull.head
-        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=lambda *_: None)
+        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=lambda *_: None)
         third = fresh({**merging, "detail": saved})
         assert third is not None and third["outcome"] == "conflict"
         assert third["detail"]["finding"].startswith("merge refused: ")
+
+
+class _HeadModified(_Wrapped):
+    """Every merge is refused with 409; the pull request read again has the same head."""
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        raise GitHubError(409, "PUT", "merge", "Head branch was modified")
+
+
+def test_a_409_with_the_same_head_on_the_reread_is_counted_as_a_refusal() -> None:
+    """A 409 whose reread has the head the merge named is a refusal like a 405: the third in
+    a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_HeadModified(w.port), w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Head branch was modified"
 
 
 class _UpdateLate(_Wrapped):
@@ -739,22 +771,32 @@ def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
         merging = call("merging", head=pull.head)
-        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
         assert refusing(stays.read(merging)) is None
         assert refusing(stays.read(merging)) is None
         seen: list[Any] = []
         note = lambda: seen.append(stays.read(merging)["detail"]["refusals"])  # noqa: E731
         late = _UpdateLate(_RefusesAlways(w.port), note)
-        updating = MergeAdapter(late, w.target_of, keep=stays.keep)
-        updating.observe(stays.read({**merging, "action": "update-branch"}))
+        updating = MergeAdapter(late, w.target_of, count=stays.count)
+        updated = updating.observe(stays.read({**merging, "action": "update-branch"}))
         assert seen == [{"head": pull.head, "count": 0}]  # reset before GitHub answered
-        assert refusing(stays.read(merging)) is None  # one refusal since: no finding
+        # GitHub had nothing to update (422 on a clean pull request), and the merge that
+        # followed in the same observation was refused: one refusal since the update.
+        assert updated.outcome is None and updated.detail["refusals"]["count"] == 1
         assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        for _ in range(3):  # an update requested before every refusal: never a finding
+            again = updating.observe(stays.read({**merging, "action": "update-branch"}))
+            assert again.outcome is None and again.detail["refusals"]["count"] == 1
+        fresh = MergeAdapter(late, w.target_of, count=lambda *_: None)  # no store: the call's
+        alone = fresh.observe({**stays.read(merging), "action": "update-branch"})
+        assert alone.outcome is None and alone.detail["refusals"]["count"] == 1
+        assert refusing(stays.read(merging)) is None  # two refusals since: no finding
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 2
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
         stays = Stays()
-        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, keep=stays.keep)
+        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
         many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
         for each in many:
             assert adapter(stays.read(each)) is None
