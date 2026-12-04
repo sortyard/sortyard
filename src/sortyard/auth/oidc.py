@@ -12,7 +12,11 @@ Configuration (`from_environ`):
 - `SORTYARD_AUTH_OIDC_ISSUER`: the issuer URL, exactly as its discovery document states it
   (https; plain http only for a loopback host, for local test issuers).
 - `SORTYARD_AUTH_OIDC_CLIENT_ID`, and `SORTYARD_AUTH_OIDC_CLIENT_SECRET` for a confidential
-  client (unset: a public client, PKCE alone).
+  client (unset: a public client, PKCE alone). The secret goes as the issuer advertises
+  (`token_endpoint_auth_methods_supported`, default `client_secret_basic`): HTTP Basic when
+  offered, else `client_secret_post`.
+- `SORTYARD_AUTH_OIDC_TRUSTED_AUDIENCES`: audiences besides the client id an ID token may also
+  name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
   (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`).
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
@@ -22,11 +26,13 @@ Configuration (`from_environ`):
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import time
@@ -35,10 +41,10 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import IO, Any
 
 from sortyard.auth import jws
-from sortyard.auth.evidence import EvidenceRule
+from sortyard.auth.evidence import EvidenceRule, timestamp
 from sortyard.auth.ports import (
     Assertion,
     AuthConfigError,
@@ -55,6 +61,9 @@ TIMEOUT = 10.0
 REQUEST_TTL = dt.timedelta(minutes=10)
 LEEWAY = 60
 MAX_BODY = 1 << 20
+# How long fetched signing keys are trusted before the JWKS is fetched again, so a key the
+# issuer removed stops verifying tokens.
+JWKS_TTL = 3600.0
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -74,15 +83,40 @@ def _check_url(url: str, what: str) -> str:
     raise AuthConfigError(f"{what} {url!r} must be an https URL (http only on a loopback host)")
 
 
+class _SecureRedirects(urllib.request.HTTPRedirectHandler):
+    """Every redirect target is checked as the starting URL was, and never downgrades https."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            _check_url(newurl, "redirect target")
+        except AuthConfigError as error:
+            raise AuthRefused("issuer_error", f"{req.full_url} redirected: {error}") from None
+        if req.type == "https" and urllib.parse.urlsplit(newurl).scheme != "https":
+            raise AuthRefused("issuer_error", f"{req.full_url} redirected from https to {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SecureRedirects)
+
+
 def _http_json(
     url: str, data: Mapping[str, str] | None = None, headers: Mapping[str, str] | None = None
 ) -> Any:
+    _check_url(url, "issuer URL")
     body = urllib.parse.urlencode(data).encode() if data is not None else None
     request = urllib.request.Request(url, data=body, headers={"Accept": "application/json"})
     for name, value in (headers or {}).items():
         request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with _OPENER.open(request, timeout=TIMEOUT) as response:
             raw = response.read(MAX_BODY + 1)
     except urllib.error.HTTPError as error:
         detail = ""
@@ -115,9 +149,11 @@ class OidcProvider:
     scopes: tuple[str, ...] = ("openid", "email", "profile")
     algorithms: tuple[str, ...] = ("RS256",)
     claims_request: Mapping[str, Any] | None = None
+    trusted_audiences: tuple[str, ...] = ()
     clock: Callable[[], float] = time.time
     _discovery: dict[str, Any] | None = field(default=None, init=False, repr=False)
     _keys: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
+    _keys_at: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.evidence is None:
@@ -168,12 +204,14 @@ class OidcProvider:
         return self._discovery
 
     def _jwks(self, refresh: bool = False) -> list[dict[str, Any]]:
-        if self._keys is None or refresh:
+        stale = abs(self.clock() - self._keys_at) >= JWKS_TTL
+        if self._keys is None or refresh or stale:
             document = _http_json(str(self.discovery()["jwks_uri"]))
             keys = document.get("keys") if isinstance(document, dict) else None
             if not isinstance(keys, list):
                 raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")
             self._keys = [key for key in keys if isinstance(key, dict)]
+            self._keys_at = self.clock()
         return self._keys
 
     # The port.
@@ -232,9 +270,26 @@ class OidcProvider:
             "code_verifier": request.code_verifier,
             "client_id": self.client_id,
         }
+        headers: dict[str, str] = {}
         if self.client_secret:
-            form["client_secret"] = self.client_secret
-        tokens = _http_json(str(self.discovery()["token_endpoint"]), data=form)
+            methods = self.discovery().get("token_endpoint_auth_methods_supported")
+            if not isinstance(methods, list):
+                methods = ["client_secret_basic"]  # the OIDC default (Discovery 1.0, 3)
+            if "client_secret_basic" in methods:
+                # RFC 6749 2.3.1: each part form-urlencoded before the Basic encoding.
+                pair = ":".join(
+                    urllib.parse.quote_plus(part) for part in (self.client_id, self.client_secret)
+                )
+                headers["Authorization"] = "Basic " + base64.b64encode(pair.encode()).decode()
+            elif "client_secret_post" in methods:
+                form["client_secret"] = self.client_secret
+            else:
+                raise AuthRefused(
+                    "issuer_error",
+                    f"the issuer offers no client-secret authentication this adapter speaks "
+                    f"(token_endpoint_auth_methods_supported: {methods})",
+                )
+        tokens = _http_json(str(self.discovery()["token_endpoint"]), data=form, headers=headers)
         id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
         if not isinstance(id_token, str):
             raise AuthRefused("invalid_token", "the token endpoint answered no id_token")
@@ -256,6 +311,13 @@ class OidcProvider:
         audiences = audience if isinstance(audience, list) else [audience]
         if self.client_id not in audiences:
             raise AuthRefused("audience_mismatch", "the token is not for this client")
+        untrusted = [
+            a for a in audiences if a != self.client_id and a not in self.trusted_audiences
+        ]
+        if untrusted:
+            raise AuthRefused(
+                "audience_mismatch", f"the token also names untrusted audiences {untrusted!r}"
+            )
         if len(audiences) > 1 and claims.get("azp") != self.client_id:
             raise AuthRefused("audience_mismatch", "a token for several audiences names no azp")
         if "azp" in claims and claims.get("azp") != self.client_id:
@@ -267,6 +329,13 @@ class OidcProvider:
             raise AuthRefused("expired", "the token has expired")
         if iat > now + LEEWAY:
             raise AuthRefused("invalid_token", "the token is issued in the future")
+        if "nbf" in claims:
+            nbf = _number(claims["nbf"])
+            if nbf is None:
+                raise AuthRefused("invalid_token", "the token's nbf is not a numeric time")
+            if nbf > now + LEEWAY:
+                raise AuthRefused("invalid_token", "the token is not valid yet (nbf)")
+        issued_at, expires_at = timestamp(iat, "iat"), timestamp(exp, "exp")
         token_nonce = claims.get("nonce")
         if not isinstance(token_nonce, str) or not hmac.compare_digest(
             token_nonce.encode(), nonce.encode()
@@ -289,14 +358,18 @@ class OidcProvider:
                 email_verified=verified if isinstance(verified, bool) else None,
             ),
             second_factor=factor,
-            issued_at=dt.datetime.fromtimestamp(iat, dt.UTC),
-            expires_at=dt.datetime.fromtimestamp(exp, dt.UTC),
+            issued_at=issued_at,
+            expires_at=expires_at,
         )
 
 
 def _number(value: Any) -> float | None:
     if isinstance(value, int | float) and not isinstance(value, bool):
-        return float(value)
+        try:
+            number = float(value)
+        except OverflowError:  # an int too large for a float
+            return None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -324,4 +397,5 @@ def from_environ(environ: Mapping[str, str] = os.environ) -> OidcProvider:
         scopes=tuple(get("SCOPES").split()) or ("openid", "email", "profile"),
         algorithms=tuple(get("ALGORITHMS").replace(",", " ").split()) or ("RS256",),
         claims_request=claims,
+        trusted_audiences=tuple(get("TRUSTED_AUDIENCES").split()),
     )

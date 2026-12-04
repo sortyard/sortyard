@@ -15,15 +15,23 @@ reason naming what it saw:
 - `claim` (d): a named issuer-specific claim (a dotted path, e.g.
   `firebase.sign_in_second_factor`) with its accepted values listed.
 
-A named provider's refusal conditions hold under every rule (`provider`): for `entra`, an `amr`
-with `mfa` and no first-factor method of its own (the Temporary Access Pass shape) is refused
-even under `amr_mfa`. A generic rule never overrides a provider-specific refusal.
+A named provider's refusal conditions hold under every rule (`provider`), checked before the
+rule itself, so no rule (`claim`, `acr`, `amr_factor_kinds`) accepts what the provider's table
+row refuses (SY-DEC-028 (1).4, (1).5):
+
+- `entra`: `amr` missing, `amr` without `mfa`, or `mfa` with no first-factor method of its own
+  (the Temporary Access Pass shape: Entra emits `mfa` alone, or `otp` and `mfa`, for a pass, so
+  `otp` is not an Entra first factor) are refused.
+- `google`: `amr` missing, or present without `mfa`, is refused.
+
+A generic rule never overrides a provider-specific refusal.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -52,8 +60,11 @@ FACTOR_KINDS: dict[str, str] = {
     "retina": "inherence",
     "vbm": "inherence",
 }
-# A first-factor method of its own (Entra: what `mfa` must stand beside).
-FIRST_FACTOR = frozenset(FACTOR_KINDS)
+# A first-factor method of its own (Entra: what `mfa` must stand beside). Not `otp`: Entra
+# emits `otp` with `mfa` for a Temporary Access Pass, one factor presented as two.
+ENTRA_FIRST_FACTOR = frozenset(FACTOR_KINDS) - {"otp"}
+# Providers whose table row makes `amr` with `mfa` mandatory, whatever the rule.
+AMR_MFA_REQUIRED = frozenset({"entra", "google"})
 
 MISSING = "second_factor_missing"
 INSUFFICIENT = "second_factor_insufficient"
@@ -118,22 +129,29 @@ class EvidenceRule:
             claim=raw.get("claim"),
         )
 
-    def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
-        """The second factor this sign-in's verified claims assert, or `AuthRefused`."""
-        amr = _amr(claims)
-        acr = claims.get("acr")
-        at = _auth_time(claims)
-        if (
-            self.provider == "entra"
-            and amr is not None
-            and "mfa" in amr
-            and not FIRST_FACTOR & set(amr)
-        ):
+    def _provider_refusals(self, claims: Mapping[str, Any], amr: list[str] | None) -> None:
+        """The named provider's refusal conditions, which hold under every rule."""
+        if self.provider not in AMR_MFA_REQUIRED:
+            return
+        if amr is None:
+            raise AuthRefused(MISSING, _missing(claims, "amr"))
+        if "mfa" not in amr:
+            raise AuthRefused(
+                INSUFFICIENT, f"amr {amr} does not contain mfa, which {self.provider} requires"
+            )
+        if self.provider == "entra" and not ENTRA_FIRST_FACTOR & set(amr):
             raise AuthRefused(
                 INSUFFICIENT,
                 f"amr {amr} has mfa with no first-factor method of its own "
                 "(the Temporary Access Pass shape): one factor presented as two",
             )
+
+    def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
+        """The second factor this sign-in's verified claims assert, or `AuthRefused`."""
+        amr = _amr(claims)
+        acr = claims.get("acr")
+        at = _auth_time(claims)
+        self._provider_refusals(claims, amr)
         if self.kind == "amr_mfa":
             if amr is None:
                 raise AuthRefused(MISSING, _missing(claims, "amr"))
@@ -184,8 +202,18 @@ def _amr(claims: Mapping[str, Any]) -> list[str] | None:
 def _auth_time(claims: Mapping[str, Any]) -> dt.datetime | None:
     value = claims.get("auth_time", claims.get("iat"))
     if isinstance(value, int | float) and not isinstance(value, bool):
-        return dt.datetime.fromtimestamp(value, dt.UTC)
+        return timestamp(value, "auth_time")
     return None
+
+
+def timestamp(value: float, name: str) -> dt.datetime:
+    """A token's NumericDate as a UTC time; non-finite or out of range is `AuthRefused`."""
+    try:
+        if not math.isfinite(value):
+            raise ValueError(name)
+        return dt.datetime.fromtimestamp(value, dt.UTC)
+    except (OverflowError, ValueError, OSError):
+        raise AuthRefused("invalid_token", f"the token's {name} is not a usable time") from None
 
 
 def _dotted(claims: Mapping[str, Any], path: str) -> Any:

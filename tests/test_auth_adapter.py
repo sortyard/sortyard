@@ -13,7 +13,12 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
+import hmac
+import io
+import json
 import time
+import urllib.request
 from collections.abc import Iterator, Mapping
 from importlib import metadata
 from typing import Any
@@ -31,6 +36,8 @@ from sortyard.auth import (
     SecondFactor,
     accept,
     discovery,
+    jws,
+    oidc,
     open_provider,
     require_capable,
     resolve,
@@ -98,8 +105,23 @@ def test_fake_adapter_accepts_a_sign_in_with_a_second_factor() -> None:
     assert assertion.second_factor.method == "totp"
     # And through its browser flow.
     request = fake.begin(REDIRECT, STATE)
-    callback = Callback(request=request, state=STATE, code=fake.issue("bob", factor="hwk"))
+    callback = Callback(
+        request=request, state=STATE, code=fake.authorize(request, "bob", factor="hwk")
+    )
     assert sign_in(fake, callback).principal.subject == "bob"
+
+
+def test_fake_adapter_binds_a_callback_code_to_its_request() -> None:
+    fake = FakeProvider()
+    request = fake.begin(REDIRECT, STATE)
+    other = fake.begin(REDIRECT, STATE)
+    for code in (
+        fake.issue("bob", factor="hwk"),  # a valid bearer token is not a callback code
+        fake.authorize(other, "bob", factor="hwk"),  # another sign-in's code
+    ):
+        with pytest.raises(AuthRefused) as caught:
+            fake.complete(Callback(request=request, state=STATE, code=code))
+        assert caught.value.code == "nonce_mismatch"
 
 
 def test_fake_adapter_refuses_a_sign_in_without_a_second_factor() -> None:
@@ -295,11 +317,41 @@ def test_oidc_refuses_a_workos_shaped_token_with_the_missing_evidence_reason(
 
 def test_oidc_entra_refuses_mfa_without_a_first_factor(issuer: Issuer) -> None:
     entra = {**MFA, "provider": "entra"}
-    error = refused(adapter(issuer, entra), issuer, {"amr": ["mfa"]})
-    assert "Temporary Access Pass" in error.reason
+    # A Temporary Access Pass: Entra emits mfa alone, or otp with mfa.
+    for amr in (["mfa"], ["otp", "mfa"]):
+        error = refused(adapter(issuer, entra), issuer, {"amr": amr})
+        assert error.code == "second_factor_insufficient"
+        assert "Temporary Access Pass" in error.reason
+    for amr in (["pwd", "otp", "mfa"], ["fpt", "mfa"]):
+        assert flow(adapter(issuer, entra), issuer, {"amr": amr}).second_factor.asserted
     assert flow(adapter(issuer, entra), issuer, {"amr": ["pwd", "mfa"]}).second_factor.asserted
     with pytest.raises(AuthConfigError):
         EvidenceRule.parse({**ACR, "provider": "entra"})
+
+
+def test_oidc_named_provider_refusals_hold_under_every_rule(issuer: Issuer) -> None:
+    claim = {"rule": "claim", "claim": "ext.mfa", "values": ["yes"]}
+    tap = {"amr": ["otp", "mfa"], "ext": {"mfa": "yes"}, "acr": "urn:example:mfa"}
+    for provider, rule, claims, code in (
+        # Entra: a claim rule or rule (b) does not drop the amr requirements.
+        ("entra", claim, {"ext": {"mfa": "yes"}}, "second_factor_missing"),
+        ("entra", claim, {"amr": ["pwd"], "ext": {"mfa": "yes"}}, "second_factor_insufficient"),
+        ("entra", claim, tap, "second_factor_insufficient"),
+        ("entra", KINDS, {"amr": ["pwd", "otp"]}, "second_factor_insufficient"),
+        # Google: amr with mfa whatever the rule.
+        ("google", ACR, {"acr": "urn:example:mfa"}, "second_factor_missing"),
+        ("google", ACR, {"acr": "urn:example:mfa", "amr": ["pwd"]}, "second_factor_insufficient"),
+        ("google", KINDS, {"amr": ["pwd", "otp"]}, "second_factor_insufficient"),
+        ("google", claim, {"ext": {"mfa": "yes"}}, "second_factor_missing"),
+    ):
+        error = refused(adapter(issuer, {**rule, "provider": provider}), issuer, claims)
+        assert error.code == code, (provider, rule, claims)
+    google_acr = {**ACR, "provider": "google"}
+    claims = {"acr": "urn:example:mfa", "amr": ["mfa"]}
+    assert flow(adapter(issuer, google_acr), issuer, claims).second_factor.asserted
+    entra_claim = {**claim, "provider": "entra"}
+    claims = {"amr": ["pwd", "mfa"], "ext": {"mfa": "yes"}}
+    assert flow(adapter(issuer, entra_claim), issuer, claims).second_factor.asserted
 
 
 # The adapter verifies the token itself.
@@ -314,6 +366,10 @@ def test_oidc_refuses_a_token_it_cannot_verify(issuer: Issuer) -> None:
         ({**good, "exp": int(time.time()) - 3600}, "expired"),
         ({**good, "nonce": "replayed"}, "nonce_mismatch"),
         ({**good, "aud": [CLIENT_ID, "other"]}, "audience_mismatch"),
+        # azp names this client, but the other audience is not trusted.
+        ({**good, "aud": [CLIENT_ID, "other"], "azp": CLIENT_ID}, "audience_mismatch"),
+        ({**good, "nbf": int(time.time()) + 3600}, "invalid_token"),
+        ({**good, "nbf": "soon"}, "invalid_token"),
     ):
         assert refused(provider, issuer, claims).code == code
     issuer.signing_key = OTHER_KEY  # signed by a key not in the JWKS under the same kid
@@ -327,13 +383,121 @@ def test_oidc_refuses_alg_none_and_hmac(issuer: Issuer) -> None:
     now = int(time.time())
     claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now, "exp": now + 60}
     claims |= {"nonce": "n", "amr": ["mfa"]}
-    for alg in ("none", "HS256"):
-        token = oidc_issuer.sign(claims, alg="none").replace(
-            oidc_issuer.b64(b'{"alg": "none"'), oidc_issuer.b64(f'{{"alg": "{alg}"'.encode())
-        )
+    unsigned = oidc_issuer.sign(claims, alg="none")
+    # HS256 keyed with the issuer's public key: the classic algorithm confusion.
+    header = oidc_issuer.b64(json.dumps({"alg": "HS256", "kid": "k1", "typ": "JWT"}).encode())
+    body = oidc_issuer.b64(json.dumps(claims).encode())
+    secret = oidc_issuer.jwk(oidc_issuer.KEY, "k1")["n"].encode()
+    mac = hmac.new(secret, f"{header}.{body}".encode(), hashlib.sha256).digest()
+    hs256 = f"{header}.{body}.{oidc_issuer.b64(mac)}"
+    for alg, token in (("none", unsigned), ("HS256", hs256)):
+        assert jws.decode_unverified(token)[0]["alg"] == alg  # a well-formed header
         with pytest.raises(AuthRefused) as caught:
             provider.verify_id_token(token, nonce="n")
         assert caught.value.code == "invalid_token"
+        assert f"token algorithm {alg!r} is not allowed" in caught.value.reason
+
+
+def test_oidc_refuses_unusable_timestamps(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA)
+    now = int(time.time())
+    base = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now, "exp": now + 60}
+    base |= {"nonce": "n", "amr": ["mfa"]}
+    for override in (
+        {"exp": float("inf")},
+        {"exp": 10**400},
+        {"exp": 10**30},
+        {"iat": float("-inf")},
+        {"nbf": float("nan")},
+        {"auth_time": 10**30},
+        {"auth_time": float("inf")},
+    ):
+        token = oidc_issuer.sign({**base, **override})
+        with pytest.raises(AuthRefused) as caught:
+            provider.verify_id_token(token, nonce="n")
+        assert caught.value.code == "invalid_token", override
+
+
+def test_oidc_trusts_only_configured_additional_audiences(issuer: Issuer) -> None:
+    claims = {"amr": ["mfa"], "aud": [CLIENT_ID, "api.example"], "azp": CLIENT_ID}
+    assert refused(adapter(issuer, MFA), issuer, claims).code == "audience_mismatch"
+    trusting = adapter(issuer, MFA, trusted_audiences=("api.example",))
+    assert flow(trusting, issuer, claims).second_factor.asserted
+    environ = {
+        "SORTYARD_AUTH_OIDC_ISSUER": issuer.url,
+        "SORTYARD_AUTH_OIDC_CLIENT_ID": CLIENT_ID,
+        "SORTYARD_AUTH_OIDC_EVIDENCE": json.dumps(MFA),
+        "SORTYARD_AUTH_OIDC_TRUSTED_AUDIENCES": "api.example other.example",
+    }
+    assert from_environ(environ).trusted_audiences == ("api.example", "other.example")
+
+
+def test_oidc_drops_signing_keys_the_issuer_removed(issuer: Issuer) -> None:
+    offset = [0.0]
+    provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 3 * int(oidc.JWKS_TTL), "nonce": "n", "amr": ["mfa"]}
+    token = oidc_issuer.sign(claims)
+    assert provider.verify_id_token(token, nonce="n").second_factor.asserted
+    issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]  # the issuer retires k1
+    offset[0] = oidc.JWKS_TTL - 60
+    assert provider.verify_id_token(token, nonce="n").second_factor.asserted  # still cached
+    offset[0] = oidc.JWKS_TTL + 1
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(token, nonce="n")
+    assert caught.value.code == "unknown_key"
+
+
+def test_oidc_refuses_an_insecure_redirect(issuer: Issuer) -> None:
+    handler = oidc._SecureRedirects()
+    for start, target in (
+        ("https://idp.example/jwks", "http://idp.example/jwks"),
+        ("https://idp.example/jwks", "http://127.0.0.1/jwks"),  # loopback, still a downgrade
+        ("http://127.0.0.1/jwks", "http://idp.example/jwks"),
+        ("https://idp.example/jwks", "ftp://idp.example/jwks"),
+    ):
+        request = urllib.request.Request(start)
+        with pytest.raises(AuthRefused) as caught:
+            handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, target)
+        assert caught.value.code == "issuer_error"
+    request = urllib.request.Request("https://idp.example/jwks")
+    followed = handler.redirect_request(
+        request, io.BytesIO(), 302, "Found", {}, "https://keys.example/"
+    )
+    assert followed is not None and followed.full_url == "https://keys.example/"
+    # Through the adapter: the local issuer's JWKS redirects to plain http off loopback.
+    issuer.jwks_redirect = "http://keys.example/jwks"
+    error = refused(adapter(issuer, MFA), issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and "redirect" in error.reason
+
+
+@pytest.mark.parametrize(
+    ("advertised", "how"),
+    [
+        (None, "basic"),  # not advertised: the OIDC default, client_secret_basic
+        (["client_secret_basic", "client_secret_post"], "basic"),
+        (["client_secret_post"], "post"),
+    ],
+)
+def test_oidc_authenticates_a_confidential_client_as_advertised(
+    issuer: Issuer, advertised: list[str] | None, how: str
+) -> None:
+    secret = "s3cret:with&odd=chars"
+    issuer.client_secret, issuer.auth_methods = secret, advertised
+    provider = adapter(issuer, MFA, client_secret=secret)
+    assert flow(provider, issuer, {"amr": ["mfa"]}).second_factor.asserted
+    sent = issuer.token_requests[-1]
+    if how == "basic":
+        assert sent["authorization"].startswith("Basic ") and "client_secret" not in sent
+    else:
+        assert sent["client_secret"] == secret and not sent["authorization"]
+
+
+def test_oidc_refuses_a_client_authentication_it_cannot_speak(issuer: Issuer) -> None:
+    issuer.client_secret, issuer.auth_methods = "s3cret", ["private_key_jwt"]
+    error = refused(adapter(issuer, MFA, client_secret="s3cret"), issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and "private_key_jwt" in error.reason
 
 
 def test_oidc_picks_up_a_rotated_key(issuer: Issuer) -> None:
@@ -377,8 +541,6 @@ def test_oidc_refuses_an_issuer_whose_discovery_names_another(issuer: Issuer) ->
 
 
 def test_oidc_from_environ(issuer: Issuer) -> None:
-    import json
-
     provider = open_provider(
         {
             "SORTYARD_AUTH_OIDC_ISSUER": issuer.url,

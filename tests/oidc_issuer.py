@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote_plus, urlsplit
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -72,6 +72,13 @@ class Issuer:
     signing_key: rsa.RSAPrivateKey = KEY
     signing_kid: str = "k1"
     discovery_issuer: str | None = None
+    # A confidential client: the secret the token endpoint requires, and the client
+    # authentication methods discovery advertises (None: not advertised, the OIDC default
+    # `client_secret_basic`).
+    client_secret: str | None = None
+    auth_methods: list[str] | None = None
+    # Where /jwks redirects instead of answering, when set.
+    jwks_redirect: str | None = None
 
     def authorize(self, request_url: str, claims: Mapping[str, Any]) -> str:
         """The user signs in at the authorization endpoint: answer the code for the callback."""
@@ -96,8 +103,27 @@ class Issuer:
         claims = {k: v for k, v in claims.items() if v is not None}
         return sign(claims, self.signing_key, self.signing_kid)
 
-    def handle_token(self, form: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
-        self.token_requests.append(dict(form))
+    def client_authenticated(self, form: Mapping[str, str], authorization: str | None) -> bool:
+        if self.client_secret is None:
+            return True
+        methods = self.auth_methods or ["client_secret_basic"]
+        if authorization and authorization.startswith("Basic "):
+            pair = base64.b64decode(authorization[6:]).decode()
+            client, _, secret = pair.partition(":")
+            return (
+                "client_secret_basic" in methods
+                and "client_secret" not in form
+                and unquote_plus(client) == form.get("client_id")
+                and unquote_plus(secret) == self.client_secret
+            )
+        return "client_secret_post" in methods and form.get("client_secret") == self.client_secret
+
+    def handle_token(
+        self, form: Mapping[str, str], authorization: str | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        self.token_requests.append({**form, "authorization": authorization or ""})
+        if not self.client_authenticated(form, authorization):
+            return 401, {"error": "invalid_client"}
         held = self.codes.pop(form.get("code", ""), None)
         if held is None or form.get("grant_type") != "authorization_code":
             return 400, {"error": "invalid_grant"}
@@ -146,8 +172,18 @@ def serve() -> Iterator[Issuer]:
                         "response_types_supported": ["code"],
                         "code_challenge_methods_supported": ["S256"],
                         "id_token_signing_alg_values_supported": ["RS256"],
+                        **(
+                            {"token_endpoint_auth_methods_supported": issuer.auth_methods}
+                            if issuer.auth_methods is not None
+                            else {}
+                        ),
                     },
                 )
+            elif path == "/jwks" and issuer.jwks_redirect:
+                self.send_response(302)
+                self.send_header("Location", issuer.jwks_redirect)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             elif path == "/jwks":
                 self.reply(200, {"keys": issuer.keys})
             else:
@@ -159,7 +195,7 @@ def serve() -> Iterator[Issuer]:
             if urlsplit(self.path).path != "/token":
                 self.reply(404, {"error": "not_found"})
                 return
-            self.reply(*issuer.handle_token(form))
+            self.reply(*issuer.handle_token(form, self.headers.get("Authorization")))
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     issuer.url = f"http://127.0.0.1:{server.server_address[1]}"

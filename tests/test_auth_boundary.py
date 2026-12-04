@@ -10,6 +10,7 @@ package, outside core.
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 import tomllib
@@ -84,8 +85,31 @@ PROVIDER_DISTRIBUTIONS = frozenset(
 
 
 def dotted_imports(source: str) -> set[str]:
-    """Full dotted names imported, for the namespace-package submodules."""
-    return set(re.findall(r"^\s*(?:from|import)\s+([\w.]+)", source, re.MULTILINE))
+    """Every full dotted name a source imports: each name of an `import a, b.c`, the module and
+    `module.name` of each `from module import name` (so `from google import auth` names
+    `google.auth`), and the literal argument of `import_module`/`__import__`."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.add(node.module)
+            found.update(f"{node.module}.{alias.name}" for alias in node.names)
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                or (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in {"__import__", "import_module"}
+                )
+            )
+        ):
+            found.add(node.args[0].value)
+    return found
 
 
 def offenders(source: str) -> set[str]:
@@ -125,7 +149,22 @@ def test_the_scan_catches_every_import_form() -> None:
         "__import__('msal')",
         "from google.oauth2 import id_token",
         "import google.auth.transport.requests",
+        "from google import auth",
+        "from google import protobuf, oauth2",
+        "import os, google.oauth2",
+        "import os\nimport json, google.auth as ga",
+        "from azure import identity",
+        "import importlib\nimportlib.import_module('azure.identity')",
+        "from importlib import import_module\nimport_module('google.auth.transport')",
+        "__import__('google.oauth2.id_token')",
     ):
         assert offenders(source), source
-    for source in ("import json", "from google.protobuf import message", "import hashlib"):
+    for source in (
+        "import json",
+        "from google.protobuf import message",
+        "import hashlib",
+        "from google import protobuf",
+        "import os, azure.storage",
+        "import importlib\nimportlib.import_module('azure.storage.blob')",
+    ):
         assert not offenders(source), source
