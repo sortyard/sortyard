@@ -2531,12 +2531,36 @@ the entry's existing spec that this record requires before it is admitted.
      never inside the runtime.
 - **The platform gate (intent I105):** the delivery lane is currently slower than the legacy
   platform it replaces (15 items merged against 76 escalations in the 72 hours recorded by
-  I105). Each phase of the new milestone sequence after Phase A opens only when the Sortyard
-  dogfood lane beats the legacy-platform baseline under the win criteria in
-  company/HARNESS-V3.md §5, measured the same way, side by side: at least 14 days on the
-  kernel, the last 7 with the full release path, at least 20 merged items; criteria 1–6 are
-  where the win has to be, 7–9 are do-no-harm, 10 is the kernel-size guard. Platform work that
-  starves the dogfood lane fails this record, however well it matches the subsystem list.
+  I105). Each phase of the new milestone sequence after Phase A opens when the Sortyard
+  delivery workflow has run 24 consecutive hours with zero hand-back events and zero stall
+  events in the ledger, in a window during which the lane was active — at least one item
+  dispatched; an idle lane does not pass. The two event classes are defined against the
+  kernel's state table, which has no hand-back transition and no ownerless state. **A
+  hand-back event** is an escalation, or a build outcome of no change, whose recorded cause
+  is an environment or access failure — the class preflight exists to catch before dispatch.
+  (In the legacy conductor this was drive.py's hand_back() to the self-heal lane; the kernel
+  has no such transition, so the count is taken over escalation causes and no-change build
+  outcomes in the ledger.) **A stall event** is an item passing a state limit without its
+  recorded default firing, or a lane slot held past the limit of the Job holding it; the
+  state table is validated so every non-terminal state has an owner, a limit and a default,
+  so an unbounded stall is excluded by construction, and what is counted is limit overrun
+  without the default. Limits and defaults are properties of each workflow's state table,
+  which is data, so the clean-window rule is stated per workflow: it is recorded here for
+  the Sortyard delivery workflow, and other projects state theirs in their own workflow
+  definitions. The rule is stated against the state machine as it fully lands — state tables
+  as persisted, versioned definitions. Today the kernel runs one delivery state table
+  (`src/sortyard/kernel/item_states.toml`) with its records persisted in the Postgres
+  ledger, so the 24-hour clean window is measurable on the delivery workflow now;
+  per-workflow clean windows, each project stating its own limits, defaults and clean window
+  in its own workflow definition, become generally available when state tables are managed
+  definitions, which is Phase D of this record's sequence (item 14). There is no merge-count
+  minimum and no other calendar condition. Company/HARNESS-V3.md §5 is not borrowed for this
+  gate: it remains the pilot-lane verdict, unchanged, measured side by side against the
+  legacy system. (Amended 2026-12-04, owner decision recorded as meta-harness intent I109:
+  as first written, this gate borrowed §5's pilot measurement window — at least 14 days on
+  the kernel, the last 7 with the full release path, at least 20 merged items.) Platform
+  work that starves the dogfood lane fails this record, however well it matches the
+  subsystem list.
 - **Agreement with existing records:** SY-DEC-005 (governing scope — restated, not replaced);
   SY-DEC-007 (Temporal behind one engine module); SY-DEC-014 (observers sit outside the kernel
   and talk to it through the API — the notification dispatcher follows the same pattern);

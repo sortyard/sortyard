@@ -18,19 +18,38 @@ an item's spec is the filing of record.
 
 Intent I105 (2026-12-03) records the delivery lane running slower than the legacy platform:
 15 items merged against 76 escalations in 72 hours, bottlenecks unknown. Per SY-DEC-036, a
-phase after Phase A opens only when the Sortyard dogfood lane beats the legacy-platform
-baseline under the win criteria in meta-harness `company/HARNESS-V3.md` §5, measured the same
-way, side by side: at least 14 days on the kernel, the last 7 with the full release path, and
-at least 20 merged items. Criteria 1–6 (no ownerless or unlimited states; no item waiting over
-24 hours without a recorded decision; zero operator actions by hand in the final 7 days; zero
-builds ending with no change for an environment or access reason; merge-to-live p50 no worse
-than legacy with p95 under 2 hours and a live mark on every merged item; no green proof while
-production is not serving) are where the win has to be. Criteria 7–9 (reviews per PR, fix-round
-share, lead time, merges per lane-day, automatic rollbacks) are do-no-harm. Criterion 10
-(hand-written kernel under 5,000 lines) is the guard against building the same thing again.
-Phase C's instrumentation is what produces these numbers; until it lands, the gate is judged
-from the ledger and the lifecycle events by hand, and the judgement is recorded on the phase's
-first item.
+phase after Phase A opens when the Sortyard delivery workflow has run 24 consecutive hours
+with zero hand-back events and zero stall events in the ledger, in a window during which
+the lane was active — at least one item dispatched; an idle lane does not pass. There is no
+merge-count minimum and no other calendar condition.
+
+The two event classes are defined against the kernel's state table, which has no hand-back
+transition and no ownerless state. A hand-back event is an escalation, or a build outcome of
+no change, whose recorded cause is an environment or access failure — the class preflight
+exists to catch before dispatch. (In the legacy conductor this was drive.py's hand_back()
+to the self-heal lane; the kernel has no such transition, so the count is taken over
+escalation causes and no-change build outcomes in the ledger.) A stall event is an item
+passing a state limit without its recorded default firing, or a lane slot held past the
+limit of the Job holding it; the state table is validated so every non-terminal state has
+an owner, a limit and a default, so an unbounded stall is excluded by construction and what
+is counted is limit overrun without the default.
+
+Limits and defaults are properties of each workflow's state table, which is data, so the
+clean-window rule is stated per workflow: it is recorded here for the Sortyard delivery
+workflow, and other projects state theirs in their own workflow definitions. The rule is
+stated against the state machine as it fully lands — state tables as persisted, versioned
+definitions. Today the kernel runs one delivery state table (`kernel/item_states.toml`)
+with its records persisted in the Postgres ledger, so the 24-hour clean window is measurable
+on the delivery workflow now; per-workflow clean windows, each project stating its own
+limits, defaults and clean window in its own workflow definition, become generally
+available when state tables are managed definitions, which is Phase D of this map.
+Meta-harness `company/HARNESS-V3.md` §5 is not borrowed for this gate: it remains the
+pilot-lane verdict, unchanged, measured side by side against the legacy system. (Amended
+2026-12-04, owner decision recorded as meta-harness intent I109: as first written, this
+gate borrowed §5's pilot measurement window — at least 14 days on the kernel, the last 7
+with the full release path, at least 20 merged items.) Until Phase C's instrumentation
+lands, the gate is judged from the ledger and the lifecycle events by hand, and the
+judgement is recorded on the phase's first item.
 
 ## Phase A — Identity and spec honesty (opens immediately)
 
