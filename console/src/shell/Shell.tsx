@@ -93,7 +93,9 @@ export function Shell({
   useEffect(() => {
     const onHash = () => {
       const r = routeFromHash();
-      setRoute(r);
+      // An event that names no route (a late hashchange after the fragment was dropped) keeps
+      // the fixed screen chosen in the navigation instead of reopening the console root.
+      setRoute((prev) => (prev.screen !== undefined && !r.bad && r.path === "" ? prev : r));
       const view = viewOf(r);
       if (view) setActive(view.id);
     };

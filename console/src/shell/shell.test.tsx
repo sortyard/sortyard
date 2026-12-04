@@ -295,13 +295,18 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
 });
 
 test("choosing a view clears a malformed fragment's no-view state", async () => {
-  mockApi();
+  // The view list has not answered yet when the late hashchange below arrives.
+  const f = mockApi();
+  const inner = f.getMockImplementation()!;
+  f.mockImplementation(async (url: string, init?: RequestInit) => (String(url).includes("/views") ? new Promise<Response>(() => {}) : inner(url, init)));
   window.location.hash = "#/overview/%";
   render(<App />);
   await signIn();
   await screen.findByRole("status");
   expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  // A hashchange still queued from setting the fragment arrives after the choice.
+  fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
   expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBe("page");
   window.location.hash = "";
