@@ -493,7 +493,14 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 merged.open, merged.merged = False, True
                 merged.merge_sha = w.fake.commit(w.repo, [w.repo.refs["refs/heads/main"]])
                 assert withdraw(w, "M") == 202
-                await drive(w, service, lambda: w.states()["M"] == "withdrawn", "M withdrawn")
+                # Withdrawn is recorded before M's Jobs are deleted: wait for them to go too,
+                # so the deletes refused below are R's, never M's cleanup still under way.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["M"] == "withdrawn" and not left_in_cluster(w, "M")["job"],
+                    "M withdrawn and its Jobs deleted",
+                )
                 assert left_open(w, "M") == {
                     "repository": REPO,
                     "branch": branch_of("M"),

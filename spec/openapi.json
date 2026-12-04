@@ -16828,6 +16828,210 @@
         "x-sortyard-mcp-tool": "get_item_timeline"
       }
     },
+    "/v1/workspaces/{workspace_id}/items/{item_id}/runs": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "item_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listItemRuns",
+        "summary": "One item's stays, in sequence order",
+        "tags": [
+          "Work"
+        ],
+        "description": "Every stay of the item in a state (sortyard.item_run), in sequence order: the state, its owner, limit and typed reason, the state left and the cause, when it was entered and left, the dispatch and attempt of the work, the action, the deadline, and `detail` as the lane runtime recorded it on the stay (`pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them). `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. A caller confined to a project reads only that project's items.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "sequence",
+                          "state",
+                          "state_kind",
+                          "owner",
+                          "limit",
+                          "reason",
+                          "from_state",
+                          "cause",
+                          "entered_at",
+                          "left_at",
+                          "dispatch",
+                          "attempt",
+                          "action",
+                          "deadline",
+                          "detail"
+                        ],
+                        "properties": {
+                          "sequence": {
+                            "description": "The stay's place in the item's history, from 1.",
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "state": {
+                            "description": "The state of the stay.",
+                            "type": "string"
+                          },
+                          "state_kind": {
+                            "description": "queue, work, need, decision or terminal.",
+                            "type": "string"
+                          },
+                          "owner": {
+                            "description": "The service that owned the item in this stay; null in a terminal state.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "limit": {
+                            "description": "The state's limit, in words.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "reason": {
+                            "description": "The state's typed reason.",
+                            "type": "string"
+                          },
+                          "from_state": {
+                            "description": "The state the item left to enter this one; null for the first stay.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "cause": {
+                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out) or rounds (its round limit was reached).",
+                            "type": "string"
+                          },
+                          "entered_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "left_at": {
+                            "description": "When the item left this stay; null for the current one.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "dispatch": {
+                            "description": "The dispatch of the work this stay belongs to.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "attempt": {
+                            "description": "The attempt of that dispatch.",
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "action": {
+                            "description": "The action the stay's owner was asked to take, where one was named.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "deadline": {
+                            "description": "When the stay's limit runs out, where it has one.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time"
+                          },
+                          "detail": {
+                            "description": "What the lane runtime recorded on the stay, as stored: `pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them. What a check printed (a red stay's `output`: failed checks' summaries and job logs) is never returned, nor is the message GitHub gave refusing a merge (`said` in a merging stay's `refusals`). Nor is prose a worker wrote: a stuck fixer's `reason` (in the stay and in a fix `history`) is withheld, and each review finding (in `findings`, `new`, `noticed` and `recorded`) is returned as its `kind` only, where that is `security` or `data-loss` (an empty object otherwise), never its `key` or `text`; any of those keys holding something other than a list is returned as an empty list. A stay's `finding` is returned only in a form the CI adapter writes (`checks failed: ...`, `no check run started for head <commit>`); any other (a review finding's key, text a service or worker returned) reads `withheld (not a form the CI adapter writes)`. A verify report's `fixed` is returned only as a string of `0` and `1`, and `dropped` and `noticed_dropped` only as integers. Check names (`failed`, `checks`, and a finding or wait listing them) are returned only where `checks_configured` is true (the lane's or the base's required checks); otherwise they are what GitHub reported for the head's runs and are withheld, a finding or wait reading `checks failed: names withheld (reported by GitHub, not configured)`. Credential-shaped text in the rest is masked as `***`. Never a credential.",
+                            "type": "object"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          },
+          {
+            "operatorSession": [
+              "filer"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "conductor"
+            ]
+          },
+          {
+            "serviceAccountToken": [
+              "grooming-agent"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer",
+          "filer",
+          "conductor",
+          "grooming-agent"
+        ],
+        "x-sortyard-mcp-tool": "list_item_runs"
+      }
+    },
     "/v1/workspaces/{workspace_id}/backlog": {
       "parameters": [
         {

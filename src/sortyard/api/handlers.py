@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any
 
 from psycopg import sql
@@ -1287,6 +1287,186 @@ def load_item(req: Request) -> str:
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
     return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+
+
+# Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
+# stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
+# stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
+# pattern recognises, so it is never returned (`_shown`), nor is the prose a worker wrote having
+# read it (a stuck `reason`, a finding's key and `text`, a verify report's values in any other
+# shape than the worker's); a finding is shown as its blocking kind, and a stay's `finding` where
+# the CI adapter wrote it, with the failed checks' names where they are configured ones
+# (`_named`). Credential-shaped text left in the other strings is masked as well (`_masked`).
+_ITEM_RUNS = (
+    "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+MASK = "***"
+# Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
+# `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
+# A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
+# run of name or token characters starts only where the run starts (the lookbehinds) and does not
+# give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
+_CREDENTIAL_TEXT = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
+    r"|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+_CREDENTIAL_PAIR = re.compile(
+    r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
+    r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
+    r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
+    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+[\"']?)"
+    r"(?!\*\*\*)([^\s\"',;&]++)"
+)
+# A key naming a credential: its value is masked whatever it is.
+_CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
+
+
+def _masked(value: Any) -> Any:
+    """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
+    if isinstance(value, str):
+        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
+    if isinstance(value, dict):
+        return {
+            key: MASK if _CREDENTIAL_KEY.search(str(key)) and value[key] else _masked(value[key])
+            for key in value
+        }
+    if isinstance(value, list):
+        return [_masked(inner) for inner in value]
+    return value
+
+
+# Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
+# stuck fixer's `reason`, here and in a fix history's rounds), or the free-form message GitHub
+# gave refusing a merge (a merging stay's `refusals.said`, wherever the stay's detail is kept):
+# withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
+# reviewer runs the branch's code, so what either writes can repeat any credential those
+# printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
+# required check or the branch's code put in it.
+PRINTED = frozenset({"output", "reason", "said"})
+# Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
+# `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
+# is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else
+# the reviewer wrote into it, are withheld, as is the `finding` that names one of them, and
+# whatever such a key holds that is not a list.
+FOUND = frozenset({"findings", "new", "noticed", "recorded"})
+BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
+# A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
+# checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
+# key, or text a service or worker returned, and is withheld.
+NO_RUN = re.compile(r"no check run started for head [0-9a-f]{40}(?:[0-9a-f]{24})?")
+FINDING_WITHHELD = "withheld (not a form the CI adapter writes)"
+# What a verify report counts, copied from the worker's termination message as it came: shown
+# only in the shapes the worker gives them, `fixed` one "0" or "1" per recorded finding and the
+# others whole numbers; any other value is withheld.
+BITS = re.compile(r"[01]*")
+COUNTS = frozenset({"dropped", "noticed_dropped"})
+
+
+def _kept(key: str, inner: Any) -> bool:
+    """Whether `inner`, a detail's entry under `key`, is shown at all."""
+    if key in PRINTED:
+        return False
+    if key in COUNTS:
+        return isinstance(inner, int) and not isinstance(inner, bool)
+    if key == "fixed":
+        return isinstance(inner, str) and BITS.fullmatch(inner) is not None
+    return True
+
+
+def _shown(value: Any) -> Any:
+    """`value` (a stored detail) without what a check printed or a worker wrote, at any depth:
+    `PRINTED`, all but a blocking kind of each finding under `FOUND`, a `finding` not in a form
+    the CI adapter writes, and verify counts not in the worker's shapes."""
+    if isinstance(value, dict):
+        return {
+            key: _found(inner)
+            if key in FOUND
+            else _finding(inner)
+            if key == "finding"
+            else _shown(inner)
+            for key, inner in value.items()
+            if _kept(key, inner)
+        }
+    if isinstance(value, list):
+        return [_shown(inner) for inner in value]
+    return value
+
+
+def _found(value: Any) -> Any:
+    """A list of findings as each one's blocking `kind`. Anything else is what the worker wrote
+    in place of the list (a verify report's `new` is taken as it came): withheld, as `[]`."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {"kind": found["kind"]} if found.get("kind") in BLOCKING else {}
+        for found in value
+        if isinstance(found, dict)
+    ]
+
+
+def _finding(value: Any) -> Any:
+    """A stay's `finding` where the CI adapter wrote it, else `FINDING_WITHHELD`."""
+    if isinstance(value, str) and (value.startswith(CHECKS_FAILED) or NO_RUN.fullmatch(value)):
+        return value
+    return FINDING_WITHHELD
+
+
+# The check names a CI or merge stay records (`failed`, `checks`, and a finding or wait that begins
+# `checks failed: `) are shown only where the stay's detail says they are configured ones
+# (`checks_configured`, as sortyard.lane.github records it): with none configured they are the
+# names GitHub reported for the head's runs, text the branch's code chose, so they are withheld,
+# as they are in a detail that does not say (an older stay's, a fix history's round).
+CHECKS_CONFIGURED = "checks_configured"  # sortyard.lane.github.CHECKS_CONFIGURED
+CHECKS_FAILED = "checks failed: "  # sortyard.lane.github.CHECKS_FAILED
+NAMES = frozenset({"failed", "checks"})
+NAMES_WITHHELD = CHECKS_FAILED + "names withheld (reported by GitHub, not configured)"
+
+
+def _named(value: Any) -> Any:
+    """`value` (a stored detail) without check names not marked configured, at any depth."""
+    if isinstance(value, list):
+        return [_named(inner) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    if value.get(CHECKS_CONFIGURED) is True:
+        return {key: inner if key in NAMES else _named(inner) for key, inner in value.items()}
+    return {
+        key: NAMES_WITHHELD
+        if isinstance(inner, str) and inner.startswith(CHECKS_FAILED)
+        else _named(inner)
+        for key, inner in value.items()
+        if key not in NAMES
+    }
+
+
+def _when(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+@handles("listItemRuns")
+def list_item_runs(req: Request) -> Reply:
+    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+            "detail": _masked(_named(_shown(row["detail"] or {}))),
+        }
+        for row in rows
+    ]
+    return Reply(200, {"items": runs})
 
 
 _ITEM = (
