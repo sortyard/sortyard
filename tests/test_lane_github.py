@@ -1306,6 +1306,26 @@ def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it
             assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
+@requires_postgres
+def test_a_check_runs_read_that_failed_is_kept_too_so_its_log_is_not_downloaded_again() -> None:
+    """A log the read could not take whole (cut short here; too long to download in time alike)
+    is asked for once: the run seen again, by the same client or a restarted one, says why."""
+    for connect in database():
+        with world() as w:
+            w.fake.short_logs = True
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=b"x" * 100)
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            (entry,) = red["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+            assert ci(call("checking")) == red
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            assert CiAdapter(restarted, w.target_of)(call("checking")) == red
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
     """with 514 failed checks the observation stays under 150,000 bytes and names every check,
     output for the first 5 only; a failed second page keeps the first page's output; collection

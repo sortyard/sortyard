@@ -68,6 +68,7 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # reads are kept (the last `READS` runs here; every run in the database, migration 0016, when the
 # client has one), so a run seen again, by this kernel or a restarted one, is not read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
+Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -276,7 +277,7 @@ class CheckOutput(HttpGitHub):
         self, *args: Any, connect: Callable[[], psycopg.Connection[Any]] | None = None, **kw: Any
     ) -> None:
         super().__init__(*args, **kw)
-        self._reads: dict[tuple[str, int], tuple[str, dict[str, Any]]] = {}
+        self._reads: dict[tuple[str, int], tuple[str, Read]] = {}
         self._connect = connect  # where each run's read is kept (sortyard.check_run_read)
 
     def failed_output(
@@ -324,29 +325,32 @@ class CheckOutput(HttpGitHub):
                     raise GitHubError(0, "GET", "", "the check no longer fails")
                 text, failed_now = self._job_read(repository, int(run["id"]), deadline)
             except FAILED as error:
-                failed_now = None
-                text = why(error)
+                failed_now, text = None, why(error)
                 if not run.get("failed") or run["id"] is None:  # none of it is the failure's
                     run = {"output": {"title": text, "summary": ""}}
             entries.append(entry(name, names.index(name), run, text, note, share, failed_now))
         return field(entries, len(names) - len(entries))
 
-    def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, dict[str, Any]]:
-        """A failed check run's log tail and `failure`, read from its job once (`READS`)."""
+    def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
+        """A failed check run's log tail and `failure`, read from its job once (`READS`): a read
+        that failed once its job was asked for is kept too (why, and no `failure`)."""
         if (done := self._reads.get((repository, job)) or self._kept(repository, job)) is None:
             logs = self._logs_token(repository, deadline)
-            said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
-            steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
-            named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
-            whole = self._log(logs, repository, job, deadline)
-            done = (self._tail(whole), failure(whole, named))
+            try:
+                said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
+                steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
+                named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
+                whole = self._log(logs, repository, job, deadline)
+                done = (self._tail(whole), failure(whole, named))
+            except FAILED as error:
+                done = (why(error), None)
             self._keep(repository, job, done)
         self._reads[(repository, job)] = done
         while len(self._reads) > READS:
             self._reads.pop(next(iter(self._reads)))
         return done
 
-    def _kept(self, repository: str, job: int) -> tuple[str, dict[str, Any]] | None:
+    def _kept(self, repository: str, job: int) -> tuple[str, Read] | None:
         """A run's read kept in the database; none without one, or when it cannot be read."""
         if self._connect is None:
             return None
@@ -359,9 +363,9 @@ class CheckOutput(HttpGitHub):
                 ).fetchone()
         except psycopg.Error:
             return None
-        return None if row is None else (str(row[0]), dict(row[1]))
+        return None if row is None else (str(row[0]), None if row[1] is None else dict(row[1]))
 
-    def _keep(self, repository: str, job: int, done: tuple[str, dict[str, Any]]) -> None:
+    def _keep(self, repository: str, job: int, done: tuple[str, Read]) -> None:
         """Keep a run's read in the database (the first one stays); a failed write loses it."""
         if self._connect is None:
             return
