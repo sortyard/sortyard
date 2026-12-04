@@ -129,3 +129,10 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     item = api.ws("GET", "/items/R", "viewer")
     assert item.status == 200, item.body
     assert item.body["review_verdict"] == reviewed_shown and "verdict" not in item.body["detail"]
+    # The closing transition recorded again once the item has moved on (its workflow retrying
+    # a step that committed) names the same reviewer: the run it left, not the current one.
+    other = {"head": HEAD, "provider": "codex", "model": "gpt"}
+    enter(ledger, "R", 6, "reviewing", "merging", at[5], detail=other)
+    enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
+    again = api.ws("GET", "/items/R/timeline", "viewer").body["items"]
+    assert [e["facts"].get("verdict") for e in again][4] == reviewed_shown

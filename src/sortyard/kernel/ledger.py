@@ -96,12 +96,12 @@ def _verdict_of(left: Any) -> dict[str, Any]:
     return {"verdict": left["verdict"]} if isinstance(left, Mapping) and "verdict" in left else {}
 
 
-# The current run's provider and model, which the reviewer of a closing review stay ran on.
+# The provider and model of the run a transition leaves (the one before its own sequence), which
+# the reviewer of a closing review stay ran on. Not the item's current run: a transition
+# recorded again after it committed must name the same reviewer, so it yields the same Event.
 _REVIEWER = (
-    "SELECT r.detail ->> 'provider', r.detail ->> 'model' FROM sortyard.item AS i"
-    " JOIN sortyard.item_run AS r"
-    "   ON (r.workspace_id, r.item_id, r.sequence) = (i.workspace_id, i.id, i.sequence)"
-    " WHERE i.workspace_id = %s AND i.id = %s"
+    "SELECT r.detail ->> 'provider', r.detail ->> 'model' FROM sortyard.item_run AS r"
+    " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
 )
 
 
@@ -112,7 +112,10 @@ def _with_reviewer(conn: Conn, transition: Mapping[str, Any]) -> Mapping[str, An
     verdict = left.get("verdict") if isinstance(left, Mapping) else None
     if not isinstance(verdict, Mapping) or "reviewer" in verdict:
         return transition
-    row = conn.execute(_REVIEWER, (transition["tenant"], transition["item"])).fetchone()
+    left_sequence = int(transition["sequence"]) - 1
+    row = conn.execute(
+        _REVIEWER, (transition["tenant"], transition["item"], left_sequence)
+    ).fetchone()
     provider, model = row or (None, None)
     named = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
     if not named:
