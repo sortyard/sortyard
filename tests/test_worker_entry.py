@@ -2327,6 +2327,18 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
 
 
+def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
+    """Redaction can turn many distinct keys into one ("redacted"): each is made unique from
+    where the last search for that key ended, so the keys take time linear in their number."""
+    many = 20000
+    found = [{"key": "redacted", "text": "t"} for _ in range(many)]
+    started = time.monotonic()
+    keys = [f["key"] for f in entry._unique(found, ["redacted-2"])]
+    assert time.monotonic() - started < 2
+    assert keys[:3] == ["redacted", "redacted-3", "redacted-4"]
+    assert len(set(keys)) == many and "redacted-2" not in keys
+
+
 def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
     tmp_path: pathlib.Path,
 ) -> None:

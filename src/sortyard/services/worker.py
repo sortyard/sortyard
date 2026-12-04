@@ -959,11 +959,15 @@ def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str,
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
     then never stands for two findings, and a new finding never merges into a recorded one."""
     seen = set(taken)
+    last: dict[str, int] = {}  # the suffix each key's search last reached
     for finding in found:
-        key, n = finding["key"], 1
+        # Redaction can make many keys one ("redacted"): each search goes on from where that
+        # key's last one ended, not from "-2" again, so n findings take time linear in n.
+        key, n = finding["key"], last.get(finding["key"], 1)
         while key in seen:
             n += 1
             key = f"{finding['key'][: 80 - len(str(n)) - 1]}-{n}"
+        last[finding["key"]] = n
         seen.add(key)
         finding["key"] = key
     return found
