@@ -333,9 +333,10 @@ class CheckOutput(HttpGitHub):
 
     def _job_read(self, repository: str, job: int, deadline: float) -> tuple[str, Read]:
         """A failed check run's log tail and `failure`, read from its job once (`READS`): a read
-        that failed once its job was asked for is kept too (why, and no `failure`)."""
+        that failed once its job was asked for is kept too (why, and no `failure`). A kept read
+        is private Actions output: it is given only once a token that reads Actions is had now."""
+        logs = self._logs_token(repository, deadline)  # access revoked: refused, nothing given
         if (done := self._reads.get((repository, job)) or self._kept(repository, job)) is None:
-            logs = self._logs_token(repository, deadline)
             try:
                 said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
                 steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
