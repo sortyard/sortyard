@@ -190,7 +190,7 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
         "checks": ["ci"],
         "checks_configured": True,
     }
-    reviewed = {"verdict": "changes", "findings": [{"file": "a.py", "summary": "off by one"}]}
+    reviewed = {"verdict": "changes", "findings": [{"key": "off-by-one", "kind": "correctness"}]}
     stays: list[tuple[str, str | None, int | None, int | None, str | None, dict[str, Any]]] = [
         ("admitted", None, None, None, None, {}),
         ("building", "admitted", 2, 1, "build", built),
@@ -343,6 +343,64 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
     # Credential-shaped text in what is returned is masked too.
     masked = handlers._masked({"summary": f"token {token} rejected"})
     assert masked == {"summary": "token *** rejected"}
+
+
+@requires_postgres
+def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
+    """A fixer is briefed with the failed checks' raw output and a reviewer runs the branch's
+    code: what either writes (a stuck `reason`, a finding's `text`) can repeat a credential a
+    check printed, in any shape. listItemRuns returns findings as their key and kind only, and
+    no reason, in the stay or its fix history."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="SAID", project="proj-a", title="Echoed by a worker")
+    opaque = _PRINTED[0]
+    found = {"key": "leak", "kind": "security", "text": f"the log prints {opaque}", "x": opaque}
+    stays: list[tuple[str, dict[str, Any]]] = [
+        ("reviewing", {"head": "a" * 40, "finding": "leak", "findings": [found, opaque]}),
+        (
+            "reviewing",
+            {"recorded": [found], "new": [found], "noticed": [found], "fixed": {"leak": True}},
+        ),
+        (
+            "fixing",
+            {
+                "head": "b" * 40,
+                "reason": f"cannot fix: CI prints {opaque}",
+                "history": [{"state": "fixing", "outcome": "stuck", "reason": opaque}],
+            },
+        ),
+    ]
+    for sequence, (state, detail) in enumerate(stays, 1):
+        declared = shipped().state(state)
+        came_from = None if sequence == 1 else stays[sequence - 2][0]
+        ledger.record(
+            {
+                "item": "SAID",
+                "tenant": WS,
+                "sequence": sequence,
+                "state": state,
+                "state_kind": declared.kind,
+                "lifecycle": declared.lifecycle,
+                "owner": declared.owner,
+                "limit": declared.limit.text if declared.limit else None,
+                "reason": declared.reason,
+                "entered_at": datetime(2026, 12, 1, 9, sequence, tzinfo=UTC).isoformat(),
+                "from_state": came_from,
+                "from_kind": None if came_from is None else shipped().state(came_from).kind,
+                "cause": "start" if sequence == 1 else "outcome",
+                "detail": detail,
+            }
+        )
+    reply = api.ws("GET", "/items/SAID/runs", "viewer")
+    assert reply.status == 200, reply.body
+    details = [run["detail"] for run in reply.body["items"]]
+    assert opaque not in json.dumps(details), details
+    shown = {"key": "leak", "kind": "security"}
+    assert details == [
+        {"head": "a" * 40, "finding": "leak", "findings": [shown]},
+        {"recorded": [shown], "new": [shown], "noticed": [shown], "fixed": {"leak": True}},
+        {"head": "b" * 40, "history": [{"state": "fixing", "outcome": "stuck"}]},
+    ]
 
 
 @requires_postgres

@@ -1292,7 +1292,8 @@ def get_item_timeline(req: Request) -> Reply:
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
 # stay, less what a check printed: a red stay's `output` (failed checks' summaries and job logs,
 # stored unredacted for the fix brief) can hold any credential a check echoed, in a shape no
-# pattern recognises, so it is never returned (`_shown`); the finding is, with the failed checks'
+# pattern recognises, so it is never returned (`_shown`), nor is the prose a worker wrote having
+# read it (a stuck `reason`, a finding's `text`); the finding is, with the failed checks'
 # names where they are configured ones (`_named`). Credential-shaped text left in the other
 # strings is masked as well (`_masked`).
 _ITEM_RUNS = (
@@ -1340,17 +1341,41 @@ def _masked(value: Any) -> Any:
     return value
 
 
-# Keys under which a detail holds text a check or probe printed: withheld from a stay's detail.
-PRINTED = frozenset({"output"})
+# Keys under which a detail holds text a check or probe printed, or prose a worker wrote (a
+# stuck fixer's `reason`, here and in a fix history's rounds): withheld from a stay's detail. A
+# fixer is briefed with the failed checks' raw output and a reviewer runs the branch's code, so
+# what either writes can repeat any credential those printed, in a shape no pattern recognises.
+PRINTED = frozenset({"output", "reason"})
+# Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
+# `recorded` ones a verify round answers): each is shown as its `key` and `kind` only, never its
+# `text` or anything else the reviewer wrote into it.
+FOUND = frozenset({"findings", "new", "noticed", "recorded"})
+FOUND_SHOWN = ("key", "kind")
 
 
 def _shown(value: Any) -> Any:
-    """`value` (a stored detail) without what a check printed (`PRINTED`), at any depth."""
+    """`value` (a stored detail) without what a check printed or a worker wrote (`PRINTED`,
+    and all but `FOUND_SHOWN` of each finding under `FOUND`), at any depth."""
     if isinstance(value, dict):
-        return {key: _shown(inner) for key, inner in value.items() if key not in PRINTED}
+        return {
+            key: _found(inner) if key in FOUND else _shown(inner)
+            for key, inner in value.items()
+            if key not in PRINTED
+        }
     if isinstance(value, list):
         return [_shown(inner) for inner in value]
     return value
+
+
+def _found(value: Any) -> Any:
+    """A list of findings as each one's `FOUND_SHOWN` strings; anything else, as `_shown`."""
+    if not isinstance(value, list):
+        return _shown(value)
+    return [
+        {key: found[key] for key in FOUND_SHOWN if isinstance(found.get(key), str)}
+        for found in value
+        if isinstance(found, dict)
+    ]
 
 
 # The check names a CI or merge stay records (`failed`, `checks`, and a finding or wait that begins
