@@ -29,7 +29,9 @@ row refuses (SY-DEC-028 (1).4, (1).5):
 
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
 choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
-names another provider (`sortyard.auth.oidc.issuer_profile`).
+names another provider, whether its host shows it (`sortyard.auth.oidc.issuer_profile`) or
+its discovery document does (`sortyard.auth.oidc.document_profiles`: a custom domain whose
+endpoints are the provider's, or whose document carries Entra's own members).
 """
 
 from __future__ import annotations

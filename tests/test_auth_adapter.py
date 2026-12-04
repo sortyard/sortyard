@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import io
 import json
+import threading
 import time
 import urllib.request
 from collections.abc import Iterator, Mapping
@@ -347,6 +348,48 @@ def test_oidc_binds_a_workos_issuer_to_the_workos_refusal(url: str) -> None:
     assert oidc.issuer_profile("https://workos.com.evil.example") is None
 
 
+@pytest.mark.parametrize(
+    ("member", "profile"),
+    [
+        ({"jwks_uri": "https://api.workos.com/sso/jwks/client_01HXYZ"}, "workos"),
+        ({"token_endpoint": "https://example.authkit.app/oauth2/token"}, "workos"),
+        ({"jwks_uri": "https://login.microsoftonline.com/tid/discovery/v2.0/keys"}, "entra"),
+        ({"cloud_instance_name": "microsoftonline.com"}, "entra"),
+        ({"msgraph_host": "graph.microsoft.com"}, "entra"),
+        ({"authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth"}, "google"),
+    ],
+)
+def test_oidc_binds_a_custom_domain_issuer_by_its_discovery_document(
+    monkeypatch: pytest.MonkeyPatch, member: dict[str, str], profile: str
+) -> None:
+    # A custom domain in front of a provider: the host binds nothing, the document does.
+    custom = "https://login.corp.example"
+    document = {
+        "issuer": custom,
+        "authorization_endpoint": f"{custom}/authorize",
+        "token_endpoint": f"{custom}/token",
+        "jwks_uri": f"{custom}/jwks",
+        **member,
+    }
+    monkeypatch.setattr(oidc, "_http_json", lambda url, *a, **k: dict(document))
+    assert oidc.issuer_profile(custom) is None
+    claim = {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]}
+    for rule in (MFA, KINDS, claim, {**KINDS, "provider": "okta"}):
+        provider = OidcProvider(
+            issuer=custom, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule)
+        )
+        with pytest.raises(AuthRefused) as caught:
+            provider.begin(REDIRECT, STATE)
+        assert caught.value.code == "issuer_profile_mismatch"
+        assert profile in caught.value.reason
+    bound = OidcProvider(
+        issuer=custom,
+        client_id=CLIENT_ID,
+        evidence=EvidenceRule.parse({**MFA, "provider": profile}),
+    )
+    assert bound.begin(REDIRECT, STATE).url.startswith(document["authorization_endpoint"])
+
+
 def test_oidc_entra_refuses_mfa_without_a_first_factor(issuer: Issuer) -> None:
     entra = {**MFA, "provider": "entra"}
     # A Temporary Access Pass: Entra emits mfa alone, or otp with mfa.
@@ -523,6 +566,44 @@ def test_oidc_drops_cached_keys_when_discovery_names_another_jwks_uri(issuer: Is
         provider.verify_id_token(old, nonce="n")
     assert caught.value.code == "unknown_key"
     assert ("GET", "/keys/v2", None) in issuer.hits
+    assert ("GET", "/jwks", None) not in issuer.hits
+
+
+def test_oidc_key_fetch_in_flight_cannot_outlive_a_jwks_uri_change(
+    issuer: Issuer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = adapter(issuer, MFA)
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 600, "nonce": "n", "amr": ["mfa"]}
+    old = oidc_issuer.sign(claims)
+    fetch = oidc._http_json
+    mover: list[threading.Thread] = []
+
+    def racing(url: str, *args: Any, **kwargs: Any) -> Any:
+        answer = fetch(url, *args, **kwargs)
+        if url.endswith("/jwks") and not mover:
+            # The old keys are fetched; before they are installed, the issuer moves its JWKS
+            # and another sign-in re-reads discovery. That update waits for the fetch in
+            # flight, so it lands after the old keys, never before them.
+            issuer.jwks_moved_to = "/keys/v2"
+            issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]
+            mover.append(threading.Thread(target=provider.discovery, kwargs={"refresh": True}))
+            mover[0].start()
+            mover[0].join(timeout=0.5)
+            assert mover[0].is_alive(), "discovery changed while a key fetch was in flight"
+        return answer
+
+    monkeypatch.setattr(oidc, "_http_json", racing)
+    assert provider.verify_id_token(old, nonce="n").second_factor.asserted  # fetched pre-move
+    mover[0].join(timeout=10)
+    assert not mover[0].is_alive()
+    # The move landed after the old keys did, and dropped them: k1 verifies nothing now.
+    assert provider._keys is None and provider._keys_uri is None
+    issuer.hits.clear()
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(old, nonce="n")
+    assert caught.value.code == "unknown_key"
     assert ("GET", "/jwks", None) not in issuer.hits
 
 

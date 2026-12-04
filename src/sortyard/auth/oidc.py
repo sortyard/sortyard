@@ -20,8 +20,9 @@ Configuration (`from_environ`):
   name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
   (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`). An
-  Entra, Google or WorkOS issuer (`issuer_profile`) is accepted only with a rule naming that
-  provider; a WorkOS rule refuses every token (WorkOS asserts no second factor).
+  Entra, Google or WorkOS issuer (`issuer_profile`, by its host, and `document_profiles`, by
+  the endpoints and members of its discovery document) is accepted only with a rule naming
+  that provider; a WorkOS rule refuses every token (WorkOS asserts no second factor).
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
   `SORTYARD_AUTH_OIDC_ALGORITHMS` (default `RS256`), and `SORTYARD_AUTH_OIDC_CLAIMS`: a JSON
   `claims` request parameter (Google: request `amr` this way).
@@ -38,6 +39,7 @@ import json
 import math
 import os
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -119,9 +121,25 @@ _ENTRA_HOSTS = frozenset(
 )
 _ENTRA_HOST_SUFFIXES = (".ciamlogin.com",)
 _GOOGLE_HOSTS = frozenset({"accounts.google.com"})
-# WorkOS: its API host and AuthKit domains (a custom AuthKit domain is the deployer's to label).
+# WorkOS: its API host and AuthKit domains. A custom domain in front of any of these is bound
+# by its discovery document (`document_profiles`), whose endpoints name the provider's hosts.
 _WORKOS_HOSTS = frozenset({"workos.com"})
 _WORKOS_HOST_SUFFIXES = (".workos.com", ".authkit.app")
+# Discovery members only Entra's documents carry, whatever the issuer's host (a custom URL
+# domain in front of Entra External ID included).
+_ENTRA_DOCUMENT_MEMBERS = ("cloud_instance_name", "msgraph_host", "tenant_region_scope")
+# Discovery members that name an endpoint URL, each of whose hosts binds the profile.
+_ENDPOINT_MEMBERS = (
+    "authorization_endpoint",
+    "token_endpoint",
+    "jwks_uri",
+    "userinfo_endpoint",
+    "end_session_endpoint",
+    "registration_endpoint",
+    "revocation_endpoint",
+    "introspection_endpoint",
+    "device_authorization_endpoint",
+)
 
 
 def issuer_profile(issuer: str) -> str | None:
@@ -136,6 +154,21 @@ def issuer_profile(issuer: str) -> str | None:
     if host in _WORKOS_HOSTS or host.endswith(_WORKOS_HOST_SUFFIXES):
         return "workos"
     return None
+
+
+def document_profiles(document: Mapping[str, Any]) -> set[str]:
+    """The providers a discovery document shows the issuer to be, whatever its own host: the
+    hosts of the endpoints it names, and members only Entra's documents carry."""
+    profiles: set[str] = set()
+    for name in _ENDPOINT_MEMBERS:
+        value = document.get(name)
+        if isinstance(value, str):
+            profile = issuer_profile(value)
+            if profile is not None:
+                profiles.add(profile)
+    if any(name in document for name in _ENTRA_DOCUMENT_MEMBERS):
+        profiles.add("entra")
+    return profiles
 
 
 class _SecureRedirects(urllib.request.HTTPRedirectHandler):
@@ -218,6 +251,11 @@ class OidcProvider:
     _keys: list[dict[str, Any]] | None = field(default=None, init=False, repr=False)
     _keys_at: float = field(default=0.0, init=False, repr=False)
     _keys_uri: str | None = field(default=None, init=False, repr=False)
+    # Discovery and the key cache change together under this lock, fetches included, so a
+    # key fetch that read a jwks_uri cannot install its keys after discovery has named another.
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.evidence is None:
@@ -251,6 +289,10 @@ class OidcProvider:
     # Discovery and keys.
 
     def discovery(self, refresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            return self._discovery_locked(refresh)
+
+    def _discovery_locked(self, refresh: bool) -> dict[str, Any]:
         stale = abs(self.clock() - self._discovery_at) >= DISCOVERY_TTL
         if self._discovery is None or refresh or stale:
             url = self.issuer.rstrip("/") + "/.well-known/openid-configuration"
@@ -272,6 +314,16 @@ class OidcProvider:
             methods = document.get("code_challenge_methods_supported")
             if isinstance(methods, list) and "S256" not in methods:
                 raise AuthRefused("issuer_error", "the issuer does not support PKCE S256")
+            assert self.evidence is not None
+            profiles = document_profiles(document) - {self.evidence.provider}
+            if profiles:
+                raise AuthRefused(
+                    "issuer_profile_mismatch",
+                    f"issuer {self.issuer!r}'s discovery document shows it is "
+                    f"{' and '.join(sorted(profiles))}: its evidence rule must name that "
+                    f"provider (not {self.evidence.provider!r}), so its refusals hold "
+                    "(SY-DEC-028 (1).4)",
+                )
             if document["jwks_uri"] != self._keys_uri:
                 # The keys fetched from a superseded jwks_uri are not this issuer's any more.
                 self._keys = None
@@ -282,19 +334,22 @@ class OidcProvider:
 
     def _jwks(self, refresh: bool = False) -> list[dict[str, Any]]:
         # Discovery first: a re-read that names another jwks_uri drops the cached keys, so
-        # keys from the superseded URI never verify a token after the move.
-        uri = str(self.discovery(refresh=refresh)["jwks_uri"])
-        stale = abs(self.clock() - self._keys_at) >= JWKS_TTL
-        if self._keys is None or refresh or stale or uri != self._keys_uri:
-            self._keys = None
-            document = _http_json(uri)
-            keys = document.get("keys") if isinstance(document, dict) else None
-            if not isinstance(keys, list):
-                raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")
-            self._keys = [key for key in keys if isinstance(key, dict)]
-            self._keys_uri = uri
-            self._keys_at = self.clock()
-        return self._keys
+        # keys from the superseded URI never verify a token after the move. Both under the
+        # lock: no discovery update can land between reading jwks_uri and installing its keys.
+        with self._lock:
+            uri = str(self._discovery_locked(refresh)["jwks_uri"])
+            stale = abs(self.clock() - self._keys_at) >= JWKS_TTL
+            if self._keys is None or refresh or stale or uri != self._keys_uri:
+                self._keys = None
+                self._keys_uri = None
+                document = _http_json(uri)
+                keys = document.get("keys") if isinstance(document, dict) else None
+                if not isinstance(keys, list):
+                    raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")
+                self._keys = [key for key in keys if isinstance(key, dict)]
+                self._keys_uri = uri
+                self._keys_at = self.clock()
+            return list(self._keys)
 
     # The port.
 
