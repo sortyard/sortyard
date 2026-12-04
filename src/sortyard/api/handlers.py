@@ -1342,11 +1342,14 @@ def _masked(value: Any) -> Any:
     return value
 
 
-# Keys under which a detail holds text a check or probe printed, or prose a worker wrote (a
-# stuck fixer's `reason`, here and in a fix history's rounds): withheld from a stay's detail. A
-# fixer is briefed with the failed checks' raw output and a reviewer runs the branch's code, so
-# what either writes can repeat any credential those printed, in a shape no pattern recognises.
-PRINTED = frozenset({"output", "reason"})
+# Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
+# stuck fixer's `reason`, here and in a fix history's rounds), or the free-form message GitHub
+# gave refusing a merge (a merging stay's `refusals.said`, wherever the stay's detail is kept):
+# withheld from a stay's detail. A fixer is briefed with the failed checks' raw output and a
+# reviewer runs the branch's code, so what either writes can repeat any credential those
+# printed, in a shape no pattern recognises; GitHub's refusal can repeat what a ruleset, a
+# required check or the branch's code put in it.
+PRINTED = frozenset({"output", "reason", "said"})
 # Lists of review findings (a review's `findings`, a verify report's `new` and `noticed`, the
 # `recorded` ones a verify round answers): each is shown as its `kind` only, and only where that
 # is one that blocks (sortyard.services.worker.BLOCKING); its `key` and `text`, like anything else

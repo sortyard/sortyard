@@ -349,7 +349,8 @@ def test_an_items_runs_withhold_what_a_failed_check_printed_into_its_output(api:
 def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
     """A fixer is briefed with the failed checks' raw output and a reviewer runs the branch's
     code: what either writes (a stuck `reason`, a finding's `text`) can repeat a credential a
-    check printed, in any shape, and so can a finding's key or a verify report's values.
+    check printed, in any shape, and so can a finding's key or a verify report's values, and
+    GitHub's free-form refusal of a merge (`refusals.said`) can repeat what the branch put in it.
     listItemRuns returns findings as their blocking kind only, a `finding` only in a form the CI
     adapter writes, verify counts only in the worker's shapes, and no reason, in the stay or its
     fix history."""
@@ -372,7 +373,14 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
         ),
         ("reviewing", {"fixed": {opaque: True}, "dropped": opaque, "noticed_dropped": [opaque]}),
         ("checking", {"finding": "no check run started for head " + "c" * 40}),
-        ("merging", {"finding": f"merge refused: {opaque}"}),
+        (
+            "merging",
+            {
+                "finding": f"merge refused: {opaque}",
+                "refusals": {"head": "d" * 40, "count": 3, "said": opaque},
+                "kept": {"refusals": {"head": "d" * 40, "count": 2, "said": f"refused: {opaque}"}},
+            },
+        ),
         (
             "fixing",
             {
@@ -413,7 +421,11 @@ def test_an_items_runs_withhold_the_prose_a_worker_wrote(api: Api) -> None:
         {"recorded": [shown], "new": [shown], "noticed": [{}], "fixed": "10", "dropped": 1},
         {},
         {"finding": "no check run started for head " + "c" * 40},
-        {"finding": withheld},
+        {
+            "finding": withheld,
+            "refusals": {"head": "d" * 40, "count": 3},
+            "kept": {"refusals": {"head": "d" * 40, "count": 2}},
+        },
         {"head": "b" * 40, "history": [{"state": "fixing", "outcome": "stuck"}]},
     ]
 
