@@ -33,6 +33,7 @@ from sortyard.auth.token import (
     TokenVerifyingProvider,
     config_from_settings,
     firebase,
+    response_freshness,
     response_lifetime,
 )
 
@@ -1003,3 +1004,66 @@ def test_an_empty_key_set_leaves_unknown_kids_on_their_budget(issuer: Issuer, cl
     clock.now += 30
     assert provider.complete(token).principal.subject == "user-1"
     assert issuer.fetches == 3
+
+
+def test_a_stored_response_of_no_freshness_is_stale_and_one_not_to_cache_keeps_its_own() -> None:
+    # max-age=0 from a cache (an Age above 0) was stale on arrival: not used even once.
+    assert response_lifetime({"Cache-Control": "max-age=0", "Age": "1"}) == EXPIRED
+    assert response_freshness({"Cache-Control": "max-age=0", "Age": "1"}) == (EXPIRED, False)
+    assert response_freshness({"Cache-Control": "max-age=0"}) == (0, False)
+    # Not to be cached, but fresh for so long: that bound is kept, not collapsed to 0.
+    assert response_freshness({"Cache-Control": "no-cache, max-age=600", "Age": "60"}) == (
+        540,
+        False,
+    )
+    assert response_freshness({"Cache-Control": "no-store"}, cap=3600) == (3600, False)
+    assert response_freshness({"Cache-Control": "max-age=600"}) == (600, True)
+
+
+def resuming_after(issuer: Issuer, cache_control: str, delay: float) -> TokenVerifyingProvider:
+    """A provider whose fetch is received at once and whose lookup resumes `delay` s later."""
+    clock = Scripted()
+
+    def fetch(url: str) -> Fetched:
+        clock.script = [clock.now, clock.now, clock.now + delay]
+        return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
+
+    return TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+
+def test_keys_not_to_be_cached_serve_no_waiter_past_their_freshness(issuer: Issuer) -> None:
+    for cache_control in ("no-cache, max-age=60", "no-store, max-age=60"):
+        assert refused(resuming_after(issuer, cache_control, 120), issuer.sign(claims())) == (
+            "unknown_kid"
+        )
+        provider = resuming_after(issuer, cache_control, 30)
+        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+
+
+def test_forged_tokens_naming_a_known_kid_do_not_fetch_freely(issuer: Issuer, clock: Clock) -> None:
+    for cache_control in ("no-store", "no-cache"):
+        issuer.fetches = 0
+
+        def fetch(url: str, cache_control: str = cache_control) -> Fetched:
+            return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
+
+        provider = TokenVerifyingProvider(
+            firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
+        )
+        token = issuer.sign(claims())
+        assert provider.complete(token).principal.subject == "user-1"
+        assert issuer.fetches == 1
+        # Signatures that do not verify under the key the set gave k1: one fetch per interval.
+        for _ in range(10):
+            assert refused(provider, forge(token)) in {"unknown_kid", "bad_signature"}
+        assert issuer.fetches == 2
+        # A token signed by that key still fetches its own, whatever the forgeries spent.
+        assert provider.complete(token).principal.subject == "user-1"
+        assert provider.complete(token).principal.subject == "user-1"
+        assert issuer.fetches == 4
+        # Even a key replaced under its kid is fetched, on the unknown kids' budget.
+        issuer.add("k1")
+        clock.now += 30
+        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+        assert issuer.fetches == 5
+        clock.now += 30
