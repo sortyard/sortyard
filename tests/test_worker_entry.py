@@ -1045,7 +1045,9 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     assert set(said["checked"] + said["evidence"]) == {entry.WITHHELD}
 
 
-@pytest.mark.parametrize("files", ["missing", "undecodable", "not-a-list", "colon-separated"])
+@pytest.mark.parametrize(
+    "files", ["missing", "undecodable", "not-a-list", "colon-separated", "blank", "whitespace"]
+)
 def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_read(
     tmp_path: pathlib.Path, files: str
 ) -> None:
@@ -1063,6 +1065,8 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
         "undecodable": json.dumps([str(binary)]),
         "not-a-list": json.dumps({"path": str(readable)}),
         "colon-separated": f"{readable}:{readable}",
+        "blank": "",
+        "whitespace": "  ",
     }[files]
     review = brief(bare, "review", agent_command(tmp_path, f"say:{APPROVE}"))
     trusted, untrusted = worker_env(tmp_path / "job", review, TOKEN)

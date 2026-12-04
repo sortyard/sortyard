@@ -235,12 +235,13 @@ def _secrets() -> tuple[list[str], bool]:
     """What this container's secrets hold (`SECRET_NAMES_ENV`, `SECRET_FILES_ENV`), longest
     first, so that a secret containing another is redacted whole; and whether all of them were
     read. They were not when the launcher named none (one from before redaction), named its
-    files other than as a JSON list of strings, or named a file that cannot be read as text:
+    files other than as a JSON list of strings (a blank value included: the launcher always
+    writes the list, `[]` when there are none), or named a file that cannot be read as text:
     what such a file holds is not redacted, so the answer is not marked redacted (fail closed)."""
     complete = all(name in os.environ for name in (SECRET_NAMES_ENV, SECRET_FILES_ENV))
     values = [os.environ.get(name, "") for name in os.environ.get(SECRET_NAMES_ENV, "").split(",")]
     try:
-        paths = json.loads(os.environ.get(SECRET_FILES_ENV) or "[]")
+        paths = json.loads(os.environ.get(SECRET_FILES_ENV, "[]"))
     except ValueError:
         paths = None
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
