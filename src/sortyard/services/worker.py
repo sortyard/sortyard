@@ -302,16 +302,44 @@ def _slug(key: str, limit: int | None = 80) -> str:
     return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:limit]
 
 
-def _redact_said(node: Any, values: Sequence[str], field: str = "") -> Any:
+def _fields(recorded: Any = None) -> set[str]:
+    """The object names of an answer's last line that are no answer's own words: the fields the
+    worker reads, and the recorded findings' keys a verify round's brief names."""
+    return {
+        "verdict",
+        "findings",
+        "fixed",
+        "new",
+        "key",
+        "text",
+        "kind",
+        "outcome",
+        "reason",
+        "capacity",
+        "reset",
+        *APPROVAL_EVIDENCE,
+        *(key for key in (recorded if isinstance(recorded, list) else ()) if isinstance(key, str)),
+    }
+
+
+def _redact_said(
+    node: Any, values: Sequence[str], field: str = "", known: frozenset[str] = frozenset()
+) -> Any:
     """The parsed last line of an answer with every string in it redacted, except a protocol
     word in its field (`PROTOCOL`). Each string is redacted as the worker keeps it, so that
     nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
     and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
-    a slug. Object keys are left: the worker reads only the ones it knows, and forwards none."""
+    a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
+    every other one is redacted, as the answer is written whole to the shared sentinel."""
     if isinstance(node, Mapping):
-        return {name: _redact_said(item, values, str(name)) for name, item in node.items()}
+        return {
+            (name if name in known else redact(str(name).replace("\x00", ""), values)): (
+                _redact_said(item, values, str(name), known)
+            )
+            for name, item in node.items()
+        }
     if isinstance(node, list):
-        return [_redact_said(item, values, field) for item in node]
+        return [_redact_said(item, values, field, known) for item in node]
     if isinstance(node, str):
         node = node.replace("\x00", "")
         if node in PROTOCOL.get(field, ()):
@@ -345,21 +373,7 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
         said = None
     if not isinstance(said, Mapping):
         return ""
-    known = {
-        "verdict",
-        "findings",
-        "fixed",
-        "new",
-        "key",
-        "text",
-        "kind",
-        "outcome",
-        "reason",
-        "capacity",
-        "reset",
-        *APPROVAL_EVIDENCE,
-        *(recorded if isinstance(recorded, list) else ()),
-    }
+    known = _fields(recorded)
 
     def form(node: Any, field: str) -> Any:
         if isinstance(node, Mapping):
@@ -381,12 +395,13 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     return json.dumps(form(said, ""))
 
 
-def redact_answer(answer: str, values: Sequence[str]) -> str:
+def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> str:
     """The answer with no secret in it, read the way the worker reads it. Its last line, when
     it is a JSON object, is redacted as parsed data: each string after JSON has decoded it, a
     protocol word left as it is, then written again (whole-text redaction could turn a finding
     of kind `security` into an ordinary one when a secret's value is that word). Every other
-    line is redacted as text."""
+    line is redacted as text. Of an object's names, those the worker reads (`_fields`, with the
+    `recorded` keys of a verify round's brief) are left as they are; every other is redacted."""
     answer = answer.replace("\x00", "")  # as the worker drops a NUL
     lines = answer.splitlines()
     filled = [n for n, line in enumerate(lines) if line.strip()]
@@ -398,7 +413,9 @@ def redact_answer(answer: str, values: Sequence[str]) -> str:
     if not isinstance(said, Mapping):
         return redact(answer, values)
     return "\n".join(
-        json.dumps(_redact_said(said, values)) if n == last else redact(line, values)
+        json.dumps(_redact_said(said, values, known=frozenset(_fields(recorded))))
+        if n == last
+        else redact(line, values)
         for n, line in enumerate(lines)
     )
 
@@ -952,7 +969,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # every secret the launcher named was read (`_secrets`): otherwise the answer could
         # still hold one of them.
         hidden, redacted = _secrets()
-        answer = redact_answer(answer, hidden)
+        answer = redact_answer(answer, hidden, brief.get("recorded"))
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a
             # secret may not have been removed does not go there, only its last line's form.

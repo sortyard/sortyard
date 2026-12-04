@@ -1029,6 +1029,28 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
 
+def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -> None:
+    """The redacted answer is written whole to the sentinel both containers share: a secret
+    the reviewer wrote as an object's name is redacted there as any string is, while the names
+    the worker reads (and a verify round's recorded keys) stay, even one that is a secret's
+    value, so that the verdict is read as the answer gave it."""
+    hidden = ["hunter2-SECRET", "evidence", "rec-key-1"]
+    approve = {
+        "verdict": "approve",
+        "checked": ["tests"],
+        "evidence": ["ran"],
+        "hunter2-SECRET": {"nested hunter2-SECRET": 1},
+    }
+    answer = entry.redact_answer(json.dumps(approve), hidden)
+    assert "SECRET" not in answer, answer
+    assert json.loads(answer)["***"] == {"nested ***": 1}
+    result = entry._verdict(answer, "abc", None, True)
+    assert (result["outcome"], result["evidence"]) == ("approved", ["ran"])
+    verify = {"verdict": "verify", "fixed": {"rec-key-1": True}, "evidence": ["ran"]}
+    kept = entry.redact_answer(json.dumps(verify), hidden, ["rec-key-1"])
+    assert entry._verdict(kept, "abc", ["rec-key-1"], True)["fixed"] == "1"
+
+
 def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_keeps_it() -> None:
     """The worker drops a NUL from what it keeps and makes a finding's key a slug: a secret
     split by a NUL, or written in another case or with other separators in a key, is redacted
