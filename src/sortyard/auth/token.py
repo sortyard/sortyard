@@ -276,17 +276,27 @@ freshness cannot be read: it is not used at all, not even for the lookup that fe
 
 
 def response_lifetime(
-    headers: Mapping[str, str], received: float | None = None, delay: float = 0.0
+    headers: Mapping[str, str],
+    received: float | None = None,
+    delay: float = 0.0,
+    cap: float | None = None,
 ) -> float | None:
     """How long the response may be used from when it was requested, from its headers (RFC
-    9111 §4.2, a private cache). 0: fresh, but not to be reused (`no-store`, `no-cache`, a
-    freshness lifetime of 0); it serves only the lookup that fetched it. Otherwise `max-age`,
-    else `Expires` less `Date`, less the response's age when received (§4.2.3): the larger of
-    its `Age` plus the `delay` between request and response, and `received` (the wall clock
-    then) less its `Date`. EXPIRED: that age is the whole lifetime or more, so the response
-    was stale on arrival, or a directive, `Age`, `Date` or `Expires` cannot be read or is
-    given twice with different values (its age or freshness unknown, never assumed).
-    None: the headers say nothing."""
+    9111 §4.2, a private cache) and `cap`, the longest the caller allows any response.
+
+    Its freshness lifetime is `max-age`, else `Expires` less `Date`, never more than `cap`
+    (`cap` alone when the headers name none); from it is taken the response's age when
+    received (§4.2.3): the larger of its `Age` plus the `delay` between request and response,
+    and `received` (the wall clock then) less its `Date`. The rest is returned, or:
+
+    EXPIRED: that age is the whole lifetime or more, so the response was stale on arrival; or
+    a directive, `Age`, `Date` or `Expires` cannot be read or is given twice with different
+    values (its age or freshness unknown, never assumed). `no-store` and `no-cache` change
+    none of this: a response stale on arrival is stale whatever else it says.
+    0: fresh on arrival, but not to be reused (`no-store`, `no-cache`, a freshness lifetime of
+    0 on a response no older than the request itself, Date's one-second resolution allowed);
+    it serves only the lookup that fetched it.
+    None: the headers say nothing and there is no `cap`."""
     found = {name.lower(): value for name, value in headers.items()}
     directives: dict[str, set[str | None]] = {}
     for part in found.get("cache-control", "").split(","):
@@ -295,9 +305,8 @@ def response_lifetime(
             directives.setdefault(name.strip().lower(), set()).add(
                 value.strip() if "=" in part else None
             )
-    if "no-store" in directives or "no-cache" in directives:
-        return 0.0
-    if "max-age" not in directives and "expires" not in found:
+    no_reuse = "no-store" in directives or "no-cache" in directives
+    if not (no_reuse or cap is not None or "max-age" in directives or "expires" in found):
         return None
     age = _age(found["age"]) if "age" in found else 0
     if age is None:
@@ -310,42 +319,57 @@ def response_lifetime(
             return EXPIRED
         if date.tzinfo is None:
             return EXPIRED
-    initial_age = age + max(0.0, delay)
+    delay = max(0.0, delay)
+    initial_age = age + delay
     if date is not None and received is not None:
         initial_age = max(initial_age, received - date.timestamp())
+    freshness = math.inf if cap is None else max(0.0, float(cap))
     if "max-age" in directives:
         values = directives["max-age"]
         max_age = _seconds(next(iter(values)) or "") if len(values) == 1 else None
         if max_age is None:
             return EXPIRED
-        freshness = float(max_age)
-    else:
+        freshness = min(freshness, float(max_age))
+    elif "expires" in found:
         try:
             expires = email.utils.parsedate_to_datetime(found["expires"])
         except (TypeError, ValueError, IndexError, OverflowError):
             return EXPIRED  # RFC 9111 §5.3: an invalid Expires is a time in the past
         if expires.tzinfo is None or date is None:
             return EXPIRED
-        freshness = (expires - date).total_seconds()
-        if freshness < 0:
+        from_expires = (expires - date).total_seconds()
+        if from_expires < 0:
             return EXPIRED
+        freshness = min(freshness, from_expires)
     if freshness == 0:
+        # Stale the moment it was made: usable only if it was made for this request.
+        return EXPIRED if initial_age > delay + 1 else 0.0
+    if initial_age >= freshness:
+        return EXPIRED
+    if no_reuse:
         return 0.0
-    remaining = freshness - initial_age
-    return remaining if remaining > 0 else EXPIRED
+    return freshness - initial_age
 
 
 class KeySet:
     """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
 
     Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, or for
-    less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), never
-    longer: keys fetched for a verification serve that verification even when the issuer says
-    not to cache them, and none after. A response already stale when received, or whose age
-    cannot be read, is not used at all, not even for the verification that fetched it. When
-    the set cannot be fetched again by then (unreachable, not a key set, stale), the old keys
-    are dropped and every token is refused until a fetch succeeds. Fetches, successful or not,
-    are at most one per `jwks_min_refetch_seconds`.
+    less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), less
+    the response's age when received, never longer: keys fetched for a verification serve
+    that verification even when the issuer says not to cache them, and none after. A
+    response already stale when received, or whose age cannot be read, is not used at all,
+    not even for the verification that fetched it. When the set cannot be fetched again by
+    then (unreachable, not a key set, stale), the old keys are dropped and every token is
+    refused until a fetch succeeds.
+
+    Fetches are limited so that no unauthenticated request can spend a valid one's: a `kid`
+    is only a claim until its signature is checked, so a fetch for a `kid` the last fetched
+    set did not name (a rotation, or a forgery) is at most one per
+    `jwks_min_refetch_seconds`, a budget of its own. A `kid` the last set named fetches the
+    set whenever it is no longer trusted (with `no-store` or `no-cache`, every verification):
+    such fetches are never held back by the unknown ones. After a fetch fails, none is made
+    for `jwks_min_refetch_seconds`; only the issuer, not a token, makes a fetch fail.
 
     Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
     would make old keys look fresh and a throttled fetch look recent. A clock that still reads
@@ -363,15 +387,16 @@ class KeySet:
         """`clock` is monotonic; `wall` is read only to age a response by its `Date`."""
         self._config, self._fetch, self._clock, self._wall = config, fetch, clock, wall
         self._keys: dict[str, dict[str, Any]] = {}
+        self._named: frozenset[str] = frozenset()  # the kids of the last set fetched
         self._fetched_at: float | None = None  # the last successful fetch
-        self._lifetime: float = float(config.jwks_max_age_seconds)  # how long it is trusted
-        self._attempted_at: float | None = None  # the last fetch, successful or not
+        self._lifetime: float = 0.0  # how long it is trusted
+        self._failed_at: float | None = None  # the last failed fetch
+        self._unknown_at: float | None = None  # the last fetch for a kid not in `_named`
         self._lock = threading.Lock()
 
     def _refresh(self, now: float) -> bool:
         """Fetch the set again; True when it was fetched and published. The keys, their time
         and their lifetime are all read first and published together, or none of them is."""
-        self._attempted_at = now
         try:
             response = self._fetch(self._config.jwks_url)
             received, delay = self._wall(), self._clock() - now
@@ -380,44 +405,50 @@ class KeySet:
             document = json.loads(response.body)
             keys = document.get("keys") if isinstance(document, dict) else None
             if not isinstance(keys, list):
-                return False
+                raise ValueError("not a key set")
             published = {
                 key["kid"]: key
                 for key in keys
                 if isinstance(key, dict) and isinstance(key.get("kid"), str)
             }
-            lifetime = float(self._config.jwks_max_age_seconds)
             try:
-                from_headers = response_lifetime(response.headers, received, delay)
+                lifetime = response_lifetime(
+                    response.headers, received, delay, float(self._config.jwks_max_age_seconds)
+                )
             except Exception:  # headers that cannot be read: the response's age is unknown
-                from_headers = EXPIRED
-            if from_headers is not None and from_headers < 0:
-                return False  # stale when received: not trusted even for this verification
-            if from_headers is not None:
-                lifetime = min(lifetime, from_headers)
-        except Exception:  # unreachable or not a key set: the keys we had age out as they would
+                lifetime = EXPIRED
+            if lifetime is None or lifetime < 0:
+                raise ValueError("stale when received")  # not even for this verification
+        except Exception:  # unreachable, not a key set or stale: the keys we had age out
+            self._failed_at = now
             return False
-        self._keys, self._fetched_at, self._lifetime = published, now, lifetime
+        self._keys, self._named, self._fetched_at = published, frozenset(published), now
+        self._lifetime, self._failed_at = lifetime, None
         return True
 
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
-            now, config = self._clock(), self._config
-            if any(t is not None and now < t for t in (self._fetched_at, self._attempted_at)):
-                self._keys, self._fetched_at, self._attempted_at = {}, None, None
-            stale = self._fetched_at is None or now - self._fetched_at >= self._lifetime
-            may_fetch = (
-                self._attempted_at is None
-                or now - self._attempted_at >= config.jwks_min_refetch_seconds
-            )
-            fetched = may_fetch and (stale or kid not in self._keys) and self._refresh(now)
+            now, wait = self._clock(), self._config.jwks_min_refetch_seconds
+            recorded = (self._fetched_at, self._failed_at, self._unknown_at)
+            if any(t is not None and now < t for t in recorded):
+                self._keys, self._named = {}, frozenset()
+                self._fetched_at = self._failed_at = self._unknown_at = None
+            fresh = self._fetched_at is not None and now - self._fetched_at < self._lifetime
+            if not fresh:
+                self._keys = {}
+            if kid in self._keys:
+                return self._keys[kid]
+            if self._failed_at is not None and now - self._failed_at < wait:
+                return None
+            # A kid the last set named, or the first fetch, needs no budget; any other may be
+            # a forgery's, and spends only the unknown kids' own.
+            if self._named and kid not in self._named:
+                if self._unknown_at is not None and now - self._unknown_at < wait:
+                    return None
+                self._unknown_at = now
             # Fetched by this lookup, the keys serve this verification whatever their lifetime;
             # another lookup, even at the same clock reading, has them only while they live.
-            if fetched:
-                return self._keys.get(kid)
-            if self._fetched_at is None or now - self._fetched_at >= self._lifetime:
-                self._keys = {}
-            return self._keys.get(kid)
+            return self._keys.get(kid) if self._refresh(now) else None
 
 
 def _path(claims: Mapping[str, Any], dotted: str) -> Any:

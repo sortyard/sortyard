@@ -468,9 +468,10 @@ def test_keys_that_may_not_be_cached_serve_only_the_lookup_that_fetched_them(
     provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
     token = issuer.sign(claims())
     assert provider.complete(token).principal.subject == "user-1"
-    # A second lookup at the same clock reading did not fetch them: it is refused.
-    assert refused(provider, token) == "unknown_kid"
     assert issuer.fetches == 1
+    # A second lookup at the same clock reading does not reuse them: it fetches its own.
+    assert provider.complete(token).principal.subject == "user-1"
+    assert issuer.fetches == 2
 
 
 def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -> None:
@@ -659,15 +660,13 @@ def test_the_key_set_response_s_cache_lifetime_is_honoured(issuer: Issuer, clock
     assert refused(provider, fresh()) == "unknown_kid"
     assert issuer.fetches == 2
     # An issuer that says not to cache: the keys serve the verification they were fetched for,
-    # and none after (a fetch again within the minimum interval is not made).
+    # and none after: each verification fetches its own.
     headers = {"Cache-Control": "no-cache"}
     clock.now += 600
     assert provider.complete(fresh("k2")).principal.subject == "user-1"
     clock.now += 1
-    assert refused(provider, fresh("k2")) == "unknown_kid"
-    assert issuer.fetches == 3
-    clock.now += 30
     assert provider.complete(fresh("k2")).principal.subject == "user-1"
+    assert issuer.fetches == 4
 
 
 def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
@@ -685,6 +684,10 @@ def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
     assert response_lifetime({"Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == EXPIRED  # no Date
     assert response_lifetime({"Date": date, "Expires": "0"}) == EXPIRED
     assert response_lifetime({"Date": date, "Expires": date}) == 0
+    # A cap: the lifetime when the headers name none, and the most any may have.
+    assert response_lifetime({}, cap=3600) == 3600
+    assert response_lifetime({"Cache-Control": "max-age=999999"}, cap=3600) == 3600
+    assert response_lifetime({"Cache-Control": "max-age=600"}, cap=3600) == 600
     # The configured lifetime caps a longer one (checked in KeySet: min of the two).
     assert response_lifetime({"Cache-Control": "max-age=999999"}) == 999999
     assert response_lifetime({"Cache-Control": "max-age=" + "9" * 400}) == 2**31
@@ -769,3 +772,87 @@ def test_the_key_set_is_aged_by_its_response_s_date(issuer: Issuer, clock: Clock
     received = clock.now
     assert refused(provider, fresh()) == "unknown_kid"
     assert issuer.fetches == 2
+
+
+def test_a_response_stale_on_arrival_is_expired_whatever_else_it_says() -> None:
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    at = email.utils.parsedate_to_datetime(date).timestamp()
+    # Not to be cached, and also stale when received: expired, not a zero lifetime.
+    for directive in ("no-cache", "no-store"):
+        assert response_lifetime({"Cache-Control": f"{directive}, max-age=60", "Age": "600"}) == (
+            EXPIRED
+        )
+        assert response_lifetime({"Cache-Control": f"{directive}, max-age=600", "Age": "60"}) == 0
+        assert response_lifetime({"Cache-Control": directive, "Age": "ten"}) == EXPIRED
+        assert response_lifetime({"Cache-Control": directive, "Age": "1, 2"}) == EXPIRED
+        assert response_lifetime({"Cache-Control": directive, "Date": "yesterday"}) == EXPIRED
+        assert response_lifetime({"Cache-Control": directive, "Age": "600"}, cap=60) == EXPIRED
+        assert response_lifetime({"Cache-Control": directive, "Age": "6"}, cap=60) == 0
+    # A zero freshness lifetime is usable once only when made for this very request.
+    assert response_lifetime({"Cache-Control": "max-age=0", "Age": "600"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 360) == EXPIRED
+    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 0.5) == 0
+    assert response_lifetime({"Cache-Control": "max-age=0", "Date": date}, at + 3, 2.5) == 0
+
+
+def test_a_key_set_without_cache_headers_is_aged_too() -> None:
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    at = email.utils.parsedate_to_datetime(date).timestamp()
+    # The configured lifetime is the freshness; the response's age is taken from it.
+    assert response_lifetime({"Date": date}, at + 360, cap=3600) == 3240
+    assert response_lifetime({"Age": "600"}, cap=3600) == 3000
+    assert response_lifetime({"Age": "600"}, delay=5, cap=3600) == 2995
+    assert response_lifetime({"Age": "3600"}, cap=3600) == EXPIRED
+    assert response_lifetime({"Age": "ten"}, cap=3600) == EXPIRED
+    assert response_lifetime({"Age": "100, 0"}, cap=3600) == EXPIRED
+
+
+def test_unknown_kids_cannot_spend_a_valid_lookup_s_fetch(issuer: Issuer, clock: Clock) -> None:
+    issuer.add("forged")
+    issuer.published.remove("forged")  # a key the issuer never published
+    for cache_control in ("no-store", "no-cache", "max-age=60"):
+        issuer.fetches = 0
+
+        def fetch(url: str, cache_control: str = cache_control) -> Fetched:
+            return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
+
+        provider = TokenVerifyingProvider(
+            firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
+        )
+
+        def fresh(kid: str = "k1") -> str:
+            return issuer.sign(
+                claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120),
+                kid=kid,
+            )
+
+        assert provider.complete(fresh()).principal.subject == "user-1"
+        clock.now += 61
+        # Unauthenticated tokens naming kids the set does not: one fetch in the interval.
+        assert refused(provider, fresh("forged")) == "unknown_kid"
+        fetches = issuer.fetches
+        for _ in range(5):
+            assert refused(provider, fresh("forged")) == "unknown_kid"
+        assert issuer.fetches == fetches
+        # A valid token right after is verified all the same.
+        assert provider.complete(fresh()).principal.subject == "user-1"
+        assert provider.complete(fresh()).principal.subject == "user-1"
+        clock.now += 61
+
+
+def test_a_rotated_kid_is_fetched_once_per_interval_while_the_set_is_fresh(
+    issuer: Issuer, clock: Clock
+) -> None:
+    issuer.add("nope")
+    issuer.published.remove("nope")
+    provider = adapter(issuer, clock)
+    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+    assert refused(provider, issuer.sign(claims(), kid="nope")) == "unknown_kid"
+    assert issuer.fetches == 2
+    issuer.add("k2")
+    # The unknown kid's budget is spent; k2 waits for the next interval, k1 is unaffected.
+    assert refused(provider, issuer.sign(claims(), kid="k2")) == "unknown_kid"
+    assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+    clock.now += 30
+    assert provider.complete(issuer.sign(claims(), kid="k2")).principal.subject == "user-1"
+    assert issuer.fetches == 3
