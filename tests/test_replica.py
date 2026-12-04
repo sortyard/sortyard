@@ -638,6 +638,7 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
         "head": built["head"],
         "checked": ["the change against the spec"],
         "evidence": ["git diff: read"],
+        "redacted": True,
     }
     # The git host takes a token as GitHub would: a read token does not push, and a token
     # the App never minted does not even clone.

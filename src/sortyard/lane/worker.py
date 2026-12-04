@@ -100,6 +100,10 @@ UNRUNNABLE, PINNED = "unrunnable", 1024
 # list and characters of a string, and the mark that says it is the worker's output.
 VERDICT_PARTS, VERDICT_ENTRIES, VERDICT_TEXT = ("checked", "evidence"), 50, 2000
 WORKER_OUTPUT = "worker-output"
+# The mark of a result whose worker redacted the agent's secrets from the answer (its entry
+# point's `REDACTED`). Lanes pin their worker image, so a result without it may come from an
+# image that redacts nothing: its verdict is not kept, as it could show a secret through the API.
+REDACTED = "redacted"
 
 # The variables a model agent reads its credential from, by the stored kinds that stand in for
 # them (SY-DEC-031): with a stored credential chosen none of them reaches the Job from a lane or
@@ -508,9 +512,11 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
-        detail["verdict"] = review_verdict(result)
-    elif result["outcome"] == "approved" and any(part in result for part in VERDICT_PARTS):
-        detail["verdict"] = review_verdict(result)
+        if result.get(REDACTED) is True:
+            detail["verdict"] = review_verdict(result)
+    elif result["outcome"] == "approved" and result.get(REDACTED) is True:
+        if any(part in result for part in VERDICT_PARTS):
+            detail["verdict"] = review_verdict(result)
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome

@@ -526,7 +526,7 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
         w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"))
         w.cluster.finish(
             job_name(TENANT, "ITEM-2", 6),
-            result("findings", finding="missing-fix-txt", findings=findings),
+            result("findings", finding="missing-fix-txt", findings=findings, redacted=True),
         )
         # Findings with no finding key, and a result so long the kubelet cut it.
         w.cluster.finish(job_name(TENANT, "ITEM-3", 6), result("findings", findings=findings))
@@ -566,7 +566,7 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     (SY-REVIEW-VERDICT-RECORDED): {verdict, checked, evidence} for an approve, {verdict,
     findings} for findings, marked as worker output, each string cut to 2000 characters and
     each list to 50 entries. The kernel keeps it on the reviewing stay as that stay closes."""
-    approve = result("approved", checked=["no injection"], evidence=["pytest: ok"])
+    approve = result("approved", checked=["no injection"], evidence=["pytest: ok"], redacted=True)
     assert outcome_of("reviewing", approve, 0.0) == {
         "outcome": "approved",
         "detail": {
@@ -579,21 +579,35 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
             },
         },
     }
-    huge = result("approved", checked=["c" * 5000] * 80, evidence=["e" * 9000], dropped=3)
+    huge = result(
+        "approved", checked=["c" * 5000] * 80, evidence=["e" * 9000], dropped=3, redacted=True
+    )
     said = outcome_of("reviewing", huge, 0.0)["detail"]["verdict"]  # type: ignore[index]
     assert len(said["checked"]) == 50 and {len(entry) for entry in said["checked"]} == {2000}
     assert [len(entry) for entry in said["evidence"]] == [2000] and said["dropped"] == 3
     findings = [{"key": "k" * 3000, "text": "t" * 3000, "kind": "security"}] * 60
-    found = outcome_of("reviewing", result("findings", finding="k", findings=findings), 0.0)
+    found = outcome_of(
+        "reviewing", result("findings", finding="k", findings=findings, redacted=True), 0.0
+    )
     assert found is not None
     kept = found["detail"]["verdict"]
     assert kept["verdict"] == "findings" and kept["source"] == WORKER_OUTPUT
     assert len(kept["findings"]) == 50
     assert kept["findings"][0] == {"key": "k" * 2000, "text": "t" * 2000, "kind": "security"}
     # No NUL reaches the detail: PostgreSQL's JSONB could not record the transition.
-    nul = result("approved", checked=["a\u0000b"], evidence=[{"x\u0000": "y\u0000"}])
+    nul = result("approved", checked=["a\u0000b"], evidence=[{"x\u0000": "y\u0000"}], redacted=True)
     held = outcome_of("reviewing", nul, 0.0)["detail"]["verdict"]  # type: ignore[index]
     assert held["checked"] == ["ab"] and held["evidence"] == [{"x": "y"}]
+    # A result without the mark that its worker redacted the answer (a lane pinned to a worker
+    # image from before redaction) has its outcome observed, but no verdict kept: it could
+    # show a lane secret or a model credential through the API.
+    for legacy in (
+        result("approved", checked=["no injection"], evidence=["pytest: ok"]),
+        result("findings", finding="k", findings=[{"key": "k", "text": "t"}]),
+        result("findings", finding="k", findings=[{"key": "k", "text": "t"}], redacted="yes"),
+    ):
+        observed = outcome_of("reviewing", legacy, 0.0)
+        assert observed is not None and "verdict" not in observed["detail"]
     # A verify round's report carries no verdict of its own: its findings are judged there.
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}

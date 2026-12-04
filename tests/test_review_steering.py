@@ -73,6 +73,7 @@ def test_an_approve_verdict_with_what_it_checked_and_ran_is_an_approval() -> Non
         "head": HEAD,
         "checked": CHECKED,
         "evidence": EVIDENCE,
+        "redacted": True,
     }
 
 
@@ -159,5 +160,6 @@ def test_a_steered_bare_approval_through_the_real_entry_point_is_a_failed_result
             "head": head,
             "checked": ["the spec's outcome is met", "no test was weakened"],
             "evidence": ["pytest -q: 12 passed", "git diff main...HEAD --stat: 2 files"],
+            "redacted": True,
         },
     )

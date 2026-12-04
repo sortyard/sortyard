@@ -245,6 +245,7 @@ def test_a_review_checks_out_the_branch_head_and_reports_approved_or_findings_wi
             {"key": "missing-fix-txt", "text": "The change does not add fix.txt."},
             {"key": "style", "text": "Second finding."},
         ],
+        "redacted": True,
     }
     assert (seen(tmp_path)["head"], seen(tmp_path)["branch"]) == (head, "HEAD")
     assert TOKEN not in json.dumps(seen(tmp_path)["env"])
@@ -462,6 +463,7 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
         "head": "a" * 40,
         "checked": ["ruled out x"],
         "evidence": ["pytest: 3 passed"],
+        "redacted": True,
     }
     many = {"verdict": "approve", "checked": ["漢" * 900] * 40, "evidence": ["e" * 900] * 40}
     result = entry._verdict(json.dumps(many), "a" * 40)
@@ -740,6 +742,7 @@ def approval(head: str) -> dict[str, Any]:
         "head": head,
         "checked": ["fix.txt is added"],
         "evidence": ["ls: fix.txt"],
+        "redacted": True,
     }
 
 
@@ -749,6 +752,7 @@ def real_findings(head: str) -> dict[str, Any]:
         "head": head,
         "finding": "real-finding",
         "findings": FOUND["findings"],
+        "redacted": True,
     }
 
 

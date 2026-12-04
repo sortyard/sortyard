@@ -138,6 +138,10 @@ SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
     "SORTYARD_SECRET_FILES",
     4,
 )
+# The mark a full review's result carries: its answer had the agent's secrets redacted from it
+# (`redact_answer`), so the launcher may keep its verdict on the item. A worker image from
+# before redaction does not set it, and the verdict of its result is not kept.
+REDACTED = "redacted"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -387,6 +391,7 @@ def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> d
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
+        REDACTED: True,
     }
 
     def fits() -> bool:
@@ -409,7 +414,7 @@ def _approval(verdict: Mapping[str, Any], head: str) -> dict[str, Any]:
         part: [str(entry).replace("\x00", "").strip()[:TEXT_LIMIT] for entry in verdict[part]]
         for part in APPROVAL_EVIDENCE
     }
-    result: dict[str, Any] = {"outcome": "approved", "head": head, **said}
+    result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
     total = sum(len(entries) for entries in said.values())
 
     def fits() -> bool:
