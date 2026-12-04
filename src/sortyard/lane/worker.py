@@ -613,6 +613,11 @@ class Launcher:
             # Answered at once, to a decision (table version 6); an item on an older table has
             # no such outcome and waits out the stay's limit, whose default ends in one too.
             return {"outcome": UNRUNNABLE, "detail": {"finding": str(error)}}
+        if "history" in call:
+            # The rounds ride on the Job with its choice (the annotation `_kept` reads): a
+            # capacity failover deletes the brief's secret before it reads anything back,
+            # so the history a fix has already seen travels with the choice or not at all.
+            chosen = {**chosen, "history": list(call["history"])}
         self._start(call, name, chosen, work, mint)
         self._pinned.pop(name, None)  # the Job holds its choice from here on
         return None
@@ -703,6 +708,8 @@ class Launcher:
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}
+        if "history" in kept:
+            call["history"] = kept["history"]  # the rounds the first Job's brief carried
         self._start(call, f"{first}-f{handed + 1}", {**kept, "credential": nxt}, work, mint)
         return None
 

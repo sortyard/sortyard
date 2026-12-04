@@ -45,6 +45,7 @@ kept. A request is applied once, however many times it is delivered.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -292,6 +293,10 @@ NEED = "a-different-answer"  # the need a repeated or escalated decision waits o
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
 ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
+# A round's head is a commit id the worker read back (40 hex digits, or 64 in a sha256
+# repository) and no longer: what an owner or a signal puts in a detail is not taken at
+# the length it arrives with, because the rounds ride in every later fix's brief.
+HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 
 
@@ -622,8 +627,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
             if outcome[0] in ROUNDS:  # a build or fix round ended: its head, and a stuck's reason
-                kept = {k: str(detail[k]) for k in ("head", "reason") if k in detail}
-                history = [*history, {"state": state.name, "outcome": outcome[0], **kept}][-KEPT:]
+                kept = {
+                    key: str(detail[key])[:bound]
+                    for key, bound in (("head", 64), ("reason", SAID))
+                    if key in detail and (key != "head" or HEAD.fullmatch(str(detail[key])))
+                }
+                entry = {"state": state.name, "outcome": outcome[0], **kept}
+                if history and "head" in history[-1]:
+                    entry["start"] = history[-1]["head"]  # the head this round began from
+                history = [*history, entry][-KEPT:]
             elif history and "finding" in detail and "finding" not in history[-1]:
                 # What failed after the round: a check's output, or a review's findings.
                 said = str(detail.get("output") or detail.get("findings") or "")[:SAID]

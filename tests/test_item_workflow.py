@@ -1725,6 +1725,7 @@ def short_waits(name: str) -> StateTable:
     text = (pathlib.Path(__file__).parent / name).read_text()
     return old_table(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
 
+
 @pytest.mark.parametrize(
     ("code", "table"),
     [(item_v2, "item_states_v2.toml"), (item_v2_capacity, "item_states_v2_capacity.toml")],
@@ -2093,9 +2094,9 @@ def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_ea
     red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 3000}}
     fakes = Fakes(
         script={
-            "building": [{"outcome": "built", "detail": {"head": "a" * 40}}],
+            "building": [{"outcome": "built", "detail": {"head": "a" * 64}}],
             "checking": [red],
-            "fixing": [{"outcome": "fixed", "detail": {"head": "b" * 40}}],
+            "fixing": [{"outcome": "fixed", "detail": {"head": "b" * 100}}],
             "reviewing": [review(first("k1")), verify("1")],
         }
     )
@@ -2106,12 +2107,15 @@ def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_ea
 
     assert asyncio.run(scenario())["state"] == "merged"
     first_fix, second_fix = fakes.calls_for("fixing")
-    built = {"state": "building", "outcome": "built", "head": "a" * 40}
+    built = {"state": "building", "outcome": "built", "head": "a" * 64}
     after = {"finding": "checks failed: test", "output": "E" * 1000}  # bounded
-    assert first_fix["history"] == [{**built, **after}]
+    assert first_fix["history"] == [{**built, **after}]  # a sha256-length head, kept whole
+    assert "start" not in first_fix["history"][0]  # the first round began from the base
     assert second_fix["history"][0] == {**built, **after}
     fixed = second_fix["history"][1]
-    assert (fixed["state"], fixed["outcome"], fixed["head"]) == ("fixing", "fixed", "b" * 40)
+    assert (fixed["state"], fixed["outcome"]) == ("fixing", "fixed")
+    assert "head" not in fixed  # the fix's own head was no commit id, so none is recorded
+    assert fixed["start"] == "a" * 64  # the head the fix round began from
     assert fixed["finding"] == "k1" and "k1 is wrong" in fixed["output"]
 
 

@@ -406,13 +406,32 @@ def _changes(brief: Mapping[str, Any], origin: pathlib.Path) -> str:
     before, shown = f"refs/heads/{brief['base']}", []
     for number, round_ in enumerate(brief.get("history") or (), 1):
         head = str(round_.get("head", "")) if isinstance(round_, Mapping) else ""
-        if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", head) or head == before:
+        if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", head):
+            continue  # a round that pushed nothing changed nothing
+        # The round's own start, recorded with it: the head it began from. A round recorded
+        # before starts were kept has none, and the round before's head stands, as before.
+        start = str(round_.get("start", "")) if isinstance(round_, Mapping) else ""
+        begin = start if re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", start) else before
+        if head == begin:
             continue  # a round that pushed nothing changed nothing
         said: dict[str, Any] = {"round": number}
         try:
-            log = ("log", "--first-parent", "--no-merges", "--format=%s", f"{before}..{head}")
+            log = (
+                "log",
+                "--first-parent",
+                "--no-merges",
+                f"-n{CHANGED_COMMITS + 1}",
+                "--format=%s",
+                f"{begin}..{head}",
+            )
             said["commits"] = [s[:SUBJECT] for s in git(*log, cwd=origin).splitlines()]
-            stat = git("diff", "--stat=120", f"{before}...{head}", cwd=origin).splitlines()
+            stat = git(
+                "diff",
+                "--stat=120",
+                f"--stat-count={CHANGED_FILES + 1}",
+                f"{begin}...{head}",
+                cwd=origin,
+            ).splitlines()
         except WorkerError:
             said["commits"], stat = ["(not readable: no longer in the repository)"], []
         if len(said["commits"]) > CHANGED_COMMITS:
@@ -721,8 +740,17 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             return {"outcome": "moved", "head": before}
     if mode == "review":
         return _verdict(answer, before, brief.get("recorded"))
-    if mode == "fix" and (reason := _stuck(answer)):  # it ends the loop: nothing is pushed
-        return {"outcome": "stuck", "head": before, "reason": reason}
+    if mode == "fix" and "history" in brief and (reason := _stuck(answer)):
+        # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
+        # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and
+        # the same words are read as before. The reason is cut until the serialized result
+        # fits, as a review's findings are: cut by characters alone it can still outgrow
+        # the termination message once escaped, and Kubernetes would cut the message
+        # itself, losing the result whole.
+        result = {"outcome": "stuck", "head": before, "reason": reason}
+        while len(json.dumps(result).encode()) > RESULT_BUDGET and result["reason"]:
+            result["reason"] = result["reason"][: len(result["reason"]) * 9 // 10]
+        return result
     # The workspace is read as data: fetched by path from the bare clone, with no token.
     git("fetch", "--quiet", "--no-tags", (work / CLONE_DIR).as_uri(), "HEAD", cwd=origin)
     head = git("rev-parse", "--verify", "FETCH_HEAD^{commit}", cwd=origin)

@@ -1890,3 +1890,29 @@ def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_find
     assert remote_head(bare, branch("ITEM-1")) == heads[1]  # nothing pushed
     assert outcome_of("fixing", result("stuck"), 0.0) is None  # a stuck says why, or is none
     assert outcome_of("building", result("stuck", reason="x"), 0.0) is None
+
+
+@requires_postgres
+def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
+    capacity_db: Any,
+) -> None:
+    """A fixing dispatch handed on at a capacity limit is briefed again with the item's
+    earlier rounds (review of #155): the first Job's brief secret is deleted before the
+    failover reads the choice back off the Job, so the rounds travel with the choice."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        history = [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]
+        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD}, history=history)
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay |= {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byok/anthropic/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None  # handed on: the stay goes on
+        assert _slot_of(w, f"{first}-f1") == "byok/anthropic/spare"
+        brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
+        assert brief["history"] == history
+        assert "earlier build and fix rounds" in brief["text"]
