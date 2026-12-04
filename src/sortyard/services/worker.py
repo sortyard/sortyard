@@ -611,9 +611,11 @@ def _redact_said(
         # (`_no_surrogates`): replaced after, it could make a secret whole again.
         given, node = node, _no_surrogates(node.replace("\x00", ""))
         if given and not node:
-            # A string of NULs alone is still text the worker reads as a value (an approve
-            # whose findings are "\u0000" is no approval): it never becomes an empty one.
-            return WITHHELD
+            # A string of NULs alone is still a value the worker reads (an approve whose
+            # findings are "\u0000" is no approval), but blank text (an entry of evidence that
+            # is "\u0000" is none): it is kept a space, as `_skeleton` keeps it, never empty
+            # and never text that is not blank, or an approval the answer did not give passes.
+            return " "
         if node in PROTOCOL.get(field, ()):
             # Not the word as the answer gave it (`appr\u0000ove` is no verdict): what the
             # worker reads of the answer must not become one by redaction.

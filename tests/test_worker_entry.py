@@ -1315,6 +1315,25 @@ def test_skeleton_leaves_a_blank_entry_blank_so_it_is_still_no_evidence(blank: s
         entry._verdict(entry._skeleton(verify, ["rec-1"]), "abc", ["rec-1"], redacted=False)
 
 
+@pytest.mark.parametrize("blank", ["\x00", "\x00\x00"])
+def test_redaction_keeps_an_entry_of_nuls_alone_no_evidence(blank: str) -> None:
+    """An entry of evidence of NULs alone is no evidence as the worker reads it: what is kept
+    of it when the answer is redacted must be blank too, or an approval the answer did not give
+    would pass; an approve whose findings are NULs alone stays no approval."""
+    answer = json.dumps({"verdict": "approve", "checked": ["tests"], "evidence": [blank]})
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(answer, "abc", redacted=True)
+    kept = entry.redact_answer(answer, ["a-secret-value"])
+    assert json.loads(kept)["evidence"] == [" "]
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(kept, "abc", redacted=True)
+    findings = json.dumps(
+        {"verdict": "approve", "findings": blank, "checked": ["tests"], "evidence": ["ran"]}
+    )
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(entry.redact_answer(findings, ["a-secret-value"]), "abc", redacted=True)
+
+
 def test_an_answer_of_many_unknown_names_is_renamed_in_time_proportional_to_its_width() -> None:
     """Each unknown name of an object is given its stand-in without gathering the names taken
     again or counting from the first: a valid answer with a wide object is kept at once, every
