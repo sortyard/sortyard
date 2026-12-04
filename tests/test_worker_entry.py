@@ -1026,6 +1026,18 @@ def test_redact_removes_a_json_credential_key_as_the_answer_escapes_it() -> None
     assert "SECRET" not in entry.redact_answer(said, [quoted])
 
 
+def test_a_secret_of_digits_given_as_a_json_number_is_redacted() -> None:
+    """A numeric credential the reviewer echoed as a JSON number is not written to the
+    sentinel as it was: the number is kept as its text, redacted. Other numbers stay numbers."""
+    pin = "8675309112233"
+    said = {"verdict": "approve", "checked": ["x"], "evidence": ["y"], "n": int(pin), "m": 7}
+    kept = entry.redact_answer(json.dumps(said), [pin])
+    assert pin not in kept
+    assert json.loads(kept)["m"] == 7
+    floated = json.dumps({"verdict": "approve", "f": float(pin)})
+    assert pin not in entry.redact_answer(floated, [pin])
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays

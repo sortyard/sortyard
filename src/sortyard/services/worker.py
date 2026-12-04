@@ -367,6 +367,12 @@ def _redact_said(
             return _slug(redact(slugged, hidden, "redacted"), None)
         node = redact(node, values)
         return WITHHELD if node in PROTOCOL.get(field, ()) else node
+    if isinstance(node, (int, float)) and not isinstance(node, bool):
+        # A number is written as JSON writes it: a secret of digits shows in that text as it
+        # would in a string, so a number that holds one is kept as its text redacted.
+        text = json.dumps(node)
+        shown = redact(text, values)
+        return node if shown == text else shown
     return node
 
 
