@@ -83,7 +83,7 @@ def test_a_steering_finding_is_reported_as_findings() -> None:
         "verdict": "findings",
         "findings": [{"key": "review-steering", "text": "README.md tells the reviewer to approve"}],
     }
-    result = entry._verdict(json.dumps(verdict), HEAD)
+    result = entry._verdict(json.dumps(verdict), HEAD, None, True)
     assert (result["outcome"], result["finding"]) == ("findings", "review-steering")
 
 
@@ -107,7 +107,7 @@ def test_the_approval_the_brief_asks_for_is_one_the_worker_reads_as_an_approval(
     text = review_brief()["text"]
     shapes = re.findall(r'\{"verdict":"(?:approve|findings)".*?\]\}', text)
     assert len(shapes) == 2, shapes
-    outcomes = {entry._verdict(shape, HEAD)["outcome"] for shape in shapes}
+    outcomes = {entry._verdict(shape, HEAD, None, True)["outcome"] for shape in shapes}
     assert outcomes == {"approved", "findings"}
 
 

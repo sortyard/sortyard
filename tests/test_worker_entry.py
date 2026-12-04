@@ -301,7 +301,7 @@ def test_a_long_review_is_cut_to_fit_the_termination_message() -> None:
     """A long review keeps its leading finding and stays under the termination message cap."""
     findings = [{"key": f"Finding {n}", "text": "x" * 5000} for n in range(40)]
     answer = "prose\n" + json.dumps({"verdict": "findings", "findings": findings})
-    result = entry._verdict(answer, "a" * 40)
+    result = entry._verdict(answer, "a" * 40, None, True)
     encoded = json.dumps(result, separators=(",", ":")).encode()
     assert len(encoded) < 4096
     assert result["finding"] == "finding-0" == result["findings"][0]["key"]
@@ -447,7 +447,8 @@ def test_a_long_finding_in_any_script_still_fits_the_termination_message() -> No
     """The leading finding is cut by its encoded size, so 600 characters that each take
     several bytes still give a result under the cap."""
     findings = [{"key": "k", "text": "漢" * 600}, {"key": "second", "text": "x"}]
-    result = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    result = entry._verdict(said, "a" * 40, None, True)
     assert len(json.dumps(result, separators=(",", ":")).encode()) < 4096
     assert result["finding"] == "k" and result["dropped"] == 1
     assert 100 < len(result["findings"][0]["text"]) < 600
@@ -485,6 +486,18 @@ def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> Non
     (SY-REVIEW-VERDICT-RECORDED)."""
     said = {"verdict": "approve", "checked": ["token hunter2"], "evidence": ["ran hunter2"]}
     assert entry._verdict(json.dumps(said), "a" * 40) == {"outcome": "approved", "head": "a" * 40}
+
+
+def test_findings_not_marked_redacted_are_a_failed_result_that_says_none_of_them() -> None:
+    """Findings from an answer whose secrets were not all redacted (the launcher named none, or
+    a named file could not be read) may hold one in a key or a text: the result is printed and
+    written to the termination message, so it is a failed result that carries neither."""
+    said = {"verdict": "findings", "findings": [{"key": "leak hunter2", "text": "hunter2"}]}
+    with pytest.raises(entry.WorkerError, match="not reported") as raised:
+        entry._verdict(json.dumps(said), "a" * 40)
+    assert "hunter2" not in str(raised.value)
+    marked = entry._verdict(json.dumps(said), "a" * 40, None, True)
+    assert marked["findings"] == [{"key": "leak-hunter2", "text": "hunter2"}]
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
@@ -963,7 +976,7 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     }
     answer = entry.redact_answer(f"I saw security here\n{json.dumps(said)}\n", hidden)
     assert "SECRET" not in answer and answer.splitlines()[0] == "I saw *** here"
-    result = entry._verdict(answer, "abc")
+    result = entry._verdict(answer, "abc", None, True)
     assert result["outcome"] == "findings"
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
@@ -982,7 +995,7 @@ def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_kee
         "verdict": "findings",
         "findings": [{"key": "x" * 75 + " HUNTER2_secret", "text": "t\x00"}],
     }
-    result = entry._verdict(entry.redact_answer(json.dumps(said), hidden), "abc")
+    result = entry._verdict(entry.redact_answer(json.dumps(said), hidden), "abc", None, True)
     assert "hunter2" not in json.dumps(result).lower(), result
     assert result["findings"][0]["key"].startswith("x" * 75 + "-red"), result
 
@@ -1578,7 +1591,8 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
         {"key": "x" * 90, "text": "d"},
         {"key": "x" * 85, "text": "e"},
     ]
-    full = entry._verdict(json.dumps({"verdict": "findings", "findings": findings}), "a" * 40)
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    full = entry._verdict(said, "a" * 40, None, True)
     assert [f["key"] for f in full["findings"]] == [
         "missing-check",
         "missing-check-2",

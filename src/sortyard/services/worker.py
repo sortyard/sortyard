@@ -385,7 +385,8 @@ def _verdict(
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
     keys of the recorded findings (a verify round's brief names them) it is a verify result.
     It carries `REDACTED` only when `redacted`: the answer had the secrets the launcher named
-    removed from it (a launcher from before redaction names none)."""
+    removed from it (a launcher from before redaction names none). Otherwise an approve carries
+    its outcome alone, and findings are `WorkerError`: what they say could show a secret."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
@@ -402,14 +403,21 @@ def _verdict(
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
+    if not redacted:
+        # A finding's key and text are what the answer said, and the result is printed and
+        # written to the termination message: with a secret the launcher named not redacted
+        # (none named, or a file not read) they could show it, so none leaves (fail closed).
+        raise WorkerError(
+            "the review has findings, but not every secret the agent held was redacted from "
+            "its answer: they are not reported"
+        )
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
+        REDACTED: True,
     }
-    if redacted:
-        result[REDACTED] = True
 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
