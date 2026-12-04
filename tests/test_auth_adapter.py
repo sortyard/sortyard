@@ -684,6 +684,48 @@ def test_oidc_signature_check_in_flight_cannot_outlive_a_key_retirement(
     assert caught.value.code == "unknown_key"
 
 
+def test_oidc_assertion_in_flight_cannot_outlive_a_key_retirement(
+    issuer: Issuer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked: list[bool] = []
+    mover: list[threading.Thread] = []
+    provider: oidc.OidcProvider
+
+    def clock() -> float:
+        if checked and not mover:
+            # The signature is checked; before the claims are, the issuer moves its JWKS and
+            # another sign-in re-reads discovery, retiring k1. That update waits until the
+            # assertion is made: k1 was current until it was returned.
+            issuer.jwks_moved_to = "/keys/v2"
+            issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]
+            mover.append(threading.Thread(target=provider.discovery, kwargs={"refresh": True}))
+            mover[0].start()
+            mover[0].join(timeout=0.5)
+            assert mover[0].is_alive(), "a key was retired while its assertion was being made"
+        return time.time()
+
+    provider = adapter(issuer, MFA, clock=clock)
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 600, "nonce": "n", "amr": ["mfa"]}
+    old = oidc_issuer.sign(claims)
+    verify = jws.verify
+
+    def verified(*args: Any, **kwargs: Any) -> Any:
+        answer = verify(*args, **kwargs)
+        checked.append(True)
+        return answer
+
+    monkeypatch.setattr(jws, "verify", verified)
+    assert provider.verify_id_token(old, nonce="n").second_factor.asserted
+    mover[0].join(timeout=10)
+    assert not mover[0].is_alive()
+    assert provider._keys is None and provider._keys_uri is None
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(old, nonce="n")
+    assert caught.value.code == "unknown_key"
+
+
 def test_oidc_rereads_discovery_after_its_ttl(issuer: Issuer) -> None:
     offset = [0.0]
     provider = adapter(issuer, MFA, clock=lambda: time.time() + offset[0])
