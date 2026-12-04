@@ -376,3 +376,24 @@ def test_authorize_url_keeps_the_legacy_shape_and_refuses_its_prefix() -> None:
     assert claude_signin.authorize_url(fake_claude_cli.URL + "\n\n") == fake_claude_cli.URL
     prefix = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a\n\n"
     assert claude_signin.authorize_url(prefix) is None
+
+
+def test_authorize_url_survives_the_frames_own_line_endings() -> None:
+    """The CLI ends its frame's lines \r\r\n (the captured frame's only line
+    ending): one break inside the URL is a wrap to rejoin, not a blank line
+    that would leave the parser holding the first fragment."""
+    raw = b"https://claude.ai/oauth/authorize?Abc\r\r\nDef\r\r\n\r\r\n"
+    text = claude_signin.clean(raw)
+    assert claude_signin.authorize_url(text) == "https://claude.ai/oauth/authorize?AbcDef"
+
+
+def test_authorize_url_wrapped_url_ending_at_a_quote() -> None:
+    wrapped = 'https://claude.ai/oauth/authorize?Abc\nDef"'
+    assert claude_signin.authorize_url(wrapped) == "https://claude.ai/oauth/authorize?AbcDef"
+
+
+def test_authorize_url_refuses_a_legacy_url_with_an_empty_or_renamed_parameter() -> None:
+    empty = fake_claude_cli.URL.split("state=")[0] + "state=\n\n"
+    assert claude_signin.authorize_url(empty) is None
+    renamed = fake_claude_cli.URL.replace("&state=", "&not_state=") + "\n\n"
+    assert claude_signin.authorize_url(renamed) is None
