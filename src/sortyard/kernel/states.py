@@ -55,8 +55,9 @@ class Limit:
 
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
     `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
-    budget in `rounds`, 0 for none), `same-pass` or `none`. `text` is the limit in words, for
-    records and the tracker view.
+    budget in `rounds`, 0 for none: only in the record of a table before version 7, which the
+    loader no longer reads, SY-DEC-034), `same-pass` or `none`. `text` is the limit in words,
+    for records and the tracker view.
     """
 
     kind: str
@@ -129,9 +130,10 @@ def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
-        rounds = rest.pop("rounds", 0) if by == "repeat-finding" else 0
-        if type(rounds) is not int or rounds < 0:
-            raise _fail(name, "limit rounds must be a whole number (0: no round budget)")
+        if by not in ("risk-tier", "need"):  # repeat-finding is read no more (SY-DEC-034)
+            raise _fail(
+                name, f"no limit is by {by!r}: by risk-tier or need; no limit counts rounds"
+            )
         try:
             durations = {key: parse_duration(str(value)) for key, value in rest.items()}
         except ValueError as error:
@@ -139,17 +141,12 @@ def _limit(name: str, raw: Any) -> Limit:
         text = ", ".join(f"{key} {value}" for key, value in rest.items())
         if by == "risk-tier" and durations:
             return Limit("by-risk-tier", f"by risk tier: {text}", by_tier=durations)
-        if by == "repeat-finding" and durations:
-            budget = f", more than {rounds} findings" if rounds else ""
-            words = f"the same finding twice{budget}, or by risk tier: {text}"
-            return Limit("repeat-finding", words, by_tier=durations, rounds=rounds)
         if by == "need" and set(durations) == {"otherwise"}:
             return Limit("by-need", f"set by the need, {text}", duration=durations["otherwise"])
         raise _fail(
             name,
-            'a limit table is { by = "risk-tier", <tier> = <duration>, ... }, '
-            '{ by = "repeat-finding", <tier> = <duration>, ... } '
-            'or { by = "need", otherwise = <duration> }',
+            'a limit table is { by = "risk-tier", <tier> = <duration>, ... } '
+            'or { by = "need", otherwise = <duration> } (no limit counts rounds: SY-DEC-034)',
         )
     if not isinstance(raw, str) or not raw:
         raise _fail(name, "limit must be a duration, a keyword or a table")
@@ -256,10 +253,6 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     for which, answer in (("default", default.answer), ("on-repeat", default.on_repeat)):
         if flags["decision"] and answer not in transitions:
             raise _fail(name, f"{which} answer {answer!r} is not one of its answers")
-    if limit.kind == "repeat-finding" and (default.kind != "to" or default.to == name):
-        # The limit passes at once when a finding repeats, so a default that stays in the
-        # state would spin.
-        raise _fail(name, "a repeat-finding limit needs a default that moves the item on (to)")
     if not flags["decision"] and ORIGIN in transitions.values():
         raise _fail(name, f"only a decision state may send an item back to {ORIGIN}")
     if flags["decision"] and (flags["initial"] or flags["queue"]):

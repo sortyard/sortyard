@@ -1350,3 +1350,68 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
     leak = {"key": "k1", "text": "a token is logged", "kind": "security"}
     result = entry._verdict(verify_answer({"k1": True}, [leak]), "a" * 40, ["k1"])
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
+
+
+def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A brief with no rounds in it is a fix of an older table (review of #155): it has no
+    stuck outcome to give, so the worker reports what the agent did, never stuck."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs a spec change"})
+    fix = brief(bare, "fix", agent_command(tmp_path, "say:" + stuck), finding={"finding": "k"})
+    status, text = run_worker(tmp_path / "job", fix)
+    assert (status, json.loads(text)) == (0, {"outcome": "no-change", "head": before})
+    assert remote_head(bare, BRANCH) == before
+
+
+def test_a_stuck_reason_that_escapes_past_the_cap_is_cut_until_the_result_fits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The reason is cut by characters, but the termination message is cut by bytes
+    (review of #155): a reason of characters that escape to several bytes each is cut
+    further, until the serialized result fits, and the result still reads as stuck."""
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    stuck = json.dumps({"outcome": "stuck", "reason": "漢" * 600})
+    fix = brief(
+        bare,
+        "fix",
+        agent_command(tmp_path, "say:" + stuck),
+        finding={"finding": "k"},
+        history=[{"state": "building", "outcome": "built", "head": before}],
+    )
+    status, text = run_worker(tmp_path / "job", fix)
+    assert status == 0 and len(text.encode()) < 4096  # under the kubelet's cut
+    result = json.loads(text)
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    assert result["outcome"] == "stuck" and result["head"] == before
+    assert 100 < len(result["reason"]) < 600 and set(result["reason"]) == {"漢"}
+
+
+def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A round is summarized from the head it began from (review of #155): the round
+    before's head is not that base once the kept window has rolled or the base moved,
+    and reading from it would charge this round with an earlier round's work."""
+    bare = make_remote(tmp_path)
+    first = push_branch(tmp_path, bare, "one.txt")
+    head = push_branch(tmp_path, bare, "two.txt")
+    origin = tmp_path / "origin.git"
+    git("clone", "--quiet", "--bare", bare.as_uri(), str(origin), cwd=tmp_path)
+    told = entry._changes(
+        {"base": "main", "history": [{"outcome": "fixed", "head": head, "start": first}]},
+        origin,
+    )
+    rounds = json.loads(told[told.index("[") :])
+    assert [(r["round"], r["commits"]) for r in rounds] == [(1, ["add two.txt"])]
+    # A round that began where it ended changed nothing, and is left out.
+    assert (
+        entry._changes(
+            {"base": "main", "history": [{"outcome": "fixed", "head": head, "start": head}]},
+            origin,
+        )
+        == ""
+    )

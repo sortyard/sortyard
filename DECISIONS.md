@@ -2307,3 +2307,55 @@ the entry's existing spec that this record requires before it is admitted.
   `console/src/settings/subscriptions.test.tsx` (an operator sees and drives both sign-ins).
 - **To reverse:** drop `operator` from those operations' roles (code, spec, PERMISSIONS.md) and
   from the console's `SIGNS_IN`.
+>>>>>>> origin/main
+
+
+## SY-DEC-034 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
+
+- **Context:** owner intent I102 (company/INTENTS.md, 2026-12-02): "I am not a fan of arbitrary
+  limits on turns or what have you. Just seems contrived and error prone and not sure it aligns
+  with the problem we are looking to solve". No round, turn or attempt count is a stop condition
+  in the fix loop. The problem is fixers that cannot see why checks fail, not loops that run too
+  long. Until state-table version 6, fixing's limit (`repeat-finding`, `rounds = 6`) sent an item
+  to a decision when it entered fixing with a finding it had had before, or for the seventh
+  time since a person last decided. An earlier proposal (sy-fix-rounds-progress-9) added a
+  12-round cap and a stop after 2 rounds in a row without a commit.
+- **Choice:** state-table version 7. Fixing's limit is by risk tier alone (the time bound it
+  already had): no round, repeat or consecutive no-change count. In their place:
+  1. **History in the brief.** Each fix call carries the item's earlier build and fix rounds,
+     oldest first (the last 20): how each ended (built, fixed, no-change, stuck, with its head
+     and a stuck's reason) and what failed after it (the finding and the failing check's
+     output, or the review's findings, each cut to 1,000 characters). The fix brief lists them
+     as data from the repository and its checks, never instructions. The Job's `clone` reads
+     what each round changed from the item's branch in its own clone (the commit subjects, not
+     the merges that brought the base in, at most 10, and a diffstat of at most 15 files and its
+     summary, beyond the head the round before left; the base branch for the first) and `agent`
+     gives it after the brief, also marked as data.
+  2. **The fixer ends the loop.** Besides `fixed` and `no-change` a fix may answer `stuck` with
+     a reason (it cannot make progress, or the fix needs a spec change, a person, room in a line
+     budget): its answer's last line `{"outcome":"stuck","reason":"<why>"}`. Nothing is pushed.
+     `stuck` goes to the decision with the reason in the question's detail. The table never
+     answers `stuck` itself (like the round budget before it), so it escalates to a person,
+     whose escalation carries the question. A `no-change` round is not a stop: it goes back to
+     checking, and the next round sees it in its history.
+  3. **Time limits on hung work stay**, as they are not round caps: checking's 10 minutes, a Job
+     that never returns (fixing's time by risk tier), and an escalation nobody answers (24 hours,
+     then the shipped policy withdraws).
+- **Rollout:** an item keeps the table it started on, carried as a record (`to_record`,
+  `from_record`). An item on version 6 or before replays under its own rules: the workflow keeps
+  the repeat-finding and round-budget code for those versions, and its fix calls carry no
+  history (the version 7 call adds `history`, which an older call never had: the replay hazard
+  the review of sortyard/sortyard#96 found). The loader no longer reads a `repeat-finding` limit
+  at all (no shipped table has one, and a record never meets the loader again); the tests build
+  the old tables as their records were (`tests/old_tables.py`), and replay a version 6 history
+  started on the code before this (`tests/item_v6.py`, `tests/item_states_v6.toml`).
+- **Line budget (SY-DEC-010, measured by `tests/test_kernel_size.py`):** raw lines before and
+  after: engine 709 -> 709, kernel 2696 -> 2704, lane 2040 -> 2057; total 5445 -> 5470. The
+  loader's repeat-finding code is gone; the workflow's cannot be deleted while items replay on
+  it. Not net zero: 25 lines over, for the history and the stuck outcome in the workflow and the
+  brief. No offset was found in the files touched that did not cut an explanation, join lines
+  or move kernel logic out of the counted packages. What reads the branch is in the worker entry
+  point (`sortyard.services.worker`), where the Job's git clone is; it was never kernel code.
+- **Replaces:** the round caps, by history in the fix brief, the fixer's `stuck` outcome and the
+  time limits on hung work. **To reverse:** a table version 8 with a round limit again (the
+  loader would have to read `repeat-finding` again).

@@ -427,6 +427,19 @@ decision. The first such wait of a lane's episode writes one escalation event na
 Items admitted before the release that brings this keep their old table, and so the old path.
 Exit 75 without that line, or the line with another status, is what it was: a failed result.
 
+A fix round counts no rounds (owner intent I102, DECISIONS.md SY-DEC-034, state table version
+7): nothing sends an item to a decision for how many fixes it had. Instead each fix's brief
+lists the item's earlier build and fix rounds, oldest first: how each ended and what failed
+after it (the finding and the failing check's output, or the review's findings), and after the
+brief what each changed on the branch (its commit subjects and diffstat, read by the Job from
+its clone), all bounded and marked as data. A fix agent that cannot make progress, or whose fix
+needs something outside the item (a spec change, a person, room in a line budget), commits
+nothing and ends its answer with `{"outcome":"stuck","reason":"<why>"}` as the last line its own
+process writes. The worker pushes nothing and reports `stuck`; the item goes to a decision with
+that reason in the question, which the table never answers itself, so a person is asked. A
+round that changes nothing (`no-change`) is not a stop: the next round sees it. Time limits on
+hung work stay: checking's, fixing's by risk tier, and an escalation nobody answers.
+
 What an agent command may rely on, and what it must not:
 
 - A review's answer is what the command's own process writes to its standard output, ending

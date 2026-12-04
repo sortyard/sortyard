@@ -49,7 +49,7 @@ name = "cluster-api"
 )
 
 AGENT = r"""
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, re, subprocess, sys
 
 seen, action = pathlib.Path(sys.argv[1]), sys.argv[2]
 
@@ -81,8 +81,28 @@ def commit(name):
     git("commit", "-q", "-m", "add " + name)
 
 
+def condition(text):
+    # The failure a finding names, without the head it was found at: a check that never
+    # ran is reported against the current head, and every repair moves the head, so the
+    # words differ each round while the failure is the same one.
+    return re.sub(r"[0-9a-f]{40}([0-9a-f]{24})?", "<head>", str(text))
+
+
 if action.startswith("commit:"):
     commit(action.split(":", 1)[1])
+elif action.startswith("fix-or-stuck:"):
+    # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by
+    # the finding it is given now, it answers stuck; until then it commits a repair.
+    brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
+    now = brief["finding"].get("finding")
+    rounds = brief.get("history") or []
+    if any(
+        r.get("state") == "fixing" and condition(r.get("finding")) == condition(now)
+        for r in rounds
+    ):
+        print(json.dumps({"outcome": "stuck", "reason": "the same finding came back after a fix"}))
+    else:
+        commit(action.split(":", 1)[1])
 elif action == "hook":
     hook = pathlib.Path(".git/hooks/pre-push")
     hook.write_text("#!/bin/sh\nenv > " + str(seen) + ".hook\n")

@@ -493,7 +493,14 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 merged.open, merged.merged = False, True
                 merged.merge_sha = w.fake.commit(w.repo, [w.repo.refs["refs/heads/main"]])
                 assert withdraw(w, "M") == 202
-                await drive(w, service, lambda: w.states()["M"] == "withdrawn", "M withdrawn")
+                # Withdrawn is recorded before M's Jobs are deleted: wait for them to go too,
+                # so the deletes refused below are R's, never M's cleanup still under way.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["M"] == "withdrawn" and not left_in_cluster(w, "M")["job"],
+                    "M withdrawn and its Jobs deleted",
+                )
                 assert left_open(w, "M") == {
                     "repository": REPO,
                     "branch": branch_of("M"),
@@ -682,7 +689,7 @@ def use_agents(w: World, build: str) -> None:
     """Configure the service's agent commands as `world` does, with `build` as the build's."""
     agents = {
         "build": agent_command(w.root, build, "build"),
-        "fix": agent_command(w.root, "commit:repair.txt", "fix"),
+        "fix": agent_command(w.root, "fix-or-stuck:repair.txt", "fix"),
         "review": agent_command(w.root, "review", "review"),
     }
     text = (w.root / "worker.toml").read_text().split("[agents]\n")[0]
@@ -746,11 +753,12 @@ def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_
 def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches_no_more_jobs(
     tmp_path: pathlib.Path,
 ) -> None:
-    """SY-V3-CHURN-BOUNDED, end to end: an item whose check is red on every head is fixed, hits
-    the repeat-finding limit, is resumed once by the table, and hits it again. The second time
-    the decision goes to a person: the item is escalated in the tracker, one escalation Event
-    says what a person must answer, and no further Job is launched however long it waits. An
-    operator's request is how it leaves."""
+    """SY-V3-CHURN-BOUNDED and SY-DEC-034, end to end: an item whose check is red on every head
+    is fixed, and the next fix, seeing in its history that the same finding came back after
+    the first, answers stuck with its reason. The table never answers stuck itself, so the
+    decision goes to a person: the item is escalated in the tracker, one escalation Event says
+    what a person must answer (the fixer's reason among it), and no further Job is launched
+    however long it waits. An operator's request is how it leaves."""
 
     async def scenario() -> None:
         async with world(tmp_path) as w:
@@ -787,18 +795,18 @@ def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches
             facts = escalated["facts"]
             assert facts["person_must_answer"] is True and facts["need"] == "a-different-answer"
             question = facts["question"]
-            assert (question["state"], question["cause"], question["action"]) == (
+            assert (question["state"], question["cause"], question["outcome"]) == (
                 "fixing",
-                "limit",
-                "narrow-or-split",
+                "outcome",
+                "stuck",
             )
+            assert question["detail"]["reason"] == "the same finding came back after a fix"
             answers = [
                 (e["facts"]["decision"]["answer"], e["facts"]["decision"]["source"])
                 for e in w.timeline("E")
                 if e["transition"]["name"] == "decision"
             ]
             assert answers == [
-                ("resume", "table"),
                 ("escalate", "escalation"),
                 ("resume", "table"),
                 ("withdraw", "policy"),

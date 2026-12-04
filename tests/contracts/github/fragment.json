@@ -2765,6 +2765,177 @@
     "title": "GitHub app",
     "type": "object"
    },
+   "job": {
+    "properties": {
+     "check_run_url": {
+      "type": "string"
+     },
+     "completed_at": {
+      "format": "date-time",
+      "nullable": true,
+      "type": "string"
+     },
+     "conclusion": {
+      "enum": [
+       "success",
+       "failure",
+       "neutral",
+       "cancelled",
+       "skipped",
+       "timed_out",
+       "action_required"
+      ],
+      "nullable": true,
+      "type": "string"
+     },
+     "created_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "head_branch": {
+      "nullable": true,
+      "type": "string"
+     },
+     "head_sha": {
+      "type": "string"
+     },
+     "html_url": {
+      "nullable": true,
+      "type": "string"
+     },
+     "id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "labels": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "name": {
+      "type": "string"
+     },
+     "node_id": {
+      "type": "string"
+     },
+     "run_attempt": {
+      "type": "integer"
+     },
+     "run_id": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "run_url": {
+      "type": "string"
+     },
+     "runner_group_id": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "runner_group_name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "runner_id": {
+      "nullable": true,
+      "type": "integer"
+     },
+     "runner_name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "started_at": {
+      "format": "date-time",
+      "type": "string"
+     },
+     "status": {
+      "enum": [
+       "queued",
+       "in_progress",
+       "completed",
+       "waiting",
+       "requested",
+       "pending"
+      ],
+      "type": "string"
+     },
+     "steps": {
+      "items": {
+       "properties": {
+        "completed_at": {
+         "format": "date-time",
+         "nullable": true,
+         "type": "string"
+        },
+        "conclusion": {
+         "nullable": true,
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "number": {
+         "type": "integer"
+        },
+        "started_at": {
+         "format": "date-time",
+         "nullable": true,
+         "type": "string"
+        },
+        "status": {
+         "enum": [
+          "queued",
+          "in_progress",
+          "completed"
+         ],
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "status",
+        "conclusion",
+        "number"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "url": {
+      "type": "string"
+     },
+     "workflow_name": {
+      "nullable": true,
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "node_id",
+     "run_id",
+     "run_url",
+     "head_sha",
+     "workflow_name",
+     "head_branch",
+     "name",
+     "url",
+     "html_url",
+     "status",
+     "conclusion",
+     "started_at",
+     "completed_at",
+     "check_run_url",
+     "labels",
+     "runner_id",
+     "runner_name",
+     "runner_group_id",
+     "runner_group_name",
+     "created_at"
+    ],
+    "title": "Job",
+    "type": "object"
+   },
    "link": {
     "properties": {
      "href": {
@@ -6851,6 +7022,42 @@
     }
    }
   },
+  "/repos/{owner}/{repo}/actions/jobs/{job_id}": {
+   "get": {
+    "operationId": "actions/get-job-for-workflow-run",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "owner",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "repo",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "in": "path",
+      "name": "job_id",
+      "schema": {
+       "format": "int64",
+       "type": "integer"
+      }
+     }
+    ],
+    "requestBody": null,
+    "requestBodyRequired": false,
+    "responses": {
+     "200": {
+      "$ref": "#/components/schemas/job"
+     }
+    }
+   }
+  },
   "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs": {
    "get": {
     "operationId": "actions/download-job-logs-for-workflow-run",
@@ -6873,6 +7080,7 @@
       "in": "path",
       "name": "job_id",
       "schema": {
+       "format": "int64",
        "type": "integer"
       }
      }

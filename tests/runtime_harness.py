@@ -259,7 +259,7 @@ async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
                 (tmp_path / "kube-token").write_text(cluster.token + "\n")
                 agents = {
                     "build": agent_command(tmp_path, "commit:fix.txt", "build"),
-                    "fix": agent_command(tmp_path, "commit:repair.txt", "fix"),
+                    "fix": agent_command(tmp_path, "fix-or-stuck:repair.txt", "fix"),
                     "review": agent_command(tmp_path, "review", "review"),
                 }
                 (tmp_path / "worker.toml").write_text(
