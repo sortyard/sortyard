@@ -80,7 +80,9 @@ const VALID: Record<string, z.ZodTypeAny> = {
     xLabel: Text.optional(),
   }),
   Table: strict({
-    columns: z.array(z.object({ key: KEY, header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict()),
+    columns: z.array(
+      z.object({ key: KEY, within: z.array(KEY).max(8).optional(), header: Text, kind: z.enum(KINDS as [string, ...string[]]) }).strict(),
+    ),
     rows: path,
     empty: Text.optional(),
     route: z.string().optional(),
@@ -527,10 +529,20 @@ export const Chart = define(
 
 // ---- Table: rows from a data-model list, every cell a text node (or an in-console link) ----
 const MAX_ROWS = 500;
-type Col = { key: string; header: unknown; kind: string };
+type Col = { key: string; within?: unknown; header: unknown; kind: string };
 type Row = Record<string, unknown>;
 
 const own = (row: Row, key: string): unknown => (Object.hasOwn(row, key) ? row[key] : undefined);
+const isRow = (v: unknown): v is Row => typeof v === "object" && v !== null && !Array.isArray(v);
+// A column's value: the row field `key`, or with `within` that field of the object nested in the
+// row along it (a timeline event's facts.verdict.verdict); a step that is not an object is absent.
+function at(row: Row, c: Col): unknown {
+  let o: unknown = row;
+  for (const step of Array.isArray(c.within) ? c.within : []) o = isRow(o) && typeof step === "string" ? own(o, step) : undefined;
+  const v = isRow(o) ? own(o, c.key) : undefined;
+  // A list of strings (a review's checked or evidence) is shown one per line.
+  return Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string") ? v.join("\n") : v;
+}
 const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
 
 // An age is a number of seconds (or an ISO time); anything else is shown as it came.
@@ -567,7 +579,7 @@ function TableView({ p }: { p: Resolved }) {
   // The kind is part of it: same-keyed columns of different kinds sort differently and must not trade places.
   const seen = new Map<string, number>();
   const ids = cols.map((c) => {
-    const id = JSON.stringify([c.kind, c.key]);
+    const id = JSON.stringify([c.kind, c.key, Array.isArray(c.within) ? c.within : []]);
     const n = seen.get(id) ?? 0;
     seen.set(id, n + 1);
     return `${n}:${id}`;
@@ -584,7 +596,7 @@ function TableView({ p }: { p: Resolved }) {
     const now = Date.now();
     return rows
       .map((r, i) => [r, i] as const)
-      .sort(([a, i], [b, j]) => sort.dir * compare(own(a, col.key), own(b, col.key), col.kind, now) || i - j)
+      .sort(([a, i], [b, j]) => sort.dir * compare(at(a, col), at(b, col), col.kind, now) || i - j)
       .map(([r]) => r);
   }, [rows, sort, cols, ids]);
   const params = (Array.isArray(p.linkFields) ? p.linkFields : []).filter(
@@ -593,7 +605,7 @@ function TableView({ p }: { p: Resolved }) {
   );
 
   const cell = (c: Col, row: Row) => {
-    const v = scalar(own(row, c.key));
+    const v = scalar(at(row, c));
     if (c.kind === "age") return <InertText value={ageText(v)} />;
     if (c.kind === "state") return <Badge variant="outline" className="border-slate-300 text-slate-700 dark:border-slate-600 dark:text-slate-200"><InertText value={v} /></Badge>;
     if (c.kind === "link" && typeof p.route === "string") {
@@ -609,7 +621,13 @@ function TableView({ p }: { p: Resolved }) {
           </a>
         );
     }
-    return <InertText value={v} />;
+    return typeof v === "string" && v.includes("\n") ? (
+      <span className="whitespace-pre-line">
+        <InertText value={v} />
+      </span>
+    ) : (
+      <InertText value={v} />
+    );
   };
 
   return (

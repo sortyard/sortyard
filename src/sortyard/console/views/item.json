@@ -48,7 +48,14 @@
               "rows": {"@path": "/timeline/items"},
               "columns": [
                 {"key": "seq", "header": "Ledger position", "kind": "count"},
-                {"key": "ts", "header": "Recorded", "kind": "age"}
+                {"key": "ts", "header": "Recorded", "kind": "age"},
+                {"key": "from", "within": ["transition"], "header": "Left", "kind": "state"},
+                {"key": "to", "within": ["transition"], "header": "Entered", "kind": "state"},
+                {"key": "verdict", "within": ["facts", "verdict"], "header": "Review verdict", "kind": "text"},
+                {"key": "provider", "within": ["facts", "verdict", "reviewer"], "header": "Reviewer provider", "kind": "text"},
+                {"key": "model", "within": ["facts", "verdict", "reviewer"], "header": "Reviewer model", "kind": "text"},
+                {"key": "checked", "within": ["facts", "verdict"], "header": "Checked", "kind": "text"},
+                {"key": "evidence", "within": ["facts", "verdict"], "header": "Evidence", "kind": "text"}
               ],
               "empty": "No transitions yet"
             }

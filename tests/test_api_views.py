@@ -307,6 +307,17 @@ def test_the_item_view_binds_the_timeline_and_shows_the_review_verdict() -> None
     for part in parts:
         assert verdict + part in paths, part
     assert "/timeline/items" in paths
+    # The chain timeline's rows are getItemTimeline's events: each shows the verdict its facts
+    # carry on the transition that closes a reviewing stay, with the reviewer and the evidence.
+    (transitions,) = [
+        c
+        for m in spec["a2ui"]
+        for c in m.get("updateComponents", {}).get("components", [])
+        if c.get("rows") == {"@path": "/timeline/items"}
+    ]
+    shown = {(*c.get("within", []), c["key"]) for c in transitions["columns"]}
+    for column in ("verdict", "checked", "evidence", "reviewer/provider", "reviewer/model"):
+        assert ("facts", "verdict", *column.split("/")) in shown, column
 
 
 def test_a_broken_builtin_view_is_found(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:

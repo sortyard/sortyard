@@ -1333,7 +1333,7 @@
     },
     "Table": {
      "additionalProperties": false,
-     "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
+     "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` (or, with `within`, that field of an object nested in the row) by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
      "properties": {
       "columns": {
        "items": {
@@ -1357,6 +1357,18 @@
            "count",
            "link"
           ]
+         },
+         "within": {
+          "description": "The row fields, outermost first, of the object that holds `key`: the cell reads row[within[0]]...[key] (a timeline event's facts.verdict.verdict is within [facts, verdict], key verdict). Any step that is not an object leaves the cell not recorded.",
+          "items": {
+           "minLength": 1,
+           "not": {
+            "const": "__proto__"
+           },
+           "type": "string"
+          },
+          "maxItems": 8,
+          "type": "array"
          }
         },
         "required": [
