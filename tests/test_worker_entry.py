@@ -1403,6 +1403,43 @@ def test_a_credentials_file_nested_too_deep_to_parse_does_not_stop_the_worker(
     assert not complete and hidden
 
 
+def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A whole inventoried secret shorter than the shortest redacted piece is never redacted,
+    so the inventory is not complete and the answer is not marked redacted; a longer one, and
+    a short string inside a credentials file beside its secrets, leave it complete."""
+    monkeypatch.setenv("SHORT_PIN", " ab1 ")
+    monkeypatch.setenv("LONG_KEY", "long-SECRET")
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "SHORT_PIN,LONG_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, "[]")
+    hidden, complete = entry._secrets()
+    assert not complete and "long-SECRET" in hidden
+    quoted = tmp_path / "pin.json"
+    quoted.write_text('"ab1"')
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "LONG_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(quoted)]))
+    assert not entry._secrets()[1]
+    credential = tmp_path / "credentials.json"
+    credential.write_text(json.dumps({"type": "x", "token": "tok-SECRET"}))
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(credential)]))
+    assert entry._secrets()[1]
+
+
+def test_a_long_run_of_overlapping_matches_is_redacted_whole_in_linear_time() -> None:
+    """Overlapping occurrences of a secret are found a period apart, not by searching again
+    from each character: a long secret over a long run of its repeats is redacted at once,
+    and a run broken off is redacted as far as it goes and no further."""
+    secret = "a" * 2_000
+    text = "x" + "a" * 400_000 + "y"
+    started = time.monotonic()
+    assert entry.redact(text, [secret]) == "x***y"
+    assert time.monotonic() - started < 5
+    assert entry.redact("abababab-ababab", ["ababab"]) == "***-***"
+    assert entry.redact("aabaabaab", ["aabaa"]) == "***b"
+    assert entry._period("abcab") == 3 and entry._period("abcd") == 4
+
+
 def test_a_secret_spanning_lines_before_the_answer_is_redacted_whole() -> None:
     """A secret whose lines are each too short to be redacted alone is redacted whole where
     the answer's lines before its last hold it."""

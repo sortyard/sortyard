@@ -104,6 +104,7 @@ import codecs
 import contextlib
 import ctypes
 import fcntl
+import functools
 import hashlib
 import hmac
 import json
@@ -268,7 +269,22 @@ def _secrets() -> tuple[list[str], bool]:
     found: set[str] = set()
     for value in values:
         found |= _pieces(value)
+        if 0 < len(_whole(value)) < SECRET_SHORTEST:
+            # A whole secret too short to tell from ordinary words is not redacted
+            # (`_pieces`), so an answer that may hold it is not marked redacted (fail closed).
+            complete = False
     return sorted(found, key=len, reverse=True), complete
+
+
+def _whole(value: str) -> str:
+    """A secret's value as a whole, as it is redacted: stripped, and when it is a JSON string
+    alone (a credentials file holding one), that string stripped."""
+    whole = value.strip()
+    try:
+        decoded = json.loads(whole)
+    except (ValueError, RecursionError):
+        return whole
+    return decoded.strip() if isinstance(decoded, str) else whole
 
 
 def _encodings(value: str) -> list[str]:
@@ -362,10 +378,18 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
     of that one plain."""
     found = []
     for form in dict.fromkeys(forms):
+        width, period = len(form), _period(form)
         at = text.find(form)
         while at >= 0:
-            found.append((at, at + len(form)))
-            at = text.find(form, at + 1)
+            found.append((at, at + width))
+            # No occurrence starts nearer than the form's shortest period after this one, and
+            # one starts there when the period's characters past this one's end follow: a run
+            # of overlapping occurrences is read once, not again from each character of it.
+            following = at + width
+            if period < width and text.startswith(form[width - period :], following):
+                at += period
+            else:
+                at = text.find(form, at + 1)
     spans: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if spans and start < spans[-1][1]:
@@ -373,6 +397,21 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
         else:
             spans.append((start, end))
     return spans
+
+
+@functools.lru_cache(maxsize=4096)
+def _period(form: str) -> int:
+    """The shortest shift at which `form` overlaps itself (its length when none does): the
+    length less its longest border, by the prefix function (Knuth-Morris-Pratt)."""
+    border = [0] * len(form)
+    k = 0
+    for i in range(1, len(form)):
+        while k and form[i] != form[k]:
+            k = border[k - 1]
+        if form[i] == form[k]:
+            k += 1
+        border[i] = k
+    return len(form) - (border[-1] if form else 0)
 
 
 def _merged(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
