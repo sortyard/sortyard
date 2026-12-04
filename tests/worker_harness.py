@@ -84,7 +84,7 @@ def commit(name):
 if action.startswith("commit:"):
     commit(action.split(":", 1)[1])
 elif action.startswith("fix-or-stuck:"):
-    # A fixer that ends the loop on evidence (SY-DEC-033): once a fix of its own was followed by
+    # A fixer that ends the loop on evidence (SY-DEC-034): once a fix of its own was followed by
     # the finding it is given now, it answers stuck; until then it commits a repair.
     brief = json.loads(pathlib.Path(os.environ["SORTYARD_BRIEF"]).read_text())
     now = brief["finding"].get("finding")

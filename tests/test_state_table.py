@@ -92,7 +92,7 @@ def test_loading_fails_for_a_state_without_owner_limit_default_or_reason(
         ("limit", '"0m"', "not a duration"),
         ("limit", '"99999999999d"', "not a duration"),
         ("limit", '"99999d"', "longer than ten years"),
-        # No limit counts rounds (SY-DEC-033): the repeat-finding limit is not read any more.
+        # No limit counts rounds (SY-DEC-034): the repeat-finding limit is not read any more.
         ("limit", '{ by = "repeat-finding", rounds = 6, low = "1h" }', "no limit counts rounds"),
         ("limit", '"none"', "only a queue state"),
         ("limit", '"same-pass"', "only a decision state"),
@@ -232,7 +232,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
     assert default("waiting") == ("to", "decision", 0)
     building, fixing, waiting = (table.state(n).limit for n in ("building", "fixing", "waiting"))
     assert building is not None and set(building.by_tier) == {"low", "medium", "high"}
-    # No round, repeat or no-change count (SY-DEC-033, intent I102): fixing is bounded by time,
+    # No round, repeat or no-change count (SY-DEC-034, intent I102): fixing is bounded by time,
     # and the fixer ends the loop itself with stuck, which goes to the decision.
     assert fixing is not None and fixing.kind == "by-risk-tier" and fixing.rounds == 0
     assert set(fixing.by_tier) == {"low", "medium", "high"}
@@ -271,7 +271,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
 
 def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_none() -> None:
     """A table before version 7 had fixing's repeat-finding limit, with a round budget. The
-    loader reads no such limit any more (SY-DEC-033); an item started on one carries its table
+    loader reads no such limit any more (SY-DEC-034); an item started on one carries its table
     as a record, which reads it back as it was, and one recorded before the budget existed
     reads back with none."""
     fixing = '{ by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }'
@@ -407,7 +407,7 @@ def test_a_lane_declaring_a_long_check_limit_loads_and_a_malformed_one_is_refuse
 
 
 def test_a_twentieth_fix_round_on_the_same_finding_is_dispatched_like_the_first() -> None:
-    """SY-DEC-033 (owner intent I102): nothing counts fix rounds. The checks fail with the same
+    """SY-DEC-034 (owner intent I102): nothing counts fix rounds. The checks fail with the same
     finding twenty times; each red goes to a fix, dispatched as the first was (no decision, no
     limit passed), and the item merges once they pass."""
     red = {"outcome": "red", "detail": {"finding": "checks failed: test"}}
@@ -426,7 +426,7 @@ def test_a_twentieth_fix_round_on_the_same_finding_is_dispatched_like_the_first(
 
 
 def test_checkings_time_limit_and_an_unanswered_escalations_limit_still_apply() -> None:
-    """Time limits on hung work are not round caps and stay (SY-DEC-033): checks that never
+    """Time limits on hung work are not round caps and stay (SY-DEC-034): checks that never
     report pass checking's 10 minutes, and a fixer's stuck, escalated to a person, waits on
     escalated's 24 hours, whose default takes it to the decision unanswered."""
     stuck = {"outcome": "stuck", "detail": {"head": "a" * 40, "reason": "needs a spec change"}}

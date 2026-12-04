@@ -38,7 +38,7 @@ from sortyard.kernel.preflight import close_gap
 from sortyard.kernel.store import Items, ItemSpec, PgGapRegistry
 from sortyard.lane import runtime
 from sortyard.lane.github import GitHubError, branch_of
-from sortyard.lane.jobs import ITEM_LABEL
+from sortyard.lane.jobs import BRIEF_KEY, ITEM_LABEL
 from sortyard.lane.runtime import ensure_pull
 from sortyard.lane.worker import item_label
 from sortyard.services import kernel
@@ -484,8 +484,8 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                # Launched, not only recorded: R's refused delete below must be its withdrawal's.
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 merged, kept = w.repo.pull_of(branch_of("M")), w.repo.pull_of(branch_of("R"))
                 assert merged.open and kept.open
 
@@ -540,6 +540,20 @@ def slotted(w: World) -> set[str]:
         return {row[0] for row in rows.fetchall()}
 
 
+def fix_launched(w: World, *items: str) -> bool:
+    """Each item is mid-fix with its fix Job launched, not only recorded as fixing: the launch
+    deletes the item's earlier Jobs first, so a test that refuses deletes before the launch is
+    done holds the launch (and the item, withdrawals included) in its retries instead."""
+    if any(w.states().get(item) != "fixing" for item in items):
+        return False
+    briefs = []
+    for name in w.cluster.names("configmap"):
+        data = w.cluster.get("configmap", name).get("data") or {}
+        if BRIEF_KEY in data:
+            briefs.append(json.loads(data[BRIEF_KEY]))
+    return all(any(b["item"] == item and b["mode"] == "fix" for b in briefs) for item in items)
+
+
 @requires_postgres
 def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -558,8 +572,7 @@ def test_a_withdrawn_item_frees_its_slot_while_its_cleanup_is_refused(
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"M": "fixing", "R": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "M and R mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "M", "R"), "M and R mid-fix")
                 assert w.admit("X").status == 201
                 pull = w.repo.pull_of(branch_of("R"))
 
@@ -628,8 +641,7 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                 assert w.admit(item).status == 201
             service = Service(w)
             try:
-                fixing = {"R": "fixing", "M": "fixing"}
-                await drive(w, service, lambda: w.states() == fixing, "R and M mid-fix")
+                await drive(w, service, lambda: fix_launched(w, "R", "M"), "R and M mid-fix")
                 assert w.admit("X").status == 201
                 w.cluster.refuse[("DELETE", "job")] = 403
                 assert withdraw(w, "R") == 202
@@ -640,10 +652,9 @@ def test_a_job_delete_refused_past_the_limit_writes_one_escalation_event_and_fre
                     lambda recorded: recorded.status == "completed",
                     "the workflow of R ended",
                 )
-                # Only R's. The cluster refuses every Job delete, M's too: M's fix launch, which
-                # first deletes its earlier Jobs, is refused and retried, and each pass the
-                # observer deletes the per-job secret of M's stay whose Job is not running. Those
-                # are M's, not R's cleanup; counting them made this test fail now and then
+                # Only R's. The cluster refuses every Job delete, M's too: each pass the observer
+                # may delete the per-job secret of M's stay whose Job is not running. Those are
+                # M's, not R's cleanup; counting them made this test fail now and then
                 # (SORTYARD-264, SY-V3-CLEANUP-TEST-SCOPED).
                 asked = deletes(w, "R")
                 for _ in range(5):
@@ -735,7 +746,7 @@ def test_a_lane_out_of_model_capacity_writes_one_escalation_and_its_items_merge_
 def test_a_decision_the_table_may_not_answer_writes_an_escalation_and_dispatches_no_more_jobs(
     tmp_path: pathlib.Path,
 ) -> None:
-    """SY-V3-CHURN-BOUNDED and SY-DEC-033, end to end: an item whose check is red on every head
+    """SY-V3-CHURN-BOUNDED and SY-DEC-034, end to end: an item whose check is red on every head
     is fixed, and the next fix, seeing in its history that the same finding came back after
     the first, answers stuck with its reason. The table never answers stuck itself, so the
     decision goes to a person: the item is escalated in the tracker, one escalation Event says
@@ -1039,6 +1050,9 @@ def in_checking_with_its_pull_request(w: World, item: str) -> bool:
     return w.states()[item] == "checking" and bool(w.repo.pulls)
 
 
+ENSURE_MINT = {"pull_requests": "write", "contents": "read"}  # what `ensure_pull` asks for
+
+
 @requires_postgres
 def test_a_pull_request_closed_unmerged_while_checking_is_reopened_or_answered_on_the_next_pass(
     tmp_path: pathlib.Path,
@@ -1138,9 +1152,12 @@ def test_a_pull_request_closed_unmerged_again_after_it_was_opened_again_is_answe
                 await drive(w, service, lambda: in_checking_with_its_pull_request(w, "T"), "T")
                 (first,) = w.repo.pulls
                 w.fake.close(w.repo, first)
-                await service.run_pass()
+                await service.run_pass()  # one pass, and nothing outside moves meanwhile
+                # Closed once: that pass opens one again for the branch, and the item stays in
+                # checking, with no limit passed and no decision.
                 first, second = w.repo.pulls
-                assert second.open
+                assert second.open and (first.branch, second.branch) == (branch_of("T"),) * 2
+                assert w.states()["T"] == "checking"
                 w.fake.close(w.repo, second)
                 await service.run_pass()
                 await drive(w, service, lambda: w.states()["T"] == "fixing", "T fixing")
@@ -1231,7 +1248,7 @@ def test_the_console_script_is_killed_mid_build_and_a_new_process_merges_the_ite
     with the dead one but the engine server and the database, and the item merges."""
 
     def launch(w: World, name: str) -> subprocess.Popen[bytes]:
-        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.2"}
+        env = {**os.environ, **w.env, "SORTYARD_OBSERVER_INTERVAL_SECONDS": "0.05"}
         with (tmp_path / f"{name}.log").open("wb") as log:
             return subprocess.Popen(
                 [sys.executable, "-m", "sortyard.services.kernel"], env=env, stdout=log, stderr=log

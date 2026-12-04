@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { resetCredentials } from "./settings/credential-store";
 import { resetProviders } from "./settings/provider-store";
 import { Overview } from "./shell/Overview";
-import { Shell } from "./shell/Shell";
+import { Shell, initialTheme } from "./shell/Shell";
 import { SignIn } from "./shell/SignIn";
 import { Unavailable } from "./shell/Unavailable";
 import {
@@ -31,6 +31,13 @@ export function App() {
   // True while the stored token is a fresh sign-in that GET /v1/session has not yet accepted.
   const fresh = useRef(false);
   const [error, setError] = useState<string | null>(null);
+
+  // The stored theme is applied here, at the frame: the sign-in screen renders
+  // before the shell exists, so a theme only the shell applies never reaches it.
+  // The shell's own effect keeps it current from the toggle.
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle("dark", initialTheme() === "dark");
+  }, []);
 
   const signOut = useCallback(() => {
     clearSession();

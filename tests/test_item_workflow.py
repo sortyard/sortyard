@@ -56,7 +56,7 @@ SILENT: Reply = None  # the owner took the work; its outcome will arrive as an i
 # The table before SY-DEC-024, on which every reviewing stay is a full review: the rules of
 # review churn (repeat-finding, round budget) are shown on it with a new finding per review.
 V3_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v3.toml").read_text())
-# The table before SY-DEC-033, whose fixing still counts rounds (repeat-finding, round budget).
+# The table before SY-DEC-034, whose fixing still counts rounds (repeat-finding, round budget).
 V6_TABLE = old_table((pathlib.Path(__file__).parent / "item_states_v6.toml").read_text())
 
 
@@ -113,10 +113,13 @@ class Kernel:
         return await asyncio.wait_for(self.engine.result(identifier), DEADLINE)
 
     async def idle_in(self, identifier: str, state: str) -> Recorded:
-        """Wait until the item is waiting in `state`, and return what the engine recorded."""
+        """Wait until the item is waiting in `state`, and return what the engine recorded. The
+        item's own last state: another item's events may come after it."""
+        item = identifier.split(":", 3)[3]
 
         async def read() -> tuple[Recorded, list[str]]:
-            return await self.engine.recorded(identifier), self.fakes.states()
+            mine = [event["state"] for event in self.fakes.events if event["item"] == item]
+            return await self.engine.recorded(identifier), mine
 
         recorded, _ = await until(
             read, lambda seen: seen[0].idle and seen[1][-1:] == [state], f"the wait in {state}"
@@ -1127,7 +1130,7 @@ def test_a_fix_that_changes_nothing_goes_back_to_checking_and_an_operator_rechec
     """SY-V3-RED-FIXED-ON-BASE: a fix that finds nothing in the change to fix answers no-change
     and the item goes back to checking, where its checks (run again on its base) pass and it
     merges with no hand step. A red that is still red after a no-change fix comes back to
-    fixing with the same finding, and is fixed: a no-change round is not a stop (SY-DEC-033),
+    fixing with the same finding, and is fixed: a no-change round is not a stop (SY-DEC-034),
     the next fix sees it in its history. An operator's request to recheck takes an item
     waiting on a need back to checking."""
     red = {"outcome": "red", "detail": {"finding": "checks failed: pr-tests"}}
@@ -1722,7 +1725,6 @@ def short_waits(name: str) -> StateTable:
     text = (pathlib.Path(__file__).parent / name).read_text()
     return old_table(text.replace('otherwise = "24h"', 'otherwise = "3s"'))
 
-
 @pytest.mark.parametrize(
     ("code", "table"),
     [(item_v2, "item_states_v2.toml"), (item_v2_capacity, "item_states_v2_capacity.toml")],
@@ -1736,18 +1738,21 @@ def test_a_workflow_on_the_version_2_table_replays_its_history_under_the_new_cod
     with the table of e7eb7b2), and as the release live since 2026-11-28 18:51Z runs it
     (`tests/item_v2_capacity.py`, e1b9f50). Its history, re-armed twice, replays under the
     current code on the path it took, and a person's answer then takes it on as version 2 did:
-    straight to the work, not through the queue. The v2 wait is cut to a few seconds: the
-    engine's development server runs on the wall clock."""
+    straight to the work, not through the queue."""
     fakes = Fakes(script={"OLD/building": [{"outcome": "no-change"}] * 2})
+    # The engine's development server runs on the wall clock: the wait is cut to a second.
+    frozen = old_table(
+        (pathlib.Path(__file__).parent / table)
+        .read_text()
+        .replace('otherwise = "24h"', 'otherwise = "1s"')
+    )
 
     async def scenario() -> Recorded:
         async with local_engine() as local:
             engine = local.engine
             old = Kernel(engine, None, fakes)  # type: ignore[arg-type]  # no clock is moved
             async with serving(engine, fakes, code):
-                identifier = await start_item(
-                    engine, "OLD", tenant="acme", table=short_waits(table)
-                )
+                identifier = await start_item(engine, "OLD", tenant="acme", table=frozen)
                 await old.idle_in(identifier, "escalated")
                 await until(
                     lambda: asyncio.sleep(0, fakes.calls_for("escalated")),
@@ -2047,7 +2052,7 @@ def test_a_workflow_on_the_version_3_table_replays_without_change() -> None:
 
 
 def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_does_not() -> None:
-    """SY-DEC-033: the fixer ends the loop. stuck with a reason goes to the decision with that
+    """SY-DEC-034: the fixer ends the loop. stuck with a reason goes to the decision with that
     reason in the question's detail; the table never answers it itself, so a person is asked
     (escalated). A no-change round goes back to checking and on, with no decision."""
     why = "the fix needs a spec change"
@@ -2083,7 +2088,7 @@ def test_a_fix_answering_stuck_goes_to_a_decision_with_its_reason_and_no_change_
 
 
 def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_each() -> None:
-    """SY-DEC-033: a fix's call lists each earlier build and fix round (its outcome and head)
+    """SY-DEC-034: a fix's call lists each earlier build and fix round (its outcome and head)
     with the finding after it and the failing check's output, or a review's findings."""
     red = {"outcome": "red", "detail": {"finding": "checks failed: test", "output": "E" * 3000}}
     fakes = Fakes(
@@ -2113,7 +2118,7 @@ def test_each_fix_call_carries_the_items_earlier_rounds_and_what_failed_after_ea
 def test_a_workflow_on_the_version_6_table_replays_without_change_and_a_new_one_has_no_cap() -> (
     None
 ):
-    """An item that started on version 6 and waits in a fix, on the code before SY-DEC-033,
+    """An item that started on version 6 and waits in a fix, on the code before SY-DEC-034,
     replays under the current code and keeps its rules: the same finding entering fixing again
     is its repeat-finding limit (a decision), and its fix calls carry no history. An item
     started now runs version 7: the same rounds go on with no decision, each fix seeing them."""

@@ -33,6 +33,8 @@ dev = [
     "setuptools==80.9.0",
     "mypy>=1.10",
     "pytest>=8",
+    # The test job runs tests in parallel, one process per core (I103).
+    "pytest-xdist>=3.6",
     "ruff>=0.5",
     "types-PyYAML",
 ]
@@ -65,7 +67,7 @@ kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

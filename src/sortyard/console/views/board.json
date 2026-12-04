@@ -1,0 +1,28 @@
+{
+  "id": "board",
+  "title": "Board",
+  "spec": {
+    "route": "/board",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "board", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "board",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "projects"]},
+            {"id": "title", "component": "Heading", "text": "Board", "level": 1},
+            {
+              "id": "projects",
+              "component": "Table",
+              "rows": {"@path": "/projects/items"},
+              "columns": [{"key": "project_id", "header": "Project", "kind": "text"}],
+              "empty": "No items yet"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [{"path": "/projects", "operation": "listItemProjects", "refresh_seconds": 30}]
+  }
+}

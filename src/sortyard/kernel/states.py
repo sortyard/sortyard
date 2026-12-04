@@ -56,7 +56,7 @@ class Limit:
     `kind` is `duration`, `by-risk-tier`, `by-need` (`duration` holds its "otherwise"),
     `repeat-finding` (by progress, with a time bound by risk tier in `by_tier` and a round
     budget in `rounds`, 0 for none: only in the record of a table before version 7, which the
-    loader no longer reads, SY-DEC-033), `same-pass` or `none`. `text` is the limit in words,
+    loader no longer reads, SY-DEC-034), `same-pass` or `none`. `text` is the limit in words,
     for records and the tracker view.
     """
 
@@ -130,7 +130,7 @@ def _limit(name: str, raw: Any) -> Limit:
     if isinstance(raw, Mapping):
         by = raw.get("by")
         rest = {str(key): value for key, value in raw.items() if key != "by"}
-        if by not in ("risk-tier", "need"):  # repeat-finding is read no more (SY-DEC-033)
+        if by not in ("risk-tier", "need"):  # repeat-finding is read no more (SY-DEC-034)
             raise _fail(
                 name, f"no limit is by {by!r}: by risk-tier or need; no limit counts rounds"
             )
@@ -146,7 +146,7 @@ def _limit(name: str, raw: Any) -> Limit:
         raise _fail(
             name,
             'a limit table is { by = "risk-tier", <tier> = <duration>, ... } '
-            'or { by = "need", otherwise = <duration> } (no limit counts rounds: SY-DEC-033)',
+            'or { by = "need", otherwise = <duration> } (no limit counts rounds: SY-DEC-034)',
         )
     if not isinstance(raw, str) or not raw:
         raise _fail(name, "limit must be a duration, a keyword or a table")

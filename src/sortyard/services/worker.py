@@ -66,7 +66,7 @@ nothing and reports `{"outcome":"capacity","head":...,"reset":...}`, with `reset
 UTC in one short form (so the result always fits the termination message), or null when the
 time given cannot be read. Any other answer with that status is a failed result, as before.
 
-A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-033) is
+A fix whose brief names the item's earlier rounds (`history`, table version 7: SY-DEC-034) is
 told what each changed on the branch: `clone` reads each round's commit subjects and diffstat
 from the bare clone (beyond the head the round before left, the base branch for the first),
 bounded and marked as data, and leaves them in the workspace (`CHANGES`); `agent` takes them
@@ -400,7 +400,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
 
 
 def _changes(brief: Mapping[str, Any], origin: pathlib.Path) -> str:
-    """What each earlier round of a fix changed on the item's branch (SY-DEC-033), as the agent
+    """What each earlier round of a fix changed on the item's branch (SY-DEC-034), as the agent
     is told it: commit subjects (not the merges that brought the base in) and a diffstat beyond
     the head the round before left, the base branch's for the first. "" when there is none."""
     before, shown = f"refs/heads/{brief['base']}", []
@@ -693,7 +693,7 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
 
 def _stuck(answer: str) -> str:
     """The reason of a fix whose answer ends with `{"outcome":"stuck","reason":"..."}`, else
-    "" (SY-DEC-033)."""
+    "" (SY-DEC-034)."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None

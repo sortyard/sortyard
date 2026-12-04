@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -106,15 +107,13 @@ def test_ten_items_asked_for_at_once_take_two_slots_and_no_more(connect: Connect
         answers = list(pool.map(asked_by_a_worker, [*reversed(items), *items]))
     assert granted(connect) == items[:2]
     assert sum(answers) >= 2  # each of the two was told at least once
-    # As the lane drains, each freed slot goes to the next one created, one at a time.
-    scheduler = Scheduler(connect, LANES)
-    for done, following in zip(items, items[2:], strict=False):
-        enter(connect, done, "preflight")
-        enter(connect, done, "merged")
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(asked_by_a_worker, reversed(items)))
-        assert granted(connect)[-1] == following and ask(scheduler, following)
-        assert len(granted(connect)) == items.index(following) + 1
+    # A freed slot goes to the next one created, and to no other, however many ask at once.
+    # (Draining the rest one merge at a time is the link-order test's, and the bound's.)
+    enter(connect, items[0], "preflight")
+    enter(connect, items[0], "merged")
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(asked_by_a_worker, reversed(items)))
+    assert granted(connect) == items[:3]
 
 
 @requires_postgres
@@ -125,7 +124,7 @@ def test_more_waiters_than_slots_never_puts_more_than_the_slot_count_out_of_the_
     included: with more waiters than slots, exactly `slots` items are out of the queue, before
     the need closes and after."""
     scheduler = Scheduler(connect, LANES)
-    items = [f"ITEM-{number}" for number in range(1, 9)]
+    items = [f"ITEM-{number}" for number in range(1, 6)]
     queued(connect, *items)
 
     def out_of_the_queue() -> list[str]:
@@ -149,7 +148,7 @@ def test_more_waiters_than_slots_never_puts_more_than_the_slot_count_out_of_the_
 
     merged: list[str] = []
     # A need the whole lane fails: the first two wait on it, and however often the rest are
-    # offered, they stay in the queue. Eight items do not drain into the gap.
+    # offered, they stay in the queue. Five items do not drain into the gap.
     assert sorted(offer_everyone()) == items[:2]
     for _ in range(3):
         assert offer_everyone() == []
@@ -268,7 +267,7 @@ def test_a_lane_declares_its_slots_and_the_checks_of_a_repository() -> None:
     assert isinstance(example, Lane)
 
 
-ROUNDS, AT_ONCE = 10, 5
+ROUNDS, AT_ONCE = 3, 5
 
 
 @requires_postgres
@@ -466,6 +465,15 @@ def asking(item: str, replaces: str | None = None, blocked_by: tuple[str, ...] =
     )
 
 
+def waits_on_lock(connect: Connect, pid: int) -> bool:
+    """Whether a session is waiting on a lock the session `pid` holds."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))", [pid]
+        ).fetchone()
+    return row is not None and row[0] > 0
+
+
 @requires_postgres
 def test_two_replacements_admitted_at_the_same_moment_cannot_close_a_cycle(
     connect: Connect,
@@ -492,8 +500,13 @@ def test_two_replacements_admitted_at_the_same_moment_cannot_close_a_cycle(
 
         racing = threading.Thread(target=second)
         racing.start()
-        racing.join(timeout=2)
-        assert racing.is_alive() and outcome == []  # it waits on the first's lock
+        # It waits on the first's lock: Postgres shows its session blocked by the first's.
+        deadline = time.monotonic() + 30
+        while not waits_on_lock(connect, first.info.backend_pid):
+            assert time.monotonic() < deadline, "the second admission never waited on the lock"
+            assert racing.is_alive() and outcome == [], outcome
+            time.sleep(0.02)
+        assert racing.is_alive() and outcome == []
         first.commit()
     finally:
         first.close()

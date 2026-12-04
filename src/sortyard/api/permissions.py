@@ -115,21 +115,35 @@ _OPERATIONS = [
     _op("getProviderConfig", "GET", "/provider-config", "admin operator viewer conductor"),
     _op("updateProviderConfig", "PUT", "/provider-config/{stage}", "admin"),
     # The workspace's model credentials (sortyard.secrets), write-only: a list never carries a
-    # value, and a write is admin's alone, like createSecret.
+    # value, and setCredential is admin's alone, like createSecret. removeCredential is admin's,
+    # and an operator's for a subscription (byos) only: the handler refuses an operator any
+    # other source (SY-DEC-033).
+    # Console views (owner intent I96): the workspace's stored views and the built-in ones.
+    _op("listViews", "GET", "/views", "admin operator viewer"),
+    _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
-    _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin"),
+    _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),
     # Subscriptions (Settings > Subscriptions; owner intents I96, I106): each subscription
-    # credential's state, and the Codex sign-in by device code. A sign-in writes the workspace's
-    # credential, so it is admin's alone, like createSecret.
+    # credential's state, and the Claude Code and Codex sign-ins. A workspace-wide admin or
+    # operator signs a subscription in (SY-DEC-033); a project-confined token is refused.
     _op("listSubscriptions", "GET", "/subscriptions", "admin operator viewer"),
-    _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin"),
-    _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
-    _op("cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin"),
-    _op("startClaudeSignIn", "POST", "/credentials/byos/claude/sign-in", "admin"),
-    _op("pollClaudeSignIn", "GET", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
-    _op("submitClaudeSignIn", "POST", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
-    _op("cancelClaudeSignIn", "DELETE", "/credentials/byos/claude/sign-in/{flow_id}", "admin"),
+    _op("startCodexSignIn", "POST", "/credentials/byos/codex/sign-in", "admin operator"),
+    _op("pollCodexSignIn", "GET", "/credentials/byos/codex/sign-in/{flow_id}", "admin operator"),
+    _op(
+        "cancelCodexSignIn", "DELETE", "/credentials/byos/codex/sign-in/{flow_id}", "admin operator"
+    ),
+    _op("startClaudeSignIn", "POST", "/credentials/byos/claude/sign-in", "admin operator"),
+    _op("pollClaudeSignIn", "GET", "/credentials/byos/claude/sign-in/{flow_id}", "admin operator"),
+    _op(
+        "submitClaudeSignIn", "POST", "/credentials/byos/claude/sign-in/{flow_id}", "admin operator"
+    ),
+    _op(
+        "cancelClaudeSignIn",
+        "DELETE",
+        "/credentials/byos/claude/sign-in/{flow_id}",
+        "admin operator",
+    ),
     # Work: tasks (§3.3)
     _op("listTasks", "GET", "/tasks", "admin operator viewer conductor grooming-agent"),
     _op("createTask", "POST", "/tasks", "admin operator sensor grooming-agent", "task.create"),

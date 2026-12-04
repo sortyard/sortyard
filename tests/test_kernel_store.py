@@ -233,3 +233,46 @@ def test_what_a_review_noticed_is_kept_on_the_reviewing_run_as_it_closes(
         )
     assert runs[review] == {**entered, **noticed}
     assert runs[merging] == {"head": "ab" * 20}
+
+
+@requires_postgres
+def test_refusals_counted_at_once_each_count_and_a_resumed_stay_takes_its_count_back(
+    connect: Connect,
+) -> None:
+    """count_in_stay (migration 0015) adds one in one statement: observations of one stay at
+    once (the owner's call and the poller's look) each count. A decision that resumes the stay
+    (its dispatch again) starts from the count it had; a new stay starts from none, and a stay
+    the item has left is not changed."""
+    head = "ab" * 20
+    admitted(connect, LANES, "M", lane=LANE.name)
+    enter(connect, "M", "admitted")
+    dispatch = enter(connect, "M", "merging", detail={"head": head})
+    items = Items(connect)
+    stay = {"tenant": WS, "item": "M", "dispatch": dispatch}
+    with ThreadPoolExecutor(8) as pool:
+        counted = list(
+            pool.map(lambda _: items.count_in_stay(stay, "refusals", head, "no"), [0] * 8)
+        )
+    assert sorted(n or 0 for n in counted) == list(range(1, 9))
+    assert items.count_in_stay(stay, "refusals", head, None) == 0  # a branch update: reset
+    assert items.count_in_stay(stay, "refusals", head, "no") == 1
+    assert items.count_in_stay(stay, "refusals", head, "no") == 2
+    assert items.count_in_stay(stay, "refusals", "cd" * 20, "no") == 1  # another head
+    assert items.count_in_stay(stay, "refusals", head, "no") == 1
+    assert items.count_in_stay(stay, "refusals", head, "Base branch was modified") == 2
+    (merging,) = [s for s in items.open_stays() if s["item"] == "M"]
+    saved = {"head": head, "count": 2, "said": "Base branch was modified"}
+    assert merging["detail"]["refusals"] == saved
+    # A request interrupts the stay; the decision resumes it with its dispatch.
+    enter(connect, "M", "decision", cause="request")
+    enter(connect, "M", "merging", cause="decision", dispatch=dispatch, detail={"head": head})
+    assert items.count_in_stay({**stay, "dispatch": dispatch + 1}, "refusals", head, "no") is None
+    (resumed,) = [s for s in items.open_stays() if s["item"] == "M"]
+    assert resumed["dispatch"] == dispatch and resumed["detail"]["refusals"] == saved
+    assert resumed["detail"]["head"] == head
+    assert items.count_in_stay(stay, "refusals", head, "no") == 3
+    # A new stay of the same state (another dispatch) counts from none.
+    fresh = enter(connect, "M", "merging", detail={"head": head})
+    (new,) = [s for s in items.open_stays() if s["item"] == "M"]
+    assert new["dispatch"] == fresh and "refusals" not in new["detail"]
+    assert items.count_in_stay(stay, "refusals", head, "no") is None  # left: unchanged

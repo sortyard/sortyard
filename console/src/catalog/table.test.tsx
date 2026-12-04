@@ -92,11 +92,15 @@ describe("Table", () => {
     expect(container.textContent).toContain("javascript:1");
   });
 
+  // The tests at the 500-row cap render one column: the cap and its order are what they check,
+  // and rendering 501 rows of four columns twice could pass vitest's 5 s on a loaded runner.
+  const ONE_COUNT = { columns: [{ key: "n", header: "Count", kind: "count" }] };
+
   test("every row is reachable: sorting precedes the 500-row cap, and the cap is stated", () => {
     const rows = Array.from({ length: 501 }, (_, i) => ({ name: `r${i}`, n: 501 - i }));
-    const { container } = table({}, { rows });
-    fireEvent.click(container.querySelectorAll("th button")[2]);
-    expect(container.querySelectorAll("tbody tr")[0].children[2].textContent).toBe("1");
+    const { container } = table(ONE_COUNT, { rows });
+    fireEvent.click(container.querySelectorAll("th button")[0]);
+    expect(container.querySelectorAll("tbody tr")[0].children[0].textContent).toBe("1");
     expect(container.querySelectorAll("tbody tr")).toHaveLength(501);
     expect(container.textContent).toContain("showing the first 500 of 501 rows; 1 not shown");
   });
@@ -111,7 +115,7 @@ describe("Table", () => {
 
   test("show more rows reaches rows past the cap, even when all tie", () => {
     const rows = Array.from({ length: 501 }, (_, i) => ({ name: "same", n: 1, last: i }));
-    const { container, getByText } = table({}, { rows });
+    const { container, getByText } = table(ONE_COUNT, { rows });
     expect(container.querySelectorAll("tbody tr")).toHaveLength(501);
     fireEvent.click(getByText("show more rows"));
     expect(container.querySelectorAll("tbody tr")).toHaveLength(501);

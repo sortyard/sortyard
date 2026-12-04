@@ -6,7 +6,8 @@ readable summary of it, held to the spec by `spec/test_openapi.py`
 (`test_matrix_document_matches_the_spec`). Human roles (`admin`, `operator`, `viewer`, `filer`) authenticate
 with an operator session; agent roles (`conductor`, `build-worker`, `sensor`, `grooming-agent`)
 with a service-account token, and their operations are MCP tools. No role may both create and
-claim tasks (§7).
+claim tasks (§7). Narrower rules the table cannot show are the handlers': an operator's
+`removeCredential` reaches a subscription (`byos`) credential only, never an API key (SY-DEC-033).
 
 | Operation | Method | Path | MCP tool | admin | operator | viewer | filer | conductor | build-worker | sensor | grooming-agent |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -222,14 +223,16 @@ claim tasks (§7).
 | `requestItemChange` | POST | `/v1/workspaces/{workspace_id}/items/{item_id}/requests` |  | ✓ | ✓ |  |  |  |  |  |  |
 | `getProviderConfig` | GET | `/v1/workspaces/{workspace_id}/provider-config` | `get_provider_config` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` |  | ✓ |  |  |  |  |  |  |  |
+| `listViews` | GET | `/v1/workspaces/{workspace_id}/views` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
+| `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
-| `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ |  |  |  |  |  |  |  |
+| `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` |  | ✓ | ✓ |  |  |  |  |  |  |
 | `listSubscriptions` | GET | `/v1/workspaces/{workspace_id}/subscriptions` |  | ✓ | ✓ | ✓ |  |  |  |  |  |
-| `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` |  | ✓ |  |  |  |  |  |  |  |
-| `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
-| `cancelCodexSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
-| `startClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in` |  | ✓ |  |  |  |  |  |  |  |
-| `pollClaudeSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
-| `submitClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
-| `cancelClaudeSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ |  |  |  |  |  |  |  |
+| `startCodexSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `pollCodexSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `cancelCodexSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `startClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `pollClaudeSignIn` | GET | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `submitClaudeSignIn` | POST | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ | ✓ |  |  |  |  |  |  |
+| `cancelClaudeSignIn` | DELETE | `/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}` |  | ✓ | ✓ |  |  |  |  |  |  |

@@ -1,4 +1,4 @@
-"""The item workflow as it ran on state-table version 6 (before SY-DEC-033): a frozen copy.
+"""The item workflow as it ran on state-table version 6 (before SY-DEC-034): a frozen copy.
 
 Copied unchanged (but for this docstring) from src/sortyard/kernel/item.py at commit e28aae7.
 tests/test_item_workflow.py replays its recorded histories under the current code.

@@ -1,4 +1,4 @@
-# The work item state table as shipped at version 6 (before SY-DEC-033), for the tests that
+# The work item state table as shipped at version 6 (before SY-DEC-034), for the tests that
 # replay an item started on it. A frozen copy of src/sortyard/kernel/item_states.toml at e28aae7.
 #
 # The work item state table (company/HARNESS-V3.md section 3.1, SY-V3-STATE-TABLE).

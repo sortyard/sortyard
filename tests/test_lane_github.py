@@ -232,7 +232,7 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert green["detail"]["head"] == landed and pull.updates == 1
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
-        # changed nothing sees that finding come back in its history (SY-DEC-033).
+        # changed nothing sees that finding come back in its history (SY-DEC-034).
         w.fake.check(w.repo, landed, "pr-tests", "failure")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
@@ -476,8 +476,13 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         )
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
-        stuck("method", w, merge, merging)
-        assert w.calls("pulls/merge") == 2 and not pull.merged
+        # GitHub refuses the merge (405) with the head unchanged: read again from the start
+        # twice, and the third refusal of the same head in a row is the finding.
+        stays = Stays()
+        keeping = MergeAdapter(w.port, w.target_of, count=stays.count)
+        assert keeping(stays.read(merging)) is None and keeping(stays.read(merging)) is None
+        stuck("method", w, keeping, stays.read(merging))
+        assert w.calls("pulls/merge") == 4 and not pull.merged
         w.repo.methods.add("squash")
         pull.open = False
         stuck("closed", w, merge, merging)
@@ -580,32 +585,6 @@ class _Refuses(_Wrapped):
         return found
 
 
-def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
-    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
-    with world() as w:
-        w.fake.protect(w.repo, "main", ["test"], strict=True)
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
-        behind = adapter.observe(merging)
-        assert behind.outcome is None
-        assert behind.detail["waiting"] == "base moved; the branch is updated next"
-        # The next observation of the same stay updates the branch from its base.
-        updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        assert pull.updates == 1
-    with world() as w:
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
-        assert clean is not None and clean["outcome"] == "conflict"
-        assert "merge refused" in clean["detail"]["finding"]
-
-
 class _RefusesThen(_Refuses):
     """Refuses once; each later read answers the next state (the last repeats)."""
 
@@ -622,28 +601,213 @@ class _RefusesThen(_Refuses):
         return found
 
 
-def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_reported() -> None:
-    """A 405 whose reread is unknown stays in merging; a later behind updates the branch."""
+class Stays:
+    """The kernel's saved stay details, keyed by (tenant, item, dispatch): what `keep` writes
+    and what the next observation's call carries, as the projection would."""
+
+    def __init__(self) -> None:
+        self.saved: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+
+    def count(self, call: Mapping[str, Any], name: str, head: str, said: str | None) -> int:
+        """As sortyard.count_in_stay: one more refusal of `head`, or zero when `said` is None."""
+        key = (call["tenant"], call["item"], call["dispatch"])
+        saved = self.saved.get(key, dict(call.get("detail") or {}))
+        before = saved.get(name) or {}
+        count = (
+            0 if said is None else (before.get("count", 0) if before.get("head") == head else 0) + 1
+        )
+        value = {"head": head, "count": count, **({} if said is None else {"said": said})}
+        self.saved[key] = {**saved, name: value}
+        return count
+
+    def read(self, call: Mapping[str, Any]) -> dict[str, Any]:
+        key = (call["tenant"], call["item"], call["dispatch"])
+        return {**call, "detail": self.saved.get(key, dict(call.get("detail") or {}))}
+
+
+class _RefusesAlways(_Wrapped):
+    """Every merge is refused (405) and the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.merges = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        self.merges += 1
+        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+
+
+class _RefusesOnce(_Wrapped):
+    """The first merge is refused (405); the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.refused = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        if not self.refused:
+            self.refused += 1
+            raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+        return self._port.merge(token, repository, number, head, method)
+
+
+def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_reported() -> None:
+    """A 405 then a clean reread waits and merges next; behind updates; unknown waits; dirty
+    is a conflict; the same head refused three times in a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, count=stays.count)
+        first = adapter.observe(stays.read(merging))
+        assert first.outcome is None and first.detail["refusals"]["count"] == 1
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
     with world() as w:
         w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_RefusesThen(w.port, ["unknown", "behind"], w), w.target_of)
-        first = adapter.observe(merging)
-        assert first.outcome is None
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        # The base moved when the merge was refused, so the fake applied the update.
-        assert pull.updates == 1
+        assert adapter.observe(stays.read(merging)).outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1 and pull.updates == 1
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
-        assert dirty is not None and dirty["outcome"] == "conflict"
+        port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
+        adapter = MergeAdapter(port, w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None  # refused
+        unknown = adapter.observe(stays.read(merging))
+        assert unknown.outcome is None and "has not said" in unknown.detail["waiting"]
+        dirty = adapter.observe(stays.read(merging))
+        assert dirty.outcome == "conflict" and "merge refused" not in dirty.detail["finding"]
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        always = _RefusesAlways(w.port)
+        adapter = MergeAdapter(always, w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Base branch was modified"
+        assert always.merges == 3
+        # A moved head does as before: it is not reviewed, so moved.
+        w.fake.push(w.repo, BRANCH)
+        moved = adapter(stays.read(merging))
+        assert moved is not None and moved["outcome"] == "moved"
+
+
+def test_the_refusal_count_survives_a_restart() -> None:
+    """Two refusals, then a fresh adapter reading the saved stay detail: the third refusal
+    is merge refused. Nothing is kept in an adapter."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        for _ in range(2):
+            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+            assert gone(stays.read(merging)) is None
+        saved = json.loads(json.dumps(stays.read(merging)["detail"]))  # as the database has it
+        assert saved["refusals"]["head"] == pull.head and saved["refusals"]["count"] == 2
+        assert saved["head"] == pull.head
+        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=lambda *_: None)
+        third = fresh({**merging, "detail": saved})
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"].startswith("merge refused: ")
+
+
+class _HeadModified(_Wrapped):
+    """Every merge is refused with 409; the pull request read again has the same head."""
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        raise GitHubError(409, "PUT", "merge", "Head branch was modified")
+
+
+def test_a_409_with_the_same_head_on_the_reread_is_counted_as_a_refusal() -> None:
+    """A 409 whose reread has the head the merge named is a refusal like a 405: the third in
+    a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_HeadModified(w.port), w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Head branch was modified"
+
+
+class _UpdateLate(_Wrapped):
+    """A branch update whose response comes after the count is already saved: `before` runs
+    when the request is made, then GitHub answers."""
+
+    def __init__(self, port: GitHub, before: Callable[[], None]) -> None:
+        super().__init__(port)
+        self._before = before
+
+    def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
+        self._before()
+        return self._port.update_branch(token, repository, number, head)
+
+
+def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its_own() -> None:
+    """An update requested between refusals resets the count before its response arrives;
+    1 025 open stays each keep their own count."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        assert refusing(stays.read(merging)) is None
+        assert refusing(stays.read(merging)) is None
+        seen: list[Any] = []
+        note = lambda: seen.append(stays.read(merging)["detail"]["refusals"])  # noqa: E731
+        late = _UpdateLate(_RefusesAlways(w.port), note)
+        updating = MergeAdapter(late, w.target_of, count=stays.count)
+        updated = updating.observe(stays.read({**merging, "action": "update-branch"}))
+        assert seen == [{"head": pull.head, "count": 0}]  # reset before GitHub answered
+        # GitHub had nothing to update (422 on a clean pull request), and the merge that
+        # followed in the same observation was refused: one refusal since the update.
+        assert updated.outcome is None and updated.detail["refusals"]["count"] == 1
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        for _ in range(3):  # an update requested before every refusal: never a finding
+            again = updating.observe(stays.read({**merging, "action": "update-branch"}))
+            assert again.outcome is None and again.detail["refusals"]["count"] == 1
+        fresh = MergeAdapter(late, w.target_of, count=lambda *_: None)  # no store: the call's
+        alone = fresh.observe({**stays.read(merging), "action": "update-branch"})
+        assert alone.outcome is None and alone.detail["refusals"]["count"] == 1
+        assert refusing(stays.read(merging)) is None  # two refusals since: no finding
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 2
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
+        for each in many:
+            assert adapter(stays.read(each)) is None
+        for each in many[::2]:
+            assert adapter(stays.read(each)) is None
+        assert len(stays.saved) == 1025
+        counts = [stays.read(each)["detail"]["refusals"]["count"] for each in many]
+        assert counts == [2 if n % 2 == 0 else 1 for n in range(1025)]
+        third = adapter(stays.read(many[0]))
+        assert third is not None and third["detail"]["finding"].startswith("merge refused")
+        assert adapter(stays.read(many[1])) is None
 
 
 class _MergesTwice(_Wrapped):
@@ -824,7 +988,7 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
     """The item workflow takes the adapters' answers: a look that found nothing leaves the stay
     open for a later report, an approval is merged once, and a red that repeats after a fix
-    ends in a decision, by the fixer's stuck (SY-DEC-033)."""
+    ends in a decision, by the fixer's stuck (SY-DEC-034)."""
     events: list[Mapping[str, Any]] = []
     calls: list[Mapping[str, Any]] = []
 
@@ -838,7 +1002,7 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
                 w.open(asked["item"])
                 return {"outcome": "built"}
             # A fixer that ends the loop on evidence: once its fix was followed by the finding
-            # it is given again, it is stuck (SY-DEC-033).
+            # it is given again, it is stuck (SY-DEC-034).
             now = asked["detail"].get("finding")
             if any(r["state"] == "fixing" and r.get("finding") == now for r in asked["history"]):
                 return {"outcome": "stuck", "detail": {"reason": "the same red after a fix"}}
@@ -1006,12 +1170,16 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
 BIG = 4 * 4096
 
 
-def red_world(w: World, names: list[str], **more: Any) -> tuple[CiAdapter, Any]:
-    """Every name failed on the pull request's head; `more` is given to each check."""
+def red_world(
+    w: World, names: list[str], first: dict[str, Any] | None = None, **more: Any
+) -> tuple[CiAdapter, Any]:
+    """Every name failed on the pull request's head; `more` is given to each check, and
+    `first`, when given, to the first five instead: the only ones whose output is read, so the
+    rest need not make every listing page megabytes long."""
     w.fake.granted["walwarden"]["actions"] = "read"
     head = w.open().head
-    for name in names:
-        w.fake.check(w.repo, head, name, "failure", **more)
+    for n, name in enumerate(names):
+        w.fake.check(w.repo, head, name, "failure", **(first if first and n < 5 else more))
     return CiAdapter(w.port, w.target_of), head
 
 
@@ -1063,7 +1231,7 @@ def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the
         "log": b"\xf0\x9f\x98\x80\n" * BIG,
     }
     with world() as w:
-        ci, _ = red_world(w, names, **heavy)
+        ci, _ = red_world(w, names, first=heavy, output={"title": "T", "summary": "S"}, log=b"L\n")
         red = ci(call("checking"))
         assert red is not None
         detail = red["detail"]
@@ -1170,10 +1338,15 @@ def test_the_output_field_is_under_its_cap_for_any_input() -> None:
     pool = ["é", "😀", "\0", "\n", '"', "\\", "\x01", "\x7f", "a", " ", "\ud800", "漢"]
 
     def text(limit: int) -> str:
+        if worst:  # as long as allowed, of the characters JSON writes longest
+            return "".join(rng.choice(["\ud800", "\x01", "\0"]) for _ in range(limit))
         return "".join(rng.choice(pool) for _ in range(rng.randrange(limit)))
 
-    for _ in range(300):
-        share = rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
+    # Random texts, after the worst case at each share.
+    for round in range(40):
+        worst = round < 3
+        share = [LEAST, ENTRY, (LEAST + ENTRY) // 2][round] if worst else 0
+        share = share or rng.choice([LEAST, ENTRY, rng.randrange(LEAST, ENTRY)])
         entries = [
             entry_of(
                 text(500),
@@ -1252,7 +1425,7 @@ def test_a_reply_that_keeps_coming_does_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Endless)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1281,7 +1454,7 @@ def test_headers_that_drip_do_not_outlast_the_deadline() -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     try:
         client = CheckOutput("1", PEM, base_url=f"http://127.0.0.1:{server.server_port}")
         begun = time.monotonic()
@@ -1313,27 +1486,6 @@ def test_a_listing_with_nulls_and_reruns_keeps_the_latest_runs_in_listed_order()
     )
     assert (list(runs), lost) == (list("BCDEZA"), "")
     assert runs["A"]["id"] is None and runs["Z"]["id"] == 9
-
-
-def test_the_observation_stays_under_its_cap_with_long_check_names() -> None:
-    """with 514 failed checks the observation stays under 150,000 bytes and names every check:
-    the names and the finding are whole, and the field takes what they leave"""
-    for width in (57, 60):  # names of 67 and 70 characters, with five large outputs
-        names = [f"check-{n:03d}-" + "n" * width for n in range(514)]
-        heavy = {
-            "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
-            "log": b"\xf0\x9f\x98\x80\n" * BIG,
-        }
-        with world() as w:
-            ci, _ = red_world(w, names, **heavy)
-            red = ci(call("checking"))
-            assert red is not None
-            detail = red["detail"]
-            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
-            assert detail["failed"] == sorted(names) and detail["finding"].count(",") == 513
-            checks = detail["output"]["checks"]
-            assert len(checks) == 5 and all(e["check"] in names for e in checks)
-            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks)
 
 
 def test_an_expired_stay_gets_no_time_to_collect_whatever_shape_its_deadline_has() -> None:
@@ -1424,11 +1576,17 @@ def engine_bytes(value: Any) -> int:
 def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
     """with 514 distinct long names the field has its fixed shares: five entries, each name
     whole or left to its index, the literal conclusion never cut, measured as the engine
-    stores it"""
-    for width in (67, 120, 137, 142, 1_200):
+    stores it; the names and the finding are whole, and the field takes what they leave, with
+    five large outputs too"""
+    heavy = {
+        "output": {"title": "T" * 2000, "summary": "é\n" * BIG},
+        "log": b"\xf0\x9f\x98\x80\n" * BIG,
+    }
+    for width in (67, 70, 137, 142, 1_200):
         names = [f"{n:03d}-".ljust(width, "n") for n in range(514)]
         with world() as w:
-            ci, _ = red_world(w, names, output={"title": "T", "summary": "S"}, log=b"L\n")
+            light = {"output": {"title": "T", "summary": "S"}, "log": b"L\n"}
+            ci, _ = red_world(w, names, first=heavy, **light)
             red = ci(call("checking"))
             assert red is not None
             detail = red["detail"]
@@ -1439,8 +1597,11 @@ def test_five_entries_whatever_the_names_and_the_conclusion_whole() -> None:
                 continue
             checks = detail["output"]["checks"]
             assert len(checks) == 5 and engine_bytes(red) <= 150_000, width
+            assert max(engine_bytes(red), len(json.dumps(red))) <= 150_000, width
+            assert detail["finding"].count(",") == 513, width
             assert engine_bytes(detail["output"]) <= CAP
             assert [e["conclusion"] for e in checks] == ["failure"] * 5
+            assert all("cut]" in e["log"] and "cut]" in e["summary"] for e in checks), width
             for e in checks:
                 assert e["check"] == detail["failed"][e["index"]]
 

@@ -2282,7 +2282,35 @@ the entry's existing spec that this record requires before it is admitted.
    probe waits out the window within 249's lease, the record's field names, the sequencing of
    adding `[errors.check]` to a product whose live release does not yet report (point (4).3).
 
-## SY-DEC-033 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
+## SY-DEC-033 — A workspace-wide operator signs subscriptions in and removes them (2026-12-03)
+
+- **Decision:** the seven sign-in operations (`startCodexSignIn`, `pollCodexSignIn`,
+  `cancelCodexSignIn`, `startClaudeSignIn`, `pollClaudeSignIn`, `submitClaudeSignIn`,
+  `cancelClaudeSignIn`) and the pending sign-ins in `listSubscriptions` are an admin's or an
+  operator's; `removeCredential` is an admin's, and an operator's for a subscription (`byos`)
+  only. An operator removing an API key (`byok`) is refused (403, reason `role`) before the
+  credential is looked up. `setCredential` stays an admin's alone: an operator writes a
+  subscription only through a sign-in, never an API key or a pasted value. A project-confined
+  token of either role is refused (403, `project_scope`), as before. Each sign-in and removal
+  is audited with its actor, as before. Settings › Subscriptions shows the sign-in and remove
+  controls to a workspace-wide admin or operator.
+- **Why:** origin: owner directive (2026-12-03): subscriptions are the owner's to add from an
+  operator session. Under #150 the owner, signed in as a workspace-wide operator, saw both
+  subscriptions "Not signed in" and no way to sign in.
+- **Amends:** SY-DEC-028 point 4's "set, rotate, remove workspace-shared credentials" row for
+  the roles the kernel has today: subscription sign-in and removal reach the operator; API keys
+  and direct writes stay admin's.
+- **Checks:** `tests/test_api_credentials.py`, `tests/test_codex_signin.py`,
+  `tests/test_claude_signin.py` (an operator signs in, cancels and removes a subscription; a
+  viewer and a project-confined token are refused; an operator's byok removal is 403);
+  `tests/test_api_contract.py` and `spec/test_openapi.py` hold the matrix to the spec;
+  `console/src/settings/subscriptions.test.tsx` (an operator sees and drives both sign-ins).
+- **To reverse:** drop `operator` from those operations' roles (code, spec, PERMISSIONS.md) and
+  from the console's `SIGNS_IN`.
+>>>>>>> origin/main
+
+
+## SY-DEC-034 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
 
 - **Context:** owner intent I102 (company/INTENTS.md, 2026-12-02): "I am not a fan of arbitrary
   limits on turns or what have you. Just seems contrived and error prone and not sure it aligns

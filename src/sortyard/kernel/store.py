@@ -74,6 +74,20 @@ class Items:
                 (list(OPEN_KINDS),),
             ).fetchall()
 
+    def count_in_stay(
+        self, stay: Mapping[str, Any], key: str, head: str, said: str | None
+    ) -> int | None:
+        """Add one to the count of `head` under `key` in the detail of the open stay `stay`
+        names (tenant, item, dispatch), or reset it to zero when `said` is None; the count
+        saved, which the next `open_stays` reads back (migration 0015). One statement, so two
+        observations at once each count. None when the item has left that stay."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sortyard.count_in_stay(%s, %s, %s, %s, %s, %s)",
+                (str(stay["tenant"]), str(stay["item"]), int(stay["dispatch"]), key, head, said),
+            ).fetchone()
+        return None if row is None or row[0] is None else int(row[0])
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

@@ -30,7 +30,7 @@ from sortyard.kernel.item import start_item, workflow_id
 from sortyard.services import api as api_service
 from sortyard.services.api import provisional_installation
 from tests.api_harness import Api
-from tests.pg import fresh_database, requires_postgres
+from tests.pg import migrated_database, requires_postgres
 from tests.worker_harness import LANE
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -152,7 +152,7 @@ class Deployment:
         server = api_service.make_server(
             config, connect=self.connect, signal_item=signal, kernel=kernel
         )
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         try:
             yield Api(f"http://127.0.0.1:{server.server_address[1]}", self.conninfo, {})
         finally:
@@ -164,9 +164,7 @@ class Deployment:
 def deployment(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> Iterator[Deployment]:
-    for database in fresh_database():
-        proc = database.migrate()
-        assert proc.returncode == 0, proc.stderr
+    for database in migrated_database():
         for name, value in {
             "SORTYARD_DATABASE_HOST": os.environ["PGHOST"],
             "SORTYARD_DATABASE_PORT": os.environ.get("PGPORT", "5432"),
@@ -397,7 +395,7 @@ def test_an_invalid_declaration_or_a_conflicting_existing_object_is_refused_and_
         code, lines, err = deployment.bootstrap(declaration)
         assert code == 1 and lines == [] and err, what
         assert err.count("refused: ") >= 1 and "psycopg" not in err, (what, err)
-        assert deployment.rows() == empty, what
+    assert deployment.rows() == empty  # once, after all of them: a write by any would show
 
     code, _, err = deployment.bootstrap(DECLARED)
     assert code == 0, err
@@ -428,7 +426,7 @@ def test_an_invalid_declaration_or_a_conflicting_existing_object_is_refused_and_
     # Every invalid declaration is refused on a database that holds the objects, too.
     for what, declaration in INVALID.items():
         assert deployment.bootstrap(declaration)[0] == 1, what
-        assert deployment.rows() == before, what
+    assert deployment.rows() == before
     # The reader is still a viewer for the API.
     with deployment.serving() as api:
         refused = api.call(

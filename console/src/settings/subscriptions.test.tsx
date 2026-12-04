@@ -123,14 +123,16 @@ function advance(f: Flow & { step: number }) {
   }
 }
 
-function fakeApi(role: string) {
-  const admin = role === "admin";
+// The API's roles (spec/openapi.json): a workspace-wide admin or operator signs in, cancels and
+// removes a subscription; anyone else (a viewer, a project-confined token) is refused.
+function fakeApi(role: string, projectId: string | null = null) {
+  const admin = (role === "admin" || role === "operator") && projectId === null;
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
     if (auth !== "Bearer sy_secret") return new Response("{}", { status: 401 });
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role, project_id: null, expires_at: "x" });
+    if (url === "/v1/session") return Response.json({ workspace_id: "ws-1", role, project_id: projectId, expires_at: "x" });
     if (url.endsWith("/item-projects")) return Response.json({ items: [] });
     if (url.endsWith("/provider-config")) return Response.json({ items: [] });
     if (url === `${WS}/subscriptions` && method === "GET") return Response.json(listSubscriptions(admin));
@@ -291,10 +293,56 @@ test("a viewer sees status without actions and the page never renders a token", 
   expect(within(codex.getByRole("listitem", { name: "Codex (ChatGPT) default" })).getByText("Working")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
   expect(screen.queryByRole("button", { name: /Remove/ })).toBeNull();
-  expect(screen.getByText("Only a workspace admin can sign in or remove a subscription.")).toBeTruthy();
+  expect(screen.getByText("Only a workspace admin or operator can sign in or remove a subscription.")).toBeTruthy();
   expect(pageText()).not.toContain(TOKEN);
   // Only reads were made.
   expect(fn.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+});
+
+test("an operator with neither subscription signs both in, cancels each, and removes one", async () => {
+  store = {};
+  const fn = fakeApi("operator");
+  const { claude, codex } = await openSubscriptions();
+  expect(screen.queryByText(/Only a workspace admin/)).toBeNull();
+  expect(claude.getByText("Not signed in")).toBeTruthy();
+  expect(codex.getByText("Not signed in")).toBeTruthy();
+
+  // Codex: the device code and its link, then cancelled from the page.
+  fireEvent.click(codex.getByRole("button", { name: "Sign in" }));
+  expect((await codex.findByLabelText("User code")).textContent).toBe("ABCD-1234");
+  expect(codex.getByRole("link", { name: "https://auth.openai.com/codex/device" })).toBeTruthy();
+  fireEvent.click(codex.getByRole("button", { name: "Cancel sign-in" }));
+  expect((await codex.findByRole("alert")).textContent).toBe("cancelled by op-admin");
+  expect(codex.getByRole("button", { name: "Sign in" })).toBeTruthy();
+
+  // Claude: the authorize link and the code field, then cancelled from the page.
+  fireEvent.click(claude.getByRole("button", { name: "Sign in" }));
+  const link = await claude.findByRole("link", { name: "Claude's sign-in page" });
+  expect(link.getAttribute("href")).toBe("https://claude.ai/oauth/authorize?code=true&state=abc");
+  expect(claude.getByLabelText("Code from Claude")).toBeTruthy();
+  fireEvent.click(claude.getByRole("button", { name: "Cancel sign-in" }));
+  expect((await claude.findByRole("alert")).textContent).toBe("cancelled by op-admin");
+  expect(Object.values(flows).every((f) => f.state === "failed")).toBe(true);
+
+  // Signed in, the operator removes it after confirming.
+  fireEvent.click(codex.getByRole("button", { name: "Sign in" }));
+  await codex.findByLabelText("User code");
+  codexApproved = true;
+  const signed = within(await codex.findByRole("listitem", { name: "Codex (ChatGPT) default" }));
+  fireEvent.click(signed.getByRole("button", { name: "Remove" }));
+  fireEvent.click(signed.getByRole("button", { name: "Remove default" }));
+  await waitFor(() => expect(store["byos/codex/default"]).toBeUndefined());
+  expect(
+    fn.mock.calls.some(([u, init]) => init?.method === "DELETE" && String(u) === `${WS}/credentials/byos/codex/default`),
+  ).toBe(true);
+});
+
+test("a project-confined operator sees status without actions", async () => {
+  fakeApi("operator", "proj-a");
+  const { codex } = await openSubscriptions();
+  expect(codex.getByText("Not signed in")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
+  expect(screen.getByText("Only a workspace admin or operator can sign in or remove a subscription.")).toBeTruthy();
 });
 
 test("a subscription out of quota says until when, in the viewer's time; one with quota says nothing", async () => {

@@ -3,7 +3,7 @@
   "$id": "https://sortyard.ai/spec/console-catalog.schema.json",
   "title": "ConsoleCatalog",
   "description": "Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts. Every model-written string is the Text type and is rendered only as a React text node (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for http/https, anything else is shown as text. The A2UI basic catalog is never registered because its Text renders markdown.",
-  "x-sortyard-design-ref": "§6",
+  "x-sortyard-design-ref": "\u00a76",
   "x-sortyard-store": "config",
   "oneOf": [
     {
@@ -31,7 +31,13 @@
       "$ref": "#/$defs/Link"
     },
     {
+      "$ref": "#/$defs/Timeline"
+    },
+    {
       "$ref": "#/$defs/Table"
+    },
+    {
+      "$ref": "#/$defs/Chart"
     }
   ],
   "$defs": {
@@ -328,6 +334,118 @@
         }
       ]
     },
+    "Timeline": {
+      "type": "object",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+      "required": [
+        "id",
+        "component",
+        "entries"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Timeline"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "title",
+              "status"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "title": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "status": {
+                "enum": [
+                  "running",
+                  "done",
+                  "error",
+                  "pending",
+                  "absent"
+                ]
+              },
+              "started_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ended_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "label"
+                  ],
+                  "additionalProperties": false,
+                  "description": "A labelled value: `value` is Text or Url; an http/https address is the Url form and is a link, any other value is Text and shown as inert text. `url` is a Url, linked only when it is http/https, else shown as inert text. A recorded url is shown in place of the value; neither recorded (omitted, null or empty) is 'not recorded'.",
+                  "properties": {
+                    "label": {
+                      "$ref": "#/$defs/TextValue"
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/TextValue"
+                        },
+                        {
+                          "$ref": "#/$defs/UrlValue"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "url": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/UrlValue"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "body": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/TextValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "Table": {
       "type": "object",
       "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
@@ -413,6 +531,59 @@
             }
           }
         }
+      }
+    },
+    "Chart": {
+      "type": "object",
+      "description": "A chart (shadcn chart) of a list in the data model: x and y name fields of each list item. The label is the series label. An absent, empty or unusable list shows an empty state. The chart library loads as its own lazy chunk.",
+      "required": [
+        "id",
+        "component",
+        "kind",
+        "data",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Chart"
+        },
+        "kind": {
+          "enum": [
+            "bar",
+            "line",
+            "area"
+          ]
+        },
+        "data": {
+          "$ref": "#/$defs/PathBinding"
+        },
+        "x": {
+          "$ref": "#/$defs/FieldName",
+          "description": "The item field on the x axis."
+        },
+        "y": {
+          "$ref": "#/$defs/FieldName",
+          "description": "The numeric item field plotted."
+        },
+        "label": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "xLabel": {
+          "$ref": "#/$defs/TextValue"
+        }
+      }
+    },
+    "FieldName": {
+      "description": "The name of a field of the items of a data-model list. It selects a value; it is never displayed.",
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "const": "__proto__"
       }
     }
   },

@@ -18,7 +18,7 @@ What a Job gets:
   by reference (`secretKeyRef`): the launcher never reads one;
 - its **brief** (`brief`), mounted as a file: the item spec, the repository, the base branch,
   the branch `sortyard/<item id>`, for a fix the finding and the item's earlier rounds (table
-  version 7, SY-DEC-033), for a review the head checking found green and in a verify round the
+  version 7, SY-DEC-034), for a review the head checking found green and in a verify round the
   recorded findings (SY-DEC-024), and the agent command;
 - a GitHub **token** minted for this Job and scoped to the item's one repository
   (`TokenSource`), in a per-job secret that the Job owns. `observe` replaces the token while
@@ -294,7 +294,7 @@ def brief(
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
                 "order, and read the output."
             )
-        if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-033)
+        if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
             made["history"] = list(call["history"])  # the workflow bounds each round and them
             lines += [
                 "The item's earlier build and fix rounds, oldest first (round 1 is the first): "
@@ -487,7 +487,7 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
-    elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-033)
+    elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it

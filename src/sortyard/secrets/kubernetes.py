@@ -33,7 +33,7 @@ from typing import Any
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets.slots import RETIRED, data_key, default_name, keys_of, secret_name, split
-from sortyard.secrets.store import CredentialStoreError
+from sortyard.secrets.store import CredentialStoreError, RetiredCredential
 
 LABEL = "sortyard.io/credential"
 STAMP = "updated-at.sortyard.io/"
@@ -143,9 +143,9 @@ class KubernetesCredentialStore:
         if (
             name
             and None in wanted.values()
-            and any(data.get(data_key(name, k)) for k in RETIRED.get(kind, ()))
+            and any(data_key(name, k) in data for k in RETIRED.get(kind, ()))  # even empty
         ):
-            raise CredentialStoreError(
+            raise RetiredCredential(
                 f"credential {kind}/{name} holds only a file of an earlier format "
                 f"({', '.join(RETIRED[kind])}): sign in again or set it anew"
             )

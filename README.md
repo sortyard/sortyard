@@ -427,7 +427,7 @@ decision. The first such wait of a lane's episode writes one escalation event na
 Items admitted before the release that brings this keep their old table, and so the old path.
 Exit 75 without that line, or the line with another status, is what it was: a failed result.
 
-A fix round counts no rounds (owner intent I102, DECISIONS.md SY-DEC-033, state table version
+A fix round counts no rounds (owner intent I102, DECISIONS.md SY-DEC-034, state table version
 7): nothing sends an item to a decision for how many fixes it had. Instead each fix's brief
 lists the item's earlier build and fix rounds, oldest first: how each ended and what failed
 after it (the finding and the failing check's output, or the review's findings), and after the

@@ -61,6 +61,7 @@ from sortyard.lane.worker import (
     manifest,
     outcome_of,
     probes,
+    stored_wait,
 )
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
@@ -1339,6 +1340,11 @@ STORED = {
         credentials=["byos/codex", "byok/openai"],
         paths={"byos/codex": "/home/worker/.codex/auth.json"},
     ),
+    "claude-code": Provider(
+        ["claude", "--model", "{model}"],
+        ["CLAUDE_CODE_OAUTH_TOKEN"],
+        credentials=["byos/claude"],
+    ),
 }
 
 
@@ -1536,6 +1542,148 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
         assert (made["provider"], made["model"]) == ("claude", "opus")
 
 
+def _retire(w: World, slot: str, login: bytes = b"legacy-login") -> None:
+    """Make the stored byos/claude credential `slot` what an earlier release wrote: only the
+    retired `.credentials.json` (`login`, which the earlier store took even empty), under the
+    same stamp."""
+    from sortyard.secrets.slots import data_key, secret_name, split
+
+    kind, name = split(slot)
+    data = w.cluster.objects[("secret", secret_name(kind))]["data"]
+    del data[data_key(name, "CLAUDE_CODE_OAUTH_TOKEN")]
+    data[data_key(name, ".credentials.json")] = base64.b64encode(login).decode()
+
+
+def _allow_claude_reads(w: World) -> None:
+    """The pool reads a byos/claude credential (kernel-side, as the Codex keeper does) to tell
+    one of the retired format; no other kind's is read, which every other test holds."""
+    assert w.cluster.secret_data_reads > 0
+    w.cluster.secret_data_reads = 0
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity_db: Any) -> None:
+    """A byos/claude credential holding only `.credentials.json` is skipped at the first pick
+    and at a failover; a token credential of the same kind is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        token = {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"}
+        for name in ("default", "old", "spare"):
+            store.put(f"byos/claude/{name}", token)
+        _retire(w, "byos/claude/old")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == [
+            "byos/claude/default",
+            "byos/claude/spare",
+        ]
+        # First pick: `default` retired too, so the token credential `spare` runs.
+        _retire(w, "byos/claude/default")
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        # Failover: from `default` (a token again) past `old` to `spare`, and never to `old`.
+        store.put("byos/claude/default", token)
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        w.cluster.finish(f"{first}-f1", result("capacity", reset=_iso(w.now + 1800)))
+        waits = w.launcher().observe(stay)
+        assert waits is not None and waits["outcome"] == "capacity"
+        assert ("job", f"{first}-f2") not in w.cluster.objects
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
+    capacity_db: Any,
+) -> None:
+    """When every byos/claude credential holds only the retired file, the choice is as if none
+    is stored: no credential, no capacity wait; the Job keeps its lane secret."""
+    with stored_world(capacity_db) as (w, store):
+        w.cluster.add_secret(
+            "claude-code-oauth-token", {"CLAUDE_CODE_OAUTH_TOKEN": LANE_SECRET_VALUE}
+        )
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "old"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+            _retire(w, f"byos/claude/{name}")
+        assert w.pool is not None
+        assert w.pool.usable(["byos/claude"]) == ([], None)
+        assert not capacity_back(w.pool, stored_wait(_iso(w.now), ["byos/claude"]))
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None  # not a capacity wait
+        assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        env = _agent_spec(w, "ITEM-1", 1)["env"]
+        assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
+            "claude-code-oauth-token"
+        )
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
+    capacity_db: Any,
+) -> None:
+    """A zero-byte `.credentials.json`, which the earlier store accepted, is the retired format
+    still: the token credential after it is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        _retire(w, "byos/claude/default", login=b"")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) -> None:
+    """A read of a byos/claude credential that fails after its list answered (a 503 of the
+    Secret's data) raises from the choice, as a failed list does: the retired-only `default`
+    is not chosen ahead of the token credential, at a first pick or a failover."""
+    from sortyard.secrets.store import CredentialStoreError
+    from sortyard.services.credential_pool import StoreCredentialPool
+
+    class Failing:
+        def __init__(self, store: Any) -> None:
+            self.store = store
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self.store, attr)
+
+        def read(self, slot: str) -> dict[str, bytes]:
+            raise CredentialStoreError("GET secret answered 503")
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        _retire(w, "byos/claude/default")
+        good = w.pool
+        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.pool.usable(["byos/claude"])
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().launch(call("ITEM-0", "building", 1))
+        assert ("job", job_name(TENANT, "ITEM-0", 1)) not in w.cluster.objects
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().observe(stay)
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+        w.pool = good  # the store answers again: the failover runs on the token credential
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
 def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisfies_the_probe() -> (
     None
 ):
@@ -1690,7 +1838,7 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
 def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_finding(
     tmp_path: pathlib.Path,
 ) -> None:
-    """SY-DEC-033: a fix round's brief lists the item's earlier build and fix rounds, each with
+    """SY-DEC-034: a fix round's brief lists the item's earlier build and fix rounds, each with
     how it ended and what failed after it, and the Job reads what each changed (its commit
     subjects and diffstat) from the item's branch; all of it bounded and marked as data. A
     fixer that cannot make progress answers stuck with its reason, and nothing is pushed."""

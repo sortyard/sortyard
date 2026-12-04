@@ -24,20 +24,23 @@ import {
 } from "./subscriptions-api";
 
 // Settings › Subscriptions (owner intents I96, I98): the workspace's Claude Code and Codex
-// sign-ins, each credential's state, and, for a workspace-wide admin, signing in, cancelling
-// and removing. A hand-built screen (I96). The page never receives a token; the one value it
+// sign-ins, each credential's state, and, for a workspace-wide admin or operator, signing in,
+// cancelling and removing (SY-DEC-033). A hand-built screen (I96). The page never receives a token; the one value it
 // sends, Claude's code, is cleared from the field as it is submitted.
 
 const TITLE: Record<Provider, string> = { claude: "Claude Code", codex: "Codex (ChatGPT)" };
 const STATE: Record<string, { label: string; className: string }> = {
-  valid: { label: "Working", className: "border-green-300 bg-green-50 text-green-800" },
-  expiring: { label: "Expiring soon", className: "border-amber-300 bg-amber-50 text-amber-800" },
-  "refresh-failed": { label: "Refresh failed", className: "border-red-300 bg-red-50 text-red-800" },
-  expired: { label: "Expired", className: "border-red-300 bg-red-50 text-red-800" },
+  valid: { label: "Working", className: "border-green-300 bg-green-50 text-green-800 dark:border-green-800 dark:bg-green-950 dark:text-green-200" },
+  expiring: { label: "Expiring soon", className: "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200" },
+  "refresh-failed": { label: "Refresh failed", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
+  expired: { label: "Expired", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
   unknown: { label: "Unknown", className: "" },
-  missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800" },
+  missing: { label: "Not signed in", className: "border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200" },
 };
 const DEFAULT_NAME = "default";
+// The roles that sign a subscription in and remove one: startCodexSignIn's, startClaudeSignIn's
+// and removeCredential's x-sortyard-roles (an operator's removal reaches byos only).
+const SIGNS_IN: ReadonlySet<string> = new Set(["admin", "operator"]);
 // The API forgets a sign-in an hour after it ended: a 404 for it means it is over.
 const GONE = "This sign-in is over and no longer on record. Sign in again if the credential still needs it.";
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
@@ -80,30 +83,30 @@ function CredentialRow({
     }
   }
   return (
-    <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3">
+    <li aria-label={`${TITLE[provider]} ${c.name}`} className="flex flex-col gap-2 rounded-md border border-slate-200 p-3 dark:border-slate-700">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-mono text-slate-900">{c.name}</span>
+        <span className="font-mono text-slate-900 dark:text-slate-100">{c.name}</span>
         <span className="flex flex-wrap items-center gap-2">
           {quotaText(c) && <Badge variant="destructive">{quotaText(c)}</Badge>}
           <StateBadge state={c.state} />
         </span>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-        <dt className="text-slate-500">Signed in as</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Signed in as</dt>
         <dd>{c.signed_in_as ?? "—"}</dd>
-        <dt className="text-slate-500">Access until</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Access until</dt>
         <dd>{when(c.access_expires_at)}</dd>
-        <dt className="text-slate-500">Last refresh</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Last refresh</dt>
         <dd>{when(c.last_success)}</dd>
-        <dt className="text-slate-500">Updated</dt>
+        <dt className="text-slate-500 dark:text-slate-400">Updated</dt>
         <dd>
           {when(c.updated_at)}
           {writer !== undefined && ` by ${who(writer)}`}
         </dd>
       </dl>
-      {c.reason && <p className="text-xs text-slate-600">{c.reason}</p>}
+      {c.reason && <p className="text-xs text-slate-600 dark:text-slate-300">{c.reason}</p>}
       {c.state === "unknown" && (
-        <p className="text-xs text-slate-500">Set without a sign-in here, so its expiry is not known.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Set without a sign-in here, so its expiry is not known.</p>
       )}
       {error && (
         <Alert variant="destructive">
@@ -217,7 +220,7 @@ function SignInPanel({
   }
 
   return (
-    <div role="group" aria-label="Sign-in" aria-live="polite" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3">
+    <div role="group" aria-label="Sign-in" aria-live="polite" className="flex flex-col gap-3 rounded-md border border-slate-300 p-3 dark:border-slate-600">
       {flow.provider === "codex" && flow.user_code && flow.verification_url ? (
         <div className="flex flex-wrap items-start gap-4">
           <ol className="flex min-w-0 flex-1 list-decimal flex-col gap-2 pl-5 text-xs">
@@ -231,7 +234,7 @@ function SignInPanel({
             <li className="flex flex-col gap-1">
               Enter this code:
               <span className="flex items-center gap-2">
-                <code aria-label="User code" className="select-all font-mono text-2xl tracking-widest text-slate-900">
+                <code aria-label="User code" className="select-all font-mono text-2xl tracking-widest text-slate-900 dark:text-slate-100">
                   {flow.user_code}
                 </code>
                 <Button size="sm" variant="outline" onClick={() => copy(flow.user_code ?? "")}>
@@ -253,7 +256,7 @@ function SignInPanel({
               </a>
               , approve, and paste the code it shows here.
             </p>
-            <label htmlFor={codeId} className="text-slate-500">
+            <label htmlFor={codeId} className="text-slate-500 dark:text-slate-400">
               Code from Claude
             </label>
             <Input
@@ -281,8 +284,8 @@ function SignInPanel({
             : "Waiting for the sign-in…"}
         </p>
       )}
-      {note && <p className="text-xs text-amber-700">{note}</p>}
-      <p className="text-xs text-slate-500">Writes the credential {flow.name}. Expires {when(flow.expires_at)}.</p>
+      {note && <p className="text-xs text-amber-700 dark:text-amber-400">{note}</p>}
+      <p className="text-xs text-slate-500 dark:text-slate-400">Writes the credential {flow.name}. Expires {when(flow.expires_at)}.</p>
       <div>
         <Button size="sm" variant="outline" onClick={stop}>
           Cancel sign-in
@@ -416,7 +419,7 @@ function ProviderCard({
               }}
             >
               <span className="flex flex-col gap-1">
-                <label htmlFor={nameId} className="text-slate-500">
+                <label htmlFor={nameId} className="text-slate-500 dark:text-slate-400">
                   Name of the new subscription
                 </label>
                 <Input id={nameId} value={newName} onChange={(e) => setNewName(e.target.value.trim())} />
@@ -428,7 +431,7 @@ function ProviderCard({
                 Back
               </Button>
               {newName && !nameOk && (
-                <span className="w-full text-amber-700">
+                <span className="w-full text-amber-700 dark:text-amber-400">
                   A new name: lowercase letters, digits and hyphens, up to 40.
                 </span>
               )}
@@ -447,8 +450,9 @@ function ProviderCard({
 
 export function Subscriptions({ session }: { session: Session }) {
   const workspaceId = session.workspace_id;
-  // Sign-ins and removals are a workspace-wide admin's alone (the API refuses anyone else).
-  const canEdit = session.role === "admin" && session.project_id === null;
+  // Sign-ins and removals are a workspace-wide admin's or operator's (SY-DEC-033); the API
+  // refuses anyone else.
+  const canEdit = SIGNS_IN.has(session.role) && session.project_id === null;
   const [data, setData] = useState<Listing | null>(null);
   const [error, setError] = useState<string | null>(null);
   const generation = useRef(0);
@@ -481,7 +485,7 @@ export function Subscriptions({ session }: { session: Session }) {
         </AlertDescription>
       </Alert>
     );
-  if (!data) return <p className="text-sm text-slate-500">Loading…</p>;
+  if (!data) return <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>;
   return (
     <div className="flex flex-col gap-4">
       {error && (
@@ -495,7 +499,7 @@ export function Subscriptions({ session }: { session: Session }) {
         </Alert>
       )}
       {!canEdit && (
-        <p className="text-xs text-slate-500">Only a workspace admin can sign in or remove a subscription.</p>
+        <p className="text-xs text-slate-500 dark:text-slate-400">Only a workspace admin or operator can sign in or remove a subscription.</p>
       )}
       {data.items.map((s) => (
         <ProviderCard

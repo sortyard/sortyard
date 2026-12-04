@@ -1,4 +1,5 @@
 /// <reference types="vitest/config" />
+import { readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -52,6 +53,19 @@ export class V0Point8Adapter extends BaseVersionAdapter {
   extractOperationsFromObject() { return []; }
 }`;
     }
+    // The RPC handler runs agent-function calls and renderer-function calls: the console has none
+    // (no function is ever called, no outbound listener), so it keeps the class and drops the work.
+    if (/\/@a2ui\/web_core\/src\/rpc\/rpc-handler\.js$/.test(id)) {
+      return `import { A2uiRpcError, RpcErrorCode } from "../errors.js";
+export { A2uiRpcError, RpcErrorCode };
+export class RpcHandler {
+  cancelSurfaceCalls() {}
+  dispose() {}
+  handleAgentFunctionResponse() {}
+  handleCallRendererFunction() { return Promise.resolve(null); }
+  callAgentFunction() { return Promise.reject(new A2uiRpcError("agent function calls are not part of the console", RpcErrorCode.NO_LISTENER)); }
+}`;
+    }
     const m = /\/@a2ui\/web_core\/src\/(v0_[89])\/standard_defs\.js$/.exec(id);
     if (!m) return null;
     const name = m[1] === "v0_8" ? "V08_STANDARD_DEFS" : "V09_STANDARD_DEFS";
@@ -60,8 +74,37 @@ export class V0Point8Adapter extends BaseVersionAdapter {
   },
 };
 
+// The catalog schema's prose ("description", "title", "$comment") is documentation for people; the
+// console reads only its constraints, so the bundle carries the schema without it.
+const prose = new Set(["description", "title", "$comment"]);
+const strip = (v: unknown): unknown =>
+  Array.isArray(v)
+    ? v.map(strip)
+    : v && typeof v === "object"
+      ? Object.fromEntries(
+          Object.entries(v)
+            .filter(([k, x]) => !(prose.has(k) && typeof x === "string"))
+            .map(([k, x]) => [k, strip(x)]),
+        )
+      : v;
+const withoutSchemaProse: Plugin = {
+  name: "sortyard-without-schema-prose",
+  enforce: "pre",
+  async resolveId(id, importer, options) {
+    if (!id.endsWith("spec/console-catalog.schema.json") || id.startsWith("\0")) return null;
+    const r = await this.resolve(id, importer, { ...options, skipSelf: true });
+    return r ? `\0schema-sans-prose:${r.id}.js` : null;
+  },
+  load(id) {
+    if (!id.startsWith("\0schema-sans-prose:")) return null;
+    const schema = strip(JSON.parse(readFileSync(id.slice(19, -3), "utf8"))) as Record<string, unknown>;
+    const named = Object.keys(schema).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k));
+    return `${named.map((k) => `export const ${k} = ${JSON.stringify(schema[k])};`).join("\n")}\nexport default ${JSON.stringify(schema)};`;
+  },
+};
+
 export default defineConfig({
-  plugins: [withoutSchemaExport, withoutOldDefs, react(), tailwindcss()],
+  plugins: [withoutSchemaExport, withoutOldDefs, withoutSchemaProse, react(), tailwindcss()],
   base: "/console/",
   build: {
     outDir: process.env.SORTYARD_CONSOLE_OUT ?? "../src/sortyard/console/static",

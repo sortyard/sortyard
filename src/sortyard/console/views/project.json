@@ -1,0 +1,41 @@
+{
+  "id": "project",
+  "title": "Project",
+  "spec": {
+    "route": "/projects/{project_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "project", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "project",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "open"]},
+            {"id": "title", "component": "Heading", "text": "Items", "level": 1},
+            {
+              "id": "open",
+              "component": "Table",
+              "rows": {"@path": "/items/items"},
+              "columns": [
+                {"key": "id", "header": "Item", "kind": "text"},
+                {"key": "title", "header": "Title", "kind": "text"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "lane", "header": "Lane", "kind": "text"},
+                {"key": "entered_at", "header": "In state", "kind": "age"}
+              ],
+              "empty": "No items in this project"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {
+        "path": "/items",
+        "operation": "listItems",
+        "params": {"project_id": "{project_id}"},
+        "refresh_seconds": 30
+      }
+    ]
+  }
+}

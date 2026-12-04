@@ -18299,7 +18299,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, and refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
+        "description": "Admin, or operator for a subscription only: an operator removing any credential other than byos (an API key) is refused (403, reason_code `role`) before anything is looked up. Refused (403) to a token confined to a project. Removes the one named credential; the other credentials of its kind are untouched. Audited with its keys. A name that is not set is 404. The credentials are the installation's, kept for one workspace (SORTYARD_CREDENTIAL_WORKSPACE, chart `kernel.credentialWorkspace`): any other workspace gets 404. Unset, every credential operation answers 503 (reason `credential_workspace`): nothing is shared by default.",
         "responses": {
           "204": {
             "description": "Removed"
@@ -18332,10 +18332,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -18351,7 +18357,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "For each provider (claude, codex) the named credentials of its kind in the credential store, each with its state: valid, expiring, refresh-failed, expired, or unknown (set without a sign-in here, so nothing is known of its expiry). A provider with none listed is missing. Never a value or token: the store answers metadata only. A workspace-wide admin also gets the pending sign-ins, with their user codes, so a sign-in can be resumed; nobody else sees a user code.",
+        "description": "For each provider (claude, codex) the named credentials of its kind in the credential store, each with its state: valid, expiring, refresh-failed, expired, or unknown (set without a sign-in here, so nothing is known of its expiry). A provider with none listed is missing. Never a value or token: the store answers metadata only. A workspace-wide admin or operator (who may sign in) also gets the pending sign-ins, with their user codes, so a sign-in can be resumed; nobody else sees a user code.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18607,7 +18613,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide (a project-confined token is refused, 403). Asks the issuer for a device code and answers the user code and where to enter it; the flow expires in 15 minutes. A poll (pollCodexSignIn) that finds it approved writes the Codex CLI's auth.json to the named credential byos/codex/<name> (default `default`). One pending flow per name (409). 422 with reason_code device_code_off when device-code login is turned off for the ChatGPT account.",
+        "description": "Admin or operator, workspace-wide (a project-confined token is refused, 403). Asks the issuer for a device code and answers the user code and where to enter it; the flow expires in 15 minutes. A poll (pollCodexSignIn) that finds it approved writes the Codex CLI's auth.json to the named credential byos/codex/<name> (default `default`). One pending flow per name (409). 422 with reason_code device_code_off when device-code login is turned off for the ChatGPT account.",
         "requestBody": {
           "required": false,
           "content": {
@@ -18729,10 +18735,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -18756,7 +18768,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. pending while the person has not approved the code (a provider that does not answer keeps it pending, with the reason); complete once approved, the tokens exchanged and written to the credential store (the answer never carries a token); failed (with the provider's or the store's reason, or cancelled); expired after 15 minutes. An ended flow answers the same on every later poll.",
+        "description": "Admin or operator, workspace-wide. pending while the person has not approved the code (a provider that does not answer keeps it pending, with the reason); complete once approved, the tokens exchanged and written to the credential store (the answer never carries a token); failed (with the provider's or the store's reason, or cancelled); expired after 15 minutes. An ended flow answers the same on every later poll.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18854,10 +18866,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       },
       "delete": {
@@ -18866,7 +18884,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. A pending flow ends failed, with the reason that it was cancelled; an ended one is answered as it is.",
+        "description": "Admin or operator, workspace-wide. A pending flow ends failed, with the reason that it was cancelled; an ended one is answered as it is.",
         "responses": {
           "200": {
             "description": "OK",
@@ -18964,10 +18982,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -18983,7 +19007,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. Claude Code has no device code: the kernel service starts a short sign-in Job (from kernel.signIn.image, the image that holds the claude CLI) that runs `claude setup-token`; a poll answers its authorize URL, the person signs in there and submits the code it shows (submitClaudeSignIn); the Job writes the long-lived token to the named credential byos/claude/<name> (default `default`) itself, so no token passes through the API. One Claude sign-in at a time in a deployment (409), and a cancelled one holds its place until the kernel service has stopped its Job. 503 with reason_code sign_in_unavailable when no sign-in image is configured. Expires in 15 minutes.",
+        "description": "Admin or operator, workspace-wide. Claude Code has no device code: the kernel service starts a short sign-in Job (from kernel.signIn.image, the image that holds the claude CLI) that runs `claude setup-token`; a poll answers its authorize URL, the person signs in there and submits the code it shows (submitClaudeSignIn); the Job writes the long-lived token to the named credential byos/claude/<name> (default `default`) itself, so no token passes through the API. One Claude sign-in at a time in a deployment (409), and a cancelled one holds its place until the kernel service has stopped its Job. 503 with reason_code sign_in_unavailable when no sign-in image is configured. Expires in 15 minutes.",
         "requestBody": {
           "required": false,
           "content": {
@@ -19105,10 +19129,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       }
     },
@@ -19132,7 +19162,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
+        "description": "Admin or operator, workspace-wide. pending while the Job starts, waits for the code (with `authorize_url`) or verifies it; complete once the store holds a token written for this sign-in (never in the answer), even when polled after the deadline; failed with a fixed reason (never the CLI's output), or cancelled; expired after 15 minutes.",
         "responses": {
           "200": {
             "description": "OK",
@@ -19230,10 +19260,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       },
       "post": {
@@ -19242,7 +19278,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. A body other than exactly `{code}` is refused (422) without naming what it held.",
+        "description": "Admin or operator, workspace-wide. The code goes to the sign-in Job through the channel Secret; it is not stored or answered. 409 when the sign-in is not waiting for a code. A body other than exactly `{code}` is refused (422) without naming what it held.",
         "requestBody": {
           "required": true,
           "content": {
@@ -19371,10 +19407,16 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
       },
       "delete": {
@@ -19383,7 +19425,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Admin only, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel.",
+        "description": "Admin or operator, workspace-wide. A pending sign-in ends failed (cancelled) and the kernel service stops its Job; an ended one is answered as it is. 409 (reason_code sign_in_storing) once the Job is storing the credential: too late to cancel.",
         "responses": {
           "200": {
             "description": "OK",
@@ -19484,11 +19526,150 @@
             "operatorSession": [
               "admin"
             ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
           }
         ],
         "x-sortyard-roles": [
-          "admin"
+          "admin",
+          "operator"
         ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/views": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listViews",
+        "summary": "The console views: built-in and stored",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every built-in view (packaged with Sortyard, `builtin: true`), by id, then the workspace's stored views, by id. A stored view under a built-in view's id replaces it: the stored view is listed, the built-in is not.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConsoleView"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/views/{view_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "view_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getView",
+        "summary": "Read one console view",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The workspace's stored view of that id, else the built-in view of that id.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConsoleView"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
       }
     }
   },
@@ -20057,6 +20238,119 @@
                 "format": "date-time"
               }
             }
+          }
+        }
+      },
+      "ConsoleView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A console view (owner intent I96): an A2UI v1.0 surface the console renders at a route, with the API reads that fill its data model. Built-in views are packaged with Sortyard (`builtin: true`; version, created_by and updated_at null); stored views are the workspace's (sortyard.console_view). The spec's rules are src/sortyard/console/views.py's: the a2ui messages are A2UI v1.0 createSurface and updateComponents messages against Sortyard's catalog (console-catalog.schema.json), and every binding names a GET operation a viewer may call, with only that operation's parameters.",
+        "required": [
+          "id",
+          "title",
+          "route",
+          "spec",
+          "version",
+          "builtin",
+          "created_by",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "route": {
+            "type": "string",
+            "description": "The console route template the view answers, e.g. /board or /items/{item_id}: spec.route."
+          },
+          "spec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "route",
+              "a2ui"
+            ],
+            "properties": {
+              "route": {
+                "type": "string"
+              },
+              "a2ui": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object"
+                },
+                "description": "A2UI v1.0 createSurface and updateComponents messages (spec/a2ui/v1_0/agent_to_renderer.json), components from Sortyard's catalog."
+              },
+              "bindings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "path",
+                    "operation"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "A JSON pointer into the surface's data model, where the operation's response is put."
+                    },
+                    "operation": {
+                      "type": "string",
+                      "description": "The operationId of a GET operation whose roles include viewer."
+                    },
+                    "params": {
+                      "type": "object",
+                      "description": "The operation's parameters (the workspace excepted): a literal, or '{name}' for a parameter of the view's route.",
+                      "additionalProperties": {
+                        "type": [
+                          "string",
+                          "number"
+                        ]
+                      }
+                    },
+                    "refresh_seconds": {
+                      "type": "integer",
+                      "minimum": 5,
+                      "maximum": 86400,
+                      "description": "How often the console reads it again; absent: once."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "1 for the first write, one more for each later one; null for a built-in view."
+          },
+          "builtin": {
+            "type": "boolean",
+            "description": "Packaged with Sortyard (src/sortyard/console/views/*.json), not stored."
+          },
+          "created_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The actor that first wrote it; null for a built-in view."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was last written; null for a built-in view."
           }
         }
       }

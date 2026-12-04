@@ -1,6 +1,6 @@
 """The state tables an item could start on before version 7, as such an item carries them.
 
-From version 7 (DECISIONS.md SY-DEC-033) no limit counts rounds, and the loader reads no
+From version 7 (DECISIONS.md SY-DEC-034) no limit counts rounds, and the loader reads no
 repeat-finding limit, which only the tables before it declared (on fixing). An item started on
 one carries its table as a record (`to_record`), rebuilt by `from_record` on every replay, so
 it never meets the loader again. `old_table` makes that table from an old table's text, as the

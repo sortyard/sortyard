@@ -28,7 +28,7 @@ an item from spinning between rounds with no timer, or churning between rounds f
 - The table's own answer is given to a question (state, cause, outcome, action) once in the
   item's life, and never to a question of the round budget (a repeat-finding limit's `rounds`,
   counted since a person last decided, up to table version 6), to a fixer's `stuck` (from
-  version 7, where nothing counts rounds: SY-DEC-033) or to one from the wait on a different
+  version 7, where nothing counts rounds: SY-DEC-034) or to one from the wait on a different
   answer: those get the `on-repeat` answer too, which in the shipped table is a person's
   (SY-V3-CHURN-BOUNDED).
 - On a table of version 3 a person's stay (owner `person`) gives the item's lane slot back (the
@@ -289,7 +289,7 @@ LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking 
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
-# The rounds a fix's call remembers (SY-DEC-033): the outcomes of building and fixing that end a
+# The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
 ROUNDS, KEPT, SAID = ("built", "fixed", "no-change", "stuck"), 20, 1000
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves

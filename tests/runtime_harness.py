@@ -232,7 +232,6 @@ async def drive(
         assert loop.time() < until, f"timed out waiting for {what}; states: {world.states()}"
         await service.run_pass()
         await world.turn()
-        await asyncio.sleep(0.02)
 
 
 @asynccontextmanager
