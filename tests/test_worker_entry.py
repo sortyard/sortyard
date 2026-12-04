@@ -1289,6 +1289,32 @@ def test_a_lone_surrogate_in_a_credentials_file_does_not_stop_the_worker(
     assert "SECRET" not in answer
 
 
+def test_a_credentials_file_nested_too_deep_to_parse_does_not_stop_the_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A credentials file whose JSON is nested deeper than Python parses is read as text: its
+    lines are redacted, and since its strings cannot be read out of it the inventory is not
+    complete, so the answer is not marked redacted."""
+    credential = tmp_path / "credentials.json"
+    credential.write_text("[" * 100_000 + '"deep-SECRET-token"' + "]" * 100_000)
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(credential)]))
+    hidden, complete = entry._secrets()
+    assert not complete and hidden
+
+
+def test_a_secret_spanning_lines_before_the_answer_is_redacted_whole() -> None:
+    """A secret whose lines are each too short to be redacted alone is redacted whole where
+    the answer's lines before its last hold it."""
+    secret = "ab1\ncd2\nef3"
+    hidden = sorted(entry._pieces(secret), key=len, reverse=True)
+    answer = entry.redact_answer(
+        f"saw {secret} there\n" + json.dumps({"verdict": "approve"}), hidden
+    )
+    assert "ab1" not in answer and "cd2" not in answer and "ef3" not in answer, answer
+    assert entry._last_said(answer) == {"verdict": "approve"}
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays

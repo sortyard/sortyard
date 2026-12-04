@@ -215,7 +215,8 @@ def _pieces(value: str) -> set[str]:
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
         stack: list[Any] = [json.loads(value)]
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Not JSON, or nested deeper than Python parses: it is redacted as text (its lines).
         stack = []
     while stack:
         node = stack.pop()
@@ -254,6 +255,15 @@ def _secrets() -> tuple[list[str], bool]:
         try:
             values.append(pathlib.Path(path).read_text())
         except (OSError, UnicodeDecodeError, ValueError):
+            complete = False
+            continue
+        try:
+            json.loads(values[-1])
+        except ValueError:
+            pass
+        except RecursionError:
+            # JSON nested deeper than Python parses: its strings cannot be read out of it, so
+            # what they hold, decoded, is not redacted (the file is, as text, by `_pieces`).
             complete = False
     found: set[str] = set()
     for value in values:
@@ -649,13 +659,12 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
         if isinstance(_last_said(kept), Mapping):
             kept += f"\n{WITHHELD}"  # the answer did not end with a JSON object: nor does this
         return kept
-    return "\n".join(
-        json.dumps(_redact_said(said, values, known=frozenset(_fields(recorded))))
-        if n == last
-        else redact(line.replace("\x00", ""), values)
-        for n, line in enumerate(lines)
-        if n <= last
-    )
+    # The lines before the last are redacted as one text, not line by line, so that a secret
+    # spanning lines (a PEM key, each of whose lines may be too short to be redacted alone) is
+    # found whole.
+    before = redact("\n".join(lines[:last]).replace("\x00", ""), values) if last else ""
+    kept = json.dumps(_redact_said(said, values, known=frozenset(_fields(recorded))))
+    return f"{before}\n{kept}" if last else kept
 
 
 def _last_said(answer: str) -> Any:
