@@ -807,6 +807,31 @@ def test_oidc_never_sends_plain_http_through_a_proxy(
     assert oidc._proxies() == {"https": "http://proxy.example:3128"}
 
 
+def test_oidc_redirect_never_carries_proxy_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An authenticated https proxy: urllib adds its credentials to the request's headers. A
+    # redirect to a host NO_PROXY names goes direct, and must not carry them there.
+    monkeypatch.setenv("NO_PROXY", "keys.example")
+    monkeypatch.setenv("no_proxy", "keys.example")
+    proxied = urllib.request.ProxyHandler({"https": "http://user:pass@proxy.example:3128"})
+    request = urllib.request.Request("https://idp.example/jwks")
+    proxied.proxy_open(request, "http://user:pass@proxy.example:3128", "https")
+    assert request.has_header("Proxy-authorization")
+    followed = oidc._SecureRedirects().redirect_request(
+        request, io.BytesIO(), 302, "Found", {}, "https://keys.example/jwks"
+    )
+    assert followed is not None
+    assert not any(name.lower() == "proxy-authorization" for name, _ in followed.header_items())
+    # A redirect that goes through the proxy again is authenticated to it afresh.
+    onward = oidc._SecureRedirects().redirect_request(
+        request, io.BytesIO(), 302, "Found", {}, "https://idp.example/v2/jwks"
+    )
+    assert onward is not None
+    proxied.proxy_open(onward, "http://user:pass@proxy.example:3128", "https")
+    assert onward.has_header("Proxy-authorization")
+
+
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_oidc_never_follows_a_token_endpoint_redirect(issuer: Issuer, status: int) -> None:
     # Another origin (here a second local issuer, another port) must see no client secret.

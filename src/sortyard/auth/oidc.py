@@ -174,7 +174,8 @@ def document_profiles(document: Mapping[str, Any]) -> set[str]:
 class _SecureRedirects(urllib.request.HTTPRedirectHandler):
     """Every redirect target is checked as the starting URL was, and never downgrades https.
     A request carrying a body or credentials (the token request) is never redirected: urllib
-    would carry its Authorization header to whatever host the redirect names."""
+    would carry its Authorization header to whatever host the redirect names. A followed
+    redirect never carries a proxy's credentials."""
 
     def redirect_request(
         self,
@@ -195,7 +196,16 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
             raise AuthRefused("issuer_error", f"{req.full_url} redirected: {error}") from None
         if req.type == "https" and urllib.parse.urlsplit(newurl).scheme != "https":
             raise AuthRefused("issuer_error", f"{req.full_url} redirected from https to {newurl!r}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        followed = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if followed is not None:
+            # urllib's ProxyHandler puts an authenticated proxy's credentials among the
+            # request's ordinary headers, and a redirect copies those headers: a target reached
+            # without that proxy (one NO_PROXY names) would receive them. The redirected request
+            # starts with none; ProxyHandler adds them again only if it goes through the proxy.
+            for held in (followed.headers, followed.unredirected_hdrs):
+                for name in [name for name in held if name.lower() == "proxy-authorization"]:
+                    del held[name]
+        return followed
 
 
 def _proxies() -> dict[str, str]:
