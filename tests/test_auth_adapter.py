@@ -920,3 +920,25 @@ def test_oidc_from_environ(issuer: Issuer) -> None:
                 "SORTYARD_AUTH_OIDC_EVIDENCE": json.dumps(KINDS),
             }
         )
+
+
+def test_oidc_refusal_never_repeats_an_unregistered_callback_error(issuer: Issuer) -> None:
+    provider = adapter(issuer, MFA)
+    request = provider.begin(REDIRECT, STATE)
+    code = issuer.authorize(request.url, {"amr": ["mfa"]})
+    for text in (f"code={code}", f"bad {code}", code):
+        with pytest.raises(AuthRefused) as caught:
+            provider.complete(Callback(request=request, state=STATE, error=text))
+        assert caught.value.code == "issuer_refused"
+        assert code not in caught.value.reason and code not in str(caught.value)
+    with pytest.raises(AuthRefused) as caught:
+        provider.complete(Callback(request=request, state=STATE, error="access_denied"))
+    assert "access_denied" in caught.value.reason
+
+
+def test_a_claim_rule_cannot_name_a_registered_token_claim() -> None:
+    for claim in ("act", "act.sub", "scope", "client_id", "cnf", "may_act", "typ"):
+        with pytest.raises(AuthConfigError):
+            EvidenceRule.parse(
+                {"rule": "claim", "provider": "workos", "claim": claim, "values": ["x"]}
+            )

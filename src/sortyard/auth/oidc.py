@@ -211,6 +211,19 @@ _TOKEN_ERROR_CODES = frozenset(
     }
 )  # fmt: skip
 
+# The authorization endpoint's registered error codes (RFC 6749 4.1.2.1, OIDC Core 3.1.2.6,
+# RFC 9126 2.3, RFC 8707 2): the only values of a callback's `error` a refusal repeats. The
+# callback is the browser's, so its `error` is anyone's text, a pasted code or credential included.
+_CALLBACK_ERROR_CODES = frozenset(
+    {
+        "invalid_request", "unauthorized_client", "access_denied", "unsupported_response_type",
+        "invalid_scope", "server_error", "temporarily_unavailable", "interaction_required",
+        "login_required", "account_selection_required", "consent_required",
+        "invalid_request_uri", "invalid_request_object", "request_not_supported",
+        "request_uri_not_supported", "registration_not_supported", "invalid_target",
+    }
+)  # fmt: skip
+
 
 def _http_json(
     url: str, data: Mapping[str, str] | None = None, headers: Mapping[str, str] | None = None
@@ -411,7 +424,11 @@ class OidcProvider:
         if now - request.created_at > REQUEST_TTL:
             raise AuthRefused("expired", "the sign-in waited too long for its callback")
         if response.error:
-            raise AuthRefused("issuer_refused", f"the issuer answered {response.error[:80]!r}")
+            code = response.error if response.error in _CALLBACK_ERROR_CODES else None
+            raise AuthRefused(
+                "issuer_refused",
+                f"the issuer answered {code}" if code else "the issuer answered an error",
+            )
         if not response.code:
             raise AuthRefused("invalid_callback", "the callback carries no code")
         form = {

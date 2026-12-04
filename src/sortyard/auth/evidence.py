@@ -88,6 +88,9 @@ IDENTITY_CLAIMS = frozenset(
         "preferred_username", "profile", "picture", "website", "email", "email_verified",
         "gender", "birthdate", "zoneinfo", "locale", "phone_number",
         "phone_number_verified", "address", "updated_at",
+        # Registered token claims (RFC 8693 4, RFC 7800 3.1, RFC 9068 2.2): who acts, what
+        # the token may do and for whom; none says a second factor was presented.
+        "act", "may_act", "scope", "client_id", "cnf", "typ",
         # WorkOS's own token claims (organisation, roles, entitlements): a WorkOS issuer
         # behind a custom domain the adapter cannot recognise still has none of them taken
         # as evidence.
