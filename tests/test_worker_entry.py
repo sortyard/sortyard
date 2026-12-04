@@ -865,6 +865,75 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     assert "SECRET" not in log and "progress: ***" in log and "trace: ***" in log, log
 
 
+class _Printed:
+    """A container's log: what was written to it, as it was written."""
+
+    def __init__(self) -> None:
+        self.text, self.changed = "", threading.Event()
+
+    def write(self, text: str) -> None:
+        self.text += text
+        self.changed.set()
+
+    def flush(self) -> None:
+        pass
+
+
+def test_what_the_agent_command_prints_reaches_the_log_redacted_while_it_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A Job killed at its deadline keeps what the command printed until then: each piece
+    reaches the container's log as it comes, redacted, while the command still runs; a secret
+    printed in pieces is never printed in part (SY-REVIEW-VERDICT-RECORDED)."""
+    secret, go = "SECRET-VALUE-0123456789", tmp_path / "go"
+    command = (
+        "import os, pathlib, sys, time\n"
+        f"s = {secret!r}\n"
+        "print('progress: ' + s, flush=True)\n"
+        "sys.stderr.write('trace: ' + s[:7]); sys.stderr.flush()\n"
+        f"while not pathlib.Path({str(go)!r}).exists(): time.sleep(0.05)\n"
+        "sys.stderr.write(s[7:] + ' done\\n'); sys.stderr.flush()\n"
+    )
+    printed = _Printed()
+    log = entry._Log([secret], True, printed)
+    ran: list[tuple[int, str]] = []
+    runner = threading.Thread(
+        target=lambda: ran.append(
+            entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
+        )
+    )
+    runner.start()
+    try:
+        until = time.monotonic() + 30
+        while not {"progress: ***\n", "trace: "} <= {*_pieces(printed.text)}:
+            assert time.monotonic() < until, printed.text
+            printed.changed.clear()
+            printed.changed.wait(0.1)
+        # The command is still running: what it printed so far is in the log, redacted, and
+        # the part of the secret it has printed so far is held back.
+        assert not ran and "SECRET" not in printed.text, printed.text
+    finally:
+        go.touch()
+        runner.join(30)
+    log.close()
+    assert ran and ran[0][0] == 0
+    assert "SECRET" not in printed.text and "trace: *** done\n" in printed.text, printed.text
+    assert "progress: ***\n" in printed.text, printed.text
+
+
+def _pieces(text: str) -> list[str]:
+    """What of the two streams of the command above `text` shows, whichever came first."""
+    return [piece for piece in ("progress: ***\n", "trace: ") if piece in text]
+
+
+def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
+    printed = _Printed()
+    log = entry._Log(["SECRET-VALUE-0123456789"], False, printed)
+    log.stream().write(b"progress: anything\n")
+    log.close()
+    assert printed.text == "the agent command's output is withheld: not every secret was read\n"
+
+
 @pytest.mark.parametrize("missing", ["names", "files", "both"])
 def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     tmp_path: pathlib.Path, missing: str

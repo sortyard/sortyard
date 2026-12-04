@@ -100,6 +100,7 @@ result is written; the termination log unless set).
 from __future__ import annotations
 
 import base64
+import codecs
 import contextlib
 import ctypes
 import fcntl
@@ -143,7 +144,6 @@ SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
 # before redaction does not set it, and the verdict of its result is not kept.
 REDACTED = "redacted"
 TERMINATION_LOG = "/dev/termination-log"
-LOG_LIMIT = 1 << 20  # the end of what the agent command printed that its log keeps
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
@@ -998,21 +998,84 @@ class AttestedOutput:
         return answer
 
 
-class _Tail:
-    """The last `limit` bytes written to it: what the agent command printed, held back from the
-    container's log until the secrets in it are redacted (`agent`)."""
+class _Log:
+    """The container's log of what the agent command prints, written as it comes so that a Job
+    killed at its deadline keeps what came before: each piece with every secret this container
+    holds redacted (`hidden`), only an end that could be the start of a secret whose rest is yet
+    to come kept back until more comes on that stream or the command ends. Unless `complete`
+    (every secret was read) nothing of it is written (fail closed)."""
 
-    def __init__(self, limit: int = LOG_LIMIT) -> None:
-        self.data, self._limit = b"", limit
+    def __init__(self, hidden: Sequence[str], complete: bool, out: Any = None) -> None:
+        self._hidden, self._complete = hidden, complete
+        self._out = sys.stdout if out is None else out
+        self._forms = [form for value in hidden for form in _encodings(value)]
+        self._lock, self._streams = threading.Lock(), list[_Stream]()
+        if not complete:
+            self._emit("the agent command's output is withheld: not every secret was read\n")
+
+    def stream(self) -> _Stream:
+        """One stream of the command's (its output, its errors): what it holds back is its own,
+        so a piece of another stream written between never makes it whole or ends it."""
+        self._streams.append(stream := _Stream(self))
+        return stream
+
+    def _emit(self, text: str) -> None:
+        if text:
+            self._out.write(text)
+            self._out.flush()
+
+    def _put(self, stream: _Stream, data: bytes, final: bool = False) -> None:
+        if not self._complete:
+            return
+        with self._lock:
+            text = stream.pending + stream.decoder.decode(data, final=final).replace("\x00", "")
+            cut = len(text) if final else self._cut(text, self._started(text))
+            stream.pending = text[cut:]
+            self._emit(redact(text[:cut], self._hidden))
+
+    def _started(self, text: str) -> int:
+        """Where the end of `text` that could be the start of a secret begins."""
+        cut = len(text)
+        for form in self._forms:
+            for at in range(max(len(text) - len(form) + 1, 0), cut):
+                if text[at] == form[0] and form.startswith(text[at:]):
+                    cut = at
+                    break
+        return cut
+
+    def _cut(self, text: str, cut: int) -> int:
+        """`cut`, moved back until no secret in `text` runs across it: what is before it is
+        redacted as it would be in the whole text."""
+        moved = True
+        while moved and cut:
+            moved = False
+            for form in self._forms:
+                at = text.find(form, max(cut - len(form) + 1, 0))
+                if 0 <= at < cut < at + len(form):
+                    cut, moved = at, True
+        return cut
+
+    def close(self) -> None:
+        """What each stream held back, now that nothing more comes."""
+        for stream in self._streams:
+            self._put(stream, b"", final=True)
+
+
+class _Stream:
+    """One stream of what the agent command prints, written to its `_Log`."""
+
+    def __init__(self, log: _Log) -> None:
+        self.log, self.pending = log, ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def write(self, data: bytes) -> None:
-        self.data = (self.data + data)[-self._limit :]
+        self.log._put(self, data)
 
     def flush(self) -> None:
         pass
 
 
-def _drain(stream: Any, into: _Tail) -> threading.Thread:
+def _drain(stream: Any, into: _Stream) -> threading.Thread:
     """A thread copying `stream` into `into` until every holder of it has closed it."""
 
     def copy() -> None:
@@ -1026,15 +1089,15 @@ def _drain(stream: Any, into: _Tail) -> threading.Thread:
 
 
 def _run(
-    argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str], log: _Tail
+    argv: Sequence[str], text: str, cwd: pathlib.Path, env: dict[str, str], log: _Log
 ) -> tuple[int, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there or to its
-    standard error is kept in `log`, not printed: it can hold a secret the command was given,
-    so the caller prints it only once redacted; only the command's own pieces are its answer."""
-    with AttestedOutput(echo=log) as output:
+    standard error goes to `log`, which prints it redacted as it comes: it can hold a secret the
+    command was given; only the command's own pieces are its answer."""
+    with AttestedOutput(echo=log.stream()) as output:
         child = _start(argv, text, cwd, output.child_fd, env, stderr=subprocess.PIPE)
-        errors = _drain(child.stderr, log)
+        errors = _drain(child.stderr, log.stream())
         answer = output.collect(child)
     code = child.wait()
     errors.join(timeout=1)  # a process left holding the pipe cannot make this wait
@@ -1060,7 +1123,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     for option in (PR_SET_DUMPABLE, PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER):
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
-    status, answer, log = "127", "", _Tail()
+    status, answer = "127", ""
+    # What the command prints reaches the container's log as it comes, so that a Job killed at
+    # its deadline keeps it, but only redacted, and only when every secret was read: otherwise
+    # nothing of it does (fail closed).
+    log = _Log(*_secrets())
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
@@ -1075,14 +1142,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # every secret the launcher named was read (`_secrets`): otherwise the answer could
         # still hold one of them.
         hidden, redacted = _secrets()
-        # What the command printed reaches the container's log only redacted, and only when
-        # every secret was read: otherwise nothing of it does (fail closed).
-        if redacted:
-            printed = redact(log.data.decode(errors="replace").replace("\x00", ""), hidden)
-            sys.stdout.write(printed)
-        else:
-            sys.stdout.write("the agent command's output is withheld: not every secret was read\n")
-        sys.stdout.flush()
+        log.close()
         answer = redact_answer(answer, hidden, brief.get("recorded"))
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a
