@@ -1067,3 +1067,48 @@ def test_forged_tokens_naming_a_known_kid_do_not_fetch_freely(issuer: Issuer, cl
         assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
         assert issuer.fetches == 5
         clock.now += 30
+
+
+def test_keys_of_no_freshness_serve_no_waiter_that_resumes_later(issuer: Issuer) -> None:
+    for cache_control in ("max-age=0", "no-store, max-age=0", "no-cache, max-age=0"):
+        assert refused(resuming_after(issuer, cache_control, 120), issuer.sign(claims())) == (
+            "unknown_kid"
+        )
+        assert refused(resuming_after(issuer, cache_control, 2), issuer.sign(claims())) == (
+            "unknown_kid"
+        )
+        provider = resuming_after(issuer, cache_control, 0)
+        assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+
+
+def test_well_signed_tokens_refused_for_their_claims_do_not_fetch_freely(
+    issuer: Issuer, clock: Clock
+) -> None:
+    rejected = {
+        "expired": claims(exp=NOW - 600),
+        "wrong_audience": claims(aud="another-project"),
+        "wrong_issuer": claims(iss="https://securetoken.google.com/another-project"),
+        "no_second_factor": claims(firebase={"sign_in_provider": "password"}),
+    }
+    for cache_control in ("no-store", "no-cache"):
+        for reason, replayed in rejected.items():
+            issuer.fetches = 0
+
+            def fetch(url: str, cache_control: str = cache_control) -> Fetched:
+                return Fetched(issuer.fetch(url), {"Cache-Control": cache_control})
+
+            provider = TokenVerifyingProvider(
+                firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock
+            )
+            token = issuer.sign(claims())
+            assert provider.complete(token).principal.subject == "user-1"
+            assert issuer.fetches == 1
+            # One replayed token, signed by the key the set named: one fetch per interval.
+            token = issuer.sign(replayed)
+            for _ in range(10):
+                assert refused(provider, token) in {reason, "unknown_kid"}
+            assert issuer.fetches == 2
+            # A token that would be accepted still fetches its own.
+            assert provider.complete(issuer.sign(claims())).principal.subject == "user-1"
+            assert issuer.fetches == 3
+            clock.now += 30

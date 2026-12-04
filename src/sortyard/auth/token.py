@@ -369,6 +369,11 @@ def response_freshness(
     return freshness - initial_age, not no_reuse
 
 
+_AT_ONCE = 1.0
+"""How long after it arrives a response of no freshness (`max-age=0`) still serves the lookups
+it was fetched for: the one second of `Date`'s resolution, as `response_freshness` allows."""
+
+
 class KeySet:
     """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
 
@@ -391,10 +396,12 @@ class KeySet:
     `no-store` or `no-cache` any number of requests, forged or not, make at most one fetch
     at a time between them, and a valid one is always served by a fetch made for it, never
     held back by a forged one. A fetch for a `kid` the last fetched set did not name (a
-    rotation, or a forgery), or for a token that does not verify under the key that set gave
-    its `kid` (a forgery, or a key replaced under its `kid`), is in addition at most one per
-    `jwks_min_refetch_seconds`, a budget of its own that a token signed by a key the set
-    named never spends: so a forged token, whatever `kid` it names, does not fetch freely.
+    rotation, or a forgery), or for a token that would not be accepted under the key that set
+    gave its `kid` (a forgery, a key replaced under its `kid`, or a well-signed token refused
+    for its claims: expired, another audience...), is in addition at most one per
+    `jwks_min_refetch_seconds`, a budget of its own that only a token the set's key would
+    accept never spends: so a forged or replayed token, whatever `kid` it names, does not
+    fetch freely.
     After a fetch fails, none is made for `jwks_min_refetch_seconds`; only the issuer, not a
     token, makes a fetch fail.
 
@@ -428,14 +435,15 @@ class KeySet:
         self._done = 0  # fetches finished
         self._served: dict[str, dict[str, Any]] = {}  # the keys the latest finished fetch got
         self._served_at: float = 0.0  # when that fetch began
-        self._served_lifetime: float = 0.0  # and how long from then its keys live
+        self._served_until: float = 0.0  # and the monotonic reading they serve no lookup from
 
-    def _download(self, now: float) -> tuple[dict[str, dict[str, Any]], float, bool]:
+    def _download(self, now: float) -> tuple[dict[str, dict[str, Any]], float, bool, float]:
         """Fetch and read the set (no state touched, no lock held): its keys, their remaining
-        freshness and whether they may be reused, or an exception when it is unreachable, not
-        a key set, or stale when received."""
+        freshness, whether they may be reused and when (monotonic) it arrived, or an exception
+        when it is unreachable, not a key set, or stale when received."""
         response = self._fetch(self._config.jwks_url)
-        received, delay = self._wall(), self._clock() - now
+        received, arrived = self._wall(), self._clock()
+        delay = arrived - now
         if not isinstance(response, Fetched):
             response = Fetched(response)
         document = json.loads(response.body)
@@ -455,14 +463,14 @@ class KeySet:
             found = None
         if found is None or found[0] < 0:
             raise ValueError("stale when received")  # not even for this verification
-        return published, found[0], found[1]
+        return published, found[0], found[1], arrived
 
     def _refresh(self) -> None:
         """Make fetch number `_started` (the lock held on entry and on return, released while
         fetching). The keys, their time and their lifetime are published together, or none."""
         now = self._clock()
         number = self._started
-        outcome: tuple[dict[str, dict[str, Any]], float, bool] | None = None
+        outcome: tuple[dict[str, dict[str, Any]], float, bool, float] | None = None
         self._lock.release()
         try:
             try:
@@ -473,23 +481,28 @@ class KeySet:
             self._lock.acquire()
             if outcome is None:
                 self._failed_at, self._served = now, {}
-                self._served_at, self._served_lifetime = now, 0.0
+                self._served_at = self._served_until = now
             else:
-                published, remaining, reusable = outcome
+                published, remaining, reusable, arrived = outcome
                 self._keys, self._named, self._fetched_at = published, published, now
                 self._lifetime = remaining if reusable else 0.0
                 self._failed_at, self._served = None, published
                 # Its waiters are held to its freshness even when it may not be cached.
-                self._served_at, self._served_lifetime = now, remaining
+                self._served_at = now
+                # Keys of no freshness live only for the moment they arrive: Date's one-second
+                # resolution, as `response_freshness` allows them, and not a moment more.
+                self._served_until = now + remaining if remaining > 0 else arrived + _AT_ONCE
             self._done, self._fetching = number, False
             self._done_cv.notify_all()
 
     def get(
-        self, kid: str, signed: Callable[[dict[str, Any]], bool] | None = None
+        self, kid: str, accepted: Callable[[dict[str, Any]], bool] | None = None
     ) -> dict[str, Any] | None:
-        """The key for `kid`, or None. `signed` tells whether the token verifies under a key:
-        a lookup whose token does not verify under the last set's key for its `kid` spends
-        the unknown kids' budget, as a `kid` that set did not name does."""
+        """The key for `kid`, or None. `accepted` tells whether the token would be accepted
+        under a key, its signature and its claims: a lookup whose token would not be under
+        the last set's key for its `kid` (a forgery, or a well-signed token refused for its
+        claims, an expired one replayed) spends the unknown kids' budget, as a `kid` that set
+        did not name does."""
         with self._lock:
             now, wait = self._clock(), self._config.jwks_min_refetch_seconds
             recorded = (self._fetched_at, self._failed_at, self._unknown_at)
@@ -505,13 +518,14 @@ class KeySet:
                 return None
             # The first fetch to begin after this lookup arrived serves it.
             due = self._started + 1
-            # A kid the last set named, its token signed by that set's key for it, or the first
-            # fetch, needs no budget; any other may be a forgery's, and spends only the unknown
-            # kids' own (an empty set names none). The old key only spares a fetch's budget:
-            # the token is verified with the fetched key, never with it.
+            # A kid the last set named, its token accepted under that set's key for it (signature
+            # and claims), or the first fetch, needs no budget; any other may be a forgery's or
+            # a replay's, and spends only the unknown kids' own (an empty set names none). The
+            # old key only spares a fetch's budget: the token is verified with the fetched key,
+            # never with it.
             named = self._named
             if named is not None and (
-                kid not in named or (signed is not None and not signed(named[kid]))
+                kid not in named or (accepted is not None and not accepted(named[kid]))
             ):
                 if self._unknown_at is not None and now - self._unknown_at < wait:
                     return None
@@ -525,11 +539,11 @@ class KeySet:
             # Fetched after this lookup arrived, the keys serve it even when they may not be
             # reused; a lookup that arrives after the fetch began has them only while they
             # live. Keys serve no lookup past their freshness, cacheable or not, however long
-            # that lookup took to resume after the fetch (a freshness of 0: only at once).
-            if self._served_lifetime > 0:
-                elapsed = self._clock() - self._served_at
-                if not 0 <= elapsed < self._served_lifetime:
-                    return None
+            # that lookup took to resume after the fetch (a freshness of 0: only at once, within
+            # a second of the response's arrival, never a lookup resuming later).
+            resumed = self._clock()
+            if not self._served_at <= resumed < self._served_until:
+                return None
             return self._served.get(kid)
 
 
@@ -597,19 +611,25 @@ class TokenVerifyingProvider:
             raise AuthRefused(config.refused_issuers[issuer], f"issuer {issuer!r}")
         kid = token.header.get("kid")
 
-        def signed(candidate: dict[str, Any]) -> bool:
+        def accepted(candidate: dict[str, Any]) -> bool:
+            # Signed by that key *and* acceptable by its claims: an expired, wrong-audience or
+            # otherwise refused token, however well signed, is no reason to fetch freely.
             try:
                 jws.verify(token, alg, candidate)
+                self._assertion(token.claims, issuer)
             except AuthRefused:
                 return False
             return True
 
-        key = self._keys.get(kid, signed) if isinstance(kid, str) else None
+        key = self._keys.get(kid, accepted) if isinstance(kid, str) else None
         if key is None:
             raise AuthRefused("unknown_kid", f"kid {kid!r} is not in the issuer's key set")
         jws.verify(token, alg, key)
-        claims = token.claims
+        return self._assertion(token.claims, issuer)
 
+    def _assertion(self, claims: Mapping[str, Any], issuer: Any) -> Assertion:
+        """The token's claims checked (its signature already checked, or being checked)."""
+        config = self.config
         if issuer != config.issuer:
             raise AuthRefused("wrong_issuer", f"issuer {issuer!r}")
         audience = claims.get("aud")
