@@ -1252,8 +1252,9 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
                 b"Expecting value\0\x07 " % n + b"x" * 400
                 for n in range(40)
             ),
-            b"===== 41 failed in 3.2s =====",
-            b"FAILED after/the_summary.py::x - not a test",
+            b"41 failed in 3.2s",  # `-q`'s count, no rule: the summary ends here too
+            b"##[group]Run upload-report",
+            *(b"FAILED after/the_summary_%d.py::x - not a test" % n for n in range(30)),
             b"##[error]Process completed with exit code 1.",
         ]
     )
@@ -1283,6 +1284,10 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
         assert again is not None and again["detail"]["output"] == red["detail"]["output"]
         assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         assert w.calls("actions/get-job-for-workflow-run") == 1
+    # A `-q` summary has no closing rule: what follows it is not its tests, however many.
+    quiet = "=== short test summary info ===\nFAILED t.py::a - E\n1 failed in 1s\n"
+    found = check_output.failure(quiet + "FAILED other.py::x - not a test\n" * 30, [])
+    assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
 
 
 @requires_postgres

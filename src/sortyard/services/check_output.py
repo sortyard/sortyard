@@ -73,6 +73,7 @@ STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 SUMMARY_HEAD = re.compile(r"^=+ short test summary info =+$")
+SUMMARY_ENTRY = re.compile(r"^(FAILED|ERROR|SKIPPED|XFAIL|XPASS|PASSED) ")
 FAILED_TEST = re.compile(r"^FAILED ([^\s\[]+(?:\[.*?\])?)(?: - (.*))?$")
 STEP_FAILED = ("failure", "timed_out")
 LEAST = 1_000
@@ -207,9 +208,10 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     summary = False
     for raw in log.split("\n"):
         line = clean(STAMP.sub("", clean(raw)))
-        if line.startswith("="):  # pytest's section rules: the summary runs to the next
-            summary = bool(SUMMARY_HEAD.match(line))
-        elif summary and (found := FAILED_TEST.match(line)) and len(tests) < TESTS:
+        # The summary is its head's run of entry lines: any other line (a rule, `-q`'s plain
+        # count, the next step's output) ends it.
+        summary = bool(SUMMARY_HEAD.match(line)) or (summary and bool(SUMMARY_ENTRY.match(line)))
+        if summary and (found := FAILED_TEST.match(line)) and len(tests) < TESTS:
             tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
     named = [clean(step)[:LINE] for step in steps][:STEPS]
     return {"data": DATA, "failed_steps": named, "failed_tests": tests}
