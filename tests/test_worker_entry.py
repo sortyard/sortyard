@@ -525,6 +525,30 @@ def test_credential_shaped_text_in_a_verdict_is_masked_before_it_is_printed() ->
     assert result["findings"][0]["text"] == "saw ***"
 
 
+def test_credential_shaped_text_in_a_finding_key_is_masked_before_it_is_slugged() -> None:
+    """A finding's key is slugged, lower case and hyphens, which no credential pattern then
+    matches: the worker masks credential-shaped text in the key before slugging it, so the
+    result printed and written to the termination message never holds it (nor one whose cut
+    left only part of it)."""
+    token = "ghp_" + "A1b2" * 10
+    key = "x" * 70 + " " + token
+    found = {
+        "verdict": "findings",
+        "findings": [
+            {"key": f"leak {token}", "text": "a"},
+            {"key": "api_token=s3cr3tvalue", "text": "b"},
+            {"key": key, "text": "c"},
+        ],
+    }
+    result = entry._verdict(json.dumps(found), "a" * 40, None, True)
+    printed = json.dumps(result).lower()
+    assert "a1b2" not in printed and "s3cr3tvalue" not in printed
+    assert [f["key"] for f in result["findings"]][:2] == ["leak-redacted", "api-token-redacted"]
+    new = {"verdict": "verify", "fixed": {}, "evidence": ["ran"], "new": [found["findings"][0]]}
+    result = entry._verdict(json.dumps(new), "a" * 40, [], True)
+    assert result["new"][0]["key"] == "leak-redacted"
+
+
 def test_findings_not_marked_redacted_are_reported_with_nothing_they_said() -> None:
     """Findings from an answer whose secrets were not all redacted (an older launcher named
     none, or a named file could not be read) may hold one in a key or a text: the result is

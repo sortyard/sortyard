@@ -128,7 +128,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sortyard.lane.mask import masked
+from sortyard.lane.mask import MASK, masked
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -537,6 +537,19 @@ def _slug(key: str, limit: int | None = 80) -> str:
     return re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:limit]
 
 
+def _key_slug(key: str, limit: int | None = 80) -> str:
+    """`key` as `_slug` makes it, with text shaped like a credential (one the agent came by as it
+    ran, so it was never named to be redacted) masked as `redacted`: before slugging, while the
+    credential is as it was written (`ghp_...` slugs to what no pattern matches), and after, in
+    case slugging joined one, and before the cut, which could leave part of one unmatched. The
+    result is printed and written to the termination message before the lane masks anything."""
+
+    def hidden(text: str) -> str:
+        return str(masked(text)).replace(MASK, "-redacted-")
+
+    return _slug(hidden(_slug(hidden(key), None)), limit)
+
+
 def _fields(recorded: Any = None) -> set[str]:
     """The object names of an answer's last line that are no answer's own words: the fields the
     worker reads, and the recorded findings' keys a verify round's brief names."""
@@ -609,8 +622,8 @@ def _redact_said(
             # Slugged uncut, so that no cut leaves a piece of a secret behind.
             slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
             hidden = sorted({*values, *slugs}, key=len, reverse=True)
-            slugged = _slug(redact(node, values, "redacted"), None)
-            return _slug(redact(slugged, hidden, "redacted"), None)
+            slugged = _key_slug(redact(node, values, "redacted"), None)
+            return _key_slug(redact(slugged, hidden, "redacted"), None)
         node = redact(node, values)
         return WITHHELD if node in PROTOCOL.get(field, ()) else node
     if isinstance(node, (int, float)) and not isinstance(node, bool):
@@ -920,7 +933,7 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     `limit` characters, and its kind when that is one that blocks a verify round."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
-    slug = _slug(key) if isinstance(key, str) else ""
+    slug = _key_slug(key) if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": _no_surrogates(masked(text).strip()[:limit])}
