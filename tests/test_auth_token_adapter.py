@@ -1281,3 +1281,62 @@ def test_an_untrusted_token_s_signature_is_never_checked_under_the_cache_lock(
     seen.clear()
     clock.now += 1
     assert refused(provider, forge(token)) == "unknown_kid"
+
+
+def test_a_workos_issuer_on_an_authkit_domain_is_refused(issuer: Issuer, clock: Clock) -> None:
+    # WorkOS Connect and AuthKit advertise issuers on AuthKit domains; an issuer on a domain
+    # of its own whose keys WorkOS serves is WorkOS's too.
+    for iss, jwks_url in (
+        ("https://example.authkit.app", "https://example.authkit.app/oauth2/jwks"),
+        ("https://Example.AuthKit.app/", FIREBASE_JWKS_URL),
+        ("https://auth.example.test", "https://example.authkit.app/oauth2/jwks"),
+        ("https://auth.example.test", "https://api.workos.com/sso/jwks/client_1"),
+    ):
+        with pytest.raises(ConfigError, match=r"WorkOS.*refused"):
+            amr_adapter(issuer, clock, iss, jwks_url=jwks_url)
+
+
+def test_waiting_on_a_fetch_spends_no_unknown_kid_budget(issuer: Issuer, clock: Clock) -> None:
+    gate = GatedFetch(issuer, "max-age=600")
+    gate.gated = False
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=gate, clock=clock, monotonic=clock)
+    keys = provider._keys
+    assert keys.get("k1") is not None and issuer.fetches == 1
+    gate.gated = True
+    first = threading.Thread(target=keys.get, args=("x1",))
+    first.start()
+    assert gate.started.acquire(timeout=10)  # an unknown kid's fetch, slow
+    clock.now += 40  # past the interval while it is in flight
+    second = threading.Thread(target=keys.get, args=("x2",))
+    second.start()
+    time.sleep(0.3)  # waiting on the fetch in flight
+    clock.now += 20
+    gate.gated = False
+    gate.release.release()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    # The budget runs from when that fetch ended: the waiter does not fetch straight after it.
+    assert issuer.fetches == 2
+    clock.now += 29
+    assert keys.get("x3") is None and issuer.fetches == 2
+    clock.now += 1
+    assert keys.get("x3") is None and issuer.fetches == 3
+
+
+def test_a_slow_failed_fetch_leaves_its_full_cooldown(issuer: Issuer, clock: Clock) -> None:
+    calls: list[int] = []
+
+    def failing(url: str) -> Fetched:
+        calls.append(1)
+        clock.now += 60  # slower than the cooldown
+        raise OSError("unreachable")
+
+    provider = TokenVerifyingProvider(
+        firebase(PROJECT), fetch=failing, clock=clock, monotonic=clock
+    )
+    token = issuer.sign(claims())
+    assert refused(provider, token) == "unknown_kid" and len(calls) == 1
+    clock.now += 29
+    assert refused(provider, token) == "unknown_kid" and len(calls) == 1
+    clock.now += 1
+    assert refused(provider, token) == "unknown_kid" and len(calls) == 2

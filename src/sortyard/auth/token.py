@@ -91,10 +91,25 @@ GOOGLE_HOSTS = frozenset({"accounts.google.com"})
 # Temporary Access Pass shape) is one factor presented as two.
 ENTRA_FIRST_FACTORS = ("pwd", "rsa", "wia", "fido")
 # Providers whose second factor no claim of theirs reports: refused, never configured.
+WORKOS = "WorkOS reports no second factor in its tokens"
 UNREPORTABLE_HOSTS = {
-    "api.workos.com": "WorkOS reports no second factor in its tokens",
+    "api.workos.com": WORKOS,
     "token.actions.githubusercontent.com": "GitHub's tokens are for Actions workloads, not people",
 }
+# WorkOS Connect and AuthKit advertise issuers (and serve their key sets) on AuthKit domains.
+UNREPORTABLE_HOST_SUFFIXES = {".authkit.app": WORKOS}
+
+
+def _unreportable(host: str) -> str | None:
+    """Why an issuer or key-set host of a provider that reports no second factor is refused."""
+    if host in UNREPORTABLE_HOSTS:
+        return UNREPORTABLE_HOSTS[host]
+    for suffix, reason in UNREPORTABLE_HOST_SUFFIXES.items():
+        if host.endswith(suffix) or host == suffix[1:]:
+            return reason
+    return None
+
+
 AMR_CLAIM, AMR_MFA = "amr", "mfa"
 
 
@@ -191,9 +206,15 @@ class TokenConfig:
         return None
 
     def _check_providers(self) -> None:
-        host = _issuer_host(self.issuer)
-        if host in UNREPORTABLE_HOSTS:
-            raise ConfigError(f"issuer: {UNREPORTABLE_HOSTS[host]}; refused, never trusted")
+        # By the issuer's host, or the key set's: an issuer on a domain of its own whose
+        # tokens WorkOS signs is WorkOS's all the same.
+        for name, host in (
+            ("issuer", _issuer_host(self.issuer)),
+            ("jwks_url", _issuer_host(self.jwks_url)),
+        ):
+            reason = _unreportable(host)
+            if reason is not None:
+                raise ConfigError(f"{name}: {reason}; refused, never trusted")
         provider = self.amr_provider
         if provider is None:
             return
@@ -595,9 +616,10 @@ class KeySet:
             raise ValueError("stale when received")  # not even for this verification
         return published, found[0], found[1], arrived
 
-    def _refresh(self) -> None:
+    def _refresh(self, charged: bool) -> None:
         """Make fetch number `_started` (the lock held on entry and on return, released while
-        fetching). The keys, their time and their lifetime are published together, or none."""
+        fetching), `charged` to the unknown kids' budget or not. The keys, their time and
+        their lifetime are published together, or none."""
         now = self._clock()
         number = self._started
         outcome: tuple[dict[str, dict[str, Any]], float, bool, float] | None = None
@@ -609,8 +631,13 @@ class KeySet:
                 outcome = None
         finally:
             self._lock.acquire()
+            # The cooldowns run from when the fetch ended, not began: a fetch slower than the
+            # interval leaves its full cooldown after it all the same.
+            ended = self._clock()
+            if charged:
+                self._unknown_at = ended
             if outcome is None:
-                self._failed_at, self._served = now, {}
+                self._failed_at, self._served = ended, {}
                 self._served_at = self._served_until = now
             else:
                 published, remaining, reusable, arrived = outcome
@@ -629,12 +656,12 @@ class KeySet:
         self,
         kid: str,
         checked: tuple[dict[str, Any], bool] | None,
-        spent: bool,
         check: bool = False,
     ) -> dict[str, Any] | bool | _Check | None:
         """Whether a lookup may fetch (the lock held): its fresh key, or None when it is refused
         (a fetch failed lately, or the unknown kids' budget is spent), or True or False, may
-        fetch, having spent the unknown kids' budget or not, or a `_Check`: the token must
+        fetch, on the unknown kids' budget (still unspent: the caller spends it only when it
+        begins the fetch, never while it waits on another) or off it, or a `_Check`: the token must
         first be tried under the last set's key for its `kid`, which the caller does with the
         lock released, then asks again with `checked`, that key and whether it was accepted.
         A lookup is admitted on arrival and again before it begins any fetch, however long it
@@ -653,12 +680,12 @@ class KeySet:
             return None
         # A kid the last set named, its token accepted under that set's key for it (signature
         # and claims), or the first fetch, needs no budget; any other may be a forgery's or
-        # a replay's, and spends only the unknown kids' own (an empty set names none), once
-        # per lookup. The old key only spares a fetch's budget: the token is verified with the
-        # fetched key, never with it.
+        # a replay's, and spends only the unknown kids' own (an empty set names none). The
+        # old key only spares a fetch's budget: the token is verified with the fetched key,
+        # never with it.
         named = self._named
-        if spent or named is None:
-            return spent
+        if named is None:
+            return False
         if kid in named and checked is not None and checked[0] is not named[kid]:
             checked = None  # tried under a key the set no longer gives this kid
         if kid in named and check and checked is None:
@@ -666,7 +693,6 @@ class KeySet:
         if kid not in named or (checked is not None and not checked[1]):
             if self._unknown_at is not None and now - self._unknown_at < wait:
                 return None
-            self._unknown_at = now
             return True
         return False
 
@@ -681,11 +707,10 @@ class KeySet:
         with self._lock:
             # The first fetch to begin after this lookup arrived serves it.
             due = self._started + 1
-            spent = False  # whether this lookup has spent the unknown kids' budget
             # The last set's key for `kid` this lookup's token was tried under, and the verdict.
             checked: tuple[dict[str, Any], bool] | None = None
             while True:
-                admitted = self._admit(kid, checked, spent, accepted is not None)
+                admitted = self._admit(kid, checked, accepted is not None)
                 if admitted is None or isinstance(admitted, dict):
                     return admitted
                 if isinstance(admitted, _Check):
@@ -700,7 +725,6 @@ class KeySet:
                         self._lock.acquire()
                     checked = (candidate, verdict)
                     continue
-                spent = admitted
                 if self._fetching:
                     self._done_cv.wait()
                     if self._done >= due:
@@ -708,9 +732,13 @@ class KeySet:
                     continue
                 # Admitted again after every fetch it waited on: a fetch that finished while
                 # it waited may have left fresh keys, or failed, and those decide first.
+                # The unknown kids' budget is spent as the fetch begins, and its interval
+                # runs again from when the fetch ends: waiting spends none of it.
+                if admitted:
+                    self._unknown_at = self._clock()
                 self._started, self._fetching = self._started + 1, True
                 due = self._started
-                self._refresh()
+                self._refresh(charged=bool(admitted))
                 break
             # Fetched after this lookup arrived, the keys serve it even when they may not be
             # reused; a lookup that arrives after the fetch began has them only while they
