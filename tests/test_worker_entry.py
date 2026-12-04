@@ -33,6 +33,7 @@ from typing import Any
 
 import pytest
 
+from sortyard.lane import worker as lane_worker
 from sortyard.services import worker as entry
 from tests.worker_harness import (
     TOKEN,
@@ -502,16 +503,34 @@ def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> Non
     assert entry._verdict(json.dumps(said), "a" * 40) == {"outcome": "approved", "head": "a" * 40}
 
 
-def test_findings_not_marked_redacted_are_a_failed_result_that_says_none_of_them() -> None:
-    """Findings from an answer whose secrets were not all redacted (the launcher named none, or
-    a named file could not be read) may hold one in a key or a text: the result is printed and
-    written to the termination message, so it is a failed result that carries neither."""
-    said = {"verdict": "findings", "findings": [{"key": "leak hunter2", "text": "hunter2"}]}
-    with pytest.raises(entry.WorkerError, match="not reported") as raised:
-        entry._verdict(json.dumps(said), "a" * 40)
-    assert "hunter2" not in str(raised.value)
+def test_findings_not_marked_redacted_are_reported_with_nothing_they_said() -> None:
+    """Findings from an answer whose secrets were not all redacted (an older launcher named
+    none, or a named file could not be read) may hold one in a key or a text: the result is
+    printed and written to the termination message, so it carries neither. It is still a
+    findings result, not a failed Job: the review's outcome is not lost (nor a verify round's
+    new findings), and without the mark the kernel keeps no verdict from it."""
+    said = {
+        "verdict": "findings",
+        "findings": [
+            {"key": "leak hunter2", "text": "hunter2", "kind": "security"},
+            {"key": "other hunter2", "text": "hunter2 again"},
+        ],
+    }
+    result = entry._verdict(json.dumps(said), "a" * 40)
+    assert "hunter2" not in json.dumps(result) and entry.REDACTED not in result
+    assert (result["outcome"], result["finding"]) == ("findings", entry.WITHHELD)
+    assert [f["key"] for f in result["findings"]] == [entry.WITHHELD, f"{entry.WITHHELD}-2"]
+    assert result["findings"][0]["kind"] == "security"
+    kept = lane_worker.outcome_of("reviewing", json.dumps(result), 0.0)
+    assert kept is not None and kept["outcome"] == "findings"
+    assert "verdict" not in kept["detail"]
     marked = entry._verdict(json.dumps(said), "a" * 40, None, True)
-    assert marked["findings"] == [{"key": "leak-hunter2", "text": "hunter2"}]
+    assert marked["findings"][0] == {"key": "leak-hunter2", "text": "hunter2", "kind": "security"}
+    verify: dict[str, Any] = {"verdict": "verify", "fixed": {"old": True}, "evidence": ["ran"]}
+    verify["new"] = said["findings"]
+    reported = entry._verdict(json.dumps(verify), "a" * 40, ["old"])
+    assert reported["outcome"] == "findings" and "hunter2" not in json.dumps(reported)
+    assert [f["key"] for f in reported["new"]] == [entry.WITHHELD, f"{entry.WITHHELD}-2"]
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
@@ -2023,9 +2042,11 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"], True)
     assert (every["outcome"], every["fixed"]) == ("approved", "1")
     # Not marked redacted (no secret named, or a named file not read), new findings could show
-    # a secret, so none leaves: the result fails; with none new, what is fixed still reports.
-    with pytest.raises(entry.WorkerError, match="not every secret"):
-        entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    # a secret, so what they said is withheld; they are still reported, and so is what is fixed.
+    withheld = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
+    assert (withheld["outcome"], withheld["fixed"], len(withheld["new"])) == ("findings", "100", 3)
+    assert {f["text"] for f in withheld["new"]} == {entry.WITHHELD_TEXT}
+    assert withheld["new"][0]["kind"] == "security"
     bare_fixed = entry._verdict(verify_answer({"k1": True}, []), "a" * 40, ["k1"])
     assert (bare_fixed["outcome"], bare_fixed["new"]) == ("approved", [])
     assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"

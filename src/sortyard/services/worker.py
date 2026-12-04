@@ -714,7 +714,8 @@ def _verdict(
     keys of the recorded findings (a verify round's brief names them) it is a verify result.
     It carries `REDACTED` only when `redacted`: the answer had the secrets the launcher named
     removed from it (a launcher from before redaction names none). Otherwise an approve carries
-    its outcome alone, and findings are `WorkerError`: what they say could show a secret."""
+    its outcome alone, and findings are reported `_withheld`: what they say could show a secret,
+    but that there are findings is still the review's outcome."""
     lines = [line for line in answer.splitlines() if line.strip()]
     try:
         verdict = json.loads(lines[-1]) if lines else None
@@ -730,21 +731,13 @@ def _verdict(
         return _approval(verdict, head, redacted)
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept = _unique([_finding(finding, TEXT_LIMIT) for finding in findings], ())
-    if not redacted:
-        # A finding's key and text are what the answer said, and the result is printed and
-        # written to the termination message: with a secret the launcher named not redacted
-        # (none named, or a file not read) they could show it, so none leaves (fail closed).
-        raise WorkerError(
-            "the review has findings, but not every secret the agent held was redacted from "
-            "its answer: they are not reported"
-        )
+    kept = _unique([_withheld(_finding(f, TEXT_LIMIT), redacted) for f in findings], ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
-        REDACTED: True,
+        **({REDACTED: True} if redacted else {}),
     }
 
     def fits() -> bool:
@@ -831,6 +824,24 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     return kept
 
 
+# What a finding of an answer not marked redacted says in its result (`_withheld`).
+WITHHELD_TEXT = (
+    "withheld: not every secret the agent held was redacted from the review's answer, so what "
+    "this finding said is not reported"
+)
+
+
+def _withheld(finding: dict[str, str], redacted: bool) -> dict[str, str]:
+    """`finding` as the result carries it: when the answer was not marked `redacted` (a launcher
+    from before redaction named no secret, or a named file was not read) its key and text are
+    what the answer said and could show a secret, and the result is printed and written to the
+    termination message, so they are withheld (fail closed); its kind, a protocol word, is kept.
+    The review's outcome is still findings: they are not lost to a failed Job."""
+    if redacted:
+        return finding
+    return {**finding, "key": WITHHELD, "text": WITHHELD_TEXT}
+
+
 def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
@@ -865,21 +876,18 @@ def _verified(
     that find no slot are counted in `dropped` and in the last slot, which blocks too (the
     item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
     The item workflow judges it. Not `redacted` (a secret the launcher named was not removed
-    from the answer, or none was named), new findings are `WorkerError`, as a full review's are:
-    their keys and text are what the answer said, and could show a secret (fail closed)."""
+    from the answer, or none was named), new findings are reported `_withheld`, as a full
+    review's are: their keys and text are what the answer said, and could show a secret."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
     if not isinstance(new, list):
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
-    if new and not redacted:
-        raise WorkerError(
-            "the verify answer has new findings, but not every secret the agent held was "
-            "redacted from it: they are not reported"
-        )
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    found = sorted((_finding(f, TEXT_LIMIT) for f in new), key=lambda f: "kind" not in f)
+    found = sorted(
+        (_withheld(_finding(f, TEXT_LIMIT), redacted) for f in new), key=lambda f: "kind" not in f
+    )
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
