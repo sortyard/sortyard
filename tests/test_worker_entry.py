@@ -1268,6 +1268,27 @@ def test_a_numeric_credential_in_a_secret_file_is_inventoried() -> None:
     assert "8675309112233" in entry._pieces(json.dumps({"pin": 8675309112233, "f": 1.5}))
 
 
+def test_a_lone_surrogate_in_a_credentials_file_does_not_stop_the_worker(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A readable JSON credentials file whose string escapes a lone surrogate is inventoried
+    (the file is complete) and its log and answer are prepared: what lies on either side of the
+    surrogate is redacted, in every form."""
+    credential = tmp_path / "credentials.json"
+    credential.write_text('{"token": "sk-oauth-SECRET-head\\ud800sk-tail-SECRET"}')
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(credential)]))
+    hidden, complete = entry._secrets()
+    assert complete and {"sk-oauth-SECRET-head", "sk-tail-SECRET"} <= set(hidden)
+    printed = _Printed()
+    log = entry._Log(hidden, complete, printed)
+    stream = log.stream()
+    log._put(stream, b"saw sk-oauth-SECRET-head and sk-tail-SECRET\n", final=True)
+    assert "SECRET" not in printed.text and "saw ***" in printed.text, printed.text
+    answer = entry.redact_answer("token sk-oauth-SECRET-head\n", hidden)
+    assert "SECRET" not in answer
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays

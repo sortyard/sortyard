@@ -220,7 +220,11 @@ def _pieces(value: str) -> set[str]:
     while stack:
         node = stack.pop()
         if isinstance(node, str):
-            found |= {node.strip(), *(line.strip() for line in node.splitlines())}
+            # A lone surrogate (escaped JSON can give one) is never in what is printed as
+            # UTF-8, so what lies on either side of it is redacted on its own too.
+            runs = re.split("[\ud800-\udfff]", node) if _no_surrogates(node) != node else []
+            for part in (node, *runs):
+                found |= {part.strip(), *(line.strip() for line in part.splitlines())}
         elif isinstance(node, (int, float)) and not isinstance(node, bool):
             # A numeric credential, as JSON writes it and as text shows it.
             found |= {json.dumps(node), str(node)}
@@ -262,12 +266,14 @@ def _encodings(value: str) -> list[str]:
     hex, and base64 (standard and URL-safe) at each of its three alignments, so that a secret
     inside a larger encoded text (an `Authorization: Basic` header) is found too. An aligned
     form keeps only the characters the secret alone decides."""
-    raw = value.encode()
+    # A lone surrogate in a credentials file's string (escaped JSON can give one) has no UTF-8
+    # form: it is encoded as a surrogate's bytes would be, so that reading the file never fails.
+    raw = value.encode("utf-8", "surrogatepass")
     forms = [
         value,
         json.dumps(value)[1:-1],
         json.dumps(value, ensure_ascii=False)[1:-1],
-        urllib.parse.quote(value, safe=""),
+        urllib.parse.quote(raw, safe=""),
         raw.hex(),
         raw.hex().upper(),
     ]
