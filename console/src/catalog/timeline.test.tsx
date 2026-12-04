@@ -220,3 +220,36 @@ test("a component asking for another catalog keeps its @catalogId and is not ren
   );
   expect(container.textContent).not.toContain("foreign");
 });
+
+test("a body bound to a list of strings shows one per line; an empty list is not recorded", () => {
+  const V = "1.0";
+  const { container } = render(
+    <Surfaces
+      messages={[
+        { version: V, createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+        {
+          version: V,
+          updateComponents: {
+            surfaceId: "s",
+            components: [
+              {
+                id: "root",
+                component: "Timeline",
+                entries: [
+                  { title: "Checked", status: "done", body: { "@path": "/v/checked" } },
+                  { title: "Evidence", status: "done", body: { "@path": "/v/evidence" } },
+                ],
+              },
+            ],
+          },
+        },
+        { version: V, updateDataModel: { surfaceId: "s", path: "/", value: { v: { checked: ["tests pass", "<b>x</b>"], evidence: [] } } } },
+      ]}
+    />,
+  );
+  const [checked, evidence] = entriesOf(container);
+  open(checked);
+  expect(checked.querySelector("[data-slot=code-block] pre code")!.textContent).toBe("tests pass\n<b>x</b>");
+  expect(checked.querySelector("b")).toBeNull();
+  expect(evidence.textContent).toContain("body: not recorded");
+});

@@ -1,0 +1,64 @@
+{
+  "id": "item",
+  "title": "Item",
+  "spec": {
+    "route": "/items/{item_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "item", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "item",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "review", "findings", "transitions"]},
+            {"id": "title", "component": "Heading", "text": {"@path": "/item/title"}, "level": 1},
+            {
+              "id": "review",
+              "component": "Timeline",
+              "entries": [
+                {
+                  "title": "Review verdict",
+                  "status": "done",
+                  "fields": [
+                    {"label": "Verdict", "value": {"@path": "/item/review_verdict/verdict"}},
+                    {"label": "Reviewer provider", "value": {"@path": "/item/review_verdict/reviewer/provider"}},
+                    {"label": "Reviewer model", "value": {"@path": "/item/review_verdict/reviewer/model"}},
+                    {"label": "Source", "value": {"@path": "/item/review_verdict/source"}},
+                    {"label": "Entries dropped", "value": {"@path": "/item/review_verdict/dropped"}}
+                  ]
+                },
+                {"title": "Checked", "status": "done", "body": {"@path": "/item/review_verdict/checked"}},
+                {"title": "Evidence", "status": "done", "body": {"@path": "/item/review_verdict/evidence"}}
+              ]
+            },
+            {
+              "id": "findings",
+              "component": "Table",
+              "rows": {"@path": "/item/review_verdict/findings"},
+              "columns": [
+                {"key": "key", "header": "Finding", "kind": "text"},
+                {"key": "kind", "header": "Kind", "kind": "text"},
+                {"key": "text", "header": "Text", "kind": "text"}
+              ],
+              "empty": "No review findings"
+            },
+            {
+              "id": "transitions",
+              "component": "Table",
+              "rows": {"@path": "/timeline/items"},
+              "columns": [
+                {"key": "seq", "header": "Ledger position", "kind": "count"},
+                {"key": "ts", "header": "Recorded", "kind": "age"}
+              ],
+              "empty": "No transitions yet"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {"path": "/item", "operation": "getItem", "params": {"item_id": "{item_id}"}, "refresh_seconds": 30},
+      {"path": "/timeline", "operation": "getItemTimeline", "params": {"item_id": "{item_id}"}, "refresh_seconds": 30}
+    ]
+  }
+}

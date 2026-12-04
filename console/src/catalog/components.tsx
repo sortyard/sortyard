@@ -399,6 +399,9 @@ function bodyText(v: unknown): string {
   return out;
 }
 
+// A body bound to a list of strings (a review's checked or evidence) is shown one per line.
+const bodyOf = (v: unknown): unknown => (Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join("\n") : v);
+
 function TimelineField({ field }: { field: Resolved }) {
   // `value` is Text or Url: an http/https address is the Url form and links; anything else is Text,
   // inert. `url` is a Url and is shown in place of the value when recorded. Either way the shown
@@ -432,8 +435,9 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
   const ended = literal(entry.ended_at) !== "";
   const took = duration(entry.started_at, entry.ended_at);
   const fields = (Array.isArray(entry.fields) ? entry.fields : []).map(asObject);
-  const hasBody = literal(entry.body) !== "";
-  const formatted = useMemo(() => (expanded ? bodyText(entry.body) : ""), [expanded, entry.body]);
+  const body = useMemo(() => bodyOf(entry.body), [entry.body]);
+  const hasBody = literal(body) !== "";
+  const formatted = useMemo(() => (expanded ? bodyText(body) : ""), [expanded, body]);
   const line = (
     <TraceLine status={entry.status === "running" || entry.status === "error" || entry.status === "pending" ? entry.status : undefined}>
       <Badge variant={status.variant} className={status.cls}>
@@ -479,7 +483,7 @@ function TimelineEntry({ entry }: { entry: Resolved }) {
       <div data-slot="trace-collapsible-content" data-state={expanded ? "open" : "closed"} hidden={!expanded} className="mt-2 mb-1 ml-1 min-w-0">
         <CodeBlock size="sm">
           <CodeBlockContent wrap>
-            <InertText value={expanded ? formatted : entry.body} />
+            <InertText value={expanded ? formatted : body} />
           </CodeBlockContent>
         </CodeBlock>
       </div>

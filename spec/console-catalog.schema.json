@@ -336,7 +336,7 @@
     },
     "Timeline": {
       "type": "object",
-      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block; a body that resolves to a list of strings is shown one per line. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
       "required": [
         "id",
         "component",
