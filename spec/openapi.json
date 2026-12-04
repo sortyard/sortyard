@@ -16916,7 +16916,7 @@
                             ]
                           },
                           "cause": {
-                            "description": "What moved the item into this stay (start, outcome, decision or request).",
+                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out) or rounds (its round limit was reached).",
                             "type": "string"
                           },
                           "entered_at": {

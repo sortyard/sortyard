@@ -12,6 +12,7 @@ import ast
 import asyncio
 import functools
 import itertools
+import json
 import pathlib
 import re
 from collections.abc import Iterator
@@ -265,6 +266,71 @@ def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attemp
     assert api.ws("GET", "/items/OTHER/runs", "admin").status == 200
     assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
     assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
+
+
+# Credential values a failed check printed into its job log: none is returned as printed.
+_PRINTED = (
+    "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+    "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+    "AKIA" + "IOSFODNN7EXAMPLE",
+    "hunter2-printed",
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+)
+
+
+@requires_postgres
+def test_an_items_runs_mask_credentials_a_failed_check_printed_into_its_output(api: Api) -> None:
+    """A red CI stay's detail carries what the failed checks said (detail.output, a job log);
+    a credential a check printed there is masked in listItemRuns, the rest of the log kept."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="LOG", project="proj-a", title="Leaky log")
+    token, pat, aws, password, jwt = _PRINTED
+    log = (
+        "##[group]Run ./deploy.sh\n"
+        f"+ git clone https://x-access-token:{token}@github.com/o/r\n"
+        f"curl -H 'Authorization: Bearer {jwt}' https://api.example\n"
+        f"export GH_PAT={pat}\n"
+        f"AWS_ACCESS_KEY_ID={aws}\n"
+        f"DB_PASSWORD={password} psql -c 'select 1'\n"
+        "AssertionError: expected 3, got 4\n"
+    )
+    red = {
+        "finding": "checks failed: ci",
+        "failed": ["ci"],
+        "output": {"ci": {"summary": f"token {token} rejected", "log": log}},
+    }
+    declared = shipped().state("building")
+    ledger.record(
+        {
+            "item": "LOG",
+            "tenant": WS,
+            "sequence": 1,
+            "state": "building",
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": datetime(2026, 12, 1, 9, 0, tzinfo=UTC).isoformat(),
+            "from_state": None,
+            "from_kind": None,
+            "cause": "start",
+            "detail": red,
+        }
+    )
+    reply = api.ws("GET", "/items/LOG/runs", "viewer")
+    assert reply.status == 200, reply.body
+    (run,) = reply.body["items"]
+    returned = json.dumps(run["detail"])
+    for printed in _PRINTED:
+        assert printed not in returned, (printed, run["detail"])
+    assert run["detail"]["finding"] == "checks failed: ci"
+    assert run["detail"]["failed"] == ["ci"]
+    said = run["detail"]["output"]["ci"]
+    assert said["summary"] == "token *** rejected"
+    assert "AssertionError: expected 3, got 4" in said["log"]
+    assert "##[group]Run ./deploy.sh" in said["log"]
+    assert "AWS_ACCESS_KEY_ID=***" in said["log"]
 
 
 def item_state(api: Api) -> tuple[Any, ...]:
