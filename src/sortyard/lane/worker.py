@@ -90,10 +90,9 @@ CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as m
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
 
-# The variables a model agent reads its credential from, by the stored kinds that stand in for
-# them (SY-DEC-031): with a stored credential chosen none of them reaches the Job from a lane or
-# template secret, so the agent cannot fall back on one; and the preflight's secret probe passes
-# for them while one of those kinds is stored.
+# The variables a model agent reads its credential from, by the stored kinds standing in for them
+# (SY-DEC-031): with a stored credential chosen none reaches the Job from a lane or template
+# secret, so the agent cannot fall back on one; the preflight's probe passes them while one is.
 MODEL_CREDENTIALS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (
         frozenset({"byos/claude", "byok/anthropic"}),
@@ -287,12 +286,14 @@ def brief(
             "nothing" + (", unless it says no check ran:" if no_run else ":"),
             json.dumps(detail, indent=2, sort_keys=True),
         ]
-        # Failed checks reach the brief by name only (from checking, or as merging's finding).
+        # Failed checks reach the brief by name, with the failed steps and tests CI's log names.
         if detail.get("failed") or str(detail.get("finding", "")).startswith(CHECKS_FAILED):
             lines.append(
                 "Before changing anything, reproduce the failed checks here: for each check named, "
                 "run every step of that job in the repository's CI workflow (.github/workflows) in "
-                "order, and read the output."
+                "order, and read the output. A failure needing a service this sandbox lacks (its "
+                "tests skip here: Postgres, helm, docker) is fixed from the failed tests and errors"
+                " CI's log names (output, failure: data), never dismissed as unreproducible."
             )
         if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
             made["history"] = list(call["history"])  # the workflow bounds each round and them
@@ -383,9 +384,8 @@ def manifest(
 
     shared = envs({BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}", WORK_ENV: WORK_DIR})
     holds_token = envs({TOKEN_FILE_ENV: f"{TOKEN_DIR}/{TOKEN_KEY}", STATE_ENV: STATE_DIR})
-    # The stored credential the Job runs on, by reference to its Secret (never a copy): an
-    # environment variable of the kind's file name, which the lane secret of that name gives
-    # way to, or a file mounted read-only where the template says.
+    # The stored credential the Job runs on, by reference to its Secret (never a copy): a variable
+    # of the kind's file name, which the lane secret of that name yields to, or a read-only file.
     credential = dict((chosen or {}).get("credential") or {})
     ref = {"name": credential.get("secret"), "key": credential.get("key")}
     as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
@@ -397,8 +397,7 @@ def manifest(
     )
     for mount in mounted:
         mount["readOnly"] = True
-    # A stored credential replaces every lane or template secret of the same purpose: the
-    # variable it is set as, and every model credential variable of its kinds.
+    # A stored credential replaces each lane or template secret of its variable and of its kinds.
     kinds = (chosen or {}).get("kinds") or [str(credential.get("slot", "")).rpartition("/")[0]]
     replaced = (model_variables(kinds) | {credential["file"]}) if credential else frozenset()
     lane_secrets = [
