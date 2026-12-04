@@ -11,7 +11,8 @@ Firebase Auth (`firebase()`) is the worked example: ID tokens only (issuer
 `https://session.firebase.google.com/<project>`, is refused by name), the factor in
 `firebase.sign_in_second_factor`, and Identity Platform tenants from `firebase.tenant`: a
 tenant not in the trusted list is refused, and the tenant is folded into the principal's issuer
-(`<issuer>#<tenant>`) so the same `sub` in two tenants is two principals.
+(`<issuer>#<tenant>`) so the same `sub` in two tenants is two principals. No configured issuer
+may contain `#`, so a tenant-qualified issuer is never another configuration's plain one.
 
 Settings (`from_settings`): `SORTYARD_AUTH_TOKEN_PRESET=firebase` with
 `SORTYARD_AUTH_FIREBASE_PROJECT`; or, for any issuer, `SORTYARD_AUTH_TOKEN_ISSUER`,
@@ -28,6 +29,7 @@ tokens must carry the audience as a string, `iat` and `auth_time`.
 
 from __future__ import annotations
 
+import email.utils
 import json
 import math
 import os
@@ -63,7 +65,18 @@ FIREBASE_TENANT_CLAIM = "firebase.tenant"
 FIREBASE_SECOND_FACTOR_CLAIM = "firebase.sign_in_second_factor"
 PREFIX = "SORTYARD_AUTH_TOKEN_"
 
-Fetch = Callable[[str], bytes]
+
+@dataclass(frozen=True)
+class Fetched:
+    """A key-set response: its body and the HTTP headers that say how long it may be cached."""
+
+    body: bytes
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+# A fetch returns the body alone (no cache headers: the configured lifetime applies) or with
+# its headers.
+Fetch = Callable[[str], "bytes | Fetched"]
 
 
 class ConfigError(ValueError):
@@ -100,6 +113,11 @@ class TokenConfig:
                 raise ConfigError(f"{name} is required")
         if not self.jwks_url.startswith("https://"):
             raise ConfigError("jwks_url must be https")
+        # `#` separates the issuer from the tenant in a principal's issuer (`<issuer>#<tenant>`):
+        # an issuer holding one could name another issuer's tenant, so none may (an OpenID
+        # issuer has no fragment either).
+        if "#" in self.issuer:
+            raise ConfigError("issuer: an issuer identifier may not contain '#'")
         if not self.algorithms:
             raise ConfigError("algorithms: the allow-list is empty")
         unsupported = sorted(set(self.algorithms) - jws.SUPPORTED)
@@ -209,22 +227,62 @@ class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_HttpsOnlyRedirects)
 
 
-def _fetch(url: str) -> bytes:
+def _fetch(url: str) -> Fetched:
     if urllib.parse.urlsplit(url).scheme.lower() != "https":
         raise ValueError("the key set is fetched over https only")
     request = urllib.request.Request(url, headers={"User-Agent": "sortyard-auth"})
     with _OPENER.open(request, timeout=10) as response:
         body: bytes = response.read(1 << 20)
-        return body
+        headers = {
+            name: ", ".join(response.headers.get_all(name) or ())
+            for name in ("Cache-Control", "Age", "Expires", "Date")
+            if response.headers.get(name) is not None
+        }
+        return Fetched(body, headers)
+
+
+def _seconds(value: str) -> int | None:
+    value = value.strip().strip('"')
+    return int(value) if value.isascii() and value.isdigit() else None
+
+
+def response_lifetime(headers: Mapping[str, str]) -> float | None:
+    """How long the response may be used, from its headers (RFC 9111 §4.2.1, a private cache):
+    `no-store` or `no-cache` is 0, else `max-age` less `Age`, else `Expires` less `Date`. A
+    directive that cannot be read is 0, never longer. None: the headers say nothing."""
+    found = {name.lower(): value for name, value in headers.items()}
+    directives: dict[str, str | None] = {}
+    for part in found.get("cache-control", "").split(","):
+        name, _, value = part.partition("=")
+        if name.strip():
+            directives.setdefault(name.strip().lower(), value if "=" in part else None)
+    if "no-store" in directives or "no-cache" in directives:
+        return 0.0
+    age = _seconds(found.get("age", "0")) or 0
+    if "max-age" in directives:
+        max_age = _seconds(directives["max-age"] or "")
+        return 0.0 if max_age is None else float(max(0, max_age - age))
+    if "expires" in found:
+        try:
+            expires = email.utils.parsedate_to_datetime(found["expires"])
+            date = email.utils.parsedate_to_datetime(found.get("date", ""))
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+        if expires.tzinfo is None or date.tzinfo is None:
+            return 0.0
+        return max(0.0, (expires - date).total_seconds() - age)
+    return None
 
 
 class KeySet:
     """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
 
-    Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, never
-    longer: when the set cannot be fetched again by then (unreachable, not a key set), the old
-    keys are dropped and every token is refused until a fetch succeeds. Fetches, successful or
-    not, are at most one per `jwks_min_refetch_seconds`.
+    Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, or for
+    less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), never
+    longer: keys fetched for a verification serve that verification even when the issuer says
+    not to cache them, and none after. When the set cannot be fetched again by then
+    (unreachable, not a key set), the old keys are dropped and every token is refused until a
+    fetch succeeds. Fetches, successful or not, are at most one per `jwks_min_refetch_seconds`.
 
     Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
     would make old keys look fresh and a throttled fetch look recent. A clock that still reads
@@ -236,13 +294,17 @@ class KeySet:
         self._config, self._fetch, self._clock = config, fetch, clock
         self._keys: dict[str, dict[str, Any]] = {}
         self._fetched_at: float | None = None  # the last successful fetch
+        self._lifetime: float = float(config.jwks_max_age_seconds)  # how long it is trusted
         self._attempted_at: float | None = None  # the last fetch, successful or not
         self._lock = threading.Lock()
 
     def _refresh(self, now: float) -> None:
         self._attempted_at = now
         try:
-            document = json.loads(self._fetch(self._config.jwks_url))
+            response = self._fetch(self._config.jwks_url)
+            if not isinstance(response, Fetched):
+                response = Fetched(response)
+            document = json.loads(response.body)
         except Exception:  # unreachable or not JSON: the keys we had age out as they would
             return
         keys = document.get("keys") if isinstance(document, dict) else None
@@ -254,22 +316,27 @@ class KeySet:
             if isinstance(key, dict) and isinstance(key.get("kid"), str)
         }
         self._fetched_at = now
+        lifetime = response_lifetime(response.headers)
+        self._lifetime = float(self._config.jwks_max_age_seconds)
+        if lifetime is not None:
+            self._lifetime = min(self._lifetime, lifetime)
 
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
             now, config = self._clock(), self._config
             if any(t is not None and now < t for t in (self._fetched_at, self._attempted_at)):
                 self._keys, self._fetched_at, self._attempted_at = {}, None, None
-            stale = (
-                self._fetched_at is None or now - self._fetched_at >= config.jwks_max_age_seconds
-            )
+            stale = self._fetched_at is None or now - self._fetched_at >= self._lifetime
             may_fetch = (
                 self._attempted_at is None
                 or now - self._attempted_at >= config.jwks_min_refetch_seconds
             )
             if may_fetch and (stale or kid not in self._keys):
                 self._refresh(now)
-            if self._fetched_at is None or now - self._fetched_at >= config.jwks_max_age_seconds:
+            # Fetched just now, the keys serve this verification whatever their lifetime.
+            if self._fetched_at is None or (
+                self._fetched_at != now and now - self._fetched_at >= self._lifetime
+            ):
                 self._keys = {}
             return self._keys.get(kid)
 

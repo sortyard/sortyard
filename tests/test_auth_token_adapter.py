@@ -24,10 +24,12 @@ from sortyard.auth import AuthRefused, NotInteractive
 from sortyard.auth.token import (
     FIREBASE_JWKS_URL,
     ConfigError,
+    Fetched,
     TokenConfig,
     TokenVerifyingProvider,
     config_from_settings,
     firebase,
+    response_lifetime,
 )
 
 NOW = 1_800_000_000.0
@@ -531,3 +533,78 @@ def test_a_key_set_clock_that_goes_back_drops_the_keys(issuer: Issuer, clock: Cl
     clock.now -= 7200
     assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
     assert issuer.fetches == 2
+
+
+def test_an_issuer_cannot_name_another_issuer_s_tenant() -> None:
+    # A tenant-qualified principal's issuer is `<issuer>#<tenant>`: an issuer with a `#` in it
+    # would give its own principals that issuer, so it is refused, however configured.
+    generic = {
+        "SORTYARD_AUTH_TOKEN_ISSUER": "https://issuer.example#tenant-a",
+        "SORTYARD_AUTH_TOKEN_AUDIENCE": "sortyard",
+        "SORTYARD_AUTH_TOKEN_JWKS_URL": "https://issuer.example/jwks",
+        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "mfa_method",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "otp",
+    }
+    with pytest.raises(ConfigError, match="#"):
+        config_from_settings(generic)
+    with pytest.raises(ConfigError):
+        TokenConfig(
+            issuer=f"{ISSUER}#tenant-a",
+            audience=PROJECT,
+            jwks_url="https://issuer.example/jwks",
+            algorithms=("RS256",),
+            second_factor_claim="mfa_method",
+            second_factor_values=("otp",),
+        )
+    with pytest.raises(ConfigError):
+        firebase(f"{PROJECT}#tenant-a")
+
+
+def test_the_key_set_response_s_cache_lifetime_is_honoured(issuer: Issuer, clock: Clock) -> None:
+    headers: dict[str, str] = {"Cache-Control": "public, max-age=600, must-revalidate"}
+
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), dict(headers))
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+    def fresh(kid: str = "k1") -> str:
+        return issuer.sign(
+            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120), kid=kid
+        )
+
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    # Ten minutes is all the issuer allowed, under the configured hour: k1 is retired then.
+    clock.now += 600
+    assert refused(provider, fresh()) == "unknown_kid"
+    assert issuer.fetches == 2
+    # An issuer that says not to cache: the keys serve the verification they were fetched for,
+    # and none after (a fetch again within the minimum interval is not made).
+    headers = {"Cache-Control": "no-cache"}
+    clock.now += 600
+    assert provider.complete(fresh("k2")).principal.subject == "user-1"
+    clock.now += 1
+    assert refused(provider, fresh("k2")) == "unknown_kid"
+    assert issuer.fetches == 3
+    clock.now += 30
+    assert provider.complete(fresh("k2")).principal.subject == "user-1"
+
+
+def test_cache_headers_only_ever_shorten_the_lifetime() -> None:
+    assert response_lifetime({}) is None
+    assert response_lifetime({"cache-control": "public, max-age=600"}) == 600
+    assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100"}) == 500
+    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "100"}) == 0
+    assert response_lifetime({"Cache-Control": "no-store"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=600, no-cache"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=ten"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=-1"}) == 0
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    assert response_lifetime({"Date": date, "Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == 300
+    assert response_lifetime({"Expires": "Wed, 01 Jan 2031 00:05:00 GMT"}) == 0  # no Date
+    assert response_lifetime({"Date": date, "Expires": "0"}) == 0
+    # The configured lifetime caps a longer one (checked in KeySet: min of the two).
+    assert response_lifetime({"Cache-Control": "max-age=999999"}) == 999999
