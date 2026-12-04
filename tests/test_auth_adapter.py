@@ -327,13 +327,25 @@ def test_oidc_workos_refuses_every_token_under_every_rule(issuer: Issuer) -> Non
         MFA,
         KINDS,
         ACR,
-        {"rule": "claim", "claim": "email_verified", "values": ["True", "true"]},
         {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]},
     ):
-        for claims in tokens:
+        for claims in (*tokens, {"amr": "not a list"}):
             error = refused(adapter(issuer, {**rule, "provider": "workos"}), issuer, claims)
             assert error.code == "second_factor_missing"
             assert "WorkOS" in error.reason
+
+
+@pytest.mark.parametrize(
+    "name", ["email_verified", "email", "sub", "phone_number_verified", "address.country", "amr"]
+)
+@pytest.mark.parametrize("provider", ["workos", "generic", "okta"])
+def test_a_claim_rule_cannot_name_an_ordinary_identity_claim(name: str, provider: str) -> None:
+    # A WorkOS Connect ID token carries identity claims only; under any provider label (a
+    # WorkOS issuer behind a custom domain the adapter cannot recognise included) none of them
+    # is configurable as second-factor evidence.
+    rule = {"rule": "claim", "claim": name, "values": ["true"], "provider": provider}
+    with pytest.raises(AuthConfigError, match="ordinary identity or token claim"):
+        EvidenceRule.parse(rule)
 
 
 @pytest.mark.parametrize(
@@ -605,6 +617,40 @@ def test_oidc_key_fetch_in_flight_cannot_outlive_a_jwks_uri_change(
         provider.verify_id_token(old, nonce="n")
     assert caught.value.code == "unknown_key"
     assert ("GET", "/jwks", None) not in issuer.hits
+
+
+def test_oidc_signature_check_in_flight_cannot_outlive_a_key_retirement(
+    issuer: Issuer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = adapter(issuer, MFA)
+    now = int(time.time())
+    claims = {"iss": issuer.url, "aud": CLIENT_ID, "sub": "u", "iat": now}
+    claims |= {"exp": now + 600, "nonce": "n", "amr": ["mfa"]}
+    old = oidc_issuer.sign(claims)
+    verify = jws.verify
+    mover: list[threading.Thread] = []
+
+    def racing(*args: Any, **kwargs: Any) -> Any:
+        if not mover:
+            # The keys are read; before the signature is checked, the issuer moves its JWKS
+            # and another sign-in re-reads discovery, retiring k1. That update waits for the
+            # check in flight: k1 was current for the whole of it.
+            issuer.jwks_moved_to = "/keys/v2"
+            issuer.keys[:] = [oidc_issuer.jwk(OTHER_KEY, "k2")]
+            mover.append(threading.Thread(target=provider.discovery, kwargs={"refresh": True}))
+            mover[0].start()
+            mover[0].join(timeout=0.5)
+            assert mover[0].is_alive(), "a key was retired during a signature check"
+        return verify(*args, **kwargs)
+
+    monkeypatch.setattr(jws, "verify", racing)
+    assert provider.verify_id_token(old, nonce="n").second_factor.asserted
+    mover[0].join(timeout=10)
+    assert not mover[0].is_alive()
+    assert provider._keys is None and provider._keys_uri is None
+    with pytest.raises(AuthRefused) as caught:
+        provider.verify_id_token(old, nonce="n")
+    assert caught.value.code == "unknown_key"
 
 
 def test_oidc_rereads_discovery_after_its_ttl(issuer: Issuer) -> None:

@@ -13,7 +13,11 @@ reason naming what it saw:
   values, so there is no "at or above"), with the documentation (`source`) that the value is
   emitted solely after a multi-factor sign-in for this request.
 - `claim` (d): a named issuer-specific claim (a dotted path, e.g.
-  `firebase.sign_in_second_factor`) with its accepted values listed.
+  `firebase.sign_in_second_factor`) with its accepted values listed. An ordinary identity or
+  token claim (`IDENTITY_CLAIMS`: the registered JWT claims, OIDC's ID-token and standard
+  claims, `email_verified` among them) is refused at configuration: it says who signed in or
+  what the token is, never that a second factor was presented, whatever the issuer (a WorkOS
+  issuer the adapter cannot recognise by its URL or discovery document included).
 
 A named provider's refusal conditions hold under every rule (`provider`), checked before the
 rule itself, so no rule (`claim`, `acr`, `amr_factor_kinds`) accepts what the provider's table
@@ -73,6 +77,20 @@ ENTRA_FIRST_FACTOR = frozenset(FACTOR_KINDS) - {"otp"}
 # Providers whose table row makes `amr` with `mfa` mandatory, whatever the rule.
 AMR_MFA_REQUIRED = frozenset({"entra", "google"})
 
+# Claims of every OIDC issuer that say who signed in or what the token is: never a `claim`
+# rule's evidence (RFC 7519 4.1, OIDC Core 2 and 5.1, RFC 8176 aside: amr and acr have rules of
+# their own). Checked on the first segment of the rule's dotted path.
+IDENTITY_CLAIMS = frozenset(
+    {
+        "iss", "sub", "aud", "exp", "nbf", "iat", "jti",
+        "auth_time", "nonce", "azp", "at_hash", "c_hash", "s_hash", "sid", "amr", "acr",
+        "name", "given_name", "family_name", "middle_name", "nickname",
+        "preferred_username", "profile", "picture", "website", "email", "email_verified",
+        "gender", "birthdate", "zoneinfo", "locale", "phone_number",
+        "phone_number_verified", "address", "updated_at",
+    }
+)  # fmt: skip
+
 MISSING = "second_factor_missing"
 INSUFFICIENT = "second_factor_insufficient"
 
@@ -104,6 +122,12 @@ class EvidenceRule:
             raise AuthConfigError(f"evidence rule {self.kind} needs its accepted values listed")
         if self.kind == "claim" and not (self.claim or "").strip():
             raise AuthConfigError("evidence rule claim needs the claim it reads named")
+        if self.kind == "claim" and (self.claim or "").split(".")[0] in IDENTITY_CLAIMS:
+            raise AuthConfigError(
+                f"evidence rule claim {self.claim!r} is an ordinary identity or token claim, "
+                "not evidence of a second factor; name the issuer's own second-factor claim, "
+                "or use amr_mfa, amr_factor_kinds or acr"
+            )
         if self.kind == "acr" and self.provider == "entra":
             # Entra: `acrs` and `acr` are never evidence by themselves, only beside `amr`.
             raise AuthConfigError("for entra, acr is not evidence on its own; use amr_mfa")
@@ -136,8 +160,8 @@ class EvidenceRule:
             claim=raw.get("claim"),
         )
 
-    def _provider_refusals(self, claims: Mapping[str, Any], amr: list[str] | None) -> None:
-        """The named provider's refusal conditions, which hold under every rule."""
+    def _workos_refusal(self, claims: Mapping[str, Any]) -> None:
+        """WorkOS: every token refused, before any of its claims is read."""
         if self.provider == "workos":
             raise AuthRefused(
                 MISSING,
@@ -146,6 +170,9 @@ class EvidenceRule:
                 "carries is trusted as evidence (SY-DEC-028 (1).5); broker the upstream IdP "
                 "directly as its own issuer, or use an adapter that verifies the factor",
             )
+
+    def _provider_refusals(self, claims: Mapping[str, Any], amr: list[str] | None) -> None:
+        """The named provider's refusal conditions, which hold under every rule."""
         if self.provider not in AMR_MFA_REQUIRED:
             return
         if amr is None:
@@ -163,6 +190,7 @@ class EvidenceRule:
 
     def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
         """The second factor this sign-in's verified claims assert, or `AuthRefused`."""
+        self._workos_refusal(claims)
         amr = _amr(claims)
         acr = claims.get("acr")
         at = _auth_time(claims)

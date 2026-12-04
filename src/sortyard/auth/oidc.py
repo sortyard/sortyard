@@ -435,12 +435,16 @@ class OidcProvider:
     def verify_id_token(self, token: str, nonce: str) -> Assertion:
         """The assertion of a verified ID token: signature, issuer, audience, expiry, nonce,
         then the evidence rule. Anything else raises `AuthRefused`."""
-        try:
-            claims, _ = jws.verify(token, self._jwks(), self.algorithms)
-        except AuthRefused as refused:
-            if refused.code != "unknown_key":
-                raise
-            claims, _ = jws.verify(token, self._jwks(refresh=True), self.algorithms)
+        # The signature is checked under the cache lock, against the keys installed now: a
+        # discovery update or key refresh that retires a key waits for a verification in
+        # flight, and one that lands first leaves the retired key out of the keys checked.
+        with self._lock:
+            try:
+                claims, _ = jws.verify(token, self._jwks(), self.algorithms)
+            except AuthRefused as refused:
+                if refused.code != "unknown_key":
+                    raise
+                claims, _ = jws.verify(token, self._jwks(refresh=True), self.algorithms)
         now = self.clock()
         if claims.get("iss") != self.issuer:
             raise AuthRefused("issuer_mismatch", f"token issuer {claims.get('iss')!r} is not ours")
