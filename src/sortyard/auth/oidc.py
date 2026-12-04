@@ -198,7 +198,22 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-_OPENER = urllib.request.build_opener(_SecureRedirects)
+def _proxies() -> dict[str, str]:
+    """The environment's proxies an issuer request may use: only the https one. An https
+    request is tunnelled (CONNECT) with TLS end to end, so a proxy sees no secret. Plain http (a
+    loopback issuer) is never handed to a proxy, which would read its code, verifier and client
+    secret in the clear and could answer for the issuer. Read per request, so the environment
+    in force is the one used."""
+    return {
+        scheme: url
+        for scheme, url in urllib.request.getproxies().items()
+        if scheme.lower() == "https"
+    }
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler(_proxies()), _SecureRedirects)
+
 
 # The token endpoint's registered error codes (RFC 6749 5.2, RFC 8628 3.5, RFC 8707 2): the only
 # values of an error response's `error` a refusal repeats.
@@ -235,7 +250,7 @@ def _http_json(
         # Unredirected: never copied onto a redirected request, whatever its target.
         request.add_unredirected_header(name, value)
     try:
-        with _OPENER.open(request, timeout=TIMEOUT) as response:
+        with _opener().open(request, timeout=TIMEOUT) as response:
             raw = response.read(MAX_BODY + 1)
     except urllib.error.HTTPError as error:
         detail = ""

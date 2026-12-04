@@ -787,6 +787,26 @@ def test_oidc_authenticates_a_confidential_client_as_advertised(
         assert sent["client_secret"] == secret and not sent["authorization"]
 
 
+def test_oidc_never_sends_plain_http_through_a_proxy(
+    issuer: Issuer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An environment proxy (here a second local issuer, recording every request) must see none
+    # of a plain-http loopback flow: not its discovery, keys, code, verifier or client secret.
+    with oidc_issuer.serve() as proxy:
+        for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.setenv(name, proxy.url)
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        issuer.client_secret = "s3cret"
+        provider = adapter(issuer, MFA, client_secret="s3cret")
+        assert flow(provider, issuer, {"amr": ["mfa"]}).second_factor.asserted
+        assert proxy.hits == []
+    # An https proxy, a CONNECT tunnel with TLS end to end, is still honoured for https.
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("https_proxy", "http://proxy.example:3128")
+    assert oidc._proxies() == {"https": "http://proxy.example:3128"}
+
+
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_oidc_never_follows_a_token_endpoint_redirect(issuer: Issuer, status: int) -> None:
     # Another origin (here a second local issuer, another port) must see no client secret.
