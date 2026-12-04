@@ -79,6 +79,11 @@ class Issuer:
     auth_methods: list[str] | None = None
     # Where /jwks redirects instead of answering, when set.
     jwks_redirect: str | None = None
+    # Where /token redirects (with this status) instead of answering, when set.
+    token_redirect: str | None = None
+    token_redirect_status: int = 302
+    # Every request served: method, path and Authorization header.
+    hits: list[tuple[str, str, str | None]] = field(default_factory=list)
 
     def authorize(self, request_url: str, claims: Mapping[str, Any]) -> str:
         """The user signs in at the authorization endpoint: answer the code for the callback."""
@@ -161,6 +166,7 @@ def serve() -> Iterator[Issuer]:
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
+            issuer.hits.append(("GET", path, self.headers.get("Authorization")))
             if path == "/.well-known/openid-configuration":
                 self.reply(
                     200,
@@ -192,8 +198,17 @@ def serve() -> Iterator[Issuer]:
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             form = dict(parse_qsl(self.rfile.read(length).decode()))
+            issuer.hits.append(
+                ("POST", urlsplit(self.path).path, self.headers.get("Authorization"))
+            )
             if urlsplit(self.path).path != "/token":
                 self.reply(404, {"error": "not_found"})
+                return
+            if issuer.token_redirect:
+                self.send_response(issuer.token_redirect_status)
+                self.send_header("Location", issuer.token_redirect)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
             self.reply(*issuer.handle_token(form, self.headers.get("Authorization")))
 

@@ -494,6 +494,80 @@ def test_oidc_authenticates_a_confidential_client_as_advertised(
         assert sent["client_secret"] == secret and not sent["authorization"]
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_oidc_never_follows_a_token_endpoint_redirect(issuer: Issuer, status: int) -> None:
+    # Another origin (here a second local issuer, another port) must see no client secret.
+    with oidc_issuer.serve() as elsewhere:
+        issuer.client_secret = "s3cret"
+        issuer.token_redirect, issuer.token_redirect_status = f"{elsewhere.url}/token", status
+        error = refused(adapter(issuer, MFA, client_secret="s3cret"), issuer, {"amr": ["mfa"]})
+        assert error.code == "issuer_error"
+        assert elsewhere.hits == []
+    handler = oidc._SecureRedirects()
+    request = urllib.request.Request("https://idp.example/token")
+    request.add_unredirected_header("Authorization", "Basic eDp5")
+    with pytest.raises(AuthRefused):
+        handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, "https://other.example/")
+
+
+def test_oidc_refuses_plain_http_endpoints_from_an_https_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    https_issuer = "https://idp.example"
+    good = {
+        "issuer": https_issuer,
+        "authorization_endpoint": f"{https_issuer}/authorize",
+        "token_endpoint": f"{https_issuer}/token",
+        "jwks_uri": f"{https_issuer}/jwks",
+    }
+    for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        document = {**good, name: "http://127.0.0.1:8080/" + name}
+        monkeypatch.setattr(oidc, "_http_json", lambda url, *a, d=document, **k: d)
+        provider = OidcProvider(
+            issuer=https_issuer, client_id=CLIENT_ID, evidence=EvidenceRule.parse(MFA)
+        )
+        with pytest.raises(AuthRefused) as caught:
+            provider.discovery()
+        assert caught.value.code == "issuer_error" and name in caught.value.reason
+    monkeypatch.setattr(oidc, "_http_json", lambda url, *a, **k: dict(good))
+    provider = OidcProvider(
+        issuer=https_issuer, client_id=CLIENT_ID, evidence=EvidenceRule.parse(MFA)
+    )
+    assert provider.discovery()["token_endpoint"] == good["token_endpoint"]
+
+
+@pytest.mark.parametrize(
+    ("url", "profile"),
+    [
+        ("https://login.microsoftonline.com/tenant-id/v2.0", "entra"),
+        ("https://login.microsoftonline.us/tenant-id/v2.0", "entra"),
+        ("https://sts.windows.net/tenant-id/", "entra"),
+        ("https://contoso.ciamlogin.com/tenant-id/v2.0", "entra"),
+        ("https://LOGIN.MicrosoftOnline.com./tenant-id/v2.0", "entra"),
+        ("https://accounts.google.com", "google"),
+    ],
+)
+def test_oidc_binds_entra_and_google_issuers_to_their_provider(url: str, profile: str) -> None:
+    assert oidc.issuer_profile(url) == profile
+    for rule in (
+        MFA,
+        KINDS,
+        FIREBASE,
+        {**MFA, "provider": "generic"},
+        {**KINDS, "provider": "okta"},
+    ):
+        with pytest.raises(AuthConfigError, match=f"must name provider '{profile}'"):
+            OidcProvider(issuer=url, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule))
+    bound = OidcProvider(
+        issuer=url,
+        client_id=CLIENT_ID,
+        evidence=EvidenceRule.parse({**MFA, "provider": profile}),
+    )
+    assert bound.evidence is not None and bound.evidence.provider == profile
+    assert oidc.issuer_profile("https://idp.example") is None
+    assert oidc.issuer_profile("https://login.microsoftonline.com.evil.example") is None
+
+
 def test_oidc_refuses_a_client_authentication_it_cannot_speak(issuer: Issuer) -> None:
     issuer.client_secret, issuer.auth_methods = "s3cret", ["private_key_jwt"]
     error = refused(adapter(issuer, MFA, client_secret="s3cret"), issuer, {"amr": ["mfa"]})

@@ -10,7 +10,8 @@ and `complete`: the caller keeps the `AuthRequest` server side and hands it back
 Configuration (`from_environ`):
 
 - `SORTYARD_AUTH_OIDC_ISSUER`: the issuer URL, exactly as its discovery document states it
-  (https; plain http only for a loopback host, for local test issuers).
+  (https; plain http only for a loopback host, for local test issuers). The endpoints its
+  discovery document names are https whenever the issuer is.
 - `SORTYARD_AUTH_OIDC_CLIENT_ID`, and `SORTYARD_AUTH_OIDC_CLIENT_SECRET` for a confidential
   client (unset: a public client, PKCE alone). The secret goes as the issuer advertises
   (`token_endpoint_auth_methods_supported`, default `client_secret_basic`): HTTP Basic when
@@ -18,7 +19,8 @@ Configuration (`from_environ`):
 - `SORTYARD_AUTH_OIDC_TRUSTED_AUDIENCES`: audiences besides the client id an ID token may also
   name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
-  (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`).
+  (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`). An
+  Entra or Google issuer (`issuer_profile`) is accepted only with a rule naming that provider.
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
   `SORTYARD_AUTH_OIDC_ALGORITHMS` (default `RS256`), and `SORTYARD_AUTH_OIDC_CLAIMS`: a JSON
   `claims` request parameter (Google: request `amr` this way).
@@ -83,8 +85,53 @@ def _check_url(url: str, what: str) -> str:
     raise AuthConfigError(f"{what} {url!r} must be an https URL (http only on a loopback host)")
 
 
+def _check_endpoint(issuer: str, url: str, what: str) -> str:
+    """A discovered endpoint: checked as the issuer is, and https whenever the issuer is (an
+    https issuer's document cannot send the code, client secret or key fetch over plain http,
+    loopback included)."""
+    _check_url(url, what)
+    if (
+        urllib.parse.urlsplit(issuer).scheme == "https"
+        and urllib.parse.urlsplit(url).scheme != "https"
+    ):
+        raise AuthConfigError(f"{what} {url!r} is not https, as the issuer {issuer!r} is")
+    return url
+
+
+# Issuer hosts whose provider's table row (SY-DEC-028 (1).4) binds the evidence rule: such an
+# issuer is accepted only with a rule naming that provider, so its mandatory refusals cannot be
+# left out by the rule's label.
+_ENTRA_HOSTS = frozenset(
+    {
+        "login.microsoftonline.com",
+        "login.microsoftonline.us",
+        "login.microsoft.com",
+        "login.windows.net",
+        "sts.windows.net",
+        "login.chinacloudapi.cn",
+        "login.partner.microsoftonline.cn",
+    }
+)
+_ENTRA_HOST_SUFFIXES = (".ciamlogin.com",)
+_GOOGLE_HOSTS = frozenset({"accounts.google.com"})
+
+
+def issuer_profile(issuer: str) -> str | None:
+    """The provider whose refusals an issuer's tokens must meet, from its URL; None when the
+    issuer is no provider with a table row of its own."""
+    parsed = urllib.parse.urlsplit(issuer if "://" in issuer else "https://" + issuer)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if host in _ENTRA_HOSTS or host.endswith(_ENTRA_HOST_SUFFIXES):
+        return "entra"
+    if host in _GOOGLE_HOSTS:
+        return "google"
+    return None
+
+
 class _SecureRedirects(urllib.request.HTTPRedirectHandler):
-    """Every redirect target is checked as the starting URL was, and never downgrades https."""
+    """Every redirect target is checked as the starting URL was, and never downgrades https.
+    A request carrying a body or credentials (the token request) is never redirected: urllib
+    would carry its Authorization header to whatever host the redirect names."""
 
     def redirect_request(
         self,
@@ -95,6 +142,10 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        if req.data is not None or req.has_header("Authorization"):
+            raise AuthRefused(
+                "issuer_error", f"{req.full_url} redirected a token request; it is not followed"
+            )
         try:
             _check_url(newurl, "redirect target")
         except AuthConfigError as error:
@@ -114,7 +165,8 @@ def _http_json(
     body = urllib.parse.urlencode(data).encode() if data is not None else None
     request = urllib.request.Request(url, data=body, headers={"Accept": "application/json"})
     for name, value in (headers or {}).items():
-        request.add_header(name, value)
+        # Unredirected: never copied onto a redirected request, whatever its target.
+        request.add_unredirected_header(name, value)
     try:
         with _OPENER.open(request, timeout=TIMEOUT) as response:
             raw = response.read(MAX_BODY + 1)
@@ -162,6 +214,13 @@ class OidcProvider:
                 "there is no default rule (SY-DEC-028 (1).4)"
             )
         _check_url(self.issuer, "issuer")
+        profile = issuer_profile(self.issuer)
+        if profile is not None and self.evidence.provider != profile:
+            raise AuthConfigError(
+                f"issuer {self.issuer!r} is {profile}: its evidence rule must name provider "
+                f"{profile!r} (not {self.evidence.provider!r}), so {profile}'s refusals hold "
+                "(SY-DEC-028 (1).4)"
+            )
         if not self.client_id:
             raise AuthConfigError("the OIDC client id is not configured")
         if "openid" not in self.scopes:
@@ -194,7 +253,7 @@ class OidcProvider:
                 if not isinstance(value, str):
                     raise AuthRefused("issuer_error", f"discovery document has no {name}")
                 try:
-                    _check_url(value, name)
+                    _check_endpoint(self.issuer, value, name)
                 except AuthConfigError as error:
                     raise AuthRefused("issuer_error", str(error)) from None
             methods = document.get("code_challenge_methods_supported")

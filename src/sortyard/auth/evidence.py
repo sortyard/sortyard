@@ -24,7 +24,9 @@ row refuses (SY-DEC-028 (1).4, (1).5):
   `otp` is not an Entra first factor) are refused.
 - `google`: `amr` missing, or present without `mfa`, is refused.
 
-A generic rule never overrides a provider-specific refusal.
+A generic rule never overrides a provider-specific refusal. The label is not the deployer's
+choice for these issuers: the OIDC adapter refuses an Entra or Google issuer whose rule names
+another provider (`sortyard.auth.oidc.issuer_profile`).
 """
 
 from __future__ import annotations
