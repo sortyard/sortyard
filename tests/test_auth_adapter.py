@@ -321,13 +321,13 @@ def test_oidc_workos_refuses_every_token_under_every_rule(issuer: Issuer) -> Non
     # rule, and not an amr or acr either.
     tokens = (
         {"email_verified": True, "amr": ["pwd", "otp"], "acr": "urn:example:mfa"},
-        {"amr": ["mfa"], "org_id": "org_01HXYZ"},
+        {"amr": ["mfa"], "org_id": "org_01HXYZ", "acme_mfa": "true"},
     )
     for rule in (
         MFA,
         KINDS,
         ACR,
-        {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]},
+        {"rule": "claim", "claim": "acme_mfa", "values": ["true"]},
     ):
         for claims in (*tokens, {"amr": "not a list"}):
             error = refused(adapter(issuer, {**rule, "provider": "workos"}), issuer, claims)
@@ -336,8 +336,12 @@ def test_oidc_workos_refuses_every_token_under_every_rule(issuer: Issuer) -> Non
 
 
 @pytest.mark.parametrize(
-    "name", ["email_verified", "email", "sub", "phone_number_verified", "address.country", "amr"]
-)
+    "name",
+    [
+        "email_verified", "email", "sub", "phone_number_verified", "address.country", "amr",
+        "org_id", "role", "permissions",
+    ],
+)  # fmt: skip
 @pytest.mark.parametrize("provider", ["workos", "generic", "okta"])
 def test_a_claim_rule_cannot_name_an_ordinary_identity_claim(name: str, provider: str) -> None:
     # A WorkOS Connect ID token carries identity claims only; under any provider label (a
@@ -353,7 +357,7 @@ def test_a_claim_rule_cannot_name_an_ordinary_identity_claim(name: str, provider
 )
 def test_oidc_binds_a_workos_issuer_to_the_workos_refusal(url: str) -> None:
     assert oidc.issuer_profile(url) == "workos"
-    claim = {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]}
+    claim = {"rule": "claim", "claim": "acme_mfa", "values": ["true"]}
     for rule in (MFA, KINDS, ACR, claim, {**claim, "provider": "okta"}):
         with pytest.raises(AuthConfigError, match="must name provider 'workos'"):
             OidcProvider(issuer=url, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule))
@@ -385,7 +389,7 @@ def test_oidc_binds_a_custom_domain_issuer_by_its_discovery_document(
     }
     monkeypatch.setattr(oidc, "_http_json", lambda url, *a, **k: dict(document))
     assert oidc.issuer_profile(custom) is None
-    claim = {"rule": "claim", "claim": "org_id", "values": ["org_01HXYZ"]}
+    claim = {"rule": "claim", "claim": "acme_mfa", "values": ["true"]}
     for rule in (MFA, KINDS, claim, {**KINDS, "provider": "okta"}):
         provider = OidcProvider(
             issuer=custom, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule)
@@ -463,6 +467,33 @@ def test_oidc_refuses_a_token_it_cannot_verify(issuer: Issuer) -> None:
     assert refused(provider, issuer, good).code == "invalid_signature"
     issuer.signing_kid = "k9"  # a kid not in the JWKS, even after fetching it again
     assert refused(provider, issuer, good).code == "unknown_key"
+
+
+@pytest.mark.parametrize("ops", [["encrypt", "wrapKey"], [], "verify", None])
+def test_oidc_refuses_a_key_whose_key_ops_do_not_name_verify(issuer: Issuer, ops: Any) -> None:
+    # The JWKS key carries the signing key's material with no `use`, its key_ops naming
+    # encryption only (or malformed): it never verifies an ID token's signature.
+    key: dict[str, Any] = {
+        k: v for k, v in oidc_issuer.jwk(oidc_issuer.KEY, "k1").items() if k != "use"
+    }
+    key["key_ops"] = ops
+    issuer.keys[:] = [key]
+    assert refused(adapter(issuer, MFA), issuer, {"amr": ["mfa"]}).code == "unknown_key"
+    issuer.keys[:] = [{**key, "key_ops": ["verify"]}]
+    assert flow(adapter(issuer, MFA), issuer, {"amr": ["mfa"]}).second_factor.asserted
+
+
+def test_oidc_refusal_never_repeats_an_unregistered_token_error(issuer: Issuer) -> None:
+    secret = "s3cret-client-secret"
+    provider = adapter(issuer, MFA, client_secret=secret)
+    issuer.client_secret = secret
+    issuer.token_answer = (400, {"error": f"bad credential {secret}"})
+    error = refused(provider, issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error"
+    assert secret not in error.reason and secret not in str(error)
+    assert "bad credential" not in error.reason
+    issuer.token_answer = (400, {"error": "invalid_grant"})
+    assert "(invalid_grant)" in refused(provider, issuer, {"amr": ["mfa"]}).reason
 
 
 def test_oidc_refuses_alg_none_and_hmac(issuer: Issuer) -> None:

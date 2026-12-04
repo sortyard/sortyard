@@ -88,6 +88,10 @@ IDENTITY_CLAIMS = frozenset(
         "preferred_username", "profile", "picture", "website", "email", "email_verified",
         "gender", "birthdate", "zoneinfo", "locale", "phone_number",
         "phone_number_verified", "address", "updated_at",
+        # WorkOS's own token claims (organisation, roles, entitlements): a WorkOS issuer
+        # behind a custom domain the adapter cannot recognise still has none of them taken
+        # as evidence.
+        "org_id", "role", "roles", "permissions", "entitlements", "feature_flags",
     }
 )  # fmt: skip
 

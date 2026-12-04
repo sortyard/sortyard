@@ -65,7 +65,7 @@ def sign(
 @dataclass
 class Issuer:
     url: str = ""
-    keys: list[dict[str, str]] = field(default_factory=lambda: [jwk(KEY, "k1")])
+    keys: list[dict[str, Any]] = field(default_factory=lambda: [jwk(KEY, "k1")])
     codes: dict[str, dict[str, Any]] = field(default_factory=dict)
     token_requests: list[dict[str, str]] = field(default_factory=list)
     # What the next ID token is signed with, and claims that override the standard ones.
@@ -86,6 +86,8 @@ class Issuer:
     # Where /token redirects (with this status) instead of answering, when set.
     token_redirect: str | None = None
     token_redirect_status: int = 302
+    # What /token answers instead, when set: its status and JSON body (an error response).
+    token_answer: tuple[int, dict[str, Any]] | None = None
     # Every request served: method, path and Authorization header.
     hits: list[tuple[str, str, str | None]] = field(default_factory=list)
 
@@ -217,6 +219,10 @@ def serve() -> Iterator[Issuer]:
                 self.send_header("Location", issuer.token_redirect)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+            if issuer.token_answer is not None:
+                issuer.handle_token(form, self.headers.get("Authorization"))
+                self.reply(*issuer.token_answer)
                 return
             self.reply(*issuer.handle_token(form, self.headers.get("Authorization")))
 

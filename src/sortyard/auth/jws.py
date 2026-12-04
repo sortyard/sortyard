@@ -91,6 +91,15 @@ def rsa_verify(alg: str, jwk: Mapping[str, Any], signing_input: bytes, signature
     return hmac.compare_digest(encoded, expected)
 
 
+def _may_verify(key: Mapping[str, Any]) -> bool:
+    """A key whose `key_ops` (RFC 7517 4.3) are listed verifies only when they name `verify`;
+    a key published for encryption alone, its `use` left out, never checks a signature."""
+    if "key_ops" not in key:
+        return True
+    ops = key["key_ops"]
+    return isinstance(ops, list) and "verify" in ops
+
+
 def verify(
     token: str, keys: Iterable[Mapping[str, Any]], algorithms: Iterable[str]
 ) -> tuple[dict[str, Any], str | None]:
@@ -113,6 +122,7 @@ def verify(
         for key in keys
         if key.get("kty") == "RSA"
         and key.get("use", "sig") == "sig"
+        and _may_verify(key)
         and key.get("alg", alg) == alg
         and (kid is None or key.get("kid") == kid)
     ]

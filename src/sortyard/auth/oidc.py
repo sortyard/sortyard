@@ -200,6 +200,17 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(_SecureRedirects)
 
+# The token endpoint's registered error codes (RFC 6749 5.2, RFC 8628 3.5, RFC 8707 2): the only
+# values of an error response's `error` a refusal repeats.
+_TOKEN_ERROR_CODES = frozenset(
+    {
+        "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+        "unsupported_grant_type", "invalid_scope", "invalid_target", "invalid_dpop_proof",
+        "use_dpop_nonce", "authorization_pending", "slow_down", "access_denied",
+        "expired_token", "server_error", "temporarily_unavailable",
+    }
+)  # fmt: skip
+
 
 def _http_json(
     url: str, data: Mapping[str, str] | None = None, headers: Mapping[str, str] | None = None
@@ -217,8 +228,11 @@ def _http_json(
         detail = ""
         try:
             payload = json.loads(error.read(4096))
-            if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-                detail = f" ({payload['error'][:80]})"
+            # Only a registered error code is repeated: the field is the issuer's text, and an
+            # issuer that echoes a submitted credential there must not put it in the refusal.
+            code = payload.get("error") if isinstance(payload, dict) else None
+            if code in _TOKEN_ERROR_CODES:
+                detail = f" ({code})"
         except (ValueError, OSError):
             pass
         raise AuthRefused("issuer_error", f"{url} answered {error.code}{detail}") from None
