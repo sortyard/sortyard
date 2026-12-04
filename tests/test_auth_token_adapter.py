@@ -140,7 +140,7 @@ def adapter(
     issuer: Issuer, clock: Clock, tenants: tuple[str, ...] = ("",), **overrides: Any
 ) -> TokenVerifyingProvider:
     return TokenVerifyingProvider(
-        firebase(PROJECT, tenants, **overrides), fetch=issuer.fetch, clock=clock
+        firebase(PROJECT, tenants, **overrides), fetch=issuer.fetch, clock=clock, monotonic=clock
     )
 
 
@@ -352,6 +352,39 @@ def test_a_firebase_issuer_is_held_to_firebase_rules_however_configured() -> Non
         firebase(PROJECT, jwks_url="https://keys.example/jwks")
 
 
+def test_firebase_s_second_factor_claim_cannot_be_replaced(issuer: Issuer, clock: Clock) -> None:
+    # `firebase.sign_in_provider` says how the first factor was proved: never a second factor.
+    with pytest.raises(ConfigError):
+        firebase(
+            PROJECT,
+            second_factor_claim="firebase.sign_in_provider",
+            second_factor_values=("password",),
+        )
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, second_factor_values=("password",))
+    generic = {
+        "SORTYARD_AUTH_TOKEN_ISSUER": f"https://securetoken.google.com/{PROJECT}",
+        "SORTYARD_AUTH_TOKEN_AUDIENCE": PROJECT,
+        "SORTYARD_AUTH_TOKEN_JWKS_URL": FIREBASE_JWKS_URL,
+        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "firebase.sign_in_provider",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "password",
+        "SORTYARD_AUTH_TOKEN_TENANT_CLAIM": "firebase.tenant",
+        "SORTYARD_AUTH_TOKEN_TRUSTED_TENANTS": '[""]',
+    }
+    with pytest.raises(ConfigError):
+        config_from_settings(generic)
+    with pytest.raises(ConfigError):
+        config_from_settings(
+            {
+                "SORTYARD_AUTH_TOKEN_PRESET": "firebase",
+                "SORTYARD_AUTH_FIREBASE_PROJECT": PROJECT,
+                "SORTYARD_AUTH_TOKEN_TRUSTED_TENANTS": '[""]',
+                "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "password",
+            }
+        )
+
+
 def test_firebase_requires_a_string_audience_iat_and_auth_time(
     issuer: Issuer, clock: Clock
 ) -> None:
@@ -423,7 +456,7 @@ def test_keys_are_not_trusted_past_their_age_when_refresh_fails(
             return b"<html>maintenance</html>"
         return issuer.fetch(url)
 
-    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock)
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
 
     def fresh() -> dict[str, Any]:
         return claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
@@ -463,3 +496,38 @@ def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https() -> None:
     assert followed is not None and followed.full_url == "https://keys.example/jwks"
     with pytest.raises(ValueError):
         module._fetch("http://keys.example/jwks")
+
+
+def test_a_wall_clock_set_back_does_not_keep_a_retired_key(issuer: Issuer, clock: Clock) -> None:
+    # The default: the key set's age is on a monotonic clock, not the token clock.
+    wall = Clock()
+    ticks = Clock()
+    provider = TokenVerifyingProvider(
+        firebase(PROJECT), fetch=issuer.fetch, clock=wall, monotonic=ticks
+    )
+
+    def fresh() -> dict[str, Any]:
+        return claims(iat=wall.now - 60, exp=wall.now + 3000, auth_time=wall.now - 120)
+
+    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    # An hour passes while the wall clock is set back a day: the set is still an hour old.
+    ticks.now += 3600
+    wall.now -= 86400
+    assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
+    assert provider.complete(issuer.sign(fresh(), kid="k2")).principal.subject == "user-1"
+
+
+def test_a_key_set_clock_that_goes_back_drops_the_keys(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock)
+
+    def fresh() -> dict[str, Any]:
+        return claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
+
+    assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
+    issuer.add("k2")
+    issuer.published = ["k2"]
+    clock.now -= 7200
+    assert refused(provider, issuer.sign(fresh())) == "unknown_kid"
+    assert issuer.fetches == 2

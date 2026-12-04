@@ -60,6 +60,7 @@ FIREBASE_SECOND_FACTORS = ("phone", "totp")
 FIREBASE_ID_TOKEN_HOST = "securetoken.google.com"
 FIREBASE_SESSION_COOKIE_HOST = "session.firebase.google.com"
 FIREBASE_TENANT_CLAIM = "firebase.tenant"
+FIREBASE_SECOND_FACTOR_CLAIM = "firebase.sign_in_second_factor"
 PREFIX = "SORTYARD_AUTH_TOKEN_"
 
 Fetch = Callable[[str], bytes]
@@ -150,6 +151,18 @@ class TokenConfig:
         cookie = f"https://{FIREBASE_SESSION_COOKIE_HOST}/{project}"
         if self.refused_issuers.get(cookie) != "session_cookie":
             raise ConfigError(f"refused_issuers: Firebase refuses {cookie} as session_cookie")
+        # The factor is Firebase's own claim, its values the factors it names: never another
+        # claim (`firebase.sign_in_provider` says how the first factor was proved, not a second).
+        if self.second_factor_claim != FIREBASE_SECOND_FACTOR_CLAIM:
+            raise ConfigError(
+                f"second_factor_claim: Firebase's second factor is {FIREBASE_SECOND_FACTOR_CLAIM}"
+            )
+        unknown = sorted(set(self.second_factor_values) - set(FIREBASE_SECOND_FACTORS))
+        if unknown:
+            raise ConfigError(
+                f"second_factor_values: {', '.join(unknown)} is not a Firebase second factor "
+                f"({', '.join(FIREBASE_SECOND_FACTORS)})"
+            )
 
 
 def firebase(
@@ -167,7 +180,7 @@ def firebase(
         "audience": project,
         "jwks_url": FIREBASE_JWKS_URL,
         "algorithms": ("RS256",),
-        "second_factor_claim": "firebase.sign_in_second_factor",
+        "second_factor_claim": FIREBASE_SECOND_FACTOR_CLAIM,
         "second_factor_values": second_factor_values,
         "tenant_claim": "firebase.tenant",
         "trusted_tenants": trusted_tenants,
@@ -212,6 +225,11 @@ class KeySet:
     longer: when the set cannot be fetched again by then (unreachable, not a key set), the old
     keys are dropped and every token is refused until a fetch succeeds. Fetches, successful or
     not, are at most one per `jwks_min_refetch_seconds`.
+
+    Those ages are measured on a monotonic clock, never the wall clock: a wall clock set back
+    would make old keys look fresh and a throttled fetch look recent. A clock that still reads
+    earlier than a fetch it recorded is distrusted all the same: the keys are dropped and the
+    set fetched again.
     """
 
     def __init__(self, config: TokenConfig, fetch: Fetch, clock: Callable[[], float]) -> None:
@@ -240,6 +258,8 @@ class KeySet:
     def get(self, kid: str) -> dict[str, Any] | None:
         with self._lock:
             now, config = self._clock(), self._config
+            if any(t is not None and now < t for t in (self._fetched_at, self._attempted_at)):
+                self._keys, self._fetched_at, self._attempted_at = {}, None, None
             stale = (
                 self._fetched_at is None or now - self._fetched_at >= config.jwks_max_age_seconds
             )
@@ -293,10 +313,13 @@ class TokenVerifyingProvider:
         config: TokenConfig,
         fetch: Fetch = _fetch,
         clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        """`clock` is the wall clock tokens' times are checked against; `monotonic` measures
+        the key set's age and fetch interval, so a wall clock set back cannot extend them."""
         self.config = config
         self._clock = clock
-        self._keys = KeySet(config, fetch, clock)
+        self._keys = KeySet(config, fetch, monotonic)
 
     def begin(self, redirect_uri: str, state: str) -> AuthRequest:
         raise NotInteractive("the token-verifying adapter has no browser flow")
