@@ -1132,6 +1132,37 @@ def test_a_secret_split_by_a_nul_or_cased_in_a_key_is_redacted_as_the_worker_kee
     assert result["findings"][0]["key"].startswith("x" * 75 + "-red"), result
 
 
+@pytest.mark.parametrize("redacted", [False, True])
+def test_a_verdict_word_with_a_nul_in_it_is_not_made_an_approval(redacted: bool) -> None:
+    """The worker reads an answer as given, a NUL and all: `appr\\u0000ove` is no verdict, a
+    raw NUL makes a line no JSON, and a line of NULs is the answer's last line. Dropping a NUL
+    from what is kept (redacted or only its form) never makes of it an approval."""
+    evidence = {"checked": ["tests"], "evidence": ["ran"]}
+    answers = [
+        json.dumps({"verdict": "appr\x00ove", **evidence}),
+        json.dumps({"verdict": "approve", **evidence}).replace("approve", "appr\x00ove"),
+        json.dumps({"verdict": "approve", **evidence}).replace(",", ",\x00", 1),
+        json.dumps({"verdict": "approve", **evidence}) + "\n\x00\n",
+        json.dumps({"verdict": "verify", "fixed": {}, "new": [], "evidence": ["ran"]}).replace(
+            "verify", "ver\x00ify"
+        ),
+    ]
+    for answer in answers:
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(answer, "abc", redacted=redacted)
+        kept = entry.redact_answer(answer, ["TOKEN-123"]) if redacted else entry._skeleton(answer)
+        assert "\x00" not in kept, kept
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(kept, "abc", redacted=redacted)
+    kept = entry.redact_answer(
+        json.dumps(
+            {"verdict": "findings", "findings": [{"key": "k", "text": "t", "kind": "secu\x00rity"}]}
+        ),
+        ["TOKEN-123"],
+    )
+    assert "kind" not in entry._verdict(kept, "abc", redacted=True)["findings"][0], kept
+
+
 def test_redact_removes_a_secret_inside_encoded_text() -> None:
     """A secret inside a larger base64 text (a Basic header), percent-encoded or as hex is
     removed too."""

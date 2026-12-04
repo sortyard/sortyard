@@ -352,16 +352,21 @@ def _redact_said(
     if isinstance(node, list):
         return [_redact_said(item, values, field, known) for item in node]
     if isinstance(node, str):
-        node = node.replace("\x00", "")
         if node in PROTOCOL.get(field, ()):
             return node
+        node = node.replace("\x00", "")
+        if node in PROTOCOL.get(field, ()):
+            # Not the word as the answer gave it (`appr\u0000ove` is no verdict): what the
+            # worker reads of the answer must not become one by redaction.
+            return WITHHELD
         if field == "key":
             # Slugged uncut, so that no cut leaves a piece of a secret behind.
             slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
             hidden = sorted({*values, *slugs}, key=len, reverse=True)
             slugged = _slug(redact(node, values, "redacted"), None)
             return _slug(redact(slugged, hidden, "redacted"), None)
-        return redact(node, values)
+        node = redact(node, values)
+        return WITHHELD if node in PROTOCOL.get(field, ()) else node
     return node
 
 
@@ -391,7 +396,8 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
     (`_stand_in`), so that a findings object with a member is not one with none, and an
     approve that says something under it is still no approval. Nothing else the answer said is
     kept, so none of it is written where another container can read it (fail closed)."""
-    lines = [line for line in answer.replace("\x00", "").splitlines() if line.strip()]
+    # Parsed as the worker reads the answer, a NUL and all: a raw NUL makes a line no JSON.
+    lines = [line for line in answer.splitlines() if line.strip()]
     try:
         said = json.loads(lines[-1]) if lines else None
     except ValueError:
@@ -433,7 +439,10 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
     of kind `security` into an ordinary one when a secret's value is that word). Every other
     line is redacted as text. Of an object's names, those the worker reads (`_fields`, with the
     `recorded` keys of a verify round's brief) are left as they are; every other is redacted."""
-    answer = answer.replace("\x00", "")  # as the worker drops a NUL
+    # The last line is found and parsed as the worker reads it, a NUL and all (a raw NUL makes
+    # a line no JSON, and a line of NULs alone is not blank); what is kept has no NUL, as the
+    # worker drops one. So dropping a NUL never makes of the answer one the worker reads
+    # otherwise (an approve after a line of NULs is not the answer's last line).
     lines = answer.splitlines()
     filled = [n for n, line in enumerate(lines) if line.strip()]
     last = filled[-1] if filled else -1
@@ -442,13 +451,26 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
     except ValueError:
         said = None
     if not isinstance(said, Mapping):
-        return redact(answer, values)
+        kept = redact(answer.replace("\x00", ""), values)
+        if isinstance(_last_said(kept), Mapping):
+            kept += f"\n{WITHHELD}"  # the answer did not end with a JSON object: nor does this
+        return kept
     return "\n".join(
         json.dumps(_redact_said(said, values, known=frozenset(_fields(recorded))))
         if n == last
-        else redact(line, values)
+        else redact(line.replace("\x00", ""), values)
         for n, line in enumerate(lines)
+        if n <= last
     )
+
+
+def _last_said(answer: str) -> Any:
+    """The answer's last non-blank line parsed as JSON, as the worker reads it, else `None`."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        return json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
 
 
 def _without_token() -> dict[str, str]:
