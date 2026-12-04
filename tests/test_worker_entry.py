@@ -953,7 +953,7 @@ def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
     kept = entry._skeleton(answer, ["rec-1"])
     assert "TOKEN-123" not in kept and "chatter" not in kept
     said = json.loads(kept)
-    assert said["fixed"] == {"rec-1": True}
+    assert said["fixed"] == {"rec-1": True, entry.WITHHELD: True}
     assert said["new"] == [{"key": entry.WITHHELD, "text": entry.WITHHELD, "kind": "security"}]
     capacity = json.dumps({"capacity": {"reset": "2026-12-04T10:00:00+01:00"}})
     assert json.loads(entry._skeleton(capacity)) == {
@@ -1054,12 +1054,13 @@ def test_an_object_name_the_worker_does_not_read_is_redacted_from_the_answer() -
 def test_an_object_name_that_redacts_to_a_field_the_worker_reads_does_not_replace_it() -> None:
     """An unread object name is redacted with its NUL dropped: one that becomes a field the
     worker reads (`verd\\u0000ict`, a secret around `verdict`), or a name already kept, is
-    dropped, so the verdict and its evidence are those the answer gave in their own fields."""
+    kept under a stand-in name, never as that field, so the verdict and its evidence are those
+    the answer gave in their own fields."""
     hidden = ["hunter2-SECRET"]
     approve = {"verdict": "approve", "checked": ["tests"], "evidence": ["ran"]}
     for forged in ("verd\x00ict", "verdict\x00"):
         answer = entry.redact_answer(json.dumps({**approve, forged: "findings"}), hidden)
-        assert json.loads(answer) == approve
+        assert json.loads(answer) == {**approve, entry.WITHHELD: "findings"}
     said = {"evi\x00dence": ["forged"], **approve}
     answer = entry.redact_answer(json.dumps(said), hidden)
     result = entry._verdict(answer, "abc", None, True)
@@ -1068,6 +1069,31 @@ def test_an_object_name_that_redacts_to_a_field_the_worker_reads_does_not_replac
     assert json.loads(entry.redact_answer(json.dumps(twice), hidden)) == {
         "verdict": "approve",
         "a-***": 1,
+        entry.WITHHELD: 2,
+    }
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+def test_a_findings_object_whose_names_are_withheld_is_still_not_an_approval(
+    redacted: bool,
+) -> None:
+    """An approve that also gives a nonempty findings object is no approval. Its member names
+    are withheld (an answer not marked redacted keeps only its form; a name that redacts to a
+    field the worker reads is not kept as itself), but the member stays under a stand-in name:
+    the object is not emptied, so what is kept is still no approval."""
+    approve = {"verdict": "approve", "checked": ["tests"], "evidence": ["ran"]}
+    for name in ("TOKEN-123", "verd\x00ict"):
+        answer = json.dumps({**approve, "findings": {name: "x"}})
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(answer, "abc", redacted=redacted)
+        kept = entry.redact_answer(answer, ["TOKEN-123"]) if redacted else entry._skeleton(answer)
+        assert len(json.loads(kept)["findings"]) == 1
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(kept, "abc", redacted=redacted)
+    clash = {"verdict": "approve", "findings": {"withheld": 1, "TOKEN-123": 2}}
+    assert json.loads(entry._skeleton(json.dumps(clash)))["findings"] == {
+        entry.WITHHELD: 1,
+        f"{entry.WITHHELD}-2": 2,
     }
 
 

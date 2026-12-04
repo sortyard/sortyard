@@ -122,7 +122,7 @@ import termios
 import threading
 import time
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -331,8 +331,10 @@ def _redact_said(
     and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
     a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
     every other one is redacted, as the answer is written whole to the shared sentinel. A name
-    that redacts to one of `known`, or to a name already kept, is dropped: it is no field the
-    worker reads, and must not take the place of one (`verd\\u0000ict` is not `verdict`)."""
+    that redacts to one of `known`, or to a name already kept, is kept under a stand-in name
+    (`_stand_in`): it is no field the worker reads, and must not take the place of one
+    (`verd\\u0000ict` is not `verdict`), nor leave its object emptier than the answer gave it
+    (a findings object with a member is not one with none)."""
     if isinstance(node, Mapping):
         kept = {
             name: _redact_said(item, values, str(name), known)
@@ -343,8 +345,9 @@ def _redact_said(
             if name in known:
                 continue
             renamed = redact(str(name).replace("\x00", ""), values)
-            if renamed not in known and renamed not in kept:
-                kept[renamed] = _redact_said(item, values, str(name), known)
+            if renamed in known or renamed in kept:
+                renamed = _stand_in({*known, *kept})
+            kept[renamed] = _redact_said(item, values, str(name), known)
         return kept
     if isinstance(node, list):
         return [_redact_said(item, values, field, known) for item in node]
@@ -366,13 +369,26 @@ def _redact_said(
 WITHHELD = "withheld"
 
 
+def _stand_in(taken: Collection[str]) -> str:
+    """An object name that stands in for one not kept: `WITHHELD`, or `WITHHELD` numbered, the
+    first that is none of `taken`. A member's name is withheld, never the member, so an object
+    of the answer is never emptier than it was: what the worker reads of it is what it said."""
+    name, n = WITHHELD, 1
+    while name in taken:
+        n += 1
+        name = f"{WITHHELD}-{n}"
+    return name
+
+
 def _skeleton(answer: str, recorded: Any = None) -> str:
     """What is kept of an answer that is not marked redacted (a secret the launcher named may
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
     word in its field (`PROTOCOL`), a blank one (left empty, so that it is still no text) and a
     capacity line's reset time as the worker reads it, and
     of an object's names only those that are no answer's own words: the fields the worker
-    reads, and the recorded findings' keys the brief names. Nothing else the answer said is
+    reads, and the recorded findings' keys the brief names; every other one is a stand-in
+    (`_stand_in`), so that a findings object with a member is not one with none, and an
+    approve that says something under it is still no approval. Nothing else the answer said is
     kept, so none of it is written where another container can read it (fail closed)."""
     lines = [line for line in answer.replace("\x00", "").splitlines() if line.strip()]
     try:
@@ -385,9 +401,11 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
 
     def form(node: Any, field: str) -> Any:
         if isinstance(node, Mapping):
-            return {
-                str(name): form(item, str(name)) for name, item in node.items() if name in known
-            }
+            kept = {name: form(item, name) for name, item in node.items() if name in known}
+            for name, item in node.items():
+                if name not in known:
+                    kept[_stand_in({*known, *kept})] = form(item, str(name))
+            return kept
         if isinstance(node, list):
             return [form(item, field) for item in node]
         if isinstance(node, str):
