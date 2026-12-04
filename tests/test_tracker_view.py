@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import functools
+import itertools
 import pathlib
 import re
 from collections.abc import Iterator
@@ -153,6 +154,117 @@ def test_the_project_queue_lists_items_in_link_order_with_state_owner_and_age(ap
     ] == [(None, "admitted", "scheduler"), ("admitted", "building", "executor")]
     assert api.ws("GET", "/items/THEIRS/timeline", "viewer").status == 404
     assert api.ws("GET", "/items/NO-SUCH/timeline", "viewer").status == 404
+
+
+# Words that name a credential; no key of a recorded detail is one of them.
+_CREDENTIAL = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.IGNORECASE)
+
+
+def keys(value: Any) -> Iterator[str]:
+    """Every key of a JSON value, at any depth."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield key
+            yield from keys(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from keys(inner)
+
+
+@requires_postgres
+def test_an_items_runs_list_every_stay_in_order_with_owner_limit_dispatch_attempt_and_detail(
+    api: Api,
+) -> None:
+    """listItemRuns: every stay of an item in sequence order, with its owner, limit, dispatch,
+    attempt and detail as stored; scoped as getItem (another project's token is 403)."""
+    ledger = books(api)
+    ledger.create_item(tenant=WS, item="R", project="proj-a", title="Runs")
+    ledger.create_item(tenant=WS, item="OTHER", project="proj-b", title="Another project")
+    ledger.create_item(tenant=OTHER_WS, item="THEIRS", project="proj-a", title="Another tenant")
+    start = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    built = {
+        "branch": "sortyard/r",
+        "pull_request": 12,
+        "checks": {"ci": "success"},
+    }
+    reviewed = {"verdict": "changes", "findings": [{"file": "a.py", "summary": "off by one"}]}
+    stays: list[tuple[str, str | None, int | None, int | None, str | None, dict[str, Any]]] = [
+        ("admitted", None, None, None, None, {}),
+        ("building", "admitted", 2, 1, "build", built),
+        ("reviewing", "building", 3, 1, "review", reviewed),
+        ("building", "reviewing", 2, 2, "fix", {"branch": "sortyard/r"}),
+    ]
+    for sequence, (state, came_from, dispatch, attempt, action, detail) in enumerate(stays, 1):
+        declared = shipped().state(state)
+        entered = start + timedelta(hours=sequence)
+        transition: dict[str, Any] = {
+            "item": "R",
+            "tenant": WS,
+            "sequence": sequence,
+            "state": state,
+            "state_kind": declared.kind,
+            "lifecycle": declared.lifecycle,
+            "owner": declared.owner,
+            "limit": declared.limit.text if declared.limit else None,
+            "reason": declared.reason,
+            "entered_at": entered.isoformat(),
+            "from_state": came_from,
+            "from_kind": None if came_from is None else shipped().state(came_from).kind,
+            "cause": "start" if sequence == 1 else "outcome",
+            "detail": detail,
+        }
+        if dispatch is not None:
+            transition |= {
+                "dispatch": dispatch,
+                "attempt": attempt,
+                "action": action,
+                "deadline": (entered + timedelta(minutes=30)).isoformat(),
+            }
+        ledger.record(transition)
+
+    reply = api.ws("GET", "/items/R/runs", "viewer")
+    assert reply.status == 200, reply.body
+    runs = reply.body["items"]
+    assert [run["sequence"] for run in runs] == [1, 2, 3, 4]
+    assert [(run["state"], run["from_state"], run["owner"]) for run in runs] == [
+        ("admitted", None, "scheduler"),
+        ("building", "admitted", "executor"),
+        ("reviewing", "building", shipped().state("reviewing").owner),
+        ("building", "reviewing", "executor"),
+    ]
+    assert runs[0]["limit"] == "none"
+    assert runs[1]["limit"] == "by risk tier: low 30m, medium 1h, high 2h"
+    assert [(run["dispatch"], run["attempt"], run["action"]) for run in runs] == [
+        (1, 1, None),  # unnamed: the stay's own sequence, its first attempt
+        (2, 1, "build"),
+        (3, 1, "review"),
+        (2, 2, "fix"),
+    ]
+    assert [run["cause"] for run in runs] == ["start", "outcome", "outcome", "outcome"]
+    assert runs[0]["deadline"] is None
+    assert datetime.fromisoformat(runs[1]["deadline"]) == start + timedelta(hours=2, minutes=30)
+    # Each stay ends where the next begins; the current one is open.
+    for run, after in itertools.pairwise(runs):
+        assert run["left_at"] is not None
+        assert datetime.fromisoformat(run["left_at"]) == datetime.fromisoformat(after["entered_at"])
+    assert runs[-1]["left_at"] is None
+    assert datetime.fromisoformat(runs[0]["entered_at"]) == start + timedelta(hours=1)
+    # The detail as stored: what the lane runtime recorded, and never a credential's name.
+    assert [run["detail"] for run in runs] == [{}, built, reviewed, {"branch": "sortyard/r"}]
+    for run in runs:
+        assert not [key for key in keys(run["detail"]) if _CREDENTIAL.search(key)], run
+    # getItem gives the current stay's detail only; the runs give every one.
+    assert api.ws("GET", "/items/R", "viewer").body["detail"] == runs[-1]["detail"]
+
+    # An item not started has no stays.
+    assert api.ws("GET", f"/items/{ITEM}/runs", "viewer").body == {"items": []}
+    # Scope as getItem: a project-confined token reads its own project's items only.
+    assert api.ws("GET", "/items/R/runs", "grooming-agent").status == 200
+    refused = api.ws("GET", "/items/OTHER/runs", "grooming-agent")
+    assert refused.status == 403, refused.body
+    assert api.ws("GET", "/items/OTHER/runs", "admin").status == 200
+    assert api.ws("GET", "/items/THEIRS/runs", "viewer").status == 404
+    assert api.ws("GET", "/items/NO-SUCH/runs", "viewer").status == 404
 
 
 def item_state(api: Api) -> tuple[Any, ...]:
@@ -300,6 +412,7 @@ def test_no_endpoint_writes_item_state() -> None:
         "listItems": "GET",
         "getItem": "GET",
         "getItemTimeline": "GET",
+        "listItemRuns": "GET",
         "requestItemChange": "POST",
         "admitItem": "POST",
     }

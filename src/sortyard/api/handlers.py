@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any
 
 from psycopg import sql
@@ -1287,6 +1287,38 @@ def load_item(req: Request) -> str:
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
     return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+
+
+# Every stay of an item (sortyard.item_run), as stored. `detail` is what the lane runtime
+# recorded on the stay; it records no credentials there.
+_ITEM_RUNS = (
+    "SELECT sequence, state, state_kind, owner, limit_text AS limit, reason, from_state, cause,"
+    "       entered_at, left_at, dispatch, attempt, action, deadline, detail"
+    " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
+)
+
+
+def _when(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+@handles("listItemRuns")
+def list_item_runs(req: Request) -> Reply:
+    """Every stay of one item in sequence order: owner, limit, dispatch, attempt and detail."""
+    item_id = load_item(req)
+    with req.conn.cursor(row_factory=dict_row) as cursor:
+        rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    runs = [
+        {
+            **row,
+            "entered_at": _when(row["entered_at"]),
+            "left_at": _when(row["left_at"]),
+            "deadline": _when(row["deadline"]),
+            "detail": row["detail"] or {},
+        }
+        for row in rows
+    ]
+    return Reply(200, {"items": runs})
 
 
 _ITEM = (
