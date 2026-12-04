@@ -169,6 +169,9 @@ ORIGIN, RECORD = "origin.git", "state.json"
 # reads of a sentinel, how long the agent's leftover processes are given to die, and how often
 # `push` looks for the sentinel: bytes, bytes, seconds, seconds.
 ANSWER_LIMIT, SENTINEL_LIMIT, REAP_SECONDS, POLL_SECONDS = 1 << 20, 8 << 20, 20.0, 0.2
+# How long `_Log.close` waits for a stream's reader to see its end: once every process that
+# held the stream is gone that end comes at once, so this bounds only a process left alive.
+DRAIN_SECONDS = 5.0
 PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER, PR_SET_NO_NEW_PRIVS = 4, 36, 38  # <linux/prctl.h>
 # Capabilities with which the agent command could read the entry point's memory (the key),
 # write as another process, or open a file of the state volume by its handle (open_by_handle_at
@@ -1048,6 +1051,7 @@ class _Log:
         self._forms = [form for value in hidden for form in _encodings(value)]
         self._longest = max((len(form) for form in self._forms), default=0)
         self._lock, self._streams = threading.Lock(), list[_Stream]()
+        self.readers = list[threading.Thread]()
         if not complete:
             self._emit("the agent command's output is withheld: not every secret was read\n")
 
@@ -1105,7 +1109,13 @@ class _Log:
         return cut
 
     def close(self) -> None:
-        """What each stream held back, now that nothing more comes."""
+        """What each stream held back, now that nothing more comes: first what is still to be
+        read of each stream, until every process that held it is gone (it ends then), so what
+        a process the command left wrote before it was killed is written too, not lost when
+        this process exits with its reader still running."""
+        until = time.monotonic() + DRAIN_SECONDS
+        for reader in self.readers:
+            reader.join(max(until - time.monotonic(), 0))
         for stream in self._streams:
             self._put(stream, b"", final=True)
 
@@ -1134,6 +1144,7 @@ def _drain(stream: Any, into: _Stream) -> threading.Thread:
 
     thread = threading.Thread(target=copy, daemon=True)
     thread.start()
+    into.log.readers.append(thread)  # `_Log.close` waits for what is still to be read
     return thread
 
 
@@ -1149,7 +1160,9 @@ def _run(
         errors = _drain(child.stderr, log.stream())
         answer = output.collect(child)
     code = child.wait()
-    errors.join(timeout=1)  # a process left holding the pipe cannot make this wait
+    # A process left holding the pipe cannot make this wait: what it writes is read on, and
+    # `log.close`, once it is killed, waits for the rest.
+    errors.join(timeout=1)
     return code, answer.decode(errors="replace")
 
 

@@ -922,6 +922,28 @@ def test_what_the_agent_command_prints_reaches_the_log_redacted_while_it_runs(
     assert "trace: *** done\n" in printed.text.replace("progress: ***\n", ""), printed.text
 
 
+def test_what_a_process_left_by_the_command_prints_on_its_errors_reaches_the_log(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The command ends, but a process it left holds its standard error and writes there after
+    `_run` stops waiting: closing the log waits for that stream's end, so what that process
+    wrote before it was gone is in the log, not lost when the worker exits
+    (SY-REVIEW-VERDICT-RECORDED)."""
+    command = (
+        "import os, sys, time\n"
+        "if os.fork() == 0:\n"
+        "    time.sleep(2)\n"
+        "    sys.stderr.write('late: SECRET-VALUE-0123456789\\n'); sys.stderr.flush()\n"
+        "    os._exit(0)\n"
+    )
+    printed = _Printed()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    code, _ = entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
+    assert code == 0 and "late" not in printed.text
+    log.close()
+    assert "late: ***\n" in printed.text and "SECRET" not in printed.text, printed.text
+
+
 def _pieces(text: str) -> list[str]:
     """What of the two streams of the command above `text` shows, whichever came first."""
     return [piece for piece in ("progress: ***\n", "trace: ") if piece in text]
