@@ -2392,8 +2392,11 @@ the entry's existing spec that this record requires before it is admitted.
      resource name, so the store's existing pattern applies unchanged: in manifest mode the
      chart creates `sortyard-credential-github-app` empty, with
      `helm.sh/resource-policy: keep`, as it does for the four model kinds. Unlike the model
-     kinds, the API's Role gets **only `patch`** on that name through `resourceNames`
-     (`charts/sortyard/templates/api.yaml`): no `get` (Kubernetes RBAC `get` on a Secret
+     kinds, the API's Role gets **only `patch`** on that name, in a rule of its own with that
+     one name in `resourceNames` (`charts/sortyard/templates/api.yaml`). The name is *not*
+     added to the model kinds' `range` list, whose rule grants `get`, `update` and `patch`; a
+     chart test renders the API Role and fails if any rule naming
+     `sortyard-credential-github-app` grants a verb other than `patch`. No `get` (Kubernetes RBAC `get` on a Secret
      returns its data whatever the client asks for, so `get` would let the API read the App
      key back), no `update`, `create` or `delete`. The store's `put` is already one merge
      `PATCH` whose answer describes the slot, so the API writes the key and learns it was set
@@ -2412,11 +2415,23 @@ the entry's existing spec that this record requires before it is admitted.
      kernel `get`) holds the `owner/name` of the repository and the `installation_id` the
      callback reported; the *binding* (`sortyard-github-app-binding`, a ConfigMap: the kernel
      `get` and `patch` by name, the API `get` only) holds the router's verdict on a candidate
-     (verified or refused, with the reason) and the App id and store generation label it was
-     verified with. Only the kernel can write a verdict, so a compromised API can propose a
-     repository and replace the key, but cannot mark anything verified; a key replaced after
-     verification changes the generation, and the router treats the binding as unverified
-     until it checks again. **Callback trust.** The callback is not trusted as given, and it carries no
+     (verified or refused, with the reason) and the *key fingerprint* it was verified with:
+     the App id and the SHA-256 of the public key the kernel derives from the stored
+     `PRIVATE_KEY`, both computed by the kernel from the Secret data it read, never taken from
+     anything the API wrote beside the data. Only the kernel can write a verdict, so a
+     compromised API can propose a repository and replace the key, but cannot mark anything
+     verified. **Verdict invalidation.** Each time the router reads the credential to serve the
+     port it recomputes the fingerprint from the data it just read and serves the repository
+     only if it equals the binding's; any difference (a new key or App id, whoever wrote it and
+     whatever labels it left) makes the binding unverified until check (iii) passes again with
+     the new key. The store's `generation.sortyard.io/<name>` label (SY-DEC-031) is not used
+     for this: it sits on the key's Secret, which the API may patch, so a merge patch could
+     replace `PRIVATE_KEY` and leave the label as it was. The fingerprint is a public key's
+     hash and says nothing about the private key. *Rejected:* the generation label, or any
+     label, annotation or stamp on the key's Secret (the API can write it independently of the
+     data); a hash of the private key itself (needless, when the public key identifies it); a
+     `resourceVersion` (it changes on any write, labels included, and says nothing the
+     fingerprint does not). **Callback trust.** The callback is not trusted as given, and it carries no
      verified installer: GitHub's setup redirect gives an `installation_id` (and
      `setup_action`), and an App JWT authenticates the App and names the installation's target
      account, but neither says which GitHub user installed it. The record therefore claims no
@@ -2616,7 +2631,12 @@ admitted until the entries it names here are merged; each entry states its own s
   installation `state` check and verified by the router in the kernel with the stored key (the
   repository's installation is the callback's `installation_id` on the conversion's `owner`,
   and a token for it is granted), the verdict written only by the kernel to the binding
-  ConfigMap with the App id and generation it was checked against, the API reading only that
+  ConfigMap with the App id and public-key fingerprint the kernel computed from the key it
+  checked, recomputed by the router from the data on every read and the binding treated as
+  unverified on any difference (never the Secret's generation label, which the API can leave
+  unchanged while patching the key); a chart test that the API Role grants only `patch` on
+  `sortyard-credential-github-app`, in its own rule, never the model kinds' `get`, `update`,
+  `patch`; the API reading only that
   verdict and never the key; no installer
   identity is claimed (the setup redirect and the App JWT carry none), and the strict GitHub
   contract adds only the conversion, since the verification uses
