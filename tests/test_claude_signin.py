@@ -20,6 +20,7 @@ no Job rights and never reads a Secret's data; the token goes from the Job to th
 from __future__ import annotations
 
 import json
+import pathlib
 import sys
 import threading
 import time
@@ -342,3 +343,57 @@ def test_the_kernel_service_runs_the_launcher_only_when_the_chart_configures_it(
         # No channel (a chart without sign-in): a pass does nothing.
         SignInLauncher(jobs, IMAGE, "sa").pass_once()
         assert cluster.names("job") == []
+
+
+# --- The authorize URL's shape, read from the terminal (no API, no Postgres) ---
+
+FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "claude-setup-token-2.1.331.raw"
+OPAQUE_URL = "https://claude.ai/oauth/authorize?TestToken0123456789TestToken0123456789TestTo"
+
+
+def test_authorize_url_reads_what_the_current_cli_prints() -> None:
+    """Captured from `claude setup-token` (Claude Code 2.1.331) under a pseudo-terminal
+    in the worker image, the authorize token swapped for a dummy of the same shape:
+    the whole first frame, escape sequences and all."""
+    text = claude_signin.clean(FIXTURE.read_bytes())
+    assert claude_signin.authorize_url(text) == OPAQUE_URL
+
+
+def test_authorize_url_waits_until_the_opaque_url_is_whole() -> None:
+    text = claude_signin.clean(FIXTURE.read_bytes())
+    whole = text.index(OPAQUE_URL) + len(OPAQUE_URL)
+    assert claude_signin.authorize_url(text[: whole - 10]) is None
+    # The URL whole but nothing after it yet: the rest may still be on its way.
+    assert claude_signin.authorize_url(text[:whole]) is None
+
+
+def test_authorize_url_rejoins_a_wrapped_opaque_url() -> None:
+    wrapped = OPAQUE_URL[:40] + "\n" + OPAQUE_URL[40:] + "\n\n"
+    assert claude_signin.authorize_url(wrapped) == OPAQUE_URL
+
+
+def test_authorize_url_keeps_the_legacy_shape_and_refuses_its_prefix() -> None:
+    assert claude_signin.authorize_url(fake_claude_cli.URL + "\n\n") == fake_claude_cli.URL
+    prefix = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a\n\n"
+    assert claude_signin.authorize_url(prefix) is None
+
+
+def test_authorize_url_survives_the_frames_own_line_endings() -> None:
+    """The CLI ends its frame's lines \r\r\n (the captured frame's only line
+    ending): one break inside the URL is a wrap to rejoin, not a blank line
+    that would leave the parser holding the first fragment."""
+    raw = b"https://claude.ai/oauth/authorize?Abc\r\r\nDef\r\r\n\r\r\n"
+    text = claude_signin.clean(raw)
+    assert claude_signin.authorize_url(text) == "https://claude.ai/oauth/authorize?AbcDef"
+
+
+def test_authorize_url_wrapped_url_ending_at_a_quote() -> None:
+    wrapped = 'https://claude.ai/oauth/authorize?Abc\nDef"'
+    assert claude_signin.authorize_url(wrapped) == "https://claude.ai/oauth/authorize?AbcDef"
+
+
+def test_authorize_url_refuses_a_legacy_url_with_an_empty_or_renamed_parameter() -> None:
+    empty = fake_claude_cli.URL.split("state=")[0] + "state=\n\n"
+    assert claude_signin.authorize_url(empty) is None
+    renamed = fake_claude_cli.URL.replace("&state=", "&not_state=") + "\n\n"
+    assert claude_signin.authorize_url(renamed) is None
