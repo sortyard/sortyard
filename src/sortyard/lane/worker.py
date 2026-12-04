@@ -437,7 +437,7 @@ def manifest(
     redacted = envs(
         {
             SECRET_NAMES_ENV: ",".join(secret["name"] for secret in lane_secrets),
-            SECRET_FILES_ENV: ":".join(mount["mountPath"] for mount in mounted),
+            SECRET_FILES_ENV: json.dumps([mount["mountPath"] for mount in mounted]),
         }
     )
     limit = envs({LIMIT_ENV: str(deadline)})

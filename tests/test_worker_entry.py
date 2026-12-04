@@ -819,7 +819,8 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     head = push_branch(tmp_path, bare, "feature.txt")
     script = tmp_path / "leaking.py"
     script.write_text(LEAKING_REVIEWER)
-    credential = tmp_path / "credentials.json"
+    credential = tmp_path / "a:b" / "credentials.json"  # a path holding the old separator
+    credential.parent.mkdir()
     stored = {"claudeAiOauth": {"accessToken": "sk-oauth-SECRET-access", "expiresAt": 1}}
     credential.write_text(json.dumps(stored))
     secrets = {"MODEL_API_KEY": "sk-model-SECRET-0123", "LANE_DB_PASSWORD": "hunter2-SECRET"}
@@ -827,7 +828,7 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
         **secrets,
         "CREDENTIAL_PATH": str(credential),
         entry.SECRET_NAMES_ENV: "MODEL_API_KEY,LANE_DB_PASSWORD",
-        entry.SECRET_FILES_ENV: str(credential),
+        entry.SECRET_FILES_ENV: json.dumps([str(credential)]),
     }
     review = brief(bare, "review", [sys.executable, str(script)])
     status, text = run_worker(tmp_path / "job", review, agent_env=agent_env)
@@ -855,6 +856,45 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
         "both": [entry.SECRET_NAMES_ENV, entry.SECRET_FILES_ENV],
     }[missing]
     untrusted = {k: v for k, v in untrusted.items() if k not in dropped}
+    for step, env in (("clone", trusted), ("agent", untrusted), ("push", trusted)):
+        done = subprocess.run(
+            [sys.executable, "-m", "sortyard.services.worker", step],
+            env={**env, "SORTYARD_RESULT": str(tmp_path / "job" / f"{step}.json")},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+    result = json.loads((tmp_path / "job" / "push.json").read_text())
+    assert (result["outcome"], result["head"]) == ("approved", head)
+    assert "redacted" not in result
+    sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
+    assert sealed["redacted"] is False
+
+
+@pytest.mark.parametrize("files", ["missing", "undecodable", "not-a-list", "colon-separated"])
+def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_read(
+    tmp_path: pathlib.Path, files: str
+) -> None:
+    """A secret file the entry point cannot read (gone, not text, or named other than as a
+    JSON list) is not redacted from the answer, so the result does not carry the mark and the
+    kernel keeps no verdict from it: redaction fails closed (SY-REVIEW-VERDICT-RECORDED)."""
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"\xff\xfe\x00secret")
+    readable = tmp_path / "readable"
+    readable.write_text("readable-secret")
+    named = {
+        "missing": json.dumps([str(readable), str(tmp_path / "gone")]),
+        "undecodable": json.dumps([str(binary)]),
+        "not-a-list": json.dumps({"path": str(readable)}),
+        "colon-separated": f"{readable}:{readable}",
+    }[files]
+    review = brief(bare, "review", agent_command(tmp_path, f"say:{APPROVE}"))
+    trusted, untrusted = worker_env(tmp_path / "job", review, TOKEN)
+    untrusted = {**untrusted, entry.SECRET_FILES_ENV: named}
     for step, env in (("clone", trusted), ("agent", untrusted), ("push", trusted)):
         done = subprocess.run(
             [sys.executable, "-m", "sortyard.services.worker", step],

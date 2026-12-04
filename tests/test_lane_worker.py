@@ -2009,12 +2009,17 @@ def test_the_agent_container_is_told_which_of_its_variables_and_files_are_secret
         (
             {**key, "path": "/home/agent/.claude/creds.json"},
             "DEPLOY_TOKEN",
-            "/home/agent/.claude/creds.json",
+            '["/home/agent/.claude/creds.json"]',
+        ),
+        (
+            {**key, "path": "/home/agent/a:b/creds.json"},
+            "DEPLOY_TOKEN",
+            '["/home/agent/a:b/creds.json"]',
         ),
         (
             {**key, "file": "CLAUDE_CODE_OAUTH_TOKEN", "path": ""},
             "DEPLOY_TOKEN,CLAUDE_CODE_OAUTH_TOKEN",
-            "",
+            "[]",
         ),
     ):
         chosen = {"agent": ["claude"], "secrets": [], "credential": credential}

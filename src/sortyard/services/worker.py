@@ -130,9 +130,9 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
-# The agent container's secrets, by variable name (comma-separated) and file path
-# (colon-separated), as the launcher names them; and the shortest piece of one that is redacted
-# from the answer (a shorter one would cut ordinary words out of it).
+# The agent container's secrets, by variable name (comma-separated) and file path (a JSON list
+# of strings, so that any path is named whole), as the launcher names them; and the shortest
+# piece of one that is redacted from the answer (a shorter one would cut ordinary words out).
 SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
     "SORTYARD_SECRET_NAMES",
     "SORTYARD_SECRET_FILES",
@@ -224,17 +224,29 @@ def _pieces(value: str) -> set[str]:
     return {piece for piece in found if len(piece) >= SECRET_SHORTEST}
 
 
-def _secrets() -> list[str]:
+def _secrets() -> tuple[list[str], bool]:
     """What this container's secrets hold (`SECRET_NAMES_ENV`, `SECRET_FILES_ENV`), longest
-    first, so that a secret containing another is redacted whole."""
+    first, so that a secret containing another is redacted whole; and whether all of them were
+    read. They were not when the launcher named none (one from before redaction), named its
+    files other than as a JSON list of strings, or named a file that cannot be read as text:
+    what such a file holds is not redacted, so the answer is not marked redacted (fail closed)."""
+    complete = all(name in os.environ for name in (SECRET_NAMES_ENV, SECRET_FILES_ENV))
     values = [os.environ.get(name, "") for name in os.environ.get(SECRET_NAMES_ENV, "").split(",")]
-    for path in filter(None, os.environ.get(SECRET_FILES_ENV, "").split(":")):
-        with contextlib.suppress(OSError, UnicodeDecodeError):
+    try:
+        paths = json.loads(os.environ.get(SECRET_FILES_ENV) or "[]")
+    except ValueError:
+        paths = None
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        complete, paths = False, []
+    for path in paths:
+        try:
             values.append(pathlib.Path(path).read_text())
+        except (OSError, UnicodeDecodeError, ValueError):
+            complete = False
     found: set[str] = set()
     for value in values:
         found |= _pieces(value)
-    return sorted(found, key=len, reverse=True)
+    return sorted(found, key=len, reverse=True), complete
 
 
 def _encodings(value: str) -> list[str]:
@@ -862,12 +874,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        answer = redact_answer(
-            answer, _secrets()
-        )  # no secret of this container leaves in the answer
-        # Redacted only when the launcher named this container's secrets: one from before
-        # redaction names none, and the answer could still hold one of them.
-        redacted = all(name in os.environ for name in (SECRET_NAMES_ENV, SECRET_FILES_ENV))
+        # No secret of this container leaves in the answer. It is marked redacted only when
+        # every secret the launcher named was read (`_secrets`): otherwise the answer could
+        # still hold one of them.
+        hidden, redacted = _secrets()
+        answer = redact_answer(answer, hidden)
         sealed = {
             "status": status,
             "answer": answer,

@@ -256,7 +256,7 @@ def worker_env(
         **shared,
         "MODEL_API_KEY": "model-key-for-the-agent",
         "SORTYARD_SECRET_NAMES": "MODEL_API_KEY",
-        "SORTYARD_SECRET_FILES": "",
+        "SORTYARD_SECRET_FILES": "[]",
     }
     if token_in == "file":
         (root / "token").write_text(token + "\n")
