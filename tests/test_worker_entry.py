@@ -1038,6 +1038,27 @@ def test_a_secret_of_digits_given_as_a_json_number_is_redacted() -> None:
     assert pin not in entry.redact_answer(floated, [pin])
 
 
+def test_a_number_redacted_as_evidence_does_not_make_an_approval() -> None:
+    """A number of evidence is no evidence: redacting a secret from it does not turn it into
+    text the worker reads as evidence. It stays a number, as true as it was."""
+    pin = "8675309112233"
+    said = json.dumps({"verdict": "approve", "checked": ["x"], "evidence": [int(pin)]})
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(said, "h")
+    kept = entry.redact_answer(said, [pin])
+    assert pin not in kept
+    assert json.loads(kept)["evidence"] == [1]
+    with pytest.raises(entry.WorkerError):
+        entry._verdict(kept, "h", redacted=True)
+    findings = entry.redact_answer(json.dumps({"verdict": "approve", "findings": int(pin)}), [pin])
+    assert json.loads(findings)["findings"]
+
+
+def test_a_numeric_credential_in_a_secret_file_is_inventoried() -> None:
+    """A credentials file's numbers are redacted too, as JSON writes them."""
+    assert "8675309112233" in entry._pieces(json.dumps({"pin": 8675309112233, "f": 1.5}))
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays

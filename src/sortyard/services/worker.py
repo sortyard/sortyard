@@ -207,7 +207,7 @@ def scrub(text: str, token: str) -> str:
 def _pieces(value: str) -> set[str]:
     """The pieces of a secret's value that are redacted: the value, each of its lines, and when
     it is JSON (a credentials file) every string in it and each of that string's lines (a PEM
-    key's), as far as each is long enough."""
+    key's) and every number in it, as far as each is long enough."""
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
         stack: list[Any] = [json.loads(value)]
@@ -217,6 +217,9 @@ def _pieces(value: str) -> set[str]:
         node = stack.pop()
         if isinstance(node, str):
             found |= {node.strip(), *(line.strip() for line in node.splitlines())}
+        elif isinstance(node, (int, float)) and not isinstance(node, bool):
+            # A numeric credential, as JSON writes it and as text shows it.
+            found |= {json.dumps(node), str(node)}
         elif isinstance(node, Mapping):
             stack.extend(node.values())
         elif isinstance(node, list):
@@ -369,10 +372,13 @@ def _redact_said(
         return WITHHELD if node in PROTOCOL.get(field, ()) else node
     if isinstance(node, (int, float)) and not isinstance(node, bool):
         # A number is written as JSON writes it: a secret of digits shows in that text as it
-        # would in a string, so a number that holds one is kept as its text redacted.
+        # would in a string. A number that holds one is kept as a number of its type that holds
+        # none and is as true as it was (1 or 0): never as text, which the worker would read as
+        # something the answer did not say (a number of evidence is no evidence; text is).
         text = json.dumps(node)
-        shown = redact(text, values)
-        return node if shown == text else shown
+        if redact(text, values) == text:
+            return node
+        return type(node)(1 if node else 0)
     return node
 
 
