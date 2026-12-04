@@ -6,6 +6,11 @@ are out of capacity from `sortyard.credential_capacity` (migration 0014). A cred
 capacity while its row's `until` is ahead and the row is for its current write (`marker`, the
 store's updated_at and revision): a rotation or a removal ends the mark.
 
+A credential that holds only files of its kind's earlier format (`slots.RETIRED`: a byos/claude
+`.credentials.json` written before the token) is never chosen: a Job on it would run without
+the current file and fail for a reason that is not capacity. When every stored credential of the
+kinds is such, the choice is as if none is stored, not every one out of capacity.
+
 Only the kubernetes store can be read by a Job (its Secrets are referenced by `secretKeyRef`), so
 the kernel builds this pool with that store alone; with any other store Jobs keep their lane
 secrets.
@@ -20,7 +25,8 @@ from typing import Any
 
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
-from sortyard.secrets.slots import DEFAULT, data_key, keys_of, secret_name
+from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
+from sortyard.secrets.store import RetiredCredential
 
 
 class StoreCredentialPool:
@@ -34,6 +40,8 @@ class StoreCredentialPool:
         order: list[tuple[str, str]] = []
         for kind in dict.fromkeys(kinds):  # the kinds' order, then `default`, then by name
             found = {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
+            if kind in RETIRED:  # one with only the earlier format's file must sign in again
+                found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):
                 order.append((kind, name))
                 listed[f"{kind}/{name}"] = found[name]
@@ -55,6 +63,16 @@ class StoreCredentialPool:
             )
         again = min(out.values()).isoformat() if out and not usable else None
         return usable, again
+
+    def _retired(self, slot: str) -> bool:
+        """Whether the store says `slot` holds only files of its kind's earlier format. The
+        value read is dropped at once. Any other failure of the read is raised, as a failure of
+        the store's list is: a credential the read could not tell is never chosen."""
+        try:
+            self._store.read(slot)
+        except RetiredCredential:
+            return True
+        return False
 
     def exhaust(self, slot: str, marker: str, until: str) -> None:
         # A late result of a write that is gone (rotated or removed since the Job started) marks
