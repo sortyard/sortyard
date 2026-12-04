@@ -2354,8 +2354,9 @@ the entry's existing spec that this record requires before it is admitted.
      nothing: the `code` is never sent to GitHub, so a code a third party obtained (or a link
      it lures an admin into opening) cannot plant that party's App, key or webhook secret in
      the workspace's store. The principal the `state` was issued to is the actor audited for
-     the conversion, and the conversion's `owner` is kept with the candidate for check (iii)
-     below. *Rejected:* trusting the `code` alone because GitHub issued it (it is a bearer
+     the conversion. The conversion's `owner` is shown to the user and audited, and is never an
+     input to check (iii) below: the API writes everything it keeps, so the kernel takes the
+     App's owner from GitHub instead. *Rejected:* trusting the `code` alone because GitHub issued it (it is a bearer
      value in a URL and says nothing about which Sortyard session asked for it); one `state`
      shared by both callbacks (a replay of one would pass the other). **Store slot.** They are written to the credential store (SY-SECRET-STORE) as a
      new fixed kind `github/app` in `sortyard.secrets.slots.KINDS`, files `APP_ID`,
@@ -2439,15 +2440,28 @@ the entry's existing spec that this record requires before it is admitted.
      single-use value the API issued, for the purpose *installation*, to one signed-in owner's
      or admin's session and checks on return as the conversion callback's is checked, so the Sortyard principal who asked for the binding is known and audited;
      (ii) the manifest sets `public: false`, so GitHub lets only the account that owns the App
-     (the conversion's `owner`: that user, or an owner or App manager of that organization)
+     (the App's owner: that user, or an owner or App manager of that organization)
      install it, and an installation of it is GitHub's own proof that someone with that
-     account's authority installed it; (iii) as the App (its own JWT), the repository's
-     installation (`GET /repos/{owner}/{repo}/installation`) is read and must be the callback's
-     `installation_id` on the conversion's `owner` account, and a token minted for that
-     installation (`POST /app/installations/{installation_id}/access_tokens`, scoped to that
-     repository) must be granted. Both calls are already in `tests/contracts/github`'s
-     `OPERATIONS` (the lane's `token` makes them), so the strict contract still adds only the
-     conversion. A callback that fails any of these binds nothing. **Key custody on the
+     account's authority installed it; (iii) as the App (its own JWT, signed with the
+     stored key), the kernel reads the App itself (`GET /app`): its `id` must be the stored
+     `APP_ID`, and its `owner` (by numeric account id, not login, which can be renamed) is the
+     owner the check compares against; the repository's installation
+     (`GET /repos/{owner}/{repo}/installation`) is read and must be the callback's
+     `installation_id`, for that App id, on that owner's account (`account.id`); and a token
+     minted for that installation (`POST /app/installations/{installation_id}/access_tokens`,
+     scoped to that repository) must be granted. **Owner provenance.** Every input to the
+     comparison comes from GitHub answering the stored key, never from the candidate: the
+     candidate supplies only *which* repository and installation to check, and the API's
+     record of the conversion's `owner` is not read by the kernel, so a compromised API that
+     writes a candidate naming another account's installation, or a forged owner beside it,
+     gets a refusal, not a verdict. *Rejected:* the conversion's `owner` kept in the candidate
+     (API-writable, so the API would choose the account the kernel compares against); an
+     owner field in the binding written at conversion (the kernel does not see the conversion,
+     so it would copy the same API-supplied value); dropping the owner comparison and relying
+     on `public: false` alone (the API posts the manifest, so the kernel cannot know the App is
+     private without asking GitHub). The two installation calls are already in
+     `tests/contracts/github`'s `OPERATIONS` (the lane's `token` makes them); `GET /app` is
+     not, so the strict contract adds two operations: the conversion and `GET /app`. A callback that fails any of these binds nothing. **Key custody on the
      callback.** The API never reads the key back, so the API does not make check (iii): it
      checks (i), then writes the callback's repository and `installation_id` to the candidate
      ConfigMap (above) as an *unverified* candidate; the router (`sortyard.services.github_apps.Apps`,
@@ -2468,9 +2482,11 @@ the entry's existing spec that this record requires before it is admitted.
      `AppCredentials` is `(app_id: int, slug: str, owner: str, pem: bytes, webhook_secret:
      str, html_url: str)` with `pem` and `webhook_secret` kept out of `repr` as `Token.value`
      is. The call needs no installation token (the `code` is the credential), so it takes
-     none. **Strict fake:** `tests/contracts/github` extended with that one operation
-     (`OPERATIONS` in `extract.py`, the fragment re-cut), and `tests/fake_github.py` answers it
-     only for a code it issued, once and within an hour, and refuses any other call the
+     none. `GET /app` is not a port method: the router makes it inside the kernel with the
+     App JWT, as it makes the installation lookup. **Strict fake:** `tests/contracts/github`
+     extended with those two operations (`OPERATIONS` in `extract.py`, the fragment re-cut),
+     and `tests/fake_github.py` answers the conversion only for a code it issued, once and
+     within an hour, answers `GET /app` only for a JWT signed by a key it issued with the App, and refuses any other call the
      fragment does not document (the fake's existing rule); the contract test holds fake and
      client to the fragment as for every other call. *Rejected:* a hand-made App from a doc
      (the step users abandon on; it is what this removes); a Sortyard-owned shared App (the
@@ -2646,7 +2662,8 @@ admitted until the entries it names here are merged; each entry states its own s
   field that says merged; how one repository is chosen when several are connected (proposed:
   the newest).
 - **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
-  method and `AppCredentials`; the fragment's new operation in `OPERATIONS` and the fake; the
+  method and `AppCredentials`; the fragment's two new operations in `OPERATIONS` (the
+  conversion and `GET /app`) and the fake; the
   kind `github/app` in `sortyard.secrets.slots.KINDS` (files `APP_ID`, `PRIVATE_KEY`,
   `WEBHOOK_SECRET`, name `default`), excluded from model-kind lists (`credentials` of a
   template, capacity, Settings › API keys and Subscriptions); the router reading the store as
@@ -2659,8 +2676,9 @@ admitted until the entries it names here are merged; each entry states its own s
   calling signed-in owner's or admin's session, the conversion's `code` never exchanged
   otherwise; the repository candidate written by the API to the candidate ConfigMap after the
   installation `state` check and verified by the router in the kernel with the stored key (the
-  repository's installation is the callback's `installation_id` on the conversion's `owner`,
-  and a token for it is granted), the verdict written only by the kernel to the binding
+  App's `id` and `owner` read by the kernel from `GET /app` as the App, the repository's
+  installation the callback's `installation_id` for that App on that owner's `account.id`,
+  and a token for it granted; the conversion's `owner` the API kept is never an input), the verdict written only by the kernel to the binding
   ConfigMap with the App id and public-key fingerprint the kernel computed from the key it
   checked, recomputed by the router from the data on every read and the binding treated as
   unverified on any difference (never the Secret's generation label, which the API can leave
@@ -2669,9 +2687,9 @@ admitted until the entries it names here are merged; each entry states its own s
   `patch`; the API reading only that
   verdict and never the key; no installer
   identity is claimed (the setup redirect and the App JWT carry none), and the strict GitHub
-  contract adds only the conversion, since the verification uses
+  contract adds the conversion and `GET /app`, since the verification's other calls,
   `GET /repos/{owner}/{repo}/installation` and
-  `POST /app/installations/{installation_id}/access_tokens`, already in `OPERATIONS`; the
+  `POST /app/installations/{installation_id}/access_tokens`, are already in `OPERATIONS`; the
   conversion an admin's (403 `role` for an operator, `project_scope` for a confined token) and
   audited. It depends on sy-secret-store (merged, #127), and on SY-DEC-028's
   `sy-auth-adapter-boundary` (the signed-in session both `state`s are issued to),
