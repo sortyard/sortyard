@@ -98,12 +98,51 @@ test("a field value or url links only when it is an http/https url; anything els
   expect(container.textContent).toContain("plain words");
 });
 
-test("a long unbroken field value can wrap instead of overflowing", () => {
-  const { container } = show([{ title: "t", status: "done", fields: [{ label: "run", value: "x".repeat(300) }] }]);
+test("a long unbroken field label and value can wrap instead of overflowing", () => {
+  const { container } = show([{ title: "t", status: "done", fields: [{ label: "l".repeat(300), value: "x".repeat(300) }] }]);
+  const dt = container.querySelector("dt")!;
   const dd = container.querySelector("dd")!;
   expect(dd.className).toContain("min-w-0");
   expect(dd.className).toContain("[overflow-wrap:anywhere]");
   expect(dd.parentElement!.className).toContain("min-w-0");
+  // The label breaks anywhere and is capped, so it cannot push the value out of the timeline.
+  expect(dt.className).toContain("min-w-0");
+  expect(dt.className).toContain("[overflow-wrap:anywhere]");
+  expect(dt.className).toMatch(/max-w-\[\d+%\]/);
+});
+
+const HOSTILE = [
+  "<script>alert(1)</script>",
+  "<img src=x onerror=alert(1)>",
+  "<!channel>",
+  "@here",
+  "[x](javascript:alert(1))",
+  "javascript:alert(1)",
+  "**bold**",
+  "`code`",
+];
+
+test.each(HOSTILE)("an expanded JSON body with hostile text is formatted as plain text: %s", (h) => {
+  const render1 = (s: string) => {
+    const r = show([{ title: "j", status: "done", body: JSON.stringify({ [s]: s, list: [s, { k: s }] }) }]);
+    const [e] = entriesOf(r.container);
+    open(e);
+    return { container: r.container, e };
+  };
+  const shape = (c: Element) => Array.from(c.querySelectorAll("*")).map((el) => `${el.tagName}:${el.getAttributeNames().sort().join(",")}`);
+  const baseline = render1("ok");
+  const baseShape = shape(baseline.container);
+  cleanup();
+  const { container, e } = render1(h);
+  // Formatted: the visible text is the re-indented JSON, hostile strings and all.
+  const code = e.querySelector("[data-slot=code-block][data-size=sm] pre code")!;
+  expect(code.textContent).toBe(JSON.stringify({ [h]: h, list: [h, { k: h }] }, null, 2));
+  // No elements, attributes or links come from the body.
+  expect(shape(container)).toEqual(baseShape);
+  expect(container.querySelector("a, script, img, b, strong, em")).toBeNull();
+  for (const el of Array.from(container.querySelectorAll("*"))) {
+    for (const attr of Array.from(el.attributes)) expect(attr.value.includes(h)).toBe(false);
+  }
 });
 
 test("the duration is not faded and a pending line is not dimmed", () => {

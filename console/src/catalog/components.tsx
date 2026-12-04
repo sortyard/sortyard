@@ -417,7 +417,7 @@ function TimelineField({ field }: { field: Resolved }) {
   } else value = <InertText value={shown} />;
   return (
     <div className="flex min-w-0 gap-2 text-xs">
-      <dt className="shrink-0 text-slate-500 dark:text-slate-400">
+      <dt className="min-w-0 max-w-[40%] shrink-0 text-slate-500 [overflow-wrap:anywhere] dark:text-slate-400">
         <InertText value={field.label} />
       </dt>
       <dd className="min-w-0 [overflow-wrap:anywhere]">{value}</dd>
