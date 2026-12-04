@@ -1208,6 +1208,22 @@ def test_a_lone_surrogate_in_approval_evidence_does_not_block_the_result() -> No
     json.dumps(result, ensure_ascii=False).encode()
 
 
+def test_a_lone_surrogate_never_makes_a_credential_whole_again() -> None:
+    """A lone surrogate is read as U+FFFD before redaction: a credential holding U+FFFD, given
+    in the answer with an escaped surrogate in its place, is redacted, and so is a credential
+    escaping a surrogate where the answer shows U+FFFD."""
+    for secret, said in (
+        ("tok-SECRET\ufffdtail-SECRET", "tok-SECRET\\ud800tail-SECRET"),
+        (json.dumps("tok-SECRET\ud800tail-SECRET"), "tok-SECRET\ufffdtail-SECRET"),
+    ):
+        hidden = sorted(entry._pieces(secret), key=len, reverse=True)
+        answer = json.dumps({"verdict": "approve", "checked": ["x"], "evidence": ["ran"]}).replace(
+            '"ran"', f'"ran {said}"'
+        )
+        result = entry._verdict(entry.redact_answer(answer, hidden), "abc", None, True)
+        assert "tok-SECRET\ufffdtail-SECRET" not in result["evidence"][0], result
+
+
 def test_skeleton_keeps_only_the_form_the_worker_reads() -> None:
     """What an answer not marked redacted leaves in the shared sentinel: protocol words, a
     capacity reset as the worker reads it, the recorded keys of a verify; every other string

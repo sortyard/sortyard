@@ -234,6 +234,10 @@ def _pieces(value: str) -> set[str]:
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
+    # An answer's lone surrogate is read as U+FFFD before it is redacted (`_redact_said`), so a
+    # piece is redacted in that form too: a credential holding U+FFFD where the answer escapes a
+    # surrogate, or a surrogate where it shows U+FFFD, is found either way.
+    found |= {_no_surrogates(piece) for piece in found}
     return {piece for piece in found if len(piece) >= SECRET_SHORTEST}
 
 
@@ -580,7 +584,9 @@ def _redact_said(
     if isinstance(node, str):
         if node in PROTOCOL.get(field, ()):
             return node
-        given, node = node, node.replace("\x00", "")
+        # A lone surrogate is read as U+FFFD before redaction, as the result keeps it
+        # (`_no_surrogates`): replaced after, it could make a secret whole again.
+        given, node = node, _no_surrogates(node.replace("\x00", ""))
         if given and not node:
             # A string of NULs alone is still text the worker reads as a value (an approve
             # whose findings are "\u0000" is no approval): it never becomes an empty one.
