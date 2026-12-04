@@ -1078,12 +1078,13 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     assert set(said["checked"] + said["evidence"]) == {entry.WITHHELD}
 
 
-def test_a_fix_stuck_with_no_secrets_named_keeps_its_reason(tmp_path: pathlib.Path) -> None:
-    """An older launcher names no secrets, so a fix's answer is not marked redacted: its
-    stuck reason is still the reason the result reports, not a placeholder (SY-DEC-034)."""
+def test_a_fix_stuck_with_no_secrets_named_withholds_its_reason(tmp_path: pathlib.Path) -> None:
+    """An older launcher names no secrets, so a fix's answer is not marked redacted: it still
+    ends stuck (SY-DEC-034), but its free-form reason, which could hold a secret no one named,
+    is withheld from the sentinel and the result."""
     bare = make_remote(tmp_path)
     before = push_branch(tmp_path, bare, "feature.txt")
-    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs a spec change"})
+    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs ghp_unnamedSecret123"})
     fix = brief(
         bare,
         "fix",
@@ -1108,8 +1109,9 @@ def test_a_fix_stuck_with_no_secrets_named_keeps_its_reason(tmp_path: pathlib.Pa
     assert result == {
         "outcome": "stuck",
         "head": before,
-        "reason": "the fix needs a spec change",
+        "reason": entry.STUCK_WITHHELD,
     }
+    assert "ghp_unnamedSecret123" not in (tmp_path / "job" / "push.json").read_text()
 
 
 def test_the_log_finds_a_secret_begun_in_linear_time() -> None:
@@ -2279,7 +2281,7 @@ def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
     stuck outcome to give, so the worker reports what the agent did, never stuck."""
     bare = make_remote(tmp_path)
     before = push_branch(tmp_path, bare, "feature.txt")
-    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs a spec change"})
+    stuck = json.dumps({"outcome": "stuck", "reason": "the fix needs ghp_unnamedSecret123"})
     fix = brief(bare, "fix", agent_command(tmp_path, "say:" + stuck), finding={"finding": "k"})
     status, text = run_worker(tmp_path / "job", fix)
     assert (status, json.loads(text)) == (0, {"outcome": "no-change", "head": before})

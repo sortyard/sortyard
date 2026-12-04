@@ -1540,13 +1540,12 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a
             # secret may not have been removed does not go there, only its last line's form.
-            # A fix's stuck reason (its secrets named redacted already) is kept as it is: the
-            # result reports it whole, as it did before answers were redacted, so an older
-            # launcher naming no secrets does not turn a valid reason into a placeholder.
-            reason = _stuck(answer) if brief.get("mode") == "fix" else ""
+            # A fix that ended stuck still ends stuck, but its free-form reason could hold a
+            # secret no one named, so it is withheld too (fail closed): the result says why.
+            stuck = brief.get("mode") == "fix" and bool(_stuck(answer))
             answer = _skeleton(answer, brief.get("recorded"))
-            if reason:
-                answer = json.dumps({"outcome": "stuck", "reason": reason})
+            if stuck:
+                answer = json.dumps({"outcome": "stuck", "reason": STUCK_WITHHELD})
         sealed = {
             "status": status,
             "answer": answer,
@@ -1584,6 +1583,13 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, bool]:
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
     return status, answer, redacted
+
+
+# The reason a fix's stuck answer not marked redacted gives in its result.
+STUCK_WITHHELD = (
+    "the fixer's reason is withheld: a secret may not have been redacted from its answer, so "
+    "it is in the agent's log only when every secret was read"
+)
 
 
 def _stuck(answer: str) -> str:
