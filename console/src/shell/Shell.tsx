@@ -141,9 +141,9 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
-  // A fixed screen chosen in the navigation is shown as chosen. Otherwise a saved view's route
-  // (`/settings`, `/`, `/v/board`) opens that view before a fixed screen of the same path, and a
-  // fixed screen's own path opens it only when no saved route takes it.
+  // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
+  // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
+  // path, and a fixed screen's own path opens it only when no saved route takes it.
   const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
   const pending = !chosen && !route.bad && !viewsSettled;
   const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);

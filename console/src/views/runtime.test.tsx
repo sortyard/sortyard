@@ -101,6 +101,21 @@ describe("a view's bindings", () => {
     hidden.mockReturnValue("visible");
     await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
     expect(await screen.findByText("answer 3")).toBeTruthy();
+    // The read on coming back starts a new period: the next one is a full period later.
+    await act(async () => void vi.advanceTimersByTime(4999));
+    expect(itemReads(fn)).toBe(3);
+    await act(async () => void vi.advanceTimersByTime(1));
+    expect(itemReads(fn)).toBe(4);
+    // A brief switch away and back before a period ends reads nothing extra.
+    hidden.mockReturnValue("hidden");
+    await act(async () => void vi.advanceTimersByTime(1000));
+    hidden.mockReturnValue("visible");
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(itemReads(fn)).toBe(4);
+    await act(async () => void vi.advanceTimersByTime(3999));
+    expect(itemReads(fn)).toBe(4);
+    await act(async () => void vi.advanceTimersByTime(1));
+    expect(itemReads(fn)).toBe(5);
   });
 
   test("a failed binding shows its error in place; the other bindings still render", async () => {
@@ -179,9 +194,9 @@ describe("a view's bindings", () => {
     await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/history"));
   });
 
-  test("a saved route beats a fixed screen and /v/<id>; a saved view at / leaves the fixed screens reachable", async () => {
+  test("a saved route beats a fixed screen but never /v/<id>; a saved view at / leaves the fixed screens reachable", async () => {
     const at = (id: string, route: string) => ({ id, title: id, spec: { route, a2ui: [create, components()], bindings: [] } });
-    const saved = [at("mysettings", "/settings"), at("vboard", "/v/board"), at("home", "/")];
+    const saved = [at("mysettings", "/settings"), at("vboard", "/v/board"), at("board", "/board"), at("home", "/")];
     const fn = mockApi(VIEW, (u) => {
       if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: saved });
       const hit = saved.find((v) => u === `/v1/workspaces/ws-1/views/${v.id}`);
@@ -193,8 +208,9 @@ describe("a view's bindings", () => {
     cleanup();
     history.replaceState(null, "", "/console/v/board");
     render(<App />);
-    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/vboard"));
-    expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/board");
+    // /v/<view_id> is the path the navigation gives every view: a saved route never takes it.
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/board"));
+    expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/vboard");
     cleanup();
     history.replaceState(null, "", "/console/");
     render(<App />);
@@ -302,6 +318,41 @@ describe("binding answers", () => {
     await act(async () => pending[0](Response.json({ detail: "late" }, { status: 504 })));
     expect(screen.getByText("newer")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a component keeps the data that was answered when another of its bindings fails", async () => {
+    const stat = { id: "both", component: "Stat", label: { "@path": "/label/text" }, value: { "@path": "/projects/total" } };
+    const view = {
+      ...VIEW,
+      spec: { ...VIEW.spec, a2ui: [create, components([stat])], bindings: [...VIEW.spec.bindings, { path: "/label", operation: "listLanes" }] },
+    };
+    mockApi(view, (u) => {
+      if (u.endsWith("/item-projects")) return Response.json({ detail: "down" }, { status: 503 });
+      if (u.endsWith("/lanes")) return Response.json({ text: "Open projects" });
+      return undefined;
+    });
+    const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    expect(await screen.findByText("Open projects")).toBeTruthy();
+    expect((await screen.findAllByRole("alert")).some((a) => a.getAttribute("data-binding") === "/projects")).toBe(true);
+    expect(container.textContent).toContain("answer 1");
+  });
+
+  test("a failed binding only an unreachable component names still shows its error", async () => {
+    const orphan = { id: "orphan", component: "Stat", label: "Hidden", value: { "@path": "/projects/total" } };
+    const base = components();
+    const view = {
+      ...VIEW,
+      spec: { ...VIEW.spec, a2ui: [create, { ...base, updateComponents: { ...base.updateComponents, components: [
+        { id: "root", component: "Column", children: ["title", "open"] },
+        ...base.updateComponents.components.slice(1),
+        orphan,
+      ] } }] },
+    };
+    mockApi(view, (u) => (u.endsWith("/item-projects") ? Response.json({ detail: "down" }, { status: 503 }) : undefined));
+    render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.getAttribute("data-binding")).toBe("/projects");
+    expect(alert.textContent).toContain("HTTP 503: down");
   });
 
   test("every surface gets the bindings' answers", async () => {

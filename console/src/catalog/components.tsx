@@ -186,7 +186,16 @@ function Guarded({ raw, children }: { raw: Resolved; children: ReactNode }) {
   if (!failed.length) return children;
   const paths = [...boundPaths(raw)].filter((p) => p.startsWith("/"));
   const hit = failed.filter((f) => paths.some((p) => overlaps(p, f.path)));
-  return hit.length ? <>{hit.map((f) => f.error)}</> : children;
+  if (!hit.length) return children;
+  // The errors stand where the failed data would be; a component that also binds data a binding
+  // answered still shows that data (a Stat keeps its label when only its value failed).
+  const intact = paths.some((p) => !failed.some((f) => overlaps(p, f.path)));
+  return (
+    <>
+      {hit.map((f) => f.error)}
+      {intact ? children : null}
+    </>
+  );
 }
 
 const ids = (v: unknown) => (Array.isArray(v) ? (v as string[]) : []);

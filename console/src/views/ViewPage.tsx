@@ -60,6 +60,8 @@ export function ViewPage({ workspaceId, target }: { workspaceId: string; target:
 }
 
 type Answer = { ok: true; value: unknown } | { ok: false; error: string };
+// The component every surface renders from (A2UI v1.0).
+const ROOT = "root";
 type Msg = Record<string, { surfaceId?: unknown; components?: unknown } | undefined>;
 
 function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspaceId: string; params: Record<string, string> }) {
@@ -94,12 +96,31 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     };
     const visible = () => document.visibilityState !== "hidden";
     bindings.forEach(read);
-    const timers = bindings.map((b, i) => {
+    // Each refreshing binding's period starts at its last read. A period that ends while the page
+    // is hidden reads nothing and leaves the binding due: coming back reads it at once and starts a
+    // new period from that read. Coming back before a period ended reads nothing, so two reads of a
+    // binding are never closer than its period (minimum 5 s).
+    const due = bindings.map(() => false);
+    const timers: (ReturnType<typeof setInterval> | undefined)[] = bindings.map(() => undefined);
+    const start = (b: Binding, i: number) => {
       const ms = refreshMs(b);
-      return ms === null ? undefined : setInterval(() => visible() && read(b, i), ms);
-    });
-    // Coming back to the page reads every refreshing binding at once rather than waiting a period.
-    const onVisible = () => visible() && bindings.forEach((b, i) => refreshMs(b) !== null && read(b, i));
+      if (ms === null) return;
+      if (timers[i] !== undefined) clearInterval(timers[i]);
+      timers[i] = setInterval(() => {
+        if (visible()) read(b, i);
+        else due[i] = true;
+      }, ms);
+    };
+    bindings.forEach(start);
+    const onVisible = () => {
+      if (!visible()) return;
+      bindings.forEach((b, i) => {
+        if (!due[i]) return;
+        due[i] = false;
+        read(b, i);
+        start(b, i);
+      });
+    };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       live = false;
@@ -110,31 +131,52 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bindings, workspaceId]);
 
-  // Each surface has its own data model; the paths its components bind to say which bindings it shows.
+  // Each surface has its own data model; the paths its rendered components bind to say which
+  // bindings it shows. Only components reachable from the surface's root render, so only theirs count.
   const surfaces = useMemo(() => {
-    const paths = new Map<string, Set<string>>();
+    const declared = new Map<string, Map<string, Record<string, unknown>>>();
     for (const m of view.spec.a2ui as Msg[]) {
       const body = m.createSurface ?? m.updateComponents;
       if (typeof body?.surfaceId !== "string") continue;
-      const set = paths.get(body.surfaceId) ?? new Set<string>();
-      boundPaths(body.components, set);
-      paths.set(body.surfaceId, set);
+      const byId = declared.get(body.surfaceId) ?? new Map<string, Record<string, unknown>>();
+      if (Array.isArray(body.components))
+        for (const c of body.components)
+          if (typeof c === "object" && c !== null && typeof (c as { id?: unknown }).id === "string")
+            byId.set((c as { id: string }).id, c as Record<string, unknown>);
+      declared.set(body.surfaceId, byId);
+    }
+    const paths = new Map<string, Set<string>>();
+    for (const [surfaceId, byId] of declared) {
+      const set = new Set<string>();
+      const seen = new Set<string>();
+      const visit = (id: unknown) => {
+        if (typeof id !== "string" || seen.has(id)) return;
+        seen.add(id);
+        const c = byId.get(id);
+        if (!c) return;
+        boundPaths(c, set);
+        if (Array.isArray(c.children)) c.children.forEach(visit);
+        visit(c.child);
+      };
+      visit(ROOT);
+      paths.set(surfaceId, set);
     }
     return paths;
   }, [view]);
   // A binding's answer goes to every surface; a failed one deletes what it wrote before (A2UI:
-  // an explicit null value), so a stale value never stays on screen beside its error.
-  const updates = useMemo(
-    () =>
-      [...surfaces.keys()].flatMap((surfaceId) =>
-        bindings.flatMap((b, i) => {
-          const a = answers[i];
-          if (!a) return [];
-          return [{ version: "1.0", updateDataModel: a.ok ? { surfaceId, path: b.path, value: a.value } : { surfaceId, path: b.path, value: null } }];
-        }),
-      ),
-    [answers, bindings, surfaces],
-  );
+  // an explicit null value), so a stale value never stays on screen beside its error. The deletions
+  // go first and the answers after them, outermost path first, so a failed binding whose path
+  // overlaps an answered one never erases that answer.
+  const updates = useMemo(() => {
+    const depth = (p: string) => p.split("/").filter(Boolean).length;
+    const failedFirst = bindings
+      .map((b, i) => ({ b, a: answers[i] }))
+      .filter((x): x is { b: Binding; a: Answer } => x.a !== undefined)
+      .sort((x, y) => (x.a.ok === y.a.ok ? depth(x.b.path) - depth(y.b.path) : x.a.ok ? 1 : -1));
+    return [...surfaces.keys()].flatMap((surfaceId) =>
+      failedFirst.map(({ b, a }) => ({ version: "1.0", updateDataModel: { surfaceId, path: b.path, value: a.ok ? a.value : null } })),
+    );
+  }, [answers, bindings, surfaces]);
   // A failed binding's error is shown by each component bound to its path, in place of that
   // component's data; one no component binds shows it at the top of the first surface.
   const failed = useMemo<FailedBinding[]>(
