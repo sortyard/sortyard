@@ -521,6 +521,18 @@ def test_findings_not_marked_redacted_are_reported_with_nothing_they_said() -> N
     assert (result["outcome"], result["finding"]) == ("findings", entry.WITHHELD)
     assert [f["key"] for f in result["findings"]] == [entry.WITHHELD, f"{entry.WITHHELD}-2"]
     assert result["findings"][0]["kind"] == "security"
+    # They are no record a fix could act on: counted dropped, so the next review is a full one.
+    assert result["dropped"] == 2
+    assert [f["text"] for f in result["findings"]] == [entry.WITHHELD_TEXT.format(n=1)] * 2
+    # However many there are, they are one finding (and one blocking one), found at once.
+    many = {"verdict": "findings", "findings": [{"key": "k", "text": "t"}] * 20000}
+    started = time.monotonic()
+    folded = entry._verdict(json.dumps(many), "a" * 40)
+    assert time.monotonic() - started < 5
+    assert folded["findings"] == [
+        {"key": entry.WITHHELD, "text": entry.WITHHELD_TEXT.format(n=20000)}
+    ]
+    assert folded["dropped"] == 20000
     kept = lane_worker.outcome_of("reviewing", json.dumps(result), 0.0)
     assert kept is not None and kept["outcome"] == "findings"
     assert "verdict" not in kept["detail"]
@@ -531,6 +543,7 @@ def test_findings_not_marked_redacted_are_reported_with_nothing_they_said() -> N
     reported = entry._verdict(json.dumps(verify), "a" * 40, ["old"])
     assert reported["outcome"] == "findings" and "hunter2" not in json.dumps(reported)
     assert [f["key"] for f in reported["new"]] == [entry.WITHHELD, f"{entry.WITHHELD}-2"]
+    assert reported["dropped"] == 1  # the withheld blocking one: the next review is full
 
 
 def test_a_hook_the_agent_left_does_not_run_when_the_worker_pushes(tmp_path: pathlib.Path) -> None:
@@ -2044,8 +2057,12 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     # Not marked redacted (no secret named, or a named file not read), new findings could show
     # a secret, so what they said is withheld; they are still reported, and so is what is fixed.
     withheld = entry._verdict(answer, "a" * 40, ["k1", "k2", "k3"])
-    assert (withheld["outcome"], withheld["fixed"], len(withheld["new"])) == ("findings", "100", 3)
-    assert {f["text"] for f in withheld["new"]} == {entry.WITHHELD_TEXT}
+    assert (withheld["outcome"], withheld["fixed"], len(withheld["new"])) == ("findings", "100", 2)
+    assert [f["text"] for f in withheld["new"]] == [
+        entry.WITHHELD_TEXT.format(n=1),
+        entry.WITHHELD_TEXT.format(n=2),
+    ]
+    assert withheld["dropped"] == 1
     assert withheld["new"][0]["kind"] == "security"
     bare_fixed = entry._verdict(verify_answer({"k1": True}, []), "a" * 40, ["k1"])
     assert (bare_fixed["outcome"], bare_fixed["new"]) == ("approved", [])

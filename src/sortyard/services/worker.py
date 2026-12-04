@@ -731,13 +731,14 @@ def _verdict(
         return _approval(verdict, head, redacted)
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept = _unique([_withheld(_finding(f, TEXT_LIMIT), redacted) for f in findings], ())
+    kept = _unique(_withheld([_finding(f, TEXT_LIMIT) for f in findings], redacted), ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
         "finding": kept[0]["key"],
         "findings": kept,
-        **({REDACTED: True} if redacted else {}),
+        # Withheld, no finding is carried: the record is not whole, so the next review is full.
+        **({REDACTED: True} if redacted else {"dropped": len(findings)}),
     }
 
     def fits() -> bool:
@@ -824,22 +825,42 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     return kept
 
 
-# What a finding of an answer not marked redacted says in its result (`_withheld`).
+# What the findings of an answer not marked redacted say in its result (`_withheld`).
 WITHHELD_TEXT = (
-    "withheld: not every secret the agent held was redacted from the review's answer, so what "
-    "this finding said is not reported"
+    "{n} finding(s) withheld: a secret may not have been redacted from the answer, so they are "
+    "not reported or recorded, and the next review is a full one"
 )
 
 
-def _withheld(finding: dict[str, str], redacted: bool) -> dict[str, str]:
-    """`finding` as the result carries it: when the answer was not marked `redacted` (a launcher
-    from before redaction named no secret, or a named file was not read) its key and text are
+def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str]]:
+    """`found` as the result carries it. When the answer was not marked `redacted` (a launcher
+    from before redaction named no secret, or a named file was not read) each key and text is
     what the answer said and could show a secret, and the result is printed and written to the
-    termination message, so they are withheld (fail closed); its kind, a protocol word, is kept.
-    The review's outcome is still findings: they are not lost to a failed Job."""
+    termination message, so they are withheld (fail closed). They are not reported one by one
+    under a placeholder either, which would stand for findings no one can identify or fix: they
+    become one finding that says how many there were, the blocking ones (with the first one's
+    kind, a protocol word) apart from the others. The caller counts them `dropped`, so the item
+    does not keep them as its record and its next review is a full one. The review's outcome is
+    still findings: they are not lost to a failed Job."""
     if redacted:
-        return finding
-    return {**finding, "key": WITHHELD, "text": WITHHELD_TEXT}
+        return found
+    blocking = [f for f in found if "kind" in f]
+    ordinary = len(found) - len(blocking)
+    summary = [
+        *(
+            [
+                {
+                    "key": WITHHELD,
+                    "text": WITHHELD_TEXT.format(n=len(blocking)),
+                    "kind": blocking[0]["kind"],
+                }
+            ]
+            if blocking
+            else []
+        ),
+        *([{"key": WITHHELD, "text": WITHHELD_TEXT.format(n=ordinary)}] if ordinary else []),
+    ]
+    return summary
 
 
 def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
@@ -885,9 +906,9 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    found = sorted(
-        (_withheld(_finding(f, TEXT_LIMIT), redacted) for f in new), key=lambda f: "kind" not in f
-    )
+    said = [_finding(f, TEXT_LIMIT) for f in new]
+    hidden = 0 if redacted else sum("kind" in f for f in said)  # blocking ones withheld
+    found = sorted(_withheld(said, redacted), key=lambda f: "kind" not in f)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
@@ -897,6 +918,8 @@ def _verified(
         result["dropped"] = blocking - slots + 1
         more = f"{result['dropped']} more security or data-loss findings did not fit"
         result["new"][-1] = {"key": "more-blocking-findings", "text": more, "kind": "security"}
+    if hidden:  # withheld blocking findings are not the record: the next review is a full one
+        result["dropped"] = max(result.get("dropped", 0), hidden)
     ordinary = sum("kind" not in finding for finding in result["new"])
     result["noticed_dropped"] = len(found) - blocking - ordinary
     every = len(bits) == len(recorded) and "0" not in bits
