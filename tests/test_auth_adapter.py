@@ -962,6 +962,41 @@ def test_oidc_redirect_never_carries_proxy_credentials(
     assert onward.has_header("Proxy-authorization")
 
 
+@pytest.mark.parametrize("scheme", ["https", "HTTPS", "socks5"])
+def test_oidc_refuses_a_proxy_url_urllib_cannot_reach_securely(
+    scheme: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # urllib speaks to a proxy only in plain http: an https:// proxy URL would get a plaintext
+    # CONNECT carrying its Basic credentials. It is refused before any connection is made, and
+    # the refusal repeats neither the URL nor its credentials.
+    import socket
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    server.setblocking(False)
+    proxy = f"{scheme}://user:s3cret-proxy@127.0.0.1:{server.getsockname()[1]}"
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, proxy)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        with pytest.raises(AuthRefused) as refused:
+            oidc._http_json("https://idp.example/.well-known/openid-configuration")
+        assert refused.value.code == "issuer_unreachable"
+        assert "s3cret-proxy" not in str(refused.value) and "user" not in str(refused.value)
+        assert refused.value.__cause__ is None and refused.value.__context__ is None
+        with pytest.raises(BlockingIOError):
+            server.accept()
+    finally:
+        server.close()
+    # A plain http:// proxy URL, or one with no scheme, is used as before.
+    for url in ("http://user:pw@proxy.example:3128", "proxy.example:3128"):
+        monkeypatch.setenv("HTTPS_PROXY", url)
+        monkeypatch.setenv("https_proxy", url)
+        assert oidc._proxies() == {"https": url}
+
+
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
 def test_oidc_never_follows_a_token_endpoint_redirect(issuer: Issuer, status: int) -> None:
     # Another origin (here a second local issuer, another port) must see no client secret.

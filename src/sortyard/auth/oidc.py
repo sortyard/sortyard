@@ -239,12 +239,35 @@ def _proxies() -> dict[str, str]:
     request is tunnelled (CONNECT) with TLS end to end, so a proxy sees no secret. Plain http (a
     loopback issuer) is never handed to a proxy, which would read its code, verifier and client
     secret in the clear and could answer for the issuer. Read per request, so the environment
-    in force is the one used."""
-    return {
+    in force is the one used.
+
+    The proxy itself must be named by an http:// URL (or none). urllib cannot speak TLS to a
+    proxy: for an https:// (or any other) proxy URL it opens a plain connection and sends the
+    CONNECT, its Basic Proxy-Authorization included, in the clear while the URL promises TLS.
+    Such a proxy is refused, not silently used or bypassed; the refusal never repeats the URL,
+    which may carry the proxy's credentials."""
+    proxies = {
         scheme: url
         for scheme, url in urllib.request.getproxies().items()
         if scheme.lower() == "https"
     }
+    for url in proxies.values():
+        try:
+            proxy_scheme = urllib.request._parse_proxy(url)[0]  # type: ignore[attr-defined]
+            malformed = False
+        except ValueError:
+            proxy_scheme, malformed = None, True
+        if malformed:
+            raise AuthRefused(
+                "issuer_unreachable", "the environment's https proxy URL is malformed"
+            )
+        if proxy_scheme is not None and proxy_scheme.lower() != "http":
+            raise AuthRefused(
+                "issuer_unreachable",
+                "the environment's https proxy is not an http:// URL; urllib cannot reach a "
+                "proxy over TLS and would send its credentials in the clear",
+            )
+    return proxies
 
 
 def _opener() -> urllib.request.OpenerDirector:
@@ -285,8 +308,9 @@ def _http_json(
     for name, value in (headers or {}).items():
         # Unredirected: never copied onto a redirected request, whatever its target.
         request.add_unredirected_header(name, value)
+    opener = _opener()  # outside the try: a refused proxy is refused as itself
     try:
-        with _opener().open(request, timeout=TIMEOUT) as response:
+        with opener.open(request, timeout=TIMEOUT) as response:
             raw = response.read(MAX_BODY + 1)
     except urllib.error.HTTPError as error:
         detail = ""
