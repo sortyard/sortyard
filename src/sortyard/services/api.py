@@ -329,18 +329,19 @@ class Server(ThreadingHTTPServer):
         if self._engine is not None:
             self._engine.close()
 
-    def project_label(self, params: Mapping[str, str], raw: bytes) -> str:
+    def project_label(self, operation: str, params: Mapping[str, str], raw: bytes) -> str:
         """The project a request was about, when the database holds it; else empty.
 
-        The project is the path's, else the stored item's of the path's item (never the body's
-        for a request about an item), else the body's `project_id` (an admission). Telemetry
-        never fails the request it watches."""
+        The project is the path's, else the stored item's of the path's item, else, for an
+        admission only (`_BODY_NAMES_PROJECT`), the body's `project_id`: another operation's
+        body may name a project it is not about (a filter, an extension's scope), so it is
+        never read for the label. Telemetry never fails the request it watches."""
         workspace = params.get("workspace_id")
         if not workspace:
             return ""
         try:
             named = params.get("project_id")
-            if named is None and raw and not params.get("item_id"):
+            if named is None and raw and operation in _BODY_NAMES_PROJECT:
                 body = json.loads(raw)
                 if isinstance(body, dict) and isinstance(body.get("project_id"), str):
                     named = body["project_id"]
@@ -403,6 +404,9 @@ class Server(ThreadingHTTPServer):
 # A W3C trace context header: version 00, the trace id and the parent span id, both non-zero.
 _TRACEPARENT = re.compile(r"00-((?!0{32})[0-9a-f]{32})-((?!0{16})[0-9a-f]{16})-[0-9a-f]{2}")
 _PROJECTS_KEPT = 10_000
+# The operations whose body's `project_id` is the project the request admits into: an item and
+# a backlog entry. No other operation's body is read for the project label.
+_BODY_NAMES_PROJECT = frozenset({"admitItem", "createBacklogEntry"})
 _KNOWN_PROJECT = (
     "SELECT %s::text WHERE EXISTS (SELECT 1 FROM sortyard.project"
     "   WHERE workspace_id = %s AND id = %s)"
@@ -553,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
             # naming a project no one has, never looks a project up (the label stays empty).
             project = ""
             if routed is not None and answer is not None and answer.authorized:
-                project = self.server.project_label(routed[1], answer.raw)
+                project = self.server.project_label(operation, routed[1], answer.raw)
             labels = {"operation": operation, "project": project}
             self.server.requests.inc(1, **labels, status=str(int(status)))
             self.server.request_seconds.observe(seconds, **labels)

@@ -250,6 +250,9 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         # another project its body names.
         swapped = api.ws("GET", f"/items/{ITEM}", "viewer", {"project_id": "proj-b"})
         assert swapped.status == 200
+        # Nor is a request about no one project labelled with a project its body names.
+        unrelated = api.ws("GET", "/item-projects", "viewer", {"project_id": "proj-b"})
+        assert unrelated.status == 200
         # Another workspace's token is refused before any project is looked up for it: the
         # denied item's project is in no series and no span.
         theirs = role_binding("rb-theirs", "operator", "op-theirs", "admin")
@@ -275,6 +278,8 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert "made-up" not in text and "invented" not in text
         assert 'operation="getItem",project="proj-a",status="200"} 2' in text
         assert 'operation="getItem",project="proj-b"' not in text
+        assert 'operation="listItemProjects",project="",status="200"} 1' in text
+        assert 'project="proj-b"' not in text
         assert 'operation="getItem",project="",status="403"} 1' in text
         assert 'project="proj-a",status="403"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
