@@ -1783,7 +1783,7 @@ def test_a_tenant_present_as_null_is_not_the_project_pool(issuer: Issuer, clock:
     provider = adapter(issuer, clock, tenants=("",))
     absent = claims(firebase={"sign_in_second_factor": "phone"})
     assert provider.complete(issuer.sign(absent)).principal.key[0] == ISSUER
-    tenants: tuple[Any, ...] = (None, 0, False, [], {})
+    tenants: tuple[Any, ...] = (None, "", 0, False, [], {})
     for tenant in tenants:
         clock.now += 31
         present = claims(firebase={"sign_in_second_factor": "phone", "tenant": tenant})

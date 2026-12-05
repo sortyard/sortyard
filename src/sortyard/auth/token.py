@@ -41,8 +41,8 @@ Any other `amr` mapping needs methods of two factor kinds (known, held, inherent
 when the configuration names the issuer's documentation of it: two methods of one kind, as
 `hwk` and `swk`, are one factor. A documentation reference is an https URL naming a host.
 No claim every token carries alike (`iss`, `aud`, `sub`, the times and ids, the tenant claim)
-is mapped as the factor, and a tenant claim present as `null` names no tenant: only its
-absence is the project-level pool.
+is mapped as the factor, and a tenant claim present as `null` or `""` names no tenant: only
+its absence is the project-level pool.
 """
 
 from __future__ import annotations
@@ -1212,11 +1212,17 @@ class TokenVerifyingProvider:
 
         principal_issuer = config.issuer
         if config.tenant_claim:
-            # Only the claim's absence is the project-level pool: a tenant present as `null`
-            # (or any non-string) names no tenant, and is refused, never taken for that pool.
+            # Only the claim's absence is the project-level pool: a tenant present as `null`,
+            # as `""` or as any non-string names no tenant, and is refused, never taken for
+            # that pool.
             found = _path(claims, config.tenant_claim, _ABSENT)
             tenant = "" if found is _ABSENT else found
-            if not isinstance(tenant, str) or tenant not in config.trusted_tenants:
+            present_but_empty = found is not _ABSENT and found == ""
+            if (
+                not isinstance(tenant, str)
+                or present_but_empty
+                or tenant not in config.trusted_tenants
+            ):
                 raise AuthRefused("untrusted_tenant", f"{config.tenant_claim} {tenant!r}")
             if tenant:
                 principal_issuer = f"{config.issuer}#{tenant}"
