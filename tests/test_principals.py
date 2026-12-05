@@ -11,6 +11,7 @@ fresh migrated Postgres (tests/pg.py).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import functools
 import threading
@@ -615,6 +616,34 @@ def test_an_invite_that_expires_while_its_redemption_waits_is_refused(
         )
         assert isinstance(redeemed(), ApiError) and redeemed().reason_code == "invite_expired"
     assert conn.execute("SELECT count(*) FROM sortyard.workspace_member").fetchone() == (1,)
+
+
+@requires_postgres
+def test_an_assertion_that_expires_while_its_redemption_waits_is_refused(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    invite = p.create_invite(conn, owner, None, "viewer")
+    signed_in = assertion("late")
+    short = dataclasses.replace(
+        signed_in, expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
+    )
+    with second_connection(conn) as hold:
+        # The inviter's membership is held, unchanged, past the assertion's deadline; the
+        # invite itself stays live.
+        hold.execute(
+            "SELECT 1 FROM sortyard.workspace_member WHERE principal_id = %s FOR UPDATE",
+            [owner.principal_id],
+        )
+        redeemed = blocked_while(
+            hold, lambda: p.accept_invite(conn, WS, invite.code, short), wait=1.5
+        )
+        refusal = redeemed()
+        assert isinstance(refusal, ApiError) and refusal.reason_code == "expired"
+        assert refusal.status == 401
+    assert conn.execute("SELECT count(*) FROM sortyard.workspace_member").fetchone() == (1,)
+    # Nothing was used up: the invite is still redeemable by a live sign-in.
+    p.accept_invite(conn, WS, invite.code, signed_in)
 
 
 @requires_postgres

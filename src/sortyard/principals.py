@@ -640,7 +640,8 @@ def accept_invite(
     """Redeem an invite to ``workspace_id`` as the signed-in human of ``assertion`` (second
     factor asserted, or refused by core). The invite is used once; one to another workspace, an
     expired, used or revoked one is refused, and so is one whose inviter could no longer grant
-    its role. The invite and the inviter's membership stay locked until the grant is made."""
+    its role. The invite and the inviter's membership stay locked until the grant is made, and
+    both the invite and the assertion must still be unexpired, by the wall clock, once it is."""
     _accepted(assertion, now)
     row = conn.execute(
         "SELECT id, role, invited_by, accepted_at, revoked_at FROM sortyard.workspace_invite"
@@ -670,6 +671,13 @@ def accept_invite(
     ).fetchone()
     if used is None:
         raise store.forbidden("the invite has expired", "invite_expired")
+    # The invitee's sign-in, too, is judged again by the wall clock after those waits: an
+    # assertion accepted before them that expired during one grants nothing (401, as core's
+    # own refusal of an expired assertion), and the refusal undoes the redemption.
+    live = conn.execute("SELECT %s > clock_timestamp()", [assertion.expires_at]).fetchone()
+    assert live is not None
+    if not live[0]:
+        raise ApiError(401, "Unauthorized", "the assertion has expired", "expired")
     return made
 
 
