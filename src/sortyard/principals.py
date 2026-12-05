@@ -654,8 +654,29 @@ def accept_invite(
         raise store.conflict("the invite has been used", "invite_used")
     if revoked_at is not None:
         raise store.forbidden("the invite was revoked", "invite_revoked")
-    # The wall clock as of now, read after the lock is held: never the transaction's start
-    # (now()), which a transaction begun before the deadline would still see after it.
+    inviter = member(conn, workspace_id, invited_by, lock="SHARE")
+    _unexpired(conn, invite_id)
+    can(inviter, None, INVITE, Resource("workspace_invite", workspace_id, role=role)).require()
+    who = assertion.principal
+    principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
+    made = add_member(conn, workspace_id, principal_id, role, actor=_actor(principal_id))
+    # The last statement, after every wait (the invite's lock, the inviter's, the principal's
+    # and the membership's inserts): the grant stands only if the invite is unexpired now.
+    # Expired here, the refusal undoes the whole redemption (`_atomic`).
+    used = conn.execute(
+        "UPDATE sortyard.workspace_invite SET accepted_at = clock_timestamp(), accepted_by = %s"
+        " WHERE id = %s AND expires_at > clock_timestamp() RETURNING 1",
+        [principal_id, invite_id],
+    ).fetchone()
+    if used is None:
+        raise store.forbidden("the invite has expired", "invite_expired")
+    return made
+
+
+def _unexpired(conn: Conn, invite_id: str) -> None:
+    """Refuse an invite expired by the wall clock as of now, read after its locks are held:
+    never the transaction's start (now()), which a transaction begun before the deadline would
+    still see after it, nor a clock read before a wait."""
     expired = conn.execute(
         "SELECT expires_at <= clock_timestamp() FROM sortyard.workspace_invite WHERE id = %s",
         [invite_id],
@@ -663,17 +684,6 @@ def accept_invite(
     assert expired is not None
     if expired[0]:
         raise store.forbidden("the invite has expired", "invite_expired")
-    inviter = member(conn, workspace_id, invited_by, lock="SHARE")
-    can(inviter, None, INVITE, Resource("workspace_invite", workspace_id, role=role)).require()
-    who = assertion.principal
-    principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
-    made = add_member(conn, workspace_id, principal_id, role, actor=_actor(principal_id))
-    conn.execute(
-        "UPDATE sortyard.workspace_invite SET accepted_at = clock_timestamp(), accepted_by = %s"
-        " WHERE id = %s",
-        [principal_id, invite_id],
-    )
-    return made
 
 
 # --- acting identities --------------------------------------------------------------------
@@ -851,20 +861,25 @@ def start_session(
 def authenticate_session(conn: Conn, token: str) -> Member | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
     principal no longer a member. The role is read at each check, never cached in the token.
-    Expiry is judged by the wall clock as of the check (clock_timestamp()), never by the
-    transaction's start (now()), which a transaction begun before the deadline would still see.
     The session and membership rows are read locked, so as stored now, not as a snapshot: under
     Read Committed a sign-out or removal committed since the snapshot is seen, and under
-    Repeatable Read the read fails to serialize rather than trust the stale rows."""
+    Repeatable Read the read fails to serialize rather than trust the stale rows. Expiry is
+    judged by the wall clock (clock_timestamp()) read once those locks are held, never by the
+    transaction's start (now()) nor by a clock read before waiting on a lock: a check begun
+    before the deadline that waits past it finds the session expired."""
     row = conn.execute(
-        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope"
+        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
-        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
+        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"
         " FOR SHARE OF s, m",
         [_sha256(token)],
     ).fetchone()
-    return None if row is None else Member(row[0], row[1], row[2], row[3])
+    if row is None:
+        return None
+    live = conn.execute("SELECT %s > clock_timestamp()", [row[4]]).fetchone()
+    assert live is not None
+    return Member(row[0], row[1], row[2], row[3]) if live[0] else None
 
 
 def revoke_session(conn: Conn, token: str) -> bool:

@@ -462,9 +462,12 @@ def second_connection(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
     return held
 
 
-def blocked_while(hold: psycopg.Connection[Any], call: Callable[[], Any]) -> Callable[[], Any]:
-    """Run ``call`` in a thread while ``hold``'s transaction is open; it must wait for it.
-    Commits ``hold`` and returns a function giving what ``call`` returned or raised."""
+def blocked_while(
+    hold: psycopg.Connection[Any], call: Callable[[], Any], wait: float = 0.5
+) -> Callable[[], Any]:
+    """Run ``call`` in a thread while ``hold``'s transaction is open; it must wait for it
+    (``wait`` seconds at least). Commits ``hold`` and returns a function giving what ``call``
+    returned or raised."""
     outcome: list[Any] = []
 
     def run() -> None:
@@ -475,7 +478,7 @@ def blocked_while(hold: psycopg.Connection[Any], call: Callable[[], Any]) -> Cal
 
     thread = threading.Thread(target=run)
     thread.start()
-    thread.join(0.5)
+    thread.join(wait)
     assert thread.is_alive(), f"did not wait for the open transaction: {outcome!r}"
     hold.commit()
     thread.join(10)
@@ -593,6 +596,41 @@ def test_a_session_expires_by_the_wall_clock_not_the_transaction_s_start(
         assert p.authenticate_session(late, session.token) == member
         time.sleep(1.5)
         assert p.authenticate_session(late, session.token) is None
+
+
+@requires_postgres
+def test_an_invite_that_expires_while_its_redemption_waits_is_refused(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    invite = p.create_invite(conn, owner, None, "viewer", ttl=dt.timedelta(seconds=1))
+    with second_connection(conn) as hold:
+        # The inviter's membership is held, unchanged, past the deadline.
+        hold.execute(
+            "SELECT 1 FROM sortyard.workspace_member WHERE principal_id = %s FOR UPDATE",
+            [owner.principal_id],
+        )
+        redeemed = blocked_while(
+            hold, lambda: p.accept_invite(conn, WS, invite.code, assertion("late")), wait=1.5
+        )
+        assert isinstance(redeemed(), ApiError) and redeemed().reason_code == "invite_expired"
+    assert conn.execute("SELECT count(*) FROM sortyard.workspace_member").fetchone() == (1,)
+
+
+@requires_postgres
+def test_a_session_that_expires_while_its_check_waits_is_refused(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    join(conn, owner, "mia", "member")
+    session = p.start_session(conn, WS, assertion("mia"), ttl=dt.timedelta(seconds=1))
+    with second_connection(conn) as hold:
+        # The session row is held, unchanged, past the deadline.
+        hold.execute(
+            "SELECT 1 FROM sortyard.principal_session WHERE id = %s FOR UPDATE", [session.id]
+        )
+        checked = blocked_while(hold, lambda: p.authenticate_session(conn, session.token), 1.5)
+        assert checked() is None
 
 
 def repeatable_read(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
