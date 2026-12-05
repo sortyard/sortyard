@@ -508,13 +508,16 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
         if isinstance(detail["new"], list):  # a blocking one joins the record its verdicts name
-            if result.get(REDACTED) is not True and not _summarized(detail["new"]):
+            unmarked = result.get(REDACTED) is not True
+            if unmarked and detail["new"] and not _summarized(detail["new"]):
                 # An older image's: the agent's keys and text, unredacted, would join the record
                 # (a blocking one) or be noticed on the stay; withheld as the worker withholds.
+                # None new is nothing to withhold: the report stays as it said, no notice made.
                 hidden = sum(_blocking(f) for f in detail["new"])
                 _, detail["new"], _ = _withheld(detail["new"], 0)
-                if hidden:  # withheld blocking findings are not the record: the next is full
-                    detail["dropped"] = max(_count(detail["dropped"]), hidden)
+                if hidden:  # withheld blocking findings are not the record: the next is full,
+                    # and they join those the worker already could not carry, counted apart
+                    detail["dropped"] = _count(detail["dropped"]) + hidden
             detail["new"] = _marked(detail["new"], result)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")

@@ -699,6 +699,14 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
         ("withheld", "security"),
         ("withheld", None),
     ]
+    # Blocking findings the older worker already could not carry are counted with those withheld.
+    told = result("findings", fixed="", new=leaky, dropped=20, evidence=["ran"])
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
+    assert seen["dropped"] == 22
+    # An older verify worker that found nothing new reports nothing withheld: no notice is made.
+    told = result("approved", fixed="1", new=[], dropped=0, noticed_dropped=0)
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": [{"key": "k1"}]})
+    assert seen is not None and seen["detail"]["new"] == [] and seen["detail"]["dropped"] == 0
     # Findings the worker already withheld (its inventory not whole) are counted once, as it did.
     said = [
         {"key": "withheld", "text": FINDINGS_WITHHELD_TEXT.format(n=2), "kind": "security"},
