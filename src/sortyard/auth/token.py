@@ -539,8 +539,10 @@ def firebase(
     return TokenConfig(**{**settings, **overrides})
 
 
-class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
-    """A redirect is followed only to another https URL: the keys come over TLS or not at all."""
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """No redirect is followed by urllib: `_fetch` follows each itself, as a new request. urllib's
+    would carry the first request's headers to the next host (`Proxy-Authorization`, set for
+    the first hop's proxy, included) and read the redirect's whole body before following it."""
 
     def redirect_request(
         self,
@@ -551,32 +553,68 @@ class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> urllib.request.Request | None:
-        if urllib.parse.urlsplit(newurl).scheme.lower() != "https":
-            raise urllib.error.HTTPError(newurl, code, "redirect away from https", headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None  # the redirect is raised as an HTTPError, its body unread
 
 
-_OPENER = urllib.request.build_opener(_HttpsOnlyRedirects)
+class _PlainProxies(urllib.request.ProxyHandler):
+    """The environment's proxies, but no `https://` (or other) proxy URL: urllib speaks to a
+    proxy in the clear whatever its scheme, so a proxy configured for TLS would see its
+    credentials and CONNECT sent unencrypted. Such a proxy is refused, the fetch with it."""
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str) -> Any:
+        scheme = urllib.parse.urlsplit(proxy).scheme.lower() if "://" in proxy else "http"
+        if scheme != "http":
+            raise urllib.error.URLError(
+                f"a {scheme}:// proxy is refused: urllib reaches a proxy in the clear only"
+            )
+        return super().proxy_open(req, proxy, type)
+
+
+_OPENER = urllib.request.build_opener(_PlainProxies(), _NoRedirects)
+
+_MAX_BODY = 1 << 20
+_MAX_REDIRECTS = 5
+_REDIRECTS = (301, 302, 303, 307, 308)
 
 
 def _fetch(url: str) -> Fetched:
-    if urllib.parse.urlsplit(url).scheme.lower() != "https":
-        raise ValueError("the key set is fetched over https only")
-    request = urllib.request.Request(url, headers={"User-Agent": "sortyard-auth"})
-    with _OPENER.open(request, timeout=10) as response:
-        body: bytes = response.read(1 << 20)
-        headers: dict[str, str] = {}
-        for name in ("Cache-Control", "Age", "Expires", "Date"):
-            values = [value.strip() for value in response.headers.get_all(name) or ()]
-            if not values:
-                continue
-            if name in ("Expires", "Date"):
-                # A date holds commas of its own, so repeated fields are not joined into one
-                # list: the same date twice is that date, differing ones are no date at all
-                # (`_http_date` reads no list, so the response's age or freshness is unknown).
-                values = list(dict.fromkeys(values))
-            headers[name] = ", ".join(values)
-        return Fetched(body, headers)
+    """The key set at `url`, over https only: each redirect followed as a new request (to an
+    https URL alone, at most `_MAX_REDIRECTS`), its body never read; the set's body read to
+    `_MAX_BODY` bytes at most."""
+    for _ in range(_MAX_REDIRECTS + 1):
+        if urllib.parse.urlsplit(url).scheme.lower() != "https":
+            raise ValueError("the key set is fetched over https only")
+        request = urllib.request.Request(url, headers={"User-Agent": "sortyard-auth"})
+        try:
+            response = _OPENER.open(request, timeout=10)
+        except urllib.error.HTTPError as error:
+            location = error.headers.get("Location") if error.headers else None
+            error.close()
+            if error.code not in _REDIRECTS or not location:
+                raise
+            url = urllib.parse.urljoin(url, location.strip())
+            continue
+        with response:
+            return _read(response)
+    raise ValueError("the key set is fetched over too many redirects")
+
+
+def _read(response: Any) -> Fetched:
+    body: bytes = response.read(_MAX_BODY + 1)
+    if len(body) > _MAX_BODY:
+        raise ValueError("the key set is larger than allowed")
+    headers: dict[str, str] = {}
+    for name in ("Cache-Control", "Age", "Expires", "Date"):
+        values = [value.strip() for value in response.headers.get_all(name) or ()]
+        if not values:
+            continue
+        if name in ("Expires", "Date"):
+            # A date holds commas of its own, so repeated fields are not joined into one
+            # list: the same date twice is that date, differing ones are no date at all
+            # (`_http_date` reads no list, so the response's age or freshness is unknown).
+            values = list(dict.fromkeys(values))
+        headers[name] = ", ".join(values)
+    return Fetched(body, headers)
 
 
 # RFC 9111 §1.2.2: a delta-seconds past 2**31 is taken as 2**31 (and a huge one is no error).

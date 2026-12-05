@@ -600,7 +600,9 @@ def test_keys_are_not_trusted_past_their_age_when_refresh_fails(
     assert provider.complete(issuer.sign(fresh())).principal.subject == "user-1"
 
 
-def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https() -> None:
+def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import io
     import urllib.error
     import urllib.request
@@ -608,19 +610,88 @@ def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https() -> None:
 
     from sortyard.auth import token as module
 
-    handler = module._HttpsOnlyRedirects()
+    # urllib follows no redirect: it would copy the request's headers, Proxy-Authorization
+    # included, to the next host, and read the redirect's whole body first.
+    handler = module._NoRedirects()
     request = urllib.request.Request(FIREBASE_JWKS_URL)
+    request.add_header("Proxy-authorization", "Basic c2VjcmV0")
     headers = HTTPMessage()
-    with pytest.raises(urllib.error.HTTPError):
+    assert (
         handler.redirect_request(
-            request, io.BytesIO(), 302, "Found", headers, "http://keys.example/jwks"
+            request, io.BytesIO(), 302, "Found", headers, "https://keys.example/jwks"
         )
-    followed = handler.redirect_request(
-        request, io.BytesIO(), 302, "Found", headers, "https://keys.example/jwks"
+        is None
     )
-    assert followed is not None and followed.full_url == "https://keys.example/jwks"
+
+    class Body(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise AssertionError("a redirect's body is never read")
+
+    class Response(io.BytesIO):
+        def __init__(self, body: bytes) -> None:
+            super().__init__(body)
+            self.headers = HTTPMessage()
+            self.headers["Cache-Control"] = "max-age=60"
+
+    class Opener:
+        def __init__(self, hops: list[str], body: bytes = b'{"keys": []}') -> None:
+            self.hops, self.body = hops, body
+            self.seen: list[tuple[str, dict[str, str]]] = []
+
+        def open(self, request: urllib.request.Request, timeout: float) -> Response:
+            self.seen.append((request.full_url, dict(request.header_items())))
+            if self.hops:
+                found = HTTPMessage()
+                found["Location"] = self.hops.pop(0)
+                raise urllib.error.HTTPError(request.full_url, 302, "Found", found, Body())
+            return Response(self.body)
+
+    # Each hop a request of its own, carrying none of the last one's headers.
+    opener = Opener(["https://cdn.example/jwks", "/keys"])
+    monkeypatch.setattr(module, "_OPENER", opener)
+    fetched = module._fetch("https://keys.example/jwks")
+    assert fetched.body == b'{"keys": []}' and fetched.headers == {"Cache-Control": "max-age=60"}
+    assert [url for url, _ in opener.seen] == [
+        "https://keys.example/jwks",
+        "https://cdn.example/jwks",
+        "https://cdn.example/keys",
+    ]
+    assert all(set(sent) == {"User-agent"} for _, sent in opener.seen)
+    # Away from https, or past the redirect limit: refused.
+    monkeypatch.setattr(module, "_OPENER", Opener(["http://keys.example/jwks"]))
+    with pytest.raises(ValueError):
+        module._fetch("https://keys.example/jwks")
+    monkeypatch.setattr(module, "_OPENER", Opener(["https://keys.example/jwks"] * 10))
+    with pytest.raises(ValueError):
+        module._fetch("https://keys.example/jwks")
     with pytest.raises(ValueError):
         module._fetch("http://keys.example/jwks")
+    # A body past the limit is refused, never read whole.
+    monkeypatch.setattr(module, "_OPENER", Opener([], b"x" * (module._MAX_BODY + 1)))
+    with pytest.raises(ValueError):
+        module._fetch("https://keys.example/jwks")
+
+
+def test_the_key_set_is_never_fetched_through_a_proxy_urllib_reaches_in_the_clear() -> None:
+    import urllib.error
+    import urllib.request
+
+    from sortyard.auth import token as module
+
+    # urllib reaches a proxy without TLS whatever its scheme: an https:// proxy, which the
+    # deployer configured for TLS, would see its credentials and CONNECT in the clear.
+    for proxy in ("https://user:secret@proxy.example:443", "socks5://proxy.example:1080"):
+        handler = module._PlainProxies({"https": proxy})
+        request = urllib.request.Request(FIREBASE_JWKS_URL)
+        with pytest.raises(urllib.error.URLError):
+            handler.proxy_open(request, proxy, "https")
+        assert not request.has_header("Proxy-authorization")
+    # An http:// proxy (or one named without a scheme) is used as urllib uses it.
+    for proxy in ("http://proxy.example:3128", "proxy.example:3128"):
+        handler = module._PlainProxies({"https": proxy})
+        request = urllib.request.Request(FIREBASE_JWKS_URL)
+        assert handler.proxy_open(request, proxy, "https") is None
+        assert request.host == "proxy.example:3128"
 
 
 def test_a_wall_clock_set_back_does_not_keep_a_retired_key(issuer: Issuer, clock: Clock) -> None:
