@@ -595,6 +595,18 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
                     at += period
                 else:
                     at = searched.find(form, at + 1)
+    # A secret JSON-escaped and then percent-encoded (`%5Cu0053ECRET`, `%5Cu0053` the escape
+    # `\u0053` with its backslash escaped) is plain only once both are decoded: the decoded view
+    # is read again with its JSON escapes decoded (`_unescaped`), each span found there taken
+    # back through both to where it is in the text.
+    if view != text and "\\" in view:
+        plain, plain_starts, plain_ends = _unescaped(view)
+        for form in dict.fromkeys(forms):
+            at = plain.find(form)
+            while at >= 0:
+                left, right = plain_starts[at], plain_ends[at + len(form) - 1]
+                found.append((starts[left], ends[right - 1]))
+                at = plain.find(form, at + 1)
     spans: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if spans and start < spans[-1][1]:
@@ -1935,11 +1947,29 @@ class _Log:
                 self._started(text),
                 starts[self._started(plain)],
                 starts[self._started(plain[:before])],
+                self._started_percent_escaped(text),
             )
             cut = max(self._cut(spans, started), seen)
         stream.pending = text[cut:]
         stream.written = text[:cut][-self._longest :] if self._longest else ""
         return _masked(text, spans, "***", seen, cut)
+
+    def _started_percent_escaped(self, text: str) -> int:
+        """`_started` for `text` read with its percent escapes decoded and then its JSON
+        escapes (`_spans`): an end that could start a secret JSON-escaped and then
+        percent-encoded (`%5Cu0053EC`), or a JSON escape begun in percent escapes (`%5Cu00`),
+        is held back, as where it is in `text`."""
+        view, starts, _ = _percent_plain(text)
+        if view == text or "\\" not in view:
+            return len(text)
+        plain, plain_starts, _ = _unescaped(view)
+        begun = _escape_begun(view, plain_starts)
+        before = plain_starts.index(begun)
+        return min(
+            starts[begun],
+            starts[plain_starts[self._started(plain)]],
+            starts[plain_starts[self._started(plain[:before])]],
+        )
 
     def _started(self, text: str) -> int:
         """Where the end of `text` that could be the start of a secret begins: for each form,

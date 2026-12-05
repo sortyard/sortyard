@@ -2217,6 +2217,28 @@ def test_a_secret_with_some_non_ascii_characters_percent_encoded_and_others_plai
     assert entry.redact("x %C3 %A9 y", [secret]) == "x %C3 %A9 y"
 
 
+def test_a_secret_json_escaped_and_then_percent_encoded_is_redacted() -> None:
+    """A secret JSON-escaped and then percent-encoded (`%5Cu0053ECRET`, the escape's backslash
+    itself escaped) decodes to the same secret, so it is redacted from an answer and from the
+    log, written whole or a byte a time, as its JSON-escaped form is."""
+    secret = "pass/word SECRET"
+    for shown in (
+        "pass/word %5Cu0053ECRET",
+        "%5Cu0070ass%5C/word%20%5cu0053ECRET",
+        "pass%2Fword%20%5Cu0053%5Cu0045CRET",
+    ):
+        assert entry.redact(f"x {shown} y", [secret]) == "x *** y", shown
+        for step in (1, 2, 5, len(shown) + 4):
+            printed = _Printed()
+            log = entry._Log([secret], True, printed)
+            stream = log.stream()
+            data = f"x {shown} y\n".encode()
+            for at in range(0, len(data), step):
+                stream.write(data[at : at + step])
+            log.close()
+            assert printed.text == "x *** y\n", (shown, step, printed.text)
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:
