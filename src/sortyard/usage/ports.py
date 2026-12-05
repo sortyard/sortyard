@@ -11,6 +11,7 @@ cannot be read. Core records neither as zeros, and neither fails the stay.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal, Protocol
@@ -35,10 +36,34 @@ class Money:
 
 
 @dataclass(frozen=True)
+class ModelTokens:
+    """One model's share of a stay's tokens, when the CLI reports them by model (a stay that
+    used a second model for small tasks): each is priced at its own model's price."""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+
+    def __post_init__(self) -> None:
+        _counts(self)
+
+
+def _counts(found: object) -> None:
+    for name in TOKEN_FIELDS:
+        count = getattr(found, name)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise UsageUnreadable(f"{name} is not a count: {count!r}")
+
+
+@dataclass(frozen=True)
 class ParsedUsage:
     """What one stay used, as the agent CLI said it. `input_tokens` are the input tokens not
     read from or written to a cache; the cache tokens are counted apart. `model` is None when the
-    output does not name it (the worker then takes the model the launcher chose, if any)."""
+    output does not name it (the worker then takes the model the launcher chose, if any).
+    `by_model`, when the CLI reports tokens by model: each model's share, whose sum the four
+    counts are (`model` is the main one); the stay's list price is the sum of their prices."""
 
     provider: str
     model: str | None
@@ -49,12 +74,17 @@ class ParsedUsage:
     wall_seconds: float | None
     reported_cost: Money | None
     billing: Billing
+    by_model: tuple[ModelTokens, ...] = ()
 
     def __post_init__(self) -> None:
-        for name in TOKEN_FIELDS:
-            count = getattr(self, name)
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise UsageUnreadable(f"{name} is not a count: {count!r}")
+        _counts(self)
+        if self.wall_seconds is not None and not (
+            isinstance(self.wall_seconds, int | float)
+            and not isinstance(self.wall_seconds, bool)
+            and math.isfinite(self.wall_seconds)
+            and self.wall_seconds >= 0
+        ):
+            raise UsageUnreadable(f"wall seconds {self.wall_seconds!r} is not a duration")
         if self.billing not in BILLINGS:
             raise UsageUnreadable(f"billing {self.billing!r} is none of {BILLINGS}")
         if self.reported_cost is not None and not (

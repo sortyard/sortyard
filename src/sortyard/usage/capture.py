@@ -9,6 +9,7 @@ never a record of zeros), and the reason is said on standard error.
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -25,11 +26,14 @@ def capture(
     exit_code: int,
     *,
     model: str | None = None,
+    wall_seconds: float | None = None,
     find: Callable[[str], UsageParser | None] = parser_for,
     table: Callable[[], PriceTable] = load,
 ) -> dict[str, Any] | None:
     """The usage record of a stay whose agent `agent` printed `stdout` and exited `exit_code`,
-    or None when it gives none."""
+    or None when it gives none. `wall_seconds` is the worker's own measure of the stay, kept
+    when the output gives none. A record that is not plain JSON (a number that is not finite)
+    is none: it would be refused where the stay's detail is written."""
     if not agent:
         return None
     try:
@@ -39,7 +43,9 @@ def capture(
         parsed = parser.parse(agent, stdout, exit_code)
         if parsed is None:
             return None
-        return record(parsed, table(), model=model)
+        made = record(parsed, table(), model=model, wall_seconds=wall_seconds)
+        json.dumps(made, allow_nan=False)  # ValueError on a number JSON cannot hold
+        return made
     except UsageUnreadable as error:
         print(f"usage: {agent} output not read: {error.reason}"[:500], file=sys.stderr)
     except Exception as error:  # a parser or the price file broke: still no failed stay

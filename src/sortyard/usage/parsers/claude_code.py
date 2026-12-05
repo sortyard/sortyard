@@ -5,34 +5,57 @@ The CLI ends its output with one result object, a line of JSON:
 "output_tokens":..., "cache_read_input_tokens":..., "cache_creation_input_tokens":...},
 "modelUsage":{"<model>":{"inputTokens":..., "costUSD":...}, ...}}`. The last such line is read.
 
-Fields: tokens from `usage` (input tokens there exclude cache reads and writes, as the record's
-do); the model is the one of `modelUsage` with the most output tokens (a stay that used a second
-model for small tasks is named for its main one, and its tokens summed: an open point);
-`wall_seconds` from `duration_ms`; `total_cost_usd` is the reported cost. Billing: Claude Code
+Fields: tokens from `modelUsage` when it is there, each model's share kept apart (a stay that
+used a second model for small tasks has that model's tokens, priced at its own price), and from
+`usage` otherwise (input tokens there exclude cache reads and writes, as the record's do; the
+`usage` object counts the main model alone); the model named is the one with the most output
+tokens; `wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
+`total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
 billing is `unknown` (its cost is `unclassified` until a run binding says otherwise).
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from sortyard.usage.parsers._json import count, money, objects
-from sortyard.usage.ports import Money, ParsedUsage, UsageUnreadable
+from sortyard.usage.ports import ModelTokens, Money, ParsedUsage, UsageUnreadable
 
 PROVIDER = "anthropic"
 
 
-def _model(result: dict[str, Any]) -> str | None:
+MODEL_FIELDS = (
+    ("input_tokens", "inputTokens"),
+    ("output_tokens", "outputTokens"),
+    ("cache_read_tokens", "cacheReadInputTokens"),
+    ("cache_write_tokens", "cacheCreationInputTokens"),
+)
+
+
+def _by_model(result: dict[str, Any]) -> tuple[ModelTokens, ...]:
+    """Each model's tokens in `modelUsage`, the one with the most output tokens first."""
     models = result.get("modelUsage")
     if not isinstance(models, dict) or not models:
+        return ()
+    found = []
+    for name, used in models.items():
+        if not isinstance(used, dict):
+            raise UsageUnreadable(f"the usage of model {str(name)[:80]!r} is not an object")
+        counts = {mine: count(used, theirs, 0) for mine, theirs in MODEL_FIELDS}
+        found.append(ModelTokens(model=str(name), **counts))
+    return tuple(sorted(found, key=lambda each: -each.output_tokens))
+
+
+def _seconds(duration: Any) -> float | None:
+    if isinstance(duration, bool) or not isinstance(duration, int | float):
         return None
-
-    def output(name: str) -> int:
-        tokens = models[name].get("outputTokens") if isinstance(models[name], dict) else None
-        return tokens if isinstance(tokens, int) else -1
-
-    return str(max(models, key=output))
+    try:
+        seconds = float(duration) / 1000
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 class ClaudeCodeParser:
@@ -47,22 +70,21 @@ class ClaudeCodeParser:
                 return None  # a result with no usage at all: nothing to read
             raise UsageUnreadable("the result object has a cost but no usage")
         cost = result.get("total_cost_usd")
-        duration = result.get("duration_ms")
-        seconds = (
-            duration / 1000
-            if isinstance(duration, int | float)
-            and not isinstance(duration, bool)
-            and duration >= 0
-            else None
-        )
+        counts = {
+            "input_tokens": count(usage, "input_tokens"),
+            "output_tokens": count(usage, "output_tokens"),
+            "cache_read_tokens": count(usage, "cache_read_input_tokens", 0),
+            "cache_write_tokens": count(usage, "cache_creation_input_tokens", 0),
+        }
+        models = _by_model(result)
+        if models:
+            counts = {mine: sum(getattr(m, mine) for m in models) for mine, _ in MODEL_FIELDS}
         return ParsedUsage(
             provider=PROVIDER,
-            model=_model(result),
-            input_tokens=count(usage, "input_tokens"),
-            output_tokens=count(usage, "output_tokens"),
-            cache_read_tokens=count(usage, "cache_read_input_tokens", 0),
-            cache_write_tokens=count(usage, "cache_creation_input_tokens", 0),
-            wall_seconds=seconds,
+            model=models[0].model if models else None,
+            **counts,
+            wall_seconds=_seconds(result.get("duration_ms")),
             reported_cost=None if cost is None else Money(money(cost), "USD"),
             billing="unknown",
+            by_model=models,
         )

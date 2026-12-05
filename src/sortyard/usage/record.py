@@ -24,11 +24,12 @@ win over it (`byok`: api, `byos`: subscription), the parser's value then kept in
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Any
 
-from sortyard.usage.ports import TOKEN_FIELDS, Billing, ParsedUsage
+from sortyard.usage.ports import TOKEN_FIELDS, Billing, Money, ParsedUsage
 from sortyard.usage.prices import PriceTable
 
 BASES = ("reported", "computed", "list_equivalent", "unclassified", "unknown")
@@ -38,12 +39,35 @@ PLACES = Decimal("0.000001")
 
 
 def amount(value: Decimal) -> float:
-    """An amount as the record keeps it: a JSON number to the millionth."""
+    """A computed amount as the record keeps it: a JSON number to the millionth."""
     return float(value.quantize(PLACES))
 
 
 def _money(value: Decimal | None, currency: str | None) -> dict[str, Any] | None:
     return None if value is None else {"amount": amount(value), "currency": currency}
+
+
+def _given(reported: Money) -> dict[str, Any]:
+    """A reported amount as given: never rounded (a cost below the millionth is kept)."""
+    return {"amount": float(reported.amount), "currency": reported.currency[:NAME_LIMIT]}
+
+
+def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[Any, Any]:
+    """The tokens at list price, its currency and the price entry that dates it: by model when
+    the parser gives each model's share (each at its own price; none when one has no price or
+    their currencies differ), else all of them at the price of `name`."""
+    if not parsed.by_model:
+        price = table.price(parsed.provider, name)
+        tokens = [getattr(parsed, field) for field in TOKEN_FIELDS]
+        return (price.cost(*tokens), price) if price else (None, None)
+    total, first = Decimal(0), None
+    for share in parsed.by_model:
+        price = table.price(parsed.provider, share.model[:NAME_LIMIT])
+        if price is None or (first is not None and price.currency != first.currency):
+            return None, None
+        first = first or price
+        total += price.cost(*(getattr(share, field) for field in TOKEN_FIELDS))
+    return total, first
 
 
 def record(
@@ -60,16 +84,17 @@ def record(
     name = (parsed.model or model or "")[:NAME_LIMIT] or None
     billing: Billing = bound or parsed.billing
     tokens = {field: getattr(parsed, field) for field in TOKEN_FIELDS}
-    price = table.price(parsed.provider, name)
-    listed = price.cost(*tokens.values()) if price else None
+    listed, price = _listed(parsed, table, name)
     currency = price.currency if price else None
+    if wall_seconds is not None and not (math.isfinite(wall_seconds) and wall_seconds >= 0):
+        wall_seconds = None
     reported = parsed.reported_cost
     if billing == "subscription":
         basis = "list_equivalent" if listed is not None else "unknown"
         cost = _money(listed, currency)
     elif reported is not None:
         basis = "reported" if billing == "api" else "unclassified"
-        cost = _money(reported.amount, reported.currency[:NAME_LIMIT])
+        cost = _given(reported)
     elif listed is not None:
         basis, cost = "computed", _money(listed, currency)
     else:
@@ -91,7 +116,7 @@ def record(
     if bound is not None and bound != parsed.billing:
         made["parser_billing"] = parsed.billing
     if reported is not None and basis not in ("reported", "unclassified"):
-        made["reported_cost"] = _money(reported.amount, reported.currency[:NAME_LIMIT])
+        made["reported_cost"] = _given(reported)
     if price is not None:
         made["price_version"] = table.version[:NAME_LIMIT]
         made["price_as_of"] = price.as_of[:NAME_LIMIT]

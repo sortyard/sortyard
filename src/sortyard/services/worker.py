@@ -74,11 +74,14 @@ out (reads, deletes) before the command starts and gives them after the brief te
 answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and reports
 `stuck` with that reason: the fixer ends the loop.
 
-A result other than a capacity wait or a failed one carries `usage`, the stay's usage record
-(SY-DEC-029, `sortyard.usage`), when the agent's answer gives one: `push` reads it from the
-sealed answer and exit status (the attested input, under the digest) with the usage parser of
-the brief's `provider`, prices it from `prices.toml`, and leaves it out when the answer has no
-usage, cannot be read, or would not fit. It never fails a result.
+A result other than a capacity wait carries `usage`, the stay's usage record (SY-DEC-029,
+`sortyard.usage`), when the agent's answer gives one, a command that exited with an error
+included: `push` reads it from the sealed answer and exit status (the attested input, under the
+digest) with the usage parser of the brief's `provider`, prices it from `prices.toml`, and
+leaves it out when the answer has no usage, cannot be read, or would not fit. Its wall time,
+when the answer gives none, is the worker's own measure. It never fails a result. A review's
+verdict, and a fix's stuck line, are read from the CLI's final message when the command printed
+its CLI's JSON events (`_answered`), and from the output as it is otherwise.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
@@ -735,17 +738,71 @@ def _stuck(answer: str) -> str:
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Wait for the agent to end, then report: push its commits, or read its review; with the
-    stay's usage (SY-DEC-029), read from the sealed answer, when it gives one."""
+    stay's usage (SY-DEC-029), read from the sealed answer, when it gives one. A command that
+    exited with an error is a failed result, with the usage its answer gives."""
     record = json.loads((state / RECORD).read_text())
+    # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): from the record
+    # `clone` wrote just before the agent command started to the sealed answer seen here.
+    started = (state / RECORD).stat().st_mtime
     status, answer = _sealed(work, str(record["key"]))
-    result = _report(brief, work, state, record, status, answer)
-    if result["outcome"] != "capacity":  # a capacity wait records none (SY-DEC-029 (3))
-        return _with_usage(result, brief, status, answer)
-    return result
+    seconds = max(time.time() - started, 0.0)
+    if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
+        return _report(brief, work, state, record, status, answer)
+    if status != "0":
+        failed = {
+            "outcome": FAILED,
+            "reason": f"WorkerError: the agent command exited {status[:40]}",
+        }
+        return _with_usage(failed, brief, status, answer, seconds)
+    result = _report(brief, work, state, record, status, _answered(answer))
+    return _with_usage(result, brief, status, answer, seconds)
+
+
+def _answered(answer: str) -> str:
+    """The agent's own answer in what its command printed: the text of the CLI's final message
+    when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
+    is the answer; Codex's events, whose last agent message is), else the output as it is. The
+    usage is read from the whole output; the verdict or stuck line from the answer."""
+    lines = [line for line in answer.splitlines() if line.strip()]
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return answer
+    if not isinstance(last, Mapping):
+        return answer
+    if last.get("type") == "result":  # Claude Code: --output-format json or stream-json
+        said = last.get("result")
+        return said if isinstance(said, str) else answer
+    msg = last.get("msg")
+    if isinstance(msg, Mapping) and msg.get("type") == "task_complete":  # Codex, earlier shape
+        said = msg.get("last_agent_message")
+        return said if isinstance(said, str) else answer
+    if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
+        return answer
+    for line in reversed(lines):  # Codex exec --json: its last agent message
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        item = event.get("item")
+        if (
+            event.get("type") == "item.completed"
+            and isinstance(item, Mapping)
+            and item.get("type") == "agent_message"
+            and isinstance(item.get("text"), str)
+        ):
+            return str(item["text"])
+    return answer
 
 
 def _with_usage(
-    result: dict[str, Any], brief: Mapping[str, Any], status: str, answer: str
+    result: dict[str, Any],
+    brief: Mapping[str, Any],
+    status: str,
+    answer: str,
+    seconds: float | None = None,
 ) -> dict[str, Any]:
     """`result` with `usage`, the stay's usage record, when the agent's sealed answer gives one
     and the result still fits the termination message with it; else `result` as it is. Usage is
@@ -758,6 +815,7 @@ def _with_usage(
         answer,
         int(status) if status.lstrip("-").isdigit() else -1,
         model=str(model) if isinstance(model, str) else None,
+        wall_seconds=seconds,
     )
     if usage is None:
         return result
@@ -782,7 +840,7 @@ def _report(
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
-    if status != "0":
+    if status != "0":  # `push` reports it failed, before this is called
         raise WorkerError(f"the agent command exited {status[:40]}")
     if mode == "review" and brief.get("head"):  # pinned (SY-DEC-024): the branch moved since?
         tip = git("ls-remote", url, f"refs/heads/{branch}", cwd=origin, url=url).split()[:1]

@@ -9,7 +9,10 @@ Two shapes are read:
   running total, of which the last is read.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
-part, and the cached part is `cache_read_tokens`. Codex writes no cache-write count (zero), no
+part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
+in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
+when it fits there (kept apart otherwise). A usage object of all zeros is Codex's default when
+it has no token usage data: it is no usage, not a stay of zero tokens. Codex writes no
 model in these events (None: the worker names the launcher's choice) and no cost; billing is
 `unknown`, since nothing in the output says whether it ran on an API key or a ChatGPT plan.
 """
@@ -24,16 +27,34 @@ from sortyard.usage.ports import ParsedUsage, UsageUnreadable
 PROVIDER = "openai"
 
 
-def _parsed(input_tokens: int, cached: int, output: int, model: str | None) -> ParsedUsage:
+COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+
+
+def _counts(usage: Any) -> list[int]:
+    if not isinstance(usage, dict):
+        raise UsageUnreadable("a usage is not an object")
+    return [
+        count(usage, name, None if name in ("input_tokens", "output_tokens") else 0)
+        for name in COUNTS
+    ]
+
+
+def _parsed(totals: list[int], model: str | None) -> ParsedUsage | None:
+    input_tokens, cached, written, output = totals
+    if not any(totals):
+        return None  # Codex's default usage object: it had no token usage data
     if cached > input_tokens:
         raise UsageUnreadable("more cached input tokens than input tokens")
+    uncached = input_tokens - cached
+    if written <= uncached:
+        uncached -= written
     return ParsedUsage(
         provider=PROVIDER,
         model=model,
-        input_tokens=input_tokens - cached,
+        input_tokens=uncached,
         output_tokens=output,
         cache_read_tokens=cached,
-        cache_write_tokens=0,
+        cache_write_tokens=written,
         wall_seconds=None,
         reported_cost=None,
         billing="unknown",
@@ -49,15 +70,10 @@ class CodexParser:
         )
         turns = [e for e in events if e.get("type") == "turn.completed" and "usage" in e]
         if turns:
-            totals = [0, 0, 0]
+            totals = [0, 0, 0, 0]
             for turn in turns:
-                usage: Any = turn["usage"]
-                if not isinstance(usage, dict):
-                    raise UsageUnreadable("a turn's usage is not an object")
-                totals[0] += count(usage, "input_tokens")
-                totals[1] += count(usage, "cached_input_tokens", 0)
-                totals[2] += count(usage, "output_tokens")
-            return _parsed(totals[0], totals[1], totals[2], model)
+                totals = [a + b for a, b in zip(totals, _counts(turn["usage"]), strict=True)]
+            return _parsed(totals, model)
         counts = [
             e["msg"]
             for e in events
@@ -71,9 +87,4 @@ class CodexParser:
         total = info.get("total_token_usage") if isinstance(info, dict) else None
         if not isinstance(total, dict):
             raise UsageUnreadable("the token count has no total usage")
-        return _parsed(
-            count(total, "input_tokens"),
-            count(total, "cached_input_tokens", 0),
-            count(total, "output_tokens"),
-            model,
-        )
+        return _parsed(_counts(total), model)

@@ -25,7 +25,7 @@ from sortyard.usage import discovery, prices
 from sortyard.usage.capture import capture
 from sortyard.usage.parsers.claude_code import ClaudeCodeParser
 from sortyard.usage.parsers.codex import CodexParser
-from sortyard.usage.ports import Money, ParsedUsage, UsageUnreadable
+from sortyard.usage.ports import ModelTokens, Money, ParsedUsage, UsageUnreadable
 from sortyard.usage.prices import PriceTable, PriceTableError, load, parse_table
 from sortyard.usage.record import record, totals
 from tests.test_item_workflow import Fakes, kernel
@@ -185,21 +185,34 @@ def test_the_strict_fake_fails_on_output_it_was_not_built_with() -> None:
 def test_claude_code_output_is_read_from_its_result_object() -> None:
     output = fixture("claude/api-key-2.1.331.jsonl")
     found = ClaudeCodeParser().parse("claude", output, 0)
-    assert found == ParsedUsage(
+    sonnet = ModelTokens("claude-sonnet-4-5-20250929", 1874, 28734, 2311459, 96120)
+    haiku = ModelTokens("claude-haiku-4-5-20251001", 3120, 402, 0, 0)
+    assert found == ParsedUsage(  # the second model's tokens are the stay's too
         provider="anthropic",
         model="claude-sonnet-4-5-20250929",
-        input_tokens=1874,
-        output_tokens=28734,
+        input_tokens=1874 + 3120,
+        output_tokens=28734 + 402,
         cache_read_tokens=2311459,
         cache_write_tokens=96120,
         wall_seconds=412.337,
         reported_cost=Money(Decimal("1.284511"), "USD"),
         billing="unknown",
+        by_model=(sonnet, haiku),
     )
     usage = capture("claude", output, 0)  # through the entry point and the shipped table
     assert usage is not None and usage["cost"]["basis"] == "unclassified"
     assert usage["cost"]["amount"] == 1.284511  # kept, not recomputed
     assert usage["price_version"] == load().version and usage["list_equivalent"]["amount"] > 0
+    # Each model at its own price: the list equivalent is the sum of the two.
+    table = load()
+    each = [table.price("anthropic", m.model) for m in (sonnet, haiku)]
+    assert all(each)
+    expected = Decimal(0) + sum(
+        price.cost(m.input_tokens, m.output_tokens, m.cache_read_tokens, m.cache_write_tokens)
+        for price, m in zip(each, (sonnet, haiku), strict=True)
+        if price
+    )
+    assert usage["list_equivalent"]["amount"] == float(expected.quantize(Decimal("0.000001")))
     one = ClaudeCodeParser().parse("claude", fixture("claude/subscription-2.1.331.json"), 0)
     assert one is not None and one.model == "claude-opus-4-5-20251101"
 
@@ -246,7 +259,7 @@ def test_the_worker_adds_usage_to_its_answer_and_the_launcher_carries_it() -> No
     result = worker._with_usage(
         {"outcome": "built", "head": HEAD}, {"provider": "claude"}, "0", output
     )
-    assert result["usage"]["input_tokens"] == 1874
+    assert result["usage"]["input_tokens"] == 1874 + 3120
     reply = outcome_of("building", json.dumps(result), 0.0)
     assert reply is not None and reply["detail"]["usage"] == result["usage"]
     # A result that would outgrow the termination message goes without usage.
@@ -271,3 +284,94 @@ def test_the_workflow_writes_usage_into_the_stays_own_run_detail() -> None:
     assert all("usage" not in call.get("detail", {}) for call in fakes.calls)
     others = [event for event in fakes.events if event.get("from_state") != "building"]
     assert all("usage" not in (event.get("left_detail") or {}) for event in others)
+
+
+def test_a_reported_cost_below_the_millionth_is_kept_as_given() -> None:
+    usage = record(parsed(reported_cost=Money(Decimal("0.0000004"), "USD")), TABLE)
+    assert usage["cost"] == {"amount": 0.0000004, "currency": "USD", "basis": "reported"}
+
+
+def test_a_duration_that_is_not_finite_gives_no_wall_time_and_usage_is_plain_json() -> None:
+    for duration in ("1e400", "9" * 400):
+        usage_line = '"usage":{"input_tokens":1,"output_tokens":2}'
+        output = '{"type":"result","duration_ms":' + duration + "," + usage_line + "}"
+        found = ClaudeCodeParser().parse("claude", output, 0)
+        assert found is not None and found.wall_seconds is None
+        usage = capture("claude", output, 0, wall_seconds=float("inf"))
+        assert usage is not None and usage["wall_seconds"] is None
+        json.dumps(usage, allow_nan=False)
+    with pytest.raises(UsageUnreadable):
+        parsed(wall_seconds=float("inf"))
+    # A record carrying a number JSON cannot hold is left out of the detail, not written.
+    result = {"outcome": "built", "head": HEAD, "usage": {"wall_seconds": float("inf")}}
+    reply = outcome_of("building", json.dumps(result), 0.0)
+    assert reply is not None and "usage" not in reply["detail"]
+
+
+def test_codex_cache_writes_are_kept_and_its_default_zero_usage_is_none() -> None:
+    turn = (
+        '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":600,'
+        '"cache_write_input_tokens":300,"output_tokens":50}}'
+    )
+    found = CodexParser().parse("codex", turn, 0)
+    assert found is not None
+    assert (found.input_tokens, found.cache_read_tokens, found.cache_write_tokens) == (
+        100,
+        600,
+        300,
+    )
+    zero = (
+        '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,'
+        '"cache_write_input_tokens":0,"output_tokens":0}}'
+    )
+    assert CodexParser().parse("codex", zero, 0) is None
+    assert capture("codex", zero, 0) is None
+
+
+CLAUDE_REVIEW = (
+    '{"type":"result","subtype":"success","duration_ms":1000,"result":'
+    + json.dumps('Checked.\n{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}')
+    + ',"total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":20}}'
+)
+CODEX_REVIEW = (
+    '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":'
+    + json.dumps('{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}')
+    + "}}\n"
+    + '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,'
+    '"output_tokens":20}}'
+)
+
+
+def test_the_verdict_is_read_from_the_clis_final_message_and_usage_from_the_output() -> None:
+    for output in (CLAUDE_REVIEW, CODEX_REVIEW):
+        verdict = worker._verdict(worker._answered(output), HEAD)
+        assert verdict == {"outcome": "approved", "head": HEAD}
+    assert worker._answered('plain text\n{"a": 1}') == 'plain text\n{"a": 1}'
+    stuck = json.dumps({"type": "result", "result": '{"outcome":"stuck","reason":"why"}'})
+    assert worker._stuck(worker._answered(stuck)) == "why"
+
+
+def _sealed_stay(tmp_path: pathlib.Path, status: str, answer: str) -> tuple[Any, Any]:
+    work, state = tmp_path / "work", tmp_path / "state"
+    work.mkdir()
+    state.mkdir()
+    key = "k" * 64
+    (state / worker.RECORD).write_text(json.dumps({"before": HEAD, "seen": HEAD, "key": key}))
+    sealed = {"status": status, "answer": answer, "digest": worker._digest(key, status, answer)}
+    (work / worker.SENTINEL).write_text(json.dumps(sealed))
+    return work, state
+
+
+def test_a_failed_command_keeps_its_usage_and_the_worker_measures_wall_time(
+    tmp_path: pathlib.Path,
+) -> None:
+    output = fixture("codex/exec-0.172.0.jsonl")
+    work, state = _sealed_stay(tmp_path, "1", output)
+    brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED
+    assert result["reason"] == "WorkerError: the agent command exited 1"
+    assert result["usage"]["output_tokens"] == 7311 + 212
+    # Codex gives no duration: the worker's own measure is the stay's wall time.
+    seconds = result["usage"]["wall_seconds"]
+    assert isinstance(seconds, float) and 0 <= seconds < 60

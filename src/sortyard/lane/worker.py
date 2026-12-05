@@ -458,6 +458,15 @@ def manifest(
     }
 
 
+def _plain(usage: Mapping[str, Any]) -> str:
+    """`usage` as JSON PostgreSQL takes, or a text over any limit when it is not that (a number
+    that is not finite): usage that cannot be written is left out, never blocking the stay."""
+    try:
+        return json.dumps(usage, allow_nan=False)
+    except ValueError:
+        return " " * (USAGE_LIMIT + 1)
+
+
 def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
@@ -493,7 +502,7 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
     usage = result.get("usage")  # the stay's usage (SY-DEC-029), for its run's detail
-    if isinstance(usage, Mapping) and len(json.dumps(usage)) <= USAGE_LIMIT:
+    if isinstance(usage, Mapping) and len(_plain(usage)) <= USAGE_LIMIT:
         detail["usage"] = dict(usage)
     return {"outcome": result["outcome"], "detail": detail}
 
