@@ -91,11 +91,45 @@ def _timestamp(value: str) -> str:
 _WHEN_GIVEN = ("owner", "limit", "outcome", "default", "action", "decision", "request")
 
 
+def _verdict_of(left: Any) -> dict[str, Any]:
+    """`{"verdict": ...}` when a transition's `left_detail` holds a review verdict, else {}."""
+    return {"verdict": left["verdict"]} if isinstance(left, Mapping) and "verdict" in left else {}
+
+
+# The provider and model of the run a transition leaves (the one before its own sequence), which
+# the reviewer of a closing review stay ran on. Not the item's current run: a transition
+# recorded again after it committed must name the same reviewer, so it yields the same Event.
+_REVIEWER = (
+    "SELECT r.detail ->> 'provider', r.detail ->> 'model' FROM sortyard.item_run AS r"
+    " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
+)
+
+
+def _with_reviewer(conn: Conn, transition: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`transition`, its verdict naming the reviewer (`reviewer`: the `provider` and `model`
+    the closing stay's run recorded) when it carries one and the run recorded either."""
+    left = transition.get("left_detail")
+    verdict = left.get("verdict") if isinstance(left, Mapping) else None
+    if not isinstance(verdict, Mapping) or "reviewer" in verdict:
+        return transition
+    left_sequence = int(transition["sequence"]) - 1
+    row = conn.execute(
+        _REVIEWER, (transition["tenant"], transition["item"], left_sequence)
+    ).fetchone()
+    provider, model = row or (None, None)
+    named = {k: v for k, v in (("provider", provider), ("model", model)) if v is not None}
+    if not named:
+        return transition
+    assert isinstance(left, Mapping)
+    return {**transition, "left_detail": {**left, "verdict": {**verdict, "reviewer": named}}}
+
+
 def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
     """The ledger Event (spec/event.schema.json, less the seq the ledger assigns) of a transition.
 
     It carries the state left, the state entered, the owner, the limit and the typed reason,
-    and for an item that ended without merging what it left (`left_open`, as its row has it).
+    for an item that ended without merging what it left (`left_open`, as its row has it), and
+    for one leaving a review the review's verdict (`verdict`, kept on the reviewing run too).
     Its id is fixed by the tenant, the item and the transition's sequence, so recording a
     transition twice appends one Event. The tenant and the item go into the id as a digest: both
     may contain every character an id allows, so no separator could keep two tenants' ids apart.
@@ -107,6 +141,8 @@ def event_for(transition: Mapping[str, Any]) -> dict[str, Any]:
         "cause": transition["cause"],
         **{key: transition.get(key) for key in _WHEN_GIVEN},
         **{key: transition[key] for key in ("left_open",) if key in transition},
+        # The review verdict of the reviewing stay this transition closes, as kept on its run.
+        **_verdict_of(transition.get("left_detail")),
         "lifecycle": {"record_type": LIFECYCLE_RECORD_TYPE, "kind": lifecycle_kind(transition)},
     }
     return {
@@ -177,8 +213,13 @@ class Ledger:
             )
 
     def record(self, transition: Mapping[str, Any]) -> None:
-        """The item workflow's record step: the item row, its runs and its Event, together."""
+        """The item workflow's record step: the item row, its runs and its Event, together.
+
+        A transition that closes a reviewing stay with a verdict names the reviewer on it: the
+        provider and model its run was recorded with, when it was (SY-REVIEW-VERDICT-RECORDED).
+        """
         with self._connect() as conn:
+            transition = _with_reviewer(conn, transition)
             conn.execute(
                 "SELECT sortyard.record_item_transition(%s, %s)",
                 (Jsonb(dict(transition)), Jsonb(event_for(transition))),

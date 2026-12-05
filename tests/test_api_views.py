@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -286,6 +287,37 @@ def test_patterns_read_as_ecma_262() -> None:
 def test_every_builtin_view_keeps_the_rules() -> None:
     assert views.builtin_files(), "no built-in views packaged"
     assert views.builtin_errors() == []
+
+
+def test_the_item_view_binds_the_timeline_and_shows_the_review_verdict() -> None:
+    """The chain view (DESIGN §6): an item's transitions from getItemTimeline, and the review
+    verdict of its last closed review (getItem's review_verdict, the verdict its timeline
+    carries on the reviewing stay): the verdict, the reviewer, checked, evidence and findings."""
+    item = views.builtin_views()["item"]
+    spec = item["spec"]
+    assert spec["route"] == "/items/{item_id}"
+    bound = {b["path"]: (b["operation"], b["params"]) for b in spec["bindings"]}
+    assert bound == {
+        "/item": ("getItem", {"item_id": "{item_id}"}),
+        "/timeline": ("getItemTimeline", {"item_id": "{item_id}"}),
+    }
+    paths = set(re.findall(r'"@path": "([^"]+)"', json.dumps(spec)))
+    verdict = "/item/review_verdict/"
+    parts = ("verdict", "checked", "evidence", "findings", "reviewer/provider", "reviewer/model")
+    for part in parts:
+        assert verdict + part in paths, part
+    assert "/timeline/items" in paths
+    # The chain timeline's rows are getItemTimeline's events: each shows the verdict its facts
+    # carry on the transition that closes a reviewing stay, with the reviewer and the evidence.
+    (transitions,) = [
+        c
+        for m in spec["a2ui"]
+        for c in m.get("updateComponents", {}).get("components", [])
+        if c.get("rows") == {"@path": "/timeline/items"}
+    ]
+    shown = {(*c.get("within", []), c["key"]) for c in transitions["columns"]}
+    for column in ("verdict", "checked", "evidence", "reviewer/provider", "reviewer/model"):
+        assert ("facts", "verdict", *column.split("/")) in shown, column
 
 
 def test_a_broken_builtin_view_is_found(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:

@@ -621,6 +621,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1])
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
+            if state.name == REVIEWING and isinstance(outcome[1].get("verdict"), Mapping):
+                # The review's verdict is kept on the reviewing stay's run as it closes, and on
+                # its Event, not carried into the next state (SY-REVIEW-VERDICT-RECORDED).
+                reviewed: dict[str, Any] = dict(outcome[1])
+                earlier: Any = here.get("left_detail") or {}  # a verify round's report
+                noted: Any = {**earlier, "verdict": reviewed.pop("verdict")}
+                here["left_detail"] = noted
+                outcome = (outcome[0], reviewed)
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

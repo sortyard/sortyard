@@ -151,3 +151,35 @@ describe("Table", () => {
     expect(col(container, 1)).toEqual(["newer", "older"]);
   });
 });
+
+describe("Table columns within a row's nested object", () => {
+  const EVENTS = [
+    { seq: 1, transition: { from: null, to: "building" }, facts: {} },
+    {
+      seq: 2,
+      transition: { from: "reviewing", to: "merging" },
+      facts: { verdict: { verdict: "approved", checked: ["tests", "diff"], evidence: ["ci green"], reviewer: { provider: "anthropic", model: "m" } } },
+    },
+    { seq: 3, transition: "odd", facts: { verdict: "not an object" } },
+  ];
+  const NESTED = [
+    { key: "to", within: ["transition"], header: "Entered", kind: "state" },
+    { key: "verdict", within: ["facts", "verdict"], header: "Verdict", kind: "text" },
+    { key: "model", within: ["facts", "verdict", "reviewer"], header: "Model", kind: "text" },
+    { key: "checked", within: ["facts", "verdict"], header: "Checked", kind: "text" },
+  ];
+
+  test("a timeline event's facts.verdict is shown, a list one per line, a missing step as absent", () => {
+    const { container } = table({ columns: NESTED }, { rows: EVENTS });
+    expect(col(container, 0)).toEqual(["building", "merging", ""]);
+    expect(col(container, 1)).toEqual(["", "approved", ""]);
+    expect(col(container, 2)).toEqual(["", "m", ""]);
+    expect(col(container, 3)).toEqual(["", "tests\ndiff", ""]);
+  });
+
+  test("sorts by a nested column", () => {
+    const { container } = table({ columns: NESTED }, { rows: EVENTS });
+    fireEvent.click(container.querySelectorAll("th button")[1] as HTMLElement);
+    expect(col(container, 1)).toEqual(["", "", "approved"]);
+  });
+});

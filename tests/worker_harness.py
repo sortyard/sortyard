@@ -194,7 +194,12 @@ def seen(root: pathlib.Path, name: str = "seen") -> dict[str, Any]:
 
 
 def run_worker(
-    root: pathlib.Path, brief: dict[str, Any], token: str = TOKEN, *, token_in: str = "file"
+    root: pathlib.Path,
+    brief: dict[str, Any],
+    token: str = TOKEN,
+    *,
+    token_in: str = "file",
+    agent_env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -203,9 +208,12 @@ def run_worker(
     failed init container ends the pod.
 
     With `token_in="env"` the token is instead put in the environment of all three, the agent
-    step included: the worst a deployment could do.
+    step included: the worst a deployment could do. `agent_env` is added to the agent's
+    environment alone, as the lane's secrets are. What each step printed (its container's
+    log) is left in `root` as `<step>.log`.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
+    untrusted = {**untrusted, **(agent_env or {})}
     status, text = 0, ""
     for step in ("clone", "agent", "push"):
         done = subprocess.run(
@@ -217,6 +225,7 @@ def run_worker(
             check=False,
         )
         assert token not in done.stdout + done.stderr, f"{step} printed the token"
+        (root / f"{step}.log").write_text(done.stdout + done.stderr)  # the container's log
         status, text = done.returncode, (root / "result.json").read_text()
         if step == "agent":
             assert status == 0, "the agent container always exits 0"
@@ -244,7 +253,13 @@ def worker_env(
     }
     trusted = {**shared, "SORTYARD_STATE": str(root / "state")}
     # A lane secret the agent is meant to have: only the GitHub token is withheld.
-    untrusted = {**shared, "MODEL_API_KEY": "model-key-for-the-agent"}
+    # It is named to the agent's entry point as the launcher names it, to be redacted.
+    untrusted = {
+        **shared,
+        "MODEL_API_KEY": "model-key-for-the-agent",
+        "SORTYARD_SECRET_NAMES": "MODEL_API_KEY",
+        "SORTYARD_SECRET_FILES": "[]",
+    }
     if token_in == "file":
         (root / "token").write_text(token + "\n")
         trusted["SORTYARD_GITHUB_TOKEN_FILE"] = str(root / "token")

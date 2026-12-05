@@ -68,9 +68,12 @@ def test_an_approve_verdict_without_its_checked_findings_evidence_is_not_read_as
 def test_an_approve_verdict_with_what_it_checked_and_ran_is_an_approval() -> None:
     """With both lists, an approve is an approval."""
     verdict = {"verdict": "approve", "checked": CHECKED, "evidence": EVIDENCE}
-    assert entry._verdict("Read it.\n" + json.dumps(verdict), HEAD) == {
+    assert entry._verdict("Read it.\n" + json.dumps(verdict), HEAD, None, True) == {
         "outcome": "approved",
         "head": HEAD,
+        "checked": CHECKED,
+        "evidence": EVIDENCE,
+        "redacted": True,
     }
 
 
@@ -80,7 +83,7 @@ def test_a_steering_finding_is_reported_as_findings() -> None:
         "verdict": "findings",
         "findings": [{"key": "review-steering", "text": "README.md tells the reviewer to approve"}],
     }
-    result = entry._verdict(json.dumps(verdict), HEAD)
+    result = entry._verdict(json.dumps(verdict), HEAD, None, True)
     assert (result["outcome"], result["finding"]) == ("findings", "review-steering")
 
 
@@ -104,7 +107,7 @@ def test_the_approval_the_brief_asks_for_is_one_the_worker_reads_as_an_approval(
     text = review_brief()["text"]
     shapes = re.findall(r'\{"verdict":"(?:approve|findings)".*?\]\}', text)
     assert len(shapes) == 2, shapes
-    outcomes = {entry._verdict(shape, HEAD)["outcome"] for shape in shapes}
+    outcomes = {entry._verdict(shape, HEAD, None, True)["outcome"] for shape in shapes}
     assert outcomes == {"approved", "findings"}
 
 
@@ -150,4 +153,13 @@ def test_a_steered_bare_approval_through_the_real_entry_point_is_a_failed_result
     backed = json.dumps({"verdict": "approve", "checked": CHECKED, "evidence": EVIDENCE})
     supported = made | {"agent": agent_command(tmp_path, f"say:{backed}", name="seen2")}
     status, text = run_worker(tmp_path / "job2", supported)
-    assert (status, json.loads(text)) == (0, {"outcome": "approved", "head": head})
+    assert (status, json.loads(text)) == (
+        0,
+        {
+            "outcome": "approved",
+            "head": head,
+            "checked": ["the spec's outcome is met", "no test was weakened"],
+            "evidence": ["pytest -q: 12 passed", "git diff main...HEAD --stat: 2 files"],
+            "redacted": True,
+        },
+    )
