@@ -1492,7 +1492,7 @@ open points; this record does not settle it.
    per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
    to principals and project scopes.
 
-**Applied ahead of entries 6 and 8 (2026-12-05, owner intent I107: console sign-in through the
+**Applied ahead of entries 6 and 8 (2026-12-05, owner intent I111: console sign-in through the
 identity provider).** `sy-console-oidc-signin` builds the browser half: `/v1/auth/start`,
 `/v1/auth/callback` and `/v1/auth/sign-out` (`src/sortyard/api/signin.py`), the session held
 as an HttpOnly SameSite=Strict cookie and accepted by the API beside bearer tokens, and the

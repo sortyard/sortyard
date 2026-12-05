@@ -1,4 +1,4 @@
-"""People sign in to the console through the configured auth adapter (owner intent I107;
+"""People sign in to the console through the configured auth adapter (owner intent I111;
 SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session.
 
 Routes, outside the bearer-token surface (they are how a person gets a session, so they take
