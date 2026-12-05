@@ -51,6 +51,10 @@ class Principal:
     email: str | None = None
     email_verified: bool | None = None
 
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.issuer, self.subject)
+
 
 @dataclass(frozen=True)
 class SecondFactor:
