@@ -498,6 +498,26 @@ def test_a_long_approve_is_cut_to_fit_in_time_proportional_to_its_length() -> No
     assert result["checked"] == ["c" * 600] * len(result["checked"]) and result["evidence"]
 
 
+def test_a_long_findings_report_is_cut_to_fit_in_time_proportional_to_its_length() -> None:
+    """Trimming a full review's findings does not serialize what remains for each finding it
+    drops: a valid report of many findings is cut to its budget at once, keeping as many as fit,
+    and the same as when the whole result was measured for each one."""
+    import time
+
+    said = [{"key": f"k-{n}", "text": "t" * 600} for n in range(20000)]
+    many = {"verdict": "findings", "findings": said}
+    started = time.monotonic()
+    result = entry._verdict(json.dumps(many), "a" * 40, None, True)
+    assert time.monotonic() - started < 5
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    kept = result["findings"]
+    assert 1 < len(kept) < 20000 and result["dropped"] == 20000 - len(kept)
+    assert kept == [{"key": f"k-{n}", "text": "t" * 600} for n in range(len(kept))]
+    # One more finding would not have fit: as many are kept as fit.
+    more = {**result, "findings": said[: len(kept) + 1], "dropped": 20000 - len(kept) - 1}
+    assert len(json.dumps(more).encode()) > entry.RESULT_BUDGET
+
+
 def test_an_approve_not_marked_redacted_carries_nothing_the_answer_said() -> None:
     """An answer whose secrets were not all redacted may hold one: its approve's result is
     printed and written to the termination message, so it carries no `checked` or `evidence`

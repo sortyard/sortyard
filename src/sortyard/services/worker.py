@@ -1239,12 +1239,23 @@ def _verdict(
         **({REDACTED: True} if redacted else {"dropped": len(findings)}),
     }
 
+    # As for an approve, the result's size is kept as a sum: each finding's encoded size (with
+    # the ", " before it) is measured once, and only the result without its findings is
+    # serialized again for each finding dropped (a long answer is trimmed within the Job's time).
+    sizes = [len(json.dumps(finding).encode()) + 2 for finding in kept]
+    listed = sum(sizes)
+
+    def size() -> int:  # the list's first entry has no ", " before it
+        return len(json.dumps({**result, "findings": []}).encode()) + listed - 2
+
+    while size() > RESULT_BUDGET and len(kept) > 1:
+        kept.pop()
+        listed -= sizes.pop()
+        result["dropped"] = len(findings) - len(kept)
+
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
-    while not fits() and len(kept) > 1:
-        kept.pop()
-        result["dropped"] = len(findings) - len(kept)
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
     return result
