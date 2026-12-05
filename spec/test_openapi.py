@@ -29,7 +29,8 @@ AGENT_ROLES = ["conductor", "build-worker", "sensor", "grooming-agent"]  # §7 s
 ROLES = HUMAN_ROLES + AGENT_ROLES
 SCHEME_FOR = {**{r: "operatorSession" for r in HUMAN_ROLES},
               **{r: "serviceAccountToken" for r in AGENT_ROLES}}
-METHODS = {"get", "put", "post", "patch", "delete"}
+# Every operation method of an OpenAPI 3.1 Path Item Object.
+METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 # The MCP tools §7 names, each of which must be an operation.
 MCP_TOOLS_NAMED_IN_DESIGN = {
     "create_task", "claim_context_packet", "submit_stage_result", "file_finding", "run_eval",
@@ -123,9 +124,14 @@ class SpecStructureTest(unittest.TestCase):
         neither = sorted(i for i, s in declared.items() if s is None and i not in implemented)
         both = sorted(i for i, s in declared.items() if s == DESIGN and i in implemented)
         undeclared = sorted(implemented - set(declared))
-        self.assertEqual(neither, [], "declared, not implemented, and not marked design")
-        self.assertEqual(both, [], "marked design, but the permission matrix implements it")
-        self.assertEqual(undeclared, [], "implemented, but not an operation of the spec")
+        # Each offending operation is named in full, however many there are (no truncated diff).
+        problems = [f"{label}: {', '.join(ids)}" for label, ids in (
+            ("declared, not implemented, and not marked design", neither),
+            ("marked design, but the permission matrix implements it", both),
+            ("implemented, but not an operation of the spec", undeclared),
+        ) if ids]
+        if problems:
+            self.fail("\n".join(problems))
 
     def test_every_domain_schema_is_served(self):
         # Resource shapes are the frozen §3 schemas, referenced, never re-declared. Embedded

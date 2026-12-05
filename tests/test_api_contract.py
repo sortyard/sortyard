@@ -30,7 +30,8 @@ from tests.pg import requires_postgres
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 OPENAPI = json.loads((SPEC / "openapi.json").read_text())
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
-METHODS = {"get", "post", "patch", "put", "delete"}
+# Every operation method of an OpenAPI 3.1 Path Item Object.
+METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 PROBLEM = "application/problem+json"
 ROLES = [
     "admin",
