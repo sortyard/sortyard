@@ -243,7 +243,6 @@ claim tasks (§7). Narrower rules the table cannot show are the handlers': an op
 | `changeMemberRole` | PATCH | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |
 | `removeMember` | DELETE | `/v1/workspaces/{workspace_id}/members/{principal_id}` | design |  | ✓ |  |  |  |  |  |  |  |
 | `createInvite` | POST | `/v1/workspaces/{workspace_id}/invites` | design |  | ✓ |  |  |  |  |  |  |  |
-| `acceptInvite` | POST | `/v1/workspaces/{workspace_id}/invites/accept` | design |  | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `listActingIdentities` | GET | `/v1/workspaces/{workspace_id}/acting-identities` | design |  | ✓ | ✓ | ✓ |  |  |  |  |  |
 | `createActingIdentity` | POST | `/v1/workspaces/{workspace_id}/acting-identities` | design |  | ✓ | ✓ |  |  |  |  |  |  |
 | `revokeActingIdentity` | DELETE | `/v1/workspaces/{workspace_id}/acting-identities/{acting_identity_id}` | design |  | ✓ | ✓ |  |  |  |  |  |  |

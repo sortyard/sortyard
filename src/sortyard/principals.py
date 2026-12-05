@@ -15,7 +15,10 @@ refused, not clipped.
 Every authorization question goes through one function, `can(principal, identity, action,
 resource)`; the store operations below (invites, role changes, removal, identities, sessions)
 ask it before they write, and each write leaves an AuditLog entry and a ledger Event
-(`sortyard.api.store.record`). The tables are migration 0017.
+(`sortyard.api.store.record`). Each store operation is one transaction (`_atomic`) and reads
+the membership and acting-identity rows it authorizes by as stored, locked until it ends, so
+no removal, demotion or revocation lands between a check and its write. The tables are
+migration 0017.
 
 The rights of the (2).4 table, by role:
 
@@ -44,12 +47,15 @@ changes roles only between those two.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import secrets
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
+
+import psycopg
 
 from sortyard.api import store
 from sortyard.api.store import ApiError, Conn
@@ -296,6 +302,25 @@ def _now(conn: Conn) -> dt.datetime:
     return value
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _atomic(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Run a store operation as one transaction on its connection (its first argument): its
+    own on an autocommit connection, a savepoint inside the caller's. Its row locks hold until
+    that transaction ends, and a refusal or failure part way through leaves nothing behind."""
+
+    @functools.wraps(fn)
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        conn = args[0]
+        assert isinstance(conn, psycopg.Connection)
+        with conn.transaction():
+            return fn(*args, **kwargs)
+
+    return run
+
+
 def ensure_principal(
     conn: Conn,
     issuer: str,
@@ -322,12 +347,13 @@ def ensure_principal(
     return str(row[0])
 
 
-def member(
-    conn: Conn, workspace_id: str, principal_id: str, *, lock: bool = False
-) -> Member | None:
+def member(conn: Conn, workspace_id: str, principal_id: str, *, lock: str = "") -> Member | None:
+    """The member as stored now; ``lock`` ("UPDATE" or "SHARE") locks its row until the
+    transaction ends, so no removal or role change lands between the read and what follows."""
+    assert lock in ("", "UPDATE", "SHARE")
     row = conn.execute(
         "SELECT role, project_scope FROM sortyard.workspace_member"
-        " WHERE workspace_id = %s AND principal_id = %s" + (" FOR UPDATE" if lock else ""),
+        " WHERE workspace_id = %s AND principal_id = %s" + (f" FOR {lock}" if lock else ""),
         [workspace_id, principal_id],
     ).fetchone()
     return None if row is None else Member(principal_id, workspace_id, row[0], row[1])
@@ -342,6 +368,7 @@ def members(conn: Conn, workspace_id: str) -> list[Member]:
     return [Member(r[0], workspace_id, r[1], r[2]) for r in rows]
 
 
+@_atomic
 def add_member(
     conn: Conn,
     workspace_id: str,
@@ -402,22 +429,40 @@ def _target(conn: Conn, actor: Member, target_id: str) -> tuple[Member, Member, 
         " WHERE workspace_id = %s AND role = 'owner' ORDER BY principal_id FOR UPDATE",
         [actor.workspace_id],
     ).fetchall()
-    actor = _current(conn, actor, lock=True)
-    target = member(conn, actor.workspace_id, target_id, lock=True)
+    actor = _current(conn, actor, lock="UPDATE")
+    target = member(conn, actor.workspace_id, target_id, lock="UPDATE")
     if target is None:
         raise store.not_found("member", target_id)
     owner_ids = {r[0] for r in owners}
     return actor, target, target.role == OWNER and owner_ids <= {target_id}
 
 
-def _current(conn: Conn, actor: Member, *, lock: bool = False) -> Member:
-    """The acting member as stored now (a stale role is never trusted)."""
+def _current(conn: Conn, actor: Member, *, lock: str = "SHARE") -> Member:
+    """The acting member as stored now, its row locked (a stale role is never trusted, and
+    none changes under the operation)."""
     now = member(conn, actor.workspace_id, actor.principal_id, lock=lock)
     if now is None:
         raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
     return now
 
 
+def _stored_identity(
+    conn: Conn, actor: Member, identity: ActingIdentity | None
+) -> ActingIdentity | None:
+    """The acting identity as stored now, its row locked: a snapshot taken before it was
+    revoked (or before its principal was removed) is never trusted."""
+    if identity is None:
+        return None
+    row = conn.execute(
+        _IDENTITY + " WHERE workspace_id = %s AND id = %s FOR SHARE",
+        [actor.workspace_id, identity.id],
+    ).fetchone()
+    if row is None:
+        raise store.forbidden(f"no acting identity {identity.id!r} in this workspace", "identity")
+    return _identity(row)
+
+
+@_atomic
 def change_role(
     conn: Conn,
     actor: Member,
@@ -426,6 +471,7 @@ def change_role(
     role: str,
 ) -> Member:
     actor, target, last_owner = _target(conn, actor, target_id)
+    identity = _stored_identity(conn, actor, identity)
     can(
         actor,
         identity,
@@ -461,12 +507,14 @@ class Removal:
     identities_revoked: int
 
 
+@_atomic
 def remove_member(
     conn: Conn, actor: Member, identity: ActingIdentity | None, target_id: str
 ) -> Removal:
     """Remove a member: its membership goes, and its sessions and acting identities in this
     workspace are revoked in the same transaction. (Its personal credentials are entry 4's.)"""
     actor, target, last_owner = _target(conn, actor, target_id)
+    identity = _stored_identity(conn, actor, identity)
     can(
         actor,
         identity,
@@ -531,6 +579,7 @@ class Invite:
         return out
 
 
+@_atomic
 def create_invite(
     conn: Conn,
     actor: Member,
@@ -540,6 +589,7 @@ def create_invite(
 ) -> Invite:
     """A single-use, expiring invite carrying ``role``; never a role above the inviter's."""
     actor = _current(conn, actor)
+    identity = _stored_identity(conn, actor, identity)
     can(
         actor, identity, INVITE, Resource("workspace_invite", actor.workspace_id, role=role)
     ).require()
@@ -579,34 +629,48 @@ def _accepted(assertion: Assertion, now: dt.datetime | None) -> None:
         raise ApiError(401, "Unauthorized", refused.reason, refused.code) from None
 
 
+@_atomic
 def accept_invite(
-    conn: Conn, code: str, assertion: Assertion, now: dt.datetime | None = None
+    conn: Conn,
+    workspace_id: str,
+    code: str,
+    assertion: Assertion,
+    now: dt.datetime | None = None,
 ) -> Member:
-    """Redeem an invite as the signed-in human of ``assertion`` (second factor asserted, or
-    refused by core). The invite is used once; an expired, used or revoked one is refused, and
-    so is one whose inviter could no longer grant its role."""
+    """Redeem an invite to ``workspace_id`` as the signed-in human of ``assertion`` (second
+    factor asserted, or refused by core). The invite is used once; one to another workspace, an
+    expired, used or revoked one is refused, and so is one whose inviter could no longer grant
+    its role. The invite and the inviter's membership stay locked until the grant is made."""
     _accepted(assertion, now)
     row = conn.execute(
-        "SELECT id, workspace_id, role, invited_by, expires_at, accepted_at, revoked_at,"
-        " expires_at <= now() FROM sortyard.workspace_invite WHERE code_sha256 = %s FOR UPDATE",
-        [_sha256(code)],
+        "SELECT id, role, invited_by, accepted_at, revoked_at FROM sortyard.workspace_invite"
+        " WHERE code_sha256 = %s AND workspace_id = %s FOR UPDATE",
+        [_sha256(code), workspace_id],
     ).fetchone()
     if row is None:
-        raise store.forbidden("no such invite", "invite_invalid")
-    invite_id, ws, role, invited_by, _expires, accepted_at, revoked_at, expired = row
+        raise store.forbidden("no such invite to this workspace", "invite_invalid")
+    invite_id, role, invited_by, accepted_at, revoked_at = row
     if accepted_at is not None:
         raise store.conflict("the invite has been used", "invite_used")
     if revoked_at is not None:
         raise store.forbidden("the invite was revoked", "invite_revoked")
-    if expired:
+    # The wall clock as of now, read after the lock is held: never the transaction's start
+    # (now()), which a transaction begun before the deadline would still see after it.
+    expired = conn.execute(
+        "SELECT expires_at <= clock_timestamp() FROM sortyard.workspace_invite WHERE id = %s",
+        [invite_id],
+    ).fetchone()
+    assert expired is not None
+    if expired[0]:
         raise store.forbidden("the invite has expired", "invite_expired")
-    inviter = member(conn, ws, invited_by)
-    can(inviter, None, INVITE, Resource("workspace_invite", ws, role=role)).require()
+    inviter = member(conn, workspace_id, invited_by, lock="SHARE")
+    can(inviter, None, INVITE, Resource("workspace_invite", workspace_id, role=role)).require()
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
-    made = add_member(conn, ws, principal_id, role, actor=_actor(principal_id))
+    made = add_member(conn, workspace_id, principal_id, role, actor=_actor(principal_id))
     conn.execute(
-        "UPDATE sortyard.workspace_invite SET accepted_at = now(), accepted_by = %s WHERE id = %s",
+        "UPDATE sortyard.workspace_invite SET accepted_at = clock_timestamp(), accepted_by = %s"
+        " WHERE id = %s",
         [principal_id, invite_id],
     )
     return made
@@ -625,6 +689,7 @@ def _identity(row: Any) -> ActingIdentity:
     return ActingIdentity(row[0], row[1], row[2], row[3], row[4], frozenset(row[5]), row[6])
 
 
+@_atomic
 def create_identity(
     conn: Conn, actor: Member, kind: str, name: str, rights: Iterable[str]
 ) -> ActingIdentity:
@@ -683,10 +748,15 @@ def identities(conn: Conn, workspace_id: str, principal_id: str) -> list[ActingI
     return [_identity(r) for r in rows]
 
 
+@_atomic
 def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdentity:
     """Revoke one of the actor's own acting identities (removal revokes them all)."""
     actor = _current(conn, actor)
-    found = get_identity(conn, actor.workspace_id, identity_id)
+    row = conn.execute(
+        _IDENTITY + " WHERE workspace_id = %s AND id = %s FOR UPDATE",
+        [actor.workspace_id, identity_id],
+    ).fetchone()
+    found = None if row is None else _identity(row)
     if found is None or found.principal_id != actor.principal_id:
         raise store.not_found("acting identity", identity_id)
     if found.revoked_at is not None:
@@ -730,6 +800,7 @@ class Session:
     token: str = field(default="", repr=False)
 
 
+@_atomic
 def start_session(
     conn: Conn,
     workspace_id: str,
@@ -742,7 +813,9 @@ def start_session(
     _accepted(assertion, now)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
-    found = member(conn, workspace_id, principal_id)
+    # Locked until the session is written: a removal waits for it (and then revokes it), or
+    # lands first and the principal is no longer found.
+    found = member(conn, workspace_id, principal_id, lock="SHARE")
     if found is None:
         raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
     expires = min(_now(conn) + ttl, assertion.expires_at)

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import psycopg
@@ -22,6 +24,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
+from sortyard.api import store
 from sortyard.api.store import ApiError
 from sortyard.auth.ports import Assertion, Principal, SecondFactor
 from sortyard.principals import ActingIdentity, Member, Resource, can
@@ -219,7 +222,7 @@ def owner_of(conn: psycopg.Connection[Any], subject: str = "olivia") -> Member:
 
 def join(conn: psycopg.Connection[Any], inviter: Member, subject: str, role: str) -> Member:
     invite = p.create_invite(conn, inviter, None, role)
-    return p.accept_invite(conn, invite.code, assertion(subject))
+    return p.accept_invite(conn, WS, invite.code, assertion(subject))
 
 
 class refused:
@@ -244,14 +247,19 @@ def test_an_invite_is_single_use_role_carrying_and_needs_a_second_factor(
     owner = owner_of(conn)
     invite = p.create_invite(conn, owner, None, "member")
     with refused("second_factor_missing"):
-        p.accept_invite(conn, invite.code, assertion("mia", factor=False))
-    joined = p.accept_invite(conn, invite.code, assertion("mia"))
+        p.accept_invite(conn, WS, invite.code, assertion("mia", factor=False))
+    joined = p.accept_invite(conn, WS, invite.code, assertion("mia"))
     assert joined.role == "member"
     assert p.member(conn, WS, joined.principal_id) == joined
     with refused("invite_used"):
-        p.accept_invite(conn, invite.code, assertion("someone-else"))
+        p.accept_invite(conn, WS, invite.code, assertion("someone-else"))
     with refused("invite_invalid"):
-        p.accept_invite(conn, "syi_not-a-code", assertion("someone-else"))
+        p.accept_invite(conn, WS, "syi_not-a-code", assertion("someone-else"))
+    # An invite is redeemed only in its own workspace, the one the request names.
+    elsewhere = p.create_invite(conn, owner, None, "viewer")
+    with refused("invite_invalid"):
+        p.accept_invite(conn, OTHER_WS, elsewhere.code, assertion("vic"))
+    assert p.member(conn, OTHER_WS, p.ensure_principal(conn, "https://idp.test/", "vic")) is None
     # The code itself is not stored, only its hash.
     stored = conn.execute("SELECT code_sha256 FROM sortyard.workspace_invite").fetchone()
     assert stored is not None and invite.code not in stored[0]
@@ -259,7 +267,12 @@ def test_an_invite_is_single_use_role_carrying_and_needs_a_second_factor(
     trail = conn.execute(
         "SELECT doc->'transition'->>'name' FROM sortyard.event ORDER BY seq"
     ).fetchall()
-    assert [r[0] for r in trail] == ["member.added", "invite.created", "member.added"]
+    assert [r[0] for r in trail] == [
+        "member.added",
+        "invite.created",
+        "member.added",
+        "invite.created",
+    ]
 
 
 @requires_postgres
@@ -271,7 +284,7 @@ def test_an_expired_invite_is_refused(conn: psycopg.Connection[Any]) -> None:
         " expires_at = now() - interval '1 day'"
     )
     with refused("invite_expired"):
-        p.accept_invite(conn, invite.code, assertion("late"))
+        p.accept_invite(conn, WS, invite.code, assertion("late"))
     with refused("invalid"):
         p.create_invite(conn, owner, None, "viewer", ttl=dt.timedelta(days=31))
 
@@ -290,7 +303,7 @@ def test_an_invite_cannot_grant_above_the_inviter(conn: psycopg.Connection[Any])
     pending = p.create_invite(conn, admin, None, "admin")
     p.change_role(conn, owner, None, admin.principal_id, "member")
     with refused("role"):
-        p.accept_invite(conn, pending.code, assertion("too-late"))
+        p.accept_invite(conn, WS, pending.code, assertion("too-late"))
     assert conn.execute("SELECT count(*) FROM sortyard.workspace_member").fetchone() == (3,)
 
 
@@ -324,6 +337,18 @@ def test_an_identity_never_exceeds_its_principal_and_widening_is_refused(
     revoked = p.revoke_identity(conn, admin, admin_twin.id)
     with refused("identity_revoked"):
         p.create_invite(conn, admin, revoked, "viewer")
+    # The identity is read as stored at each operation: a snapshot fetched before its
+    # revocation grants nothing after it.
+    assert admin_twin.revoked_at is None
+    with refused("identity_revoked"):
+        p.create_invite(conn, admin, admin_twin, "viewer")
+    owner_hand = p.create_identity(conn, owner, "agent", "olivia-hand", p.ROLE_RIGHTS["owner"])
+    p.revoke_identity(conn, owner, owner_hand.id)
+    with refused("identity_revoked"):
+        p.change_role(conn, owner, owner_hand, member.principal_id, "member")
+    with refused("identity_revoked"):
+        p.remove_member(conn, owner, owner_hand, member.principal_id)
+    assert p.member(conn, WS, member.principal_id) == viewer
 
 
 @requires_postgres
@@ -424,3 +449,132 @@ def test_a_system_principal_holds_no_role(conn: psycopg.Connection[Any]) -> None
             "INSERT INTO sortyard.workspace_member (workspace_id, principal_id, principal_kind,"
             " role) VALUES ('ws-a', 'system-ws-a', 'system', 'owner')"
         )
+
+
+# --- one transaction per operation, and the rows it reads locked until it ends ---------------
+
+
+def second_connection(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
+    """A connection whose transaction is open (not autocommit, begun), so an operation run on
+    it keeps its locks until the test commits."""
+    held = psycopg.connect(psycopg.conninfo.make_conninfo(dbname=conn.info.dbname))
+    held.execute("SELECT 1")
+    return held
+
+
+def blocked_while(hold: psycopg.Connection[Any], call: Callable[[], Any]) -> Callable[[], Any]:
+    """Run ``call`` in a thread while ``hold``'s transaction is open; it must wait for it.
+    Commits ``hold`` and returns a function giving what ``call`` returned or raised."""
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except ApiError as error:
+            outcome.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(0.5)
+    assert thread.is_alive(), f"did not wait for the open transaction: {outcome!r}"
+    hold.commit()
+    thread.join(10)
+    assert not thread.is_alive()
+    return lambda: outcome[0]
+
+
+@requires_postgres
+def test_a_failed_removal_leaves_nothing_behind(
+    conn: psycopg.Connection[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    session = p.start_session(conn, WS, assertion("mia"))
+    twin = p.create_identity(conn, member, "twin", "mia-twin", {p.VIEW})
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("the ledger write failed")
+
+    monkeypatch.setattr(store, "record", fail)
+    with pytest.raises(RuntimeError):
+        p.remove_member(conn, owner, None, member.principal_id)
+    # On the autocommit connection too, the operation was one transaction: all of it undone.
+    assert p.member(conn, WS, member.principal_id) == member
+    assert p.authenticate_session(conn, session.token) == member
+    assert p.get_identity(conn, WS, twin.id) == twin
+
+
+@requires_postgres
+def test_a_removal_and_a_new_identity_or_session_do_not_interleave(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    with second_connection(conn) as hold:
+        p.remove_member(hold, owner, None, member.principal_id)
+        created = blocked_while(
+            hold, lambda: p.create_identity(conn, member, "twin", "mia-twin", {p.VIEW})
+        )
+        assert isinstance(created(), ApiError) and created().reason_code == "not_a_member"
+    p.add_member(conn, WS, member.principal_id, "member", actor={"kind": "system", "id": "t"})
+    session = p.start_session(conn, WS, assertion("mia"))
+    with second_connection(conn) as hold:
+        # The session is being written while the removal comes: the removal waits, then
+        # revokes it, so a later rejoin does not bring it back.
+        p.start_session(hold, WS, assertion("mia"))
+        removed = blocked_while(
+            hold, lambda: p.remove_member(conn, owner, None, member.principal_id)
+        )
+        assert removed().sessions_revoked == 2
+    p.add_member(conn, WS, member.principal_id, "member", actor={"kind": "system", "id": "t"})
+    assert p.authenticate_session(conn, session.token) is None
+    live = conn.execute(
+        "SELECT count(*) FROM sortyard.principal_session WHERE revoked_at IS NULL"
+    ).fetchone()
+    assert live == (0,)
+
+
+@requires_postgres
+def test_one_code_grants_one_membership_and_the_inviter_s_loss_waits(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    invite = p.create_invite(conn, owner, None, "member")
+    with second_connection(conn) as hold:
+        p.accept_invite(hold, WS, invite.code, assertion("mia"))
+        second = blocked_while(
+            hold, lambda: p.accept_invite(conn, WS, invite.code, assertion("max"))
+        )
+        assert isinstance(second(), ApiError) and second().reason_code == "invite_used"
+    assert conn.execute("SELECT count(*) FROM sortyard.workspace_member").fetchone() == (2,)
+    # A demotion of the inviter waits for a redemption the inviter's role still allows.
+    admin = join(conn, owner, "ada", "admin")
+    pending = p.create_invite(conn, admin, None, "admin")
+    with second_connection(conn) as hold:
+        p.accept_invite(hold, WS, pending.code, assertion("abe"))
+        demoted = blocked_while(
+            hold, lambda: p.change_role(conn, owner, None, admin.principal_id, "member")
+        )
+        assert demoted().role == "member"
+    # And a redemption after the demotion is refused.
+    p.change_role(conn, owner, None, admin.principal_id, "admin")
+    late = p.create_invite(conn, admin, None, "admin")
+    with second_connection(conn) as hold:
+        p.change_role(hold, owner, None, admin.principal_id, "viewer")
+        redeemed = blocked_while(
+            hold, lambda: p.accept_invite(conn, WS, late.code, assertion("al"))
+        )
+        assert isinstance(redeemed(), ApiError) and redeemed().reason_code == "role"
+
+
+@requires_postgres
+def test_an_invite_expires_by_the_wall_clock_not_the_transaction_s_start(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    invite = p.create_invite(conn, owner, None, "viewer", ttl=dt.timedelta(seconds=1))
+    with second_connection(conn) as late:
+        # Its transaction started before the deadline (second_connection began it).
+        time.sleep(1.5)
+        with refused("invite_expired"):
+            p.accept_invite(late, WS, invite.code, assertion("late"))
