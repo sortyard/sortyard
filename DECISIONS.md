@@ -2368,10 +2368,12 @@ the entry's existing spec that this record requires before it is admitted.
   looped reviewing -> checking -> reviewing on one head for hours: GitHub's pull request kept
   an old head while the branch had moved, so each review answered `moved` and checking gave the
   same head back. Under I102 the evidence of no progress is the round itself, not a count: an
-  item that comes to fixing or reviewing by an outcome, on a head (and for a fix with a finding)
-  it already came to that state on since its last decision, is not dispatched again. It goes to
-  the decision with the cause `no-progress` and the reason; the table never answers it itself,
-  so a person is asked. A decision (a person's too) starts the record over. No round is counted
+  outcome that would send the item to fixing or reviewing on a head (and for a fix with a
+  finding) it already went there with since its last decision, or to a fix on a head a fix left
+  unchanged (`no-change`), sends it to the decision instead, with the cause `no-progress` and
+  the reason; no stay is recorded for the work not dispatched. It is always escalated, whatever
+  answers it (a policy's recheck would restart the loop), so a person is asked. A decision (a
+  person's too) starts the record over. No round is counted
   and no cap is added. Checking is not stopped, so a red head behind its base is still brought
   up to date there (SY-V3-RED-FIXED-ON-BASE). An item on version 7 or before keeps its rules on
   replay (`tests/item_states_v7.toml`).

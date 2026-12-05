@@ -134,12 +134,12 @@
 # the reason as its finding. An older item keeps waiting out the stay's limit there instead.
 # Version 7 (SY-DEC-034) the first whose fixing counts no rounds and may answer stuck.
 # Version 8 (SY-DEC-034, amended 2026-12-05) the first that stops a round of no progress: an
-# item that comes to fixing or reviewing by an outcome, on a head (and for a fix with a
-# finding) it already came to that state on since its last decision, is not dispatched again
-# (a fix that pushed nothing and then the same finding on the same head; a review answered
-# moved and then the same head from checking). It goes to the decision with the cause
-# no-progress and the reason, which the table never answers itself: a person is asked. Nothing
-# is counted.
+# outcome that would send the item to fixing or reviewing on a head (and for a fix with a
+# finding) it already went there with since its last decision, or to a fix on a head a fix
+# left unchanged (no-change), sends it to the decision instead (a fix that pushed nothing and
+# then a failure on the same head; a review answered moved and then the same head from
+# checking). The cause is no-progress, with the reason; it is always escalated, whatever
+# answers it: a person is asked. Nothing is counted.
 # The first reviewing stay that gives a verdict (approved or findings: a capacity wait, a limit
 # passed or an unreadable result is none) is the full review, and its findings are recorded.
 # Every later reviewing stay is a verify round of the commit checking found green: its brief

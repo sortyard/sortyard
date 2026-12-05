@@ -2229,37 +2229,51 @@ def test_a_fix_round_that_pushes_nothing_against_the_same_finding_stops_and_asks
         "integrator-legacy-dependency",
         "missing-predecessor-decision",
     ]
-    assert decided(fakes) == [("reviewing", "no-progress", "escalate", "escalation")]
+    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
     (asked,) = fakes.questions
-    assert asked["detail"]["head"] == E
+    assert (asked["detail"]["head"], asked["outcome"]) == (E, "green")
     assert asked["detail"]["reason"].startswith(f"no progress: reviewing again on head {E}")
     escalation = fakes.events[-1]
     assert escalation["detail"]["question"]["cause"] == "no-progress"  # what a person reads
+    assert fakes.states().count("reviewing") == 2  # no stay recorded for work never dispatched
 
 
-def test_a_red_check_the_fixer_cannot_change_stops_on_the_same_finding_on_the_same_head() -> None:
-    """A red check, a fix that pushes nothing, and the same check red on the same head: the
-    second fix is not dispatched (checking itself still runs, where a head behind its base is
-    brought up to date)."""
-    red = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: test"}}
+def test_a_red_check_the_fixer_cannot_change_stops_on_the_same_head_whatever_failed() -> None:
+    """A red check, a fix that pushes nothing, and a check red again on the same head (the same
+    failure, or another): the second fix is not dispatched (checking itself still runs, where a
+    head behind its base is brought up to date)."""
+    red = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: unit"}}
+    other = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: integration"}}
     fakes = Fakes(
         script={
-            "checking": [red, red],
+            "checking": [red, other],
             "fixing": [{"outcome": "no-change", "detail": {"head": D}}, *[HAPPY["fixing"]] * 3],
         }
     )
     assert stopped_or_merged(fakes) == "escalated"
     assert len(fakes.calls_for("fixing")) == 1 and len(fakes.calls_for("checking")) == 2
-    assert decided(fakes) == [("fixing", "no-progress", "escalate", "escalation")]
-    assert "with the finding checks failed: test" in fakes.questions[0]["detail"]["reason"]
+    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
+    assert "checks failed: integration" in fakes.questions[0]["detail"]["reason"]
+    assert fakes.states().count("fixing") == 1
 
 
 def test_a_review_answered_moved_that_checking_gives_the_same_head_back_stops() -> None:
     fakes = review_trace()
     assert stopped_or_merged(fakes) == "escalated"
     assert [c["detail"].get("head") for c in fakes.calls_for("reviewing")] == [D, STALE]
-    assert decided(fakes) == [("reviewing", "no-progress", "escalate", "escalation")]
+    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
     assert fakes.questions[0]["detail"]["head"] == STALE
+    assert fakes.states().count("reviewing") == 2
+
+
+def test_a_policy_cannot_answer_no_progress_back_into_the_loop() -> None:
+    """A policy answer (recheck, say) to a no-progress decision would restart the same work on
+    the same head: no-progress is always a person's, whatever answers it."""
+    fakes = review_trace()
+    fakes.decisions = [{"answer": "recheck", "reverse": "r"}] * 4
+    assert stopped_or_merged(fakes) == "escalated"
+    assert len(fakes.calls_for("reviewing")) == 2
+    assert decided(fakes) == [("checking", "no-progress", "escalate", "escalation")]
 
 
 def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() -> None:
