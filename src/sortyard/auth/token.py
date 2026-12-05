@@ -2,8 +2,8 @@
 signed tokens only. A bearer JWT is verified against the issuer's JWKS: signature by a key the
 issuer publishes (looked up by `kid`, the set fetched again when an unknown `kid` appears, so a
 rotation is followed), the configured issuer and audience (a token naming several audiences
-authorized for ours by `azp`), an algorithm from the allow-list
-(`none` and HMAC are never on it), expiry and not-before. Then the second factor: the
+authorized for ours by `azp`, each of the others one the deployer trusts), an algorithm from
+the allow-list (`none` and HMAC are never on it), expiry and not-before. Then the second factor: the
 deployer's claim mapping names one claim and the values that are evidence of a second factor
 used for this sign-in; there is no default mapping and no value that is accepted unnamed.
 
@@ -20,7 +20,8 @@ Settings (`from_settings`): `SORTYARD_AUTH_TOKEN_PRESET=firebase` with
 `_AUDIENCE`, `_JWKS_URL`, `_ALGORITHMS` (comma-separated), `_SECOND_FACTOR_CLAIM` (a dotted
 path), `_SECOND_FACTOR_VALUES` (comma-separated) and, required when the claim is `acr`,
 `_SECOND_FACTOR_DOCUMENTATION` (the https URL where the issuer documents those values as a
-second factor); with either, `_TENANT_CLAIM` and
+second factor), `_TRUSTED_AUDIENCES` (comma-separated: the audiences a token may name beside
+ours); with either, `_TENANT_CLAIM` and
 `_TRUSTED_TENANTS` (a JSON array of tenant ids, `""` for the project-level pool).
 
 A configuration whose issuer is Firebase's is held to Firebase's rules however it was made
@@ -313,6 +314,9 @@ class TokenConfig:
     # issuer's own pool). Unset claim: the issuer has one pool.
     tenant_claim: str | None = None
     trusted_tenants: tuple[str, ...] = ()
+    # The other audiences a token may name beside ours (OpenID Connect Core 1.0, 3.1.3.7: an
+    # ID token naming an audience the client does not trust is refused). Empty: ours alone.
+    trusted_audiences: tuple[str, ...] = ()
     # Issuers refused by name, with the reason (Firebase's session-cookie issuer).
     refused_issuers: Mapping[str, str] = field(default_factory=dict)
     leeway_seconds: int = 60
@@ -334,6 +338,10 @@ class TokenConfig:
             raise ConfigError("issuer: an issuer identifier may not contain '#'")
         if not self.algorithms:
             raise ConfigError("algorithms: the allow-list is empty")
+        if not all(isinstance(a, str) and a for a in self.trusted_audiences):
+            raise ConfigError("trusted_audiences: name each trusted audience")
+        if self.audience in self.trusted_audiences:
+            raise ConfigError("trusted_audiences: the configured audience is not a co-audience")
         unsupported = sorted(set(self.algorithms) - signature.SUPPORTED)
         if unsupported:
             raise ConfigError(
@@ -473,6 +481,8 @@ class TokenConfig:
             )
         if self.audience != project:
             raise ConfigError("audience: a Firebase ID token's audience is its project id")
+        if self.trusted_audiences:
+            raise ConfigError("trusted_audiences: a Firebase ID token has one audience")
         if tuple(sorted(set(self.algorithms))) != FIREBASE_ALGORITHMS:
             raise ConfigError(
                 f"algorithms: Firebase ID tokens are {', '.join(FIREBASE_ALGORITHMS)} only"
@@ -1214,10 +1224,20 @@ class TokenVerifyingProvider:
         audiences = audience if isinstance(audience, list) and not firebase_token else [audience]
         if config.audience not in audiences:
             raise AuthRefused("wrong_audience", "the token's audience is not the configured one")
+        # Every other audience it names must be one we trust (OpenID Connect Core 1.0, 3.1.3.7):
+        # a token also issued to a party we do not know is refused, `azp` or not.
+        if not all(
+            isinstance(entry, str)
+            and (entry == config.audience or entry in config.trusted_audiences)
+            for entry in audiences
+        ):
+            raise AuthRefused(
+                "wrong_audience", "the token names an audience that is not trusted beside ours"
+            )
         # A token for several audiences was issued to the party named in `azp` (OpenID Connect
         # Core 1.0, 3.1.3.7): one issued to another client that merely lists ours is that
         # client's, never ours. Required then, and ours whenever present beside several.
-        if len(audiences) > 1 and claims.get("azp") != config.audience:
+        if len(set(audiences)) > 1 and claims.get("azp") != config.audience:
             raise AuthRefused(
                 "wrong_audience", "the token names several audiences and is not authorized for us"
             )
@@ -1350,6 +1370,7 @@ def config_from_settings(environ: Mapping[str, str] = os.environ) -> TokenConfig
         second_factor_documentation=get("SECOND_FACTOR_DOCUMENTATION"),
         tenant_claim=get("TENANT_CLAIM"),
         trusted_tenants=tenants,
+        trusted_audiences=_list(get("TRUSTED_AUDIENCES")),
     )
 
 

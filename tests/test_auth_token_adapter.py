@@ -1530,7 +1530,12 @@ def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
 
     # Known by its claims: a generic rule naming a scalar claim does not stand in for `amr`.
     provider = amr_adapter(
-        issuer, clock, custom, second_factor_claim="acrs", second_factor_values=("c1",)
+        issuer,
+        clock,
+        custom,
+        second_factor_claim="acrs",
+        second_factor_values=("c1",),
+        trusted_audiences=("123-abc.apps.googleusercontent.com",),
     )
 
     def token(**changes: Any) -> str:
@@ -1864,7 +1869,12 @@ def test_a_token_for_several_audiences_must_be_authorized_for_ours(
     # party its `azp` names; one issued to another client that lists ours too is refused.
     iss = "https://login.example.test"
     provider = amr_adapter(
-        issuer, clock, iss, second_factor_claim="mfa_method", second_factor_values=("totp",)
+        issuer,
+        clock,
+        iss,
+        second_factor_claim="mfa_method",
+        second_factor_values=("totp",),
+        trusted_audiences=("other",),
     )
 
     def token(**changes: Any) -> str:
@@ -1877,6 +1887,41 @@ def test_a_token_for_several_audiences_must_be_authorized_for_ours(
     for changes in ({"aud": ["other", "app"]}, {"aud": ["other", "app"], "azp": "other"}):
         clock.now += 31
         assert refused(provider, token(**changes)) == "wrong_audience"
+
+
+def test_a_token_naming_an_audience_not_trusted_beside_ours_is_refused(
+    issuer: Issuer, clock: Clock
+) -> None:
+    # OpenID Connect Core 1.0, 3.1.3.7: an ID token that also names an audience the client
+    # does not trust is refused, even when `azp` names ours.
+    iss = "https://login.example.test"
+    settings: dict[str, Any] = {
+        "second_factor_claim": "mfa_method",
+        "second_factor_values": ("totp",),
+    }
+    untrusted = amr_adapter(issuer, clock, iss, **settings)
+    trusting = amr_adapter(issuer, clock, iss, trusted_audiences=("api",), **settings)
+
+    def token(**changes: Any) -> str:
+        base: dict[str, Any] = {"iss": iss, "aud": "app", "firebase": None}
+        return issuer.sign(claims(mfa_method="totp", **{**base, **changes}))
+
+    assert refused(untrusted, token(aud=["api", "app"], azp="app")) == "wrong_audience"
+    assert untrusted.complete(token(aud=["app", "app"], azp="app")).principal.subject == "user-1"
+    assert trusting.complete(token(aud=["api", "app"], azp="app")).principal.subject == "user-1"
+    for changes in (
+        {"aud": ["api", "app", "evil"], "azp": "app"},
+        {"aud": ["api", "app", 7], "azp": "app"},
+        {"aud": ["api", "app"]},
+    ):
+        clock.now += 31
+        assert refused(trusting, token(**changes)) == "wrong_audience"
+    with pytest.raises(ConfigError, match="trusted_audiences"):
+        amr_adapter(issuer, clock, iss, trusted_audiences=("app",), **settings)
+    with pytest.raises(ConfigError, match="trusted_audiences"):
+        amr_adapter(issuer, clock, iss, trusted_audiences=("",), **settings)
+    with pytest.raises(ConfigError, match="trusted_audiences"):
+        firebase("project-1", trusted_audiences=("api",))
 
 
 def test_an_oidc_issuer_cannot_name_another_issuer_s_tenant() -> None:
