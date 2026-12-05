@@ -465,8 +465,51 @@ def persisted(api: Api) -> dict[str, str]:
 
 
 def settled(doc: Any) -> Any:
-    """An object without the time it was last written."""
-    return {k: v for k, v in doc.items() if k != "updated_at"} if isinstance(doc, dict) else doc
+    """An object without the time it was last written, at any depth."""
+    if isinstance(doc, dict):
+        return {k: settled(v) for k, v in doc.items() if k != "updated_at"}
+    if isinstance(doc, list):
+        return [settled(v) for v in doc]
+    return doc
+
+
+def stored_rows(api: Api) -> dict[str, list[str]]:
+    """Every row the store holds, table by table, without the time it was last written."""
+    with api.db() as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'sortyard'"
+                " AND table_type = 'BASE TABLE' ORDER BY 1"
+            ).fetchall()
+        ]
+        return {
+            table: sorted(
+                json.dumps(settled(row[0]), sort_keys=True, default=str)
+                for row in conn.execute(f"SELECT to_jsonb(t) FROM sortyard.{table} AS t")
+            )
+            for table in tables
+        }
+
+
+# Where a request is recorded as one of its own (spec/NOTES.md, `converges`).
+EVENT_TABLES = {"event", "audit_log"}
+
+
+def converged(before: dict[str, list[str]], after: dict[str, list[str]]) -> list[str]:
+    """How a converging replay went beyond recording itself, or []: every row it found is
+    still there but for ``updated_at``, and the rows it added are ledger events."""
+    problems = []
+    for table, rows in after.items():
+        kept = list(rows)
+        for row in before.get(table, []):
+            if row in kept:
+                kept.remove(row)
+            else:
+                problems.append(f"{table}: rewrote or removed {row}")
+        if kept and table not in EVENT_TABLES:
+            problems.append(f"{table}: added {kept}")
+    return problems
 
 
 # A replay under the same key with another body, for the operations that compare the body:
@@ -491,7 +534,7 @@ def check_replay(api: Api, op_id: str, role: str, path: str, body: Any, first: R
     declared = op["x-sortyard-idempotency"]
     case = declared.get("by_state", {}).get(body.get("state") if isinstance(body, dict) else None)
     replay, status = (case or declared)["replay"], (case or declared)["status"]
-    before = persisted(api)
+    before, rows_before = persisted(api), stored_rows(api)
     again = api.call(method, path, role, body)
     after = persisted(api)
     check_response(op_id, again)
@@ -506,8 +549,10 @@ def check_replay(api: Api, op_id: str, role: str, path: str, body: Any, first: R
         assert again.body == first.body, (op_id, first.body, again.body)
         assert changed == [], (op_id, "a returning replay changed", changed)
     elif replay == "converges":
-        # Recorded again (an event, updated_at), the object otherwise as the first left it.
+        # Recorded again (an event, updated_at), the object otherwise as the first left it,
+        # in the answer and in the store.
         assert settled(again.body) == settled(first.body), (op_id, first.body, again.body)
+        assert converged(rows_before, stored_rows(api)) == [], (op_id, "a converging replay")
     else:  # repeats: a new effect each time, kept
         assert again.status == first.status and again.body != first.body, (op_id, again.body)
         assert changed, (op_id, "a repeating replay kept no second effect")
@@ -522,6 +567,25 @@ def check_replay(api: Api, op_id: str, role: str, path: str, body: Any, first: R
         else:
             assert r.body.get("reason_code") == reason, (op_id, r.body)
         assert persisted(api) == held, (op_id, "a replay with another body changed the store")
+
+
+def check_create_replay_after_edits(api: Api) -> None:
+    """createBacklogEntry, replayed once the entry was updated and ranked, answers the entry
+    as it now stands (not its first answer) and changes nothing; another body is refused."""
+    entry = BODIES["createBacklogEntry"]
+    current = api.ws("GET", f"/backlog/{entry['id']}", "grooming-agent")
+    assert current.status == 200, current.body
+    assert current.body["title"] == BODIES["updateBacklogEntry"]["title"], current.body
+    for body, status in ((entry, 200), ({**entry, "title": "Another title"}, 409)):
+        before = persisted(api)
+        again = api.ws("POST", "/backlog", "grooming-agent", body)
+        check_response("createBacklogEntry", again)
+        assert again.status == status, (again.status, again.body)
+        if status == 200:
+            assert again.body == current.body, (current.body, again.body)
+        else:
+            assert again.body.get("reason_code") == "different", again.body
+        assert persisted(api) == before, "a createBacklogEntry replay changed the store"
 
 
 @requires_postgres
@@ -543,6 +607,8 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         assert r.status == expect, (op_id, r.status, r.body)
         check_response(op_id, r)
         check_replay(api, op_id, role, path, body, r)
+        if op_id == "rankBacklogEntry":
+            check_create_replay_after_edits(api)
         if op_id == "startCodexSignIn":
             flow = r.body["flow_id"]
         if op_id == "startClaudeSignIn":

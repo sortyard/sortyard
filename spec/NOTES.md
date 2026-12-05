@@ -217,15 +217,16 @@ is a stage step and converges, one into `in_review`, `merging` or `done` is refu
 - `returns-existing`: the ledger pattern. The same key changes nothing and answers `status`
   (200) with what is stored under it; `key` says what is compared. `admitItem` answers the
   item as admitted and refuses another body (409, `different_item`); `createBacklogEntry`
-  answers the entry as it now stands, after any update or rank, and refuses another create
-  body (409, `different`); `admitBacklogEntry` answers an admitted entry's item as admitted,
+  answers the entry as it now stands, after any update or rank (the contract test replays
+  it after both), and refuses another create body (409, `different`); `admitBacklogEntry` answers an admitted entry's item as admitted,
   whatever overrides the body names.
 - `refused`: the Job-launch pattern. The first request's effect is keyed (a client-supplied
   `id`, a state the path's object moves out of, one flow in flight); a replay finds it and is
   refused (409) with nothing changed, so a client that lost the first response reads the
   object rather than retrying.
 - `converges`: the request sets an outcome rather than stepping towards one. A replay is
-  accepted (`status`) and recorded as a request of its own (a ledger event; `updated_at`
-  moves), and leaves the object's other fields as the first request left them.
+  accepted (`status`) and recorded as a request of its own (an `event` or `audit_log` row;
+  `updated_at` moves), and leaves every stored row's other fields as the first request left
+  them; `tests/test_api_contract.py` holds the store to that, not only the answer.
 - `repeats`: no key (`key: null`). Every request is a new effect (a token, a request to an
   item's workflow, a landing instruction, a run); a client retries only what it is willing to have twice.
