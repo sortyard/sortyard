@@ -77,9 +77,11 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     # What the API returns of it: each finding's key, kind and text, as the chain view shows
     # them, with credential-shaped text masked.
     findings.append({"key": "token", "text": "password=hunter2secret", "note": "extra"})
+    # A finding's text is the reviewer's prose, kept even where it reads like a CI finding.
+    findings.append({"key": "ci", "text": "checks failed: lint is never run on the new module"})
     found_shown = {
         **found,
-        "findings": [*findings[:2], {"key": "token", "text": "password=***"}],
+        "findings": [*findings[:2], {"key": "token", "text": "password=***"}, findings[3]],
     }
     approve = {
         "verdict": "approve",

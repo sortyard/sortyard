@@ -1304,16 +1304,19 @@ def _verdict_shown(verdict: Any) -> Any:
     return it: the reviewer wrote it after running the branch's code, and its worker redacts only
     the secrets it was named, so credential-shaped text in it is masked. It is what the chain view
     shows of a review (SY-REVIEW-VERDICT-RECORDED), so unlike a stay's detail (`_ITEM_RUNS`) its
-    findings keep their `key`, `kind` and `text`, as its approve keeps its evidence; anything
-    else the reviewer wrote into a finding is left out."""
+    findings keep their `key`, `kind` and `text` as written (masked, but not judged as check names
+    by `_named`), as its approve keeps its evidence; anything else the reviewer wrote into a
+    finding is left out."""
     if verdict is None:
         return None
     if not isinstance(verdict, dict):
         return _masked(_named(_shown(verdict)))
-    shown = _shown({key: inner for key, inner in verdict.items() if key != "findings"})
+    shown = _named(_shown({key: inner for key, inner in verdict.items() if key != "findings"}))
     if "findings" in verdict:
+        # a finding's text is the reviewer's prose, not a check name: `_named` would replace one
+        # that begins `checks failed: ` (SY-REVIEW-VERDICT-RECORDED)
         shown["findings"] = _verdict_findings(verdict["findings"])
-    return _masked(_named(shown))
+    return _masked(shown)
 
 
 def _verdict_findings(value: Any) -> list[dict[str, str]]:
