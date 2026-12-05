@@ -353,6 +353,37 @@ def test_a_claim_rule_cannot_name_an_ordinary_identity_claim(name: str, provider
 
 
 @pytest.mark.parametrize(
+    "ids",
+    [
+        {"sub": "user_01HXYZ0123456789ABCDEFGHJK"},
+        {"sid": "session_01HXYZ0123456789ABCDEFGHJK"},
+        {"org_id": "org_01HXYZ0123456789ABCDEFGHJK"},
+    ],
+)
+@pytest.mark.parametrize("provider", ["generic", "okta", "keycloak"])
+def test_oidc_refuses_a_token_carrying_workos_ids_under_every_provider_label(
+    issuer: Issuer, ids: dict[str, str], provider: str
+) -> None:
+    # A WorkOS issuer behind a custom domain whose discovery document names only that domain:
+    # its tokens still carry WorkOS's own ids, and no rule accepts them.
+    claims = {"amr": ["pwd", "otp", "mfa"], "acr": "urn:example:mfa", "acme_mfa": "true", **ids}
+    claim = {"rule": "claim", "claim": "acme_mfa", "values": ["true"]}
+    for rule in (MFA, KINDS, ACR, claim):
+        error = refused(adapter(issuer, {**rule, "provider": provider}), issuer, claims)
+        assert error.code == "second_factor_missing"
+        assert "WorkOS" in error.reason
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Email_Verified", "acme.email_verified", "raw_attributes.amr", "first_name", "metadata.mfa"],
+)
+def test_a_claim_rule_cannot_name_an_identity_claim_in_any_segment_or_case(name: str) -> None:
+    with pytest.raises(AuthConfigError, match="ordinary identity or token claim"):
+        EvidenceRule.parse({"rule": "claim", "claim": name, "values": ["true"]})
+
+
+@pytest.mark.parametrize(
     "url", ["https://api.workos.com/sso/client_01HXYZ", "https://example.authkit.app"]
 )
 def test_oidc_binds_a_workos_issuer_to_the_workos_refusal(url: str) -> None:

@@ -15,7 +15,8 @@ reason naming what it saw:
 - `claim` (d): a named issuer-specific claim (a dotted path, e.g.
   `firebase.sign_in_second_factor`) with its accepted values listed. An ordinary identity or
   token claim (`IDENTITY_CLAIMS`: the registered JWT claims, OIDC's ID-token and standard
-  claims, `email_verified` among them) is refused at configuration: it says who signed in or
+  claims, `email_verified` among them, and WorkOS's user and profile fields) is refused at
+  configuration, as any segment of the path and in any letter case: it says who signed in or
   what the token is, never that a second factor was presented, whatever the issuer (a WorkOS
   issuer the adapter cannot recognise by its URL or discovery document included).
 
@@ -30,6 +31,8 @@ row refuses (SY-DEC-028 (1).4, (1).5):
 - `workos`: every token is refused, with the missing-evidence reason. WorkOS documents no
   `amr`/`acr` in Connect ID tokens and no MFA claim at all, so no claim it carries (an
   ordinary identity claim named in a `claim` rule included) is evidence of a second factor.
+  A token carrying WorkOS's own ids (`sub`, `sid` or `org_id` a WorkOS object id) is refused
+  so under every provider label: a WorkOS issuer behind a custom domain is still WorkOS.
 
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
 choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
@@ -43,6 +46,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -95,8 +99,18 @@ IDENTITY_CLAIMS = frozenset(
         # behind a custom domain the adapter cannot recognise still has none of them taken
         # as evidence.
         "org_id", "role", "roles", "permissions", "entitlements", "feature_flags",
+        # WorkOS's user and profile fields, and the upstream IdP's attributes it relays: who
+        # signed in, as WorkOS or the IdP behind it says, never a factor WorkOS verified.
+        "first_name", "last_name", "profile_picture_url", "organization_id", "external_id",
+        "metadata", "connection_id", "connection_type", "idp_id", "raw_attributes",
+        "custom_attributes", "impersonator", "session_id",
     }
 )  # fmt: skip
+# WorkOS object ids: a prefix and a ULID. A token whose `sub`, `sid` or `org_id` is one is a
+# WorkOS token, whatever the issuer's URL or the rule's provider label (a custom domain in
+# front of WorkOS whose discovery document names only that domain included).
+_WORKOS_ID = re.compile(r"(?:user|session|org)_[0-9A-HJKMNP-TV-Z]{26}")
+_WORKOS_ID_CLAIMS = ("sub", "sid", "org_id")
 
 MISSING = "second_factor_missing"
 INSUFFICIENT = "second_factor_insufficient"
@@ -129,7 +143,9 @@ class EvidenceRule:
             raise AuthConfigError(f"evidence rule {self.kind} needs its accepted values listed")
         if self.kind == "claim" and not (self.claim or "").strip():
             raise AuthConfigError("evidence rule claim needs the claim it reads named")
-        if self.kind == "claim" and (self.claim or "").split(".")[0] in IDENTITY_CLAIMS:
+        if self.kind == "claim" and any(
+            part.strip().lower() in IDENTITY_CLAIMS for part in (self.claim or "").split(".")
+        ):
             raise AuthConfigError(
                 f"evidence rule claim {self.claim!r} is an ordinary identity or token claim, "
                 "not evidence of a second factor; name the issuer's own second-factor claim, "
@@ -168,8 +184,9 @@ class EvidenceRule:
         )
 
     def _workos_refusal(self, claims: Mapping[str, Any]) -> None:
-        """WorkOS: every token refused, before any of its claims is read."""
-        if self.provider == "workos":
+        """WorkOS: every token refused, before any of its claims is read, whether the rule
+        names WorkOS or the token carries WorkOS's own ids."""
+        if self.provider == "workos" or _workos_token(claims):
             raise AuthRefused(
                 MISSING,
                 _missing(claims, "second-factor")
@@ -251,6 +268,13 @@ def _methods(amr: list[str]) -> str:
     named = [m for m in amr if m in REGISTERED_METHODS]
     others = len(amr) - len(named)
     return f"{named}" + (f" (and {others} unregistered method(s))" if others else "")
+
+
+def _workos_token(claims: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(claims.get(name), str) and _WORKOS_ID.fullmatch(claims[name])
+        for name in _WORKOS_ID_CLAIMS
+    )
 
 
 def _amr(claims: Mapping[str, Any]) -> list[str] | None:
