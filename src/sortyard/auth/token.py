@@ -32,7 +32,9 @@ a Microsoft Entra or Google issuer's factor is the `amr` claim, a list holding `
 beside a first-factor method of its own: `mfa` alone, the Temporary Access Pass shape, is
 refused), never another claim or value; a WorkOS or GitHub Actions issuer is refused. WorkOS
 on a custom AuthKit domain is known by its paths and client id in the configuration, and by
-its object ids in a token.
+its object ids and key names in a token. Entra or Google on a domain of its own is known by its
+key set (host, or Entra's `/discovery/keys` path), and in a token by Entra's `tid` or a Google
+OAuth client in `azp`/`aud`: such a token is held to the `amr` rule beside the deployer's.
 """
 
 from __future__ import annotations
@@ -81,14 +83,26 @@ PREFIX = "SORTYARD_AUTH_TOKEN_"
 ENTRA_HOSTS = frozenset(
     {
         "login.microsoftonline.com",
+        "login.microsoft.com",
+        "login.windows.net",
         "sts.windows.net",
+        "sts.chinacloudapi.cn",
+        "login.microsoftonline.de",
         "login.microsoftonline.us",
         "login.chinacloudapi.cn",
         "login.partner.microsoftonline.cn",
     }
 )
-ENTRA_HOST_SUFFIXES = (".ciamlogin.com",)
+ENTRA_HOST_SUFFIXES = (".ciamlogin.com", ".b2clogin.com")
 GOOGLE_HOSTS = frozenset({"accounts.google.com"})
+# An issuer on a domain of its own (Entra External ID's custom URL domains, a proxy) is still
+# Entra's or Google's when its keys are: by the key set's host, or Entra's key-set path.
+_ENTRA_KEYS_PATH = re.compile(r"/discovery/(?:v2\.0/)?keys/?$", re.IGNORECASE)
+_GOOGLE_KEYS = ("www.googleapis.com", re.compile(r"/oauth2/v[13]/certs/?$", re.IGNORECASE))
+# And a token is Entra's by its tenant id (`tid`, a GUID), Google's by its OAuth client
+# (`azp` or `aud` under apps.googleusercontent.com), whatever its issuer was configured as.
+_GUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+_GOOGLE_CLIENT_SUFFIX = ".apps.googleusercontent.com"
 # Entra's `mfa` counts only beside a first-factor method of the token's own: `mfa` alone (the
 # Temporary Access Pass shape) is one factor presented as two.
 ENTRA_FIRST_FACTORS = ("pwd", "rsa", "wia", "fido")
@@ -119,6 +133,8 @@ def _unreportable(host: str) -> str | None:
 # organization (`org_id`) and user (`sub`) ids.
 _ULID = r"[0-9A-HJKMNP-TV-Z]{26}"
 _WORKOS_ID = re.compile(rf"(?:client|session|org|user)_{_ULID}", re.IGNORECASE)
+# WorkOS's signing keys are named `sso_oidc_key_pair_<ULID>`, on every domain.
+_WORKOS_KID = re.compile(rf"sso_oidc_key_pair_{_ULID}", re.IGNORECASE)
 _WORKOS_CLIENT = re.compile(rf"client_{_ULID}", re.IGNORECASE)
 _WORKOS_PATHS = (
     re.compile(r"/user_management/client_", re.IGNORECASE),
@@ -130,7 +146,7 @@ _WORKOS_CLAIMS = {
     "client_id": ("client",),
     "sid": ("session",),
     "org_id": ("org",),
-    "sub": ("user",),
+    "sub": ("user", "client"),
 }
 
 
@@ -155,6 +171,27 @@ def _workos_claim(claims: Mapping[str, Any]) -> str | None:
 
 
 AMR_CLAIM, AMR_MFA = "amr", "mfa"
+
+
+def _host_provider(host: str) -> str | None:
+    if host in ENTRA_HOSTS or host.endswith(ENTRA_HOST_SUFFIXES):
+        return "entra"
+    if host in GOOGLE_HOSTS:
+        return "google"
+    return None
+
+
+def _claims_provider(claims: Mapping[str, Any]) -> str | None:
+    """`entra` or `google` when the token's own claims say whose it is."""
+    tid = claims.get("tid")
+    if isinstance(tid, str) and _GUID.fullmatch(tid.strip()):
+        return "entra"
+    for name in ("azp", "aud"):
+        value = claims.get(name)
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, str) and item.strip().lower().endswith(_GOOGLE_CLIENT_SUFFIX):
+                return "google"
+    return None
 
 
 def _issuer_host(issuer: str) -> str:
@@ -242,10 +279,19 @@ class TokenConfig:
     @property
     def amr_provider(self) -> str | None:
         """`entra` or `google` when the issuer is theirs: the factor is `amr` holding `mfa`."""
-        host = _issuer_host(self.issuer)
-        if host in ENTRA_HOSTS or host.endswith(ENTRA_HOST_SUFFIXES):
+        provider = _host_provider(_issuer_host(self.issuer))
+        if provider is not None:
+            return provider
+        # The key set's: an issuer of any name whose keys are Entra's or Google's is theirs.
+        keys_host = _issuer_host(self.jwks_url)
+        keys_path = urllib.parse.urlsplit(self.jwks_url).path
+        provider = _host_provider(keys_host)
+        if provider is not None:
+            return provider
+        if _ENTRA_KEYS_PATH.search(keys_path):
             return "entra"
-        if host in GOOGLE_HOSTS:
+        google_host, google_path = _GOOGLE_KEYS
+        if keys_host == google_host and google_path.search(keys_path):
             return "google"
         return None
 
@@ -913,6 +959,9 @@ class TokenVerifyingProvider:
         if isinstance(issuer, str) and issuer in config.refused_issuers:
             raise AuthRefused(config.refused_issuers[issuer], f"issuer {issuer!r}")
         kid = token.header.get("kid")
+        # WorkOS's key names are its own on any domain: a token signed by one is WorkOS's.
+        if isinstance(kid, str) and _WORKOS_KID.fullmatch(kid.strip()):
+            raise AuthRefused("refused_issuer", f"kid {kid!r} is a WorkOS key: {WORKOS}")
 
         def accepted(candidate: dict[str, Any]) -> bool:
             # Signed by that key *and* acceptable by its claims: an expired, wrong-audience or
@@ -930,10 +979,9 @@ class TokenVerifyingProvider:
         jws.verify(token, alg, key)
         return self._assertion(token.claims, issuer)
 
-    def _amr_factor(self, claims: Mapping[str, Any]) -> str:
+    def _amr_factor(self, claims: Mapping[str, Any], provider: str) -> str:
         """Entra's or Google's factor: `amr` a list holding `mfa` (Entra's beside a first-factor
         method of its own), else refused, the reason naming what was seen."""
-        provider = self.config.amr_provider
         amr = claims.get(AMR_CLAIM)
         if amr is None:
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
@@ -995,7 +1043,13 @@ class TokenVerifyingProvider:
             if tenant:
                 principal_issuer = f"{config.issuer}#{tenant}"
 
-        method = self._amr_factor(claims) if config.amr_provider else None
+        # The provider's rule holds when the configuration names it, and when the token's own
+        # claims do: a generic rule never stands in for it.
+        provider = config.amr_provider or _claims_provider(claims)
+        method = self._amr_factor(claims, provider) if provider else None
+        if provider and not config.amr_provider and config.second_factor_claim != AMR_CLAIM:
+            # The deployer's own rule must hold too, beside the provider's.
+            method = None
         if method is None:
             method = _path(claims, config.second_factor_claim)
         if method is None:

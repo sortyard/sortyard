@@ -1459,3 +1459,81 @@ def test_a_slow_failed_fetch_leaves_its_full_cooldown(issuer: Issuer, clock: Clo
     assert refused(provider, token) == "unknown_kid" and len(calls) == 1
     clock.now += 1
     assert refused(provider, token) == "unknown_kid" and len(calls) == 2
+
+
+def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
+    issuer: Issuer, clock: Clock
+) -> None:
+    # Known by the key set: an issuer of any name whose keys are Entra's or Google's.
+    custom = "https://login.example.test/tenant/v2.0"
+    for jwks_url in (
+        "https://login.microsoftonline.com/common/discovery/v2.0/keys",
+        "https://login.example.test/tenant/discovery/v2.0/keys",
+        "https://login.example.test/tenant/discovery/keys",
+        "https://contoso.b2clogin.com/contoso.onmicrosoft.com/p/discovery/v2.0/keys",
+        "https://www.googleapis.com/oauth2/v3/certs",
+    ):
+        with pytest.raises(ConfigError, match="amr"):
+            amr_adapter(
+                issuer,
+                clock,
+                custom,
+                jwks_url=jwks_url,
+                second_factor_claim="acrs",
+                second_factor_values=("c1",),
+            )
+    for iss in ("https://sts.chinacloudapi.cn/t/", "https://login.windows.net/t/"):
+        with pytest.raises(ConfigError, match="amr"):
+            amr_adapter(issuer, clock, iss, second_factor_claim="acr", second_factor_values=("1",))
+
+    # Known by its claims: a generic rule naming a scalar claim does not stand in for `amr`.
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_claim="acrs", second_factor_values=("c1",)
+    )
+
+    def token(**changes: Any) -> str:
+        base: dict[str, Any] = {"iss": custom, "aud": "app", "firebase": None, "acrs": "c1"}
+        return issuer.sign(claims(**{**base, **changes}))
+
+    assert provider.complete(token()).principal.subject == "user-1"
+    entra = {"tid": "11111111-2222-3333-4444-555555555555"}
+    google = {"azp": "123-abc.apps.googleusercontent.com"}
+    for changes in (
+        {**entra, "amr": ["mfa"]},
+        {**entra, "amr": ["pwd"]},
+        entra,
+        google,
+        {**google, "amr": ["pwd"]},
+        {"aud": ["app", "123-abc.apps.googleusercontent.com"]},
+    ):
+        assert refused(provider, token(**changes)) == "no_second_factor"
+    # The provider's rule and the deployer's both hold: then accepted.
+    assert provider.complete(token(**entra, amr=["pwd", "mfa"])).principal.subject == "user-1"
+    assert provider.complete(token(**google, amr=["mfa"])).principal.subject == "user-1"
+    assert refused(provider, token(**entra, amr=["pwd", "mfa"], acrs="c2")) == "no_second_factor"
+
+    # A generic `amr` rule on a domain of Entra's own: its tokens held to Entra's `amr` rule.
+    amr = amr_adapter(issuer, clock, custom)
+    assert amr.complete(token(**entra, amr=["pwd", "mfa"])).second_factor.method == "mfa"
+    assert refused(amr, token(**entra, amr=["mfa"])) == "no_second_factor"
+
+
+def test_a_token_signed_by_a_workos_key_is_refused(issuer: Issuer, clock: Clock) -> None:
+    custom = "https://auth.example.test"
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_claim="mfa_method", second_factor_values=("totp",)
+    )
+    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, mfa_method="totp"))
+    assert provider.complete(signed).principal.subject == "user-1"
+    _, body, signature = signed.split(".")
+    for kid in (
+        "sso_oidc_key_pair_01HXYZ0ABCDEFGHJKMNPQRSTVW",
+        "SSO_OIDC_KEY_PAIR_01HXYZ0ABCDEFGHJKMNPQRSTVW",
+    ):
+        head = b64(json.dumps({"alg": "RS256", "kid": kid, "typ": "JWT"}).encode())
+        assert refused(provider, f"{head}.{body}.{signature}") == "refused_issuer"
+    # A WorkOS machine client's token: its subject is the client id.
+    signed = issuer.sign(
+        claims(iss=custom, aud="app", firebase=None, mfa_method="totp", sub=WORKOS_CLIENT)
+    )
+    assert refused(provider, signed) == "refused_issuer"
