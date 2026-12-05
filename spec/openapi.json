@@ -4,7 +4,7 @@
     "title": "Sortyard API",
     "version": "0.1.0-phase0",
     "summary": "The one door the operator console, agents (MCP) and the conductor all use.",
-    "description": "Sortyard API, Phase 0 (design draft §4, §7). Resource shapes are the frozen §3 JSON Schemas beside this file, referenced, never re-declared. Every operation names the roles that may invoke it in `x-sortyard-roles` and as alternative `security` requirements; agent-invocable operations are exposed as MCP tools named by `x-sortyard-mcp-tool`. The permission matrix is summarised in PERMISSIONS.md; open questions are recorded in NOTES.md. Every mutation writes an AuditLog entry and ledger Events.",
+    "description": "Sortyard API, Phase 0 (design draft §4, §7). Resource shapes are the frozen §3 JSON Schemas beside this file, referenced, never re-declared. Every operation names the roles that may invoke it in `x-sortyard-roles` and as alternative `security` requirements; agent-invocable operations are exposed as MCP tools named by `x-sortyard-mcp-tool`. An operation the API service does not yet route is marked `x-sortyard-status: design`: its shape and roles are the design, and the service answers a call to it with HTTP 404 and the JSON body `{\"error\": \"not_found\"}`, as for any path it does not route. Every other operation is implemented, in src/sortyard/api/permissions.py, and spec/test_openapi.py and tests/test_api_contract.py hold the two sets to each other. The permission matrix is summarised in PERMISSIONS.md; open questions are recorded in NOTES.md. Every mutation writes an AuditLog entry and ledger Events.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -60,6 +60,7 @@
     "/v1/installation": {
       "get": {
         "operationId": "getInstallation",
+        "x-sortyard-status": "design",
         "summary": "Get the Installation",
         "tags": [
           "Admin"
@@ -107,6 +108,7 @@
       },
       "patch": {
         "operationId": "updateInstallation",
+        "x-sortyard-status": "design",
         "summary": "Update the Installation",
         "tags": [
           "Admin"
@@ -164,6 +166,7 @@
     "/v1/deployment-config": {
       "get": {
         "operationId": "getDeploymentConfig",
+        "x-sortyard-status": "design",
         "summary": "Get the DeploymentConfig (Helm values, reflected)",
         "tags": [
           "Admin"
@@ -389,6 +392,11 @@
         "x-sortyard-roles": [
           "filer"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
         "security": [
           {
             "operatorSession": [
@@ -401,6 +409,7 @@
     "/v1/workspaces": {
       "get": {
         "operationId": "listWorkspaces",
+        "x-sortyard-status": "design",
         "summary": "List Workspace objects",
         "tags": [
           "Admin"
@@ -470,6 +479,7 @@
       },
       "post": {
         "operationId": "createWorkspace",
+        "x-sortyard-status": "design",
         "summary": "Create a Workspace",
         "tags": [
           "Admin"
@@ -520,7 +530,12 @@
         ],
         "x-sortyard-roles": [
           "admin"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}": {
@@ -531,6 +546,7 @@
       ],
       "get": {
         "operationId": "getWorkspace",
+        "x-sortyard-status": "design",
         "summary": "Get a Workspace",
         "tags": [
           "Admin"
@@ -581,6 +597,7 @@
       },
       "patch": {
         "operationId": "updateWorkspace",
+        "x-sortyard-status": "design",
         "summary": "Update a Workspace",
         "tags": [
           "Admin"
@@ -646,6 +663,7 @@
       ],
       "get": {
         "operationId": "listProjects",
+        "x-sortyard-status": "design",
         "summary": "List Project objects",
         "tags": [
           "Work"
@@ -742,6 +760,7 @@
       },
       "post": {
         "operationId": "createProject",
+        "x-sortyard-status": "design",
         "summary": "Create a Project",
         "tags": [
           "Work"
@@ -801,7 +820,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/projects/{project_id}": {
@@ -820,6 +844,7 @@
       ],
       "get": {
         "operationId": "getProject",
+        "x-sortyard-status": "design",
         "summary": "Get a Project",
         "tags": [
           "Work"
@@ -883,6 +908,7 @@
       },
       "patch": {
         "operationId": "updateProject",
+        "x-sortyard-status": "design",
         "summary": "Update a Project",
         "tags": [
           "Work"
@@ -962,6 +988,7 @@
       ],
       "post": {
         "operationId": "transitionProject",
+        "x-sortyard-status": "design",
         "summary": "Move a Project through its lifecycle",
         "tags": [
           "Work"
@@ -1034,7 +1061,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the project the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/archetype-upgrade": {
@@ -1053,6 +1085,7 @@
       ],
       "post": {
         "operationId": "upgradeProjectArchetype",
+        "x-sortyard-status": "design",
         "summary": "Accept a new pinned Archetype version for a Project",
         "tags": [
           "Work"
@@ -1122,7 +1155,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the project the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/repos": {
@@ -1133,6 +1171,7 @@
       ],
       "get": {
         "operationId": "listRepos",
+        "x-sortyard-status": "design",
         "summary": "List Repo objects",
         "tags": [
           "Work"
@@ -1229,6 +1268,7 @@
       },
       "post": {
         "operationId": "createRepo",
+        "x-sortyard-status": "design",
         "summary": "Create a Repo",
         "tags": [
           "Work"
@@ -1288,7 +1328,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/repos/{repo_id}": {
@@ -1307,6 +1352,7 @@
       ],
       "get": {
         "operationId": "getRepo",
+        "x-sortyard-status": "design",
         "summary": "Get a Repo",
         "tags": [
           "Work"
@@ -1370,6 +1416,7 @@
       },
       "patch": {
         "operationId": "updateRepo",
+        "x-sortyard-status": "design",
         "summary": "Update a Repo",
         "tags": [
           "Work"
@@ -1434,6 +1481,7 @@
       },
       "delete": {
         "operationId": "deleteRepo",
+        "x-sortyard-status": "design",
         "summary": "Delete a Repo",
         "tags": [
           "Work"
@@ -1682,6 +1730,11 @@
           "sensor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.create",
         "x-sortyard-mcp-tool": "create_task"
       }
@@ -1903,6 +1956,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.groom",
         "x-sortyard-mcp-tool": "mark_task_ready"
       }
@@ -1991,6 +2049,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.claim",
         "x-sortyard-mcp-tool": "claim_task"
       }
@@ -2077,6 +2140,17 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names: an advance into in_review, merging or done finds the task already there and is refused",
+          "status": "409",
+          "by_state": {
+            "in_progress": {
+              "replay": "converges",
+              "status": "200"
+            }
+          }
+        },
         "x-sortyard-capability": "task.advance",
         "x-sortyard-mcp-tool": "advance_task"
       }
@@ -2165,6 +2239,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.hand_back",
         "x-sortyard-mcp-tool": "hand_back_task"
       }
@@ -2266,6 +2345,11 @@
           "conductor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.block",
         "x-sortyard-mcp-tool": "block_task"
       }
@@ -2368,6 +2452,11 @@
           "conductor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.block",
         "x-sortyard-mcp-tool": "unblock_task"
       }
@@ -2458,6 +2547,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.cancel"
       }
     },
@@ -2548,6 +2642,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.requeue"
       }
     },
@@ -2567,6 +2666,7 @@
       ],
       "post": {
         "operationId": "resequenceTask",
+        "x-sortyard-status": "design",
         "summary": "Reorder a Task (board drag / grooming)",
         "tags": [
           "Work"
@@ -2653,6 +2753,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the task the path names and the body's destination: its `milestone_id` and `sequence`",
+          "status": "201"
+        },
         "x-sortyard-capability": "sequence.edit",
         "x-sortyard-mcp-tool": "resequence_task"
       }
@@ -2765,6 +2870,7 @@
       ],
       "get": {
         "operationId": "listMilestones",
+        "x-sortyard-status": "design",
         "summary": "List Milestone objects",
         "tags": [
           "Work"
@@ -2861,6 +2967,7 @@
       },
       "post": {
         "operationId": "createMilestone",
+        "x-sortyard-status": "design",
         "summary": "Create a Milestone",
         "tags": [
           "Work"
@@ -2927,6 +3034,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "milestone.edit",
         "x-sortyard-mcp-tool": "create_milestone"
       }
@@ -2947,6 +3059,7 @@
       ],
       "get": {
         "operationId": "getMilestone",
+        "x-sortyard-status": "design",
         "summary": "Get a Milestone",
         "tags": [
           "Work"
@@ -3010,6 +3123,7 @@
       },
       "patch": {
         "operationId": "updateMilestone",
+        "x-sortyard-status": "design",
         "summary": "Update a Milestone",
         "tags": [
           "Work"
@@ -3097,6 +3211,7 @@
       ],
       "post": {
         "operationId": "resequenceMilestone",
+        "x-sortyard-status": "design",
         "summary": "Reorder a Milestone",
         "tags": [
           "Work"
@@ -3179,6 +3294,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the milestone the path names and the body's sequence",
+          "status": "201"
+        },
         "x-sortyard-capability": "sequence.edit",
         "x-sortyard-mcp-tool": "resequence_milestone"
       }
@@ -3191,6 +3311,7 @@
       ],
       "get": {
         "operationId": "listSequenceChanges",
+        "x-sortyard-status": "design",
         "summary": "List SequenceChange records",
         "tags": [
           "Work"
@@ -3302,6 +3423,7 @@
       ],
       "get": {
         "operationId": "getSequenceChange",
+        "x-sortyard-status": "design",
         "summary": "Get a SequenceChange",
         "tags": [
           "Work"
@@ -3537,6 +3659,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.create",
         "x-sortyard-mcp-tool": "create_decision"
       }
@@ -3701,6 +3828,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the decision the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.answer"
       }
     },
@@ -3720,6 +3852,7 @@
       ],
       "post": {
         "operationId": "applyDecisionDefault",
+        "x-sortyard-status": "design",
         "summary": "Apply the recorded default after decide_by passed in silence",
         "tags": [
           "Work"
@@ -3759,6 +3892,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the decision the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.default",
         "x-sortyard-mcp-tool": "apply_decision_default"
       }
@@ -3771,6 +3909,7 @@
       ],
       "get": {
         "operationId": "listChains",
+        "x-sortyard-status": "design",
         "summary": "List Chain objects",
         "tags": [
           "Pipeline"
@@ -3884,6 +4023,7 @@
       ],
       "get": {
         "operationId": "getChain",
+        "x-sortyard-status": "design",
         "summary": "Get a Chain",
         "tags": [
           "Pipeline"
@@ -3956,6 +4096,7 @@
       ],
       "post": {
         "operationId": "advanceChain",
+        "x-sortyard-status": "design",
         "summary": "Record a Chain's advancement",
         "tags": [
           "Pipeline"
@@ -4025,6 +4166,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.advance",
         "x-sortyard-mcp-tool": "advance_chain"
       }
@@ -4045,6 +4191,7 @@
       ],
       "post": {
         "operationId": "requeueChain",
+        "x-sortyard-status": "design",
         "summary": "Requeue a Chain (audited state-editor op)",
         "tags": [
           "Pipeline"
@@ -4115,6 +4262,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.requeue"
       }
     },
@@ -4134,6 +4286,7 @@
       ],
       "post": {
         "operationId": "cancelChain",
+        "x-sortyard-status": "design",
         "summary": "Cancel a Chain (audited state-editor op)",
         "tags": [
           "Pipeline"
@@ -4204,6 +4357,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.cancel"
       }
     },
@@ -4215,6 +4373,7 @@
       ],
       "get": {
         "operationId": "listStageRuns",
+        "x-sortyard-status": "design",
         "summary": "List StageRun objects",
         "tags": [
           "Pipeline"
@@ -4313,6 +4472,7 @@
       },
       "post": {
         "operationId": "createStageRun",
+        "x-sortyard-status": "design",
         "summary": "Create a StageRun",
         "tags": [
           "Pipeline"
@@ -4368,6 +4528,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "stage_run.launch",
         "x-sortyard-mcp-tool": "create_stage_run"
       }
@@ -4388,6 +4553,7 @@
       ],
       "get": {
         "operationId": "getStageRun",
+        "x-sortyard-status": "design",
         "summary": "Get a StageRun",
         "tags": [
           "Pipeline"
@@ -4616,6 +4782,11 @@
         "x-sortyard-roles": [
           "build-worker"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the stage run the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "stage_run.submit",
         "x-sortyard-mcp-tool": "submit_stage_result"
       }
@@ -4628,6 +4799,7 @@
       ],
       "get": {
         "operationId": "listEscalations",
+        "x-sortyard-status": "design",
         "summary": "List Escalation objects",
         "tags": [
           "Pipeline"
@@ -4726,6 +4898,7 @@
       },
       "post": {
         "operationId": "createEscalation",
+        "x-sortyard-status": "design",
         "summary": "Create a Escalation",
         "tags": [
           "Pipeline"
@@ -4780,6 +4953,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.open",
         "x-sortyard-mcp-tool": "create_escalation"
       }
@@ -4800,6 +4978,7 @@
       ],
       "get": {
         "operationId": "getEscalation",
+        "x-sortyard-status": "design",
         "summary": "Get a Escalation",
         "tags": [
           "Pipeline"
@@ -4872,6 +5051,7 @@
       ],
       "post": {
         "operationId": "recordEscalationRepairAttempt",
+        "x-sortyard-status": "design",
         "summary": "Record a self-repair attempt (at most two per distinct defect)",
         "tags": [
           "Pipeline"
@@ -4926,6 +5106,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the escalation the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.repair",
         "x-sortyard-mcp-tool": "record_escalation_repair_attempt"
       }
@@ -4946,6 +5131,7 @@
       ],
       "post": {
         "operationId": "resolveEscalation",
+        "x-sortyard-status": "design",
         "summary": "Resolve an Escalation or mark it terminal",
         "tags": [
           "Pipeline"
@@ -5024,6 +5210,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the escalation the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.resolve",
         "x-sortyard-mcp-tool": "resolve_escalation"
       }
@@ -5036,6 +5227,7 @@
       ],
       "get": {
         "operationId": "listExecutionBindings",
+        "x-sortyard-status": "design",
         "summary": "List ExecutionBinding objects",
         "tags": [
           "Pipeline"
@@ -5134,6 +5326,7 @@
       },
       "post": {
         "operationId": "createExecutionBinding",
+        "x-sortyard-status": "design",
         "summary": "Create a ExecutionBinding",
         "tags": [
           "Pipeline"
@@ -5189,6 +5382,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "binding.compute",
         "x-sortyard-mcp-tool": "create_execution_binding"
       }
@@ -5209,6 +5407,7 @@
       ],
       "get": {
         "operationId": "getExecutionBinding",
+        "x-sortyard-status": "design",
         "summary": "Get a ExecutionBinding",
         "tags": [
           "Pipeline"
@@ -5273,6 +5472,7 @@
       ],
       "get": {
         "operationId": "listGroomingPasses",
+        "x-sortyard-status": "design",
         "summary": "List GroomingPass objects",
         "tags": [
           "Work"
@@ -5369,6 +5569,7 @@
       },
       "post": {
         "operationId": "createGroomingPass",
+        "x-sortyard-status": "design",
         "summary": "Create a GroomingPass",
         "tags": [
           "Work"
@@ -5435,6 +5636,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "grooming.schedule",
         "x-sortyard-mcp-tool": "create_grooming_pass"
       }
@@ -5455,6 +5661,7 @@
       ],
       "get": {
         "operationId": "getGroomingPass",
+        "x-sortyard-status": "design",
         "summary": "Get a GroomingPass",
         "tags": [
           "Work"
@@ -5533,6 +5740,7 @@
       ],
       "post": {
         "operationId": "submitGroomingPassResult",
+        "x-sortyard-status": "design",
         "summary": "Submit a GroomingPass result",
         "tags": [
           "Work"
@@ -5618,6 +5826,11 @@
         "x-sortyard-roles": [
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the grooming pass the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "grooming.report",
         "x-sortyard-mcp-tool": "submit_grooming_pass_result"
       }
@@ -5630,6 +5843,7 @@
       ],
       "get": {
         "operationId": "listSelfHeals",
+        "x-sortyard-status": "design",
         "summary": "List SelfHeal objects",
         "tags": [
           "Pipeline"
@@ -5728,6 +5942,7 @@
       },
       "post": {
         "operationId": "createSelfHeal",
+        "x-sortyard-status": "design",
         "summary": "Create a SelfHeal",
         "tags": [
           "Pipeline"
@@ -5782,6 +5997,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "self_heal.open",
         "x-sortyard-mcp-tool": "create_self_heal"
       }
@@ -5802,6 +6022,7 @@
       ],
       "get": {
         "operationId": "getSelfHeal",
+        "x-sortyard-status": "design",
         "summary": "Get a SelfHeal",
         "tags": [
           "Pipeline"
@@ -5859,6 +6080,7 @@
       },
       "patch": {
         "operationId": "updateSelfHeal",
+        "x-sortyard-status": "design",
         "summary": "Update a SelfHeal",
         "tags": [
           "Pipeline"
@@ -5931,6 +6153,7 @@
       ],
       "get": {
         "operationId": "listAlerts",
+        "x-sortyard-status": "design",
         "summary": "List Alert objects",
         "tags": [
           "Evidence"
@@ -6096,6 +6319,11 @@
           "conductor",
           "sensor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.file",
         "x-sortyard-mcp-tool": "file_finding"
       }
@@ -6116,6 +6344,7 @@
       ],
       "get": {
         "operationId": "getAlert",
+        "x-sortyard-status": "design",
         "summary": "Get a Alert",
         "tags": [
           "Evidence"
@@ -6179,6 +6408,7 @@
       },
       "patch": {
         "operationId": "updateAlert",
+        "x-sortyard-status": "design",
         "summary": "Update a Alert",
         "tags": [
           "Evidence"
@@ -6266,6 +6496,7 @@
       ],
       "post": {
         "operationId": "acknowledgeAlert",
+        "x-sortyard-status": "design",
         "summary": "Acknowledge an Alert",
         "tags": [
           "Evidence"
@@ -6310,6 +6541,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the alert the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.triage"
       }
     },
@@ -6329,6 +6565,7 @@
       ],
       "post": {
         "operationId": "resolveAlert",
+        "x-sortyard-status": "design",
         "summary": "Resolve an Alert",
         "tags": [
           "Evidence"
@@ -6396,6 +6633,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the alert the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.triage"
       }
     },
@@ -6407,6 +6649,7 @@
       ],
       "get": {
         "operationId": "listEvalRuns",
+        "x-sortyard-status": "design",
         "summary": "List EvalRun records",
         "tags": [
           "Evidence"
@@ -6520,6 +6763,7 @@
       ],
       "get": {
         "operationId": "getEvalRun",
+        "x-sortyard-status": "design",
         "summary": "Get an EvalRun",
         "tags": [
           "Evidence"
@@ -6592,6 +6836,7 @@
       ],
       "post": {
         "operationId": "createEvalRun",
+        "x-sortyard-status": "design",
         "summary": "Run an Eval against a subject",
         "tags": [
           "Evidence"
@@ -6668,6 +6913,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        },
         "x-sortyard-capability": "eval.run",
         "x-sortyard-mcp-tool": "run_eval"
       }
@@ -6680,6 +6930,7 @@
       ],
       "get": {
         "operationId": "listThroughputWindows",
+        "x-sortyard-status": "design",
         "summary": "List ThroughputWindow read models",
         "tags": [
           "Evidence"
@@ -6785,6 +7036,7 @@
       ],
       "get": {
         "operationId": "getThroughputWindow",
+        "x-sortyard-status": "design",
         "summary": "Get a ThroughputWindow",
         "tags": [
           "Evidence"
@@ -6849,6 +7101,7 @@
       ],
       "get": {
         "operationId": "listEvents",
+        "x-sortyard-status": "design",
         "summary": "Read the Event Ledger",
         "tags": [
           "Evidence"
@@ -6995,6 +7248,7 @@
       ],
       "get": {
         "operationId": "streamEvents",
+        "x-sortyard-status": "design",
         "summary": "Stream ledger Events (server-sent events)",
         "tags": [
           "Evidence"
@@ -7131,6 +7385,7 @@
       ],
       "get": {
         "operationId": "getEvent",
+        "x-sortyard-status": "design",
         "summary": "Get one ledger Event",
         "tags": [
           "Evidence"
@@ -7393,6 +7648,7 @@
       ],
       "get": {
         "operationId": "getPickupPreview",
+        "x-sortyard-status": "design",
         "summary": "Pickup Preview: what will be claimed next, and why",
         "tags": [
           "Evidence"
@@ -7498,6 +7754,7 @@
       ],
       "get": {
         "operationId": "listAuditLog",
+        "x-sortyard-status": "design",
         "summary": "Read the AuditLog",
         "tags": [
           "Admin"
@@ -7585,6 +7842,7 @@
       ],
       "get": {
         "operationId": "getAuditLogEntry",
+        "x-sortyard-status": "design",
         "summary": "Get an AuditLog entry",
         "tags": [
           "Admin"
@@ -7642,6 +7900,7 @@
       ],
       "get": {
         "operationId": "listMirrors",
+        "x-sortyard-status": "design",
         "summary": "List Mirror objects",
         "tags": [
           "Pipeline"
@@ -7747,6 +8006,7 @@
       ],
       "get": {
         "operationId": "getMirror",
+        "x-sortyard-status": "design",
         "summary": "Get a Mirror",
         "tags": [
           "Pipeline"
@@ -7819,6 +8079,7 @@
       ],
       "post": {
         "operationId": "refreshMirror",
+        "x-sortyard-status": "design",
         "summary": "Refresh a Mirror",
         "tags": [
           "Pipeline"
@@ -7869,6 +8130,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the mirror the path names: one refresh in flight",
+          "status": "409"
+        },
         "x-sortyard-capability": "mirror.refresh",
         "x-sortyard-mcp-tool": "refresh_mirror"
       }
@@ -7881,6 +8147,7 @@
       ],
       "get": {
         "operationId": "listArchetypes",
+        "x-sortyard-status": "design",
         "summary": "List Archetype definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -7960,6 +8227,7 @@
       },
       "post": {
         "operationId": "createArchetype",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Archetype definition",
         "tags": [
           "Definitions"
@@ -8030,7 +8298,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/archetypes/{archetype_id}": {
@@ -8049,6 +8322,7 @@
       ],
       "get": {
         "operationId": "getArchetype",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Archetype version",
         "tags": [
           "Definitions"
@@ -8121,6 +8395,7 @@
       ],
       "get": {
         "operationId": "listArchetypeVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Archetype",
         "tags": [
           "Definitions"
@@ -8200,6 +8475,7 @@
       },
       "post": {
         "operationId": "proposeArchetypeVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Archetype version",
         "tags": [
           "Definitions"
@@ -8270,7 +8546,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/archetypes/{archetype_id}/versions/{version}": {
@@ -8297,6 +8578,7 @@
       ],
       "get": {
         "operationId": "getArchetypeVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Archetype version",
         "tags": [
           "Definitions"
@@ -8361,6 +8643,7 @@
       ],
       "get": {
         "operationId": "listWorkflows",
+        "x-sortyard-status": "design",
         "summary": "List Workflow definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -8446,6 +8729,7 @@
       },
       "post": {
         "operationId": "createWorkflow",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Workflow definition",
         "tags": [
           "Definitions"
@@ -8516,7 +8800,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/workflows/{workflow_id}": {
@@ -8535,6 +8824,7 @@
       ],
       "get": {
         "operationId": "getWorkflow",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Workflow version",
         "tags": [
           "Definitions"
@@ -8613,6 +8903,7 @@
       ],
       "get": {
         "operationId": "listWorkflowVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Workflow",
         "tags": [
           "Definitions"
@@ -8698,6 +8989,7 @@
       },
       "post": {
         "operationId": "proposeWorkflowVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Workflow version",
         "tags": [
           "Definitions"
@@ -8768,7 +9060,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions/{version}": {
@@ -8795,6 +9092,7 @@
       ],
       "get": {
         "operationId": "getWorkflowVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Workflow version",
         "tags": [
           "Definitions"
@@ -8865,6 +9163,7 @@
       ],
       "get": {
         "operationId": "listRoles",
+        "x-sortyard-status": "design",
         "summary": "List Role definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -8944,6 +9243,7 @@
       },
       "post": {
         "operationId": "createRole",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Role definition",
         "tags": [
           "Definitions"
@@ -9014,7 +9314,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/roles/{role_id}": {
@@ -9033,6 +9338,7 @@
       ],
       "get": {
         "operationId": "getRole",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Role version",
         "tags": [
           "Definitions"
@@ -9105,6 +9411,7 @@
       ],
       "get": {
         "operationId": "listRoleVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Role",
         "tags": [
           "Definitions"
@@ -9184,6 +9491,7 @@
       },
       "post": {
         "operationId": "proposeRoleVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Role version",
         "tags": [
           "Definitions"
@@ -9254,7 +9562,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/roles/{role_id}/versions/{version}": {
@@ -9281,6 +9594,7 @@
       ],
       "get": {
         "operationId": "getRoleVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Role version",
         "tags": [
           "Definitions"
@@ -9495,6 +9809,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -9736,6 +10055,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -9835,6 +10159,7 @@
       ],
       "post": {
         "operationId": "simulatePolicy",
+        "x-sortyard-status": "design",
         "summary": "Would this policy have refused a workflow?",
         "tags": [
           "Policies"
@@ -9904,7 +10229,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the policy the path names and the body",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/prioritization-policies": {
@@ -10000,6 +10330,7 @@
       },
       "post": {
         "operationId": "createPrioritizationPolicy",
+        "x-sortyard-status": "design",
         "summary": "Propose a new PrioritizationPolicy definition",
         "tags": [
           "Policies"
@@ -10071,6 +10402,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10253,6 +10589,7 @@
       },
       "post": {
         "operationId": "proposePrioritizationPolicyVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new PrioritizationPolicy version",
         "tags": [
           "Policies"
@@ -10324,6 +10661,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10506,6 +10848,7 @@
       },
       "post": {
         "operationId": "createSequencingPolicy",
+        "x-sortyard-status": "design",
         "summary": "Propose a new SequencingPolicy definition",
         "tags": [
           "Policies"
@@ -10577,6 +10920,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10759,6 +11107,7 @@
       },
       "post": {
         "operationId": "proposeSequencingPolicyVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new SequencingPolicy version",
         "tags": [
           "Policies"
@@ -10830,6 +11179,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10927,6 +11281,7 @@
       ],
       "get": {
         "operationId": "listContextRecipes",
+        "x-sortyard-status": "design",
         "summary": "List ContextRecipe definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -11006,6 +11361,7 @@
       },
       "post": {
         "operationId": "createContextRecipe",
+        "x-sortyard-status": "design",
         "summary": "Propose a new ContextRecipe definition",
         "tags": [
           "Definitions"
@@ -11076,7 +11432,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/context-recipes/{context_recipe_id}": {
@@ -11095,6 +11456,7 @@
       ],
       "get": {
         "operationId": "getContextRecipe",
+        "x-sortyard-status": "design",
         "summary": "Get the latest ContextRecipe version",
         "tags": [
           "Definitions"
@@ -11167,6 +11529,7 @@
       ],
       "get": {
         "operationId": "listContextRecipeVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a ContextRecipe",
         "tags": [
           "Definitions"
@@ -11246,6 +11609,7 @@
       },
       "post": {
         "operationId": "proposeContextRecipeVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new ContextRecipe version",
         "tags": [
           "Definitions"
@@ -11316,7 +11680,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/context-recipes/{context_recipe_id}/versions/{version}": {
@@ -11343,6 +11712,7 @@
       ],
       "get": {
         "operationId": "getContextRecipeVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one ContextRecipe version",
         "tags": [
           "Definitions"
@@ -11415,6 +11785,7 @@
       ],
       "get": {
         "operationId": "previewContextRecipe",
+        "x-sortyard-status": "design",
         "summary": "Preview the exact packet an agent would get (the goldfish test, as a button)",
         "tags": [
           "Definitions"
@@ -11500,6 +11871,7 @@
       ],
       "get": {
         "operationId": "listAgents",
+        "x-sortyard-status": "design",
         "summary": "List Agent definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -11579,6 +11951,7 @@
       },
       "post": {
         "operationId": "createAgent",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Agent definition",
         "tags": [
           "Definitions"
@@ -11649,7 +12022,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/agents/{agent_id}": {
@@ -11668,6 +12046,7 @@
       ],
       "get": {
         "operationId": "getAgent",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Agent version",
         "tags": [
           "Definitions"
@@ -11740,6 +12119,7 @@
       ],
       "get": {
         "operationId": "listAgentVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Agent",
         "tags": [
           "Definitions"
@@ -11819,6 +12199,7 @@
       },
       "post": {
         "operationId": "proposeAgentVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Agent version",
         "tags": [
           "Definitions"
@@ -11889,7 +12270,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/agents/{agent_id}/versions/{version}": {
@@ -11916,6 +12302,7 @@
       ],
       "get": {
         "operationId": "getAgentVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Agent version",
         "tags": [
           "Definitions"
@@ -11980,6 +12367,7 @@
       ],
       "get": {
         "operationId": "listExtensions",
+        "x-sortyard-status": "design",
         "summary": "List Extension definitions (latest versions)",
         "tags": [
           "Extensions"
@@ -12059,6 +12447,7 @@
       },
       "post": {
         "operationId": "createExtension",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Extension definition",
         "tags": [
           "Extensions"
@@ -12129,7 +12518,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/extensions/{extension_id}": {
@@ -12148,6 +12542,7 @@
       ],
       "get": {
         "operationId": "getExtension",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Extension version",
         "tags": [
           "Extensions"
@@ -12220,6 +12615,7 @@
       ],
       "get": {
         "operationId": "listExtensionVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Extension",
         "tags": [
           "Extensions"
@@ -12299,6 +12695,7 @@
       },
       "post": {
         "operationId": "proposeExtensionVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Extension version",
         "tags": [
           "Extensions"
@@ -12369,7 +12766,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/extensions/{extension_id}/versions/{version}": {
@@ -12396,6 +12798,7 @@
       ],
       "get": {
         "operationId": "getExtensionVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Extension version",
         "tags": [
           "Extensions"
@@ -12468,6 +12871,7 @@
       ],
       "post": {
         "operationId": "enableExtension",
+        "x-sortyard-status": "design",
         "summary": "Enable an Extension for a Project",
         "tags": [
           "Extensions"
@@ -12537,6 +12941,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the extension the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "extension.enable"
       }
     },
@@ -12556,6 +12965,7 @@
       ],
       "post": {
         "operationId": "disableExtension",
+        "x-sortyard-status": "design",
         "summary": "Disable an Extension for a Project",
         "tags": [
           "Extensions"
@@ -12625,6 +13035,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the extension the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "extension.enable"
       }
     },
@@ -12636,6 +13051,7 @@
       ],
       "get": {
         "operationId": "listEvals",
+        "x-sortyard-status": "design",
         "summary": "List Eval definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -12715,6 +13131,7 @@
       },
       "post": {
         "operationId": "createEval",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Eval definition",
         "tags": [
           "Definitions"
@@ -12785,7 +13202,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/evals/{eval_id}": {
@@ -12804,6 +13226,7 @@
       ],
       "get": {
         "operationId": "getEval",
+        "x-sortyard-status": "design",
         "summary": "Get the latest Eval version",
         "tags": [
           "Definitions"
@@ -12876,6 +13299,7 @@
       ],
       "get": {
         "operationId": "listEvalVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a Eval",
         "tags": [
           "Definitions"
@@ -12955,6 +13379,7 @@
       },
       "post": {
         "operationId": "proposeEvalVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new Eval version",
         "tags": [
           "Definitions"
@@ -13025,7 +13450,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/evals/{eval_id}/versions/{version}": {
@@ -13052,6 +13482,7 @@
       ],
       "get": {
         "operationId": "getEvalVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one Eval version",
         "tags": [
           "Definitions"
@@ -13116,6 +13547,7 @@
       ],
       "get": {
         "operationId": "listScorecardBatteries",
+        "x-sortyard-status": "design",
         "summary": "List ScorecardBattery definitions (latest versions)",
         "tags": [
           "Definitions"
@@ -13195,6 +13627,7 @@
       },
       "post": {
         "operationId": "createScorecardBattery",
+        "x-sortyard-status": "design",
         "summary": "Propose a new ScorecardBattery definition",
         "tags": [
           "Definitions"
@@ -13265,7 +13698,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/scorecard-batteries/{scorecard_battery_id}": {
@@ -13284,6 +13722,7 @@
       ],
       "get": {
         "operationId": "getScorecardBattery",
+        "x-sortyard-status": "design",
         "summary": "Get the latest ScorecardBattery version",
         "tags": [
           "Definitions"
@@ -13356,6 +13795,7 @@
       ],
       "get": {
         "operationId": "listScorecardBatteryVersions",
+        "x-sortyard-status": "design",
         "summary": "List the immutable versions of a ScorecardBattery",
         "tags": [
           "Definitions"
@@ -13435,6 +13875,7 @@
       },
       "post": {
         "operationId": "proposeScorecardBatteryVersion",
+        "x-sortyard-status": "design",
         "summary": "Propose a new ScorecardBattery version",
         "tags": [
           "Definitions"
@@ -13505,7 +13946,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/scorecard-batteries/{scorecard_battery_id}/versions/{version}": {
@@ -13532,6 +13978,7 @@
       ],
       "get": {
         "operationId": "getScorecardBatteryVersion",
+        "x-sortyard-status": "design",
         "summary": "Get one ScorecardBattery version",
         "tags": [
           "Definitions"
@@ -13746,6 +14193,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "lane.edit"
       }
     },
@@ -13935,6 +14387,7 @@
       ],
       "get": {
         "operationId": "getConductorConfig",
+        "x-sortyard-status": "design",
         "summary": "Get the ConductorConfig",
         "tags": [
           "Tuning"
@@ -13992,6 +14445,7 @@
       },
       "patch": {
         "operationId": "updateConductorConfig",
+        "x-sortyard-status": "design",
         "summary": "Tune the ConductorConfig",
         "tags": [
           "Tuning"
@@ -14064,6 +14518,7 @@
       ],
       "get": {
         "operationId": "listCredentialCustodies",
+        "x-sortyard-status": "design",
         "summary": "List CredentialCustody objects",
         "tags": [
           "Admin"
@@ -14143,6 +14598,7 @@
       },
       "post": {
         "operationId": "createCredentialCustody",
+        "x-sortyard-status": "design",
         "summary": "Create a CredentialCustody",
         "tags": [
           "Admin"
@@ -14198,6 +14654,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "custody.edit"
       }
     },
@@ -14217,6 +14678,7 @@
       ],
       "get": {
         "operationId": "getCredentialCustody",
+        "x-sortyard-status": "design",
         "summary": "Get a CredentialCustody",
         "tags": [
           "Admin"
@@ -14274,6 +14736,7 @@
       },
       "patch": {
         "operationId": "updateCredentialCustody",
+        "x-sortyard-status": "design",
         "summary": "Update a CredentialCustody",
         "tags": [
           "Admin"
@@ -14333,6 +14796,7 @@
       },
       "delete": {
         "operationId": "deleteCredentialCustody",
+        "x-sortyard-status": "design",
         "summary": "Delete a CredentialCustody",
         "tags": [
           "Admin"
@@ -14375,6 +14839,7 @@
       ],
       "get": {
         "operationId": "listIntegrators",
+        "x-sortyard-status": "design",
         "summary": "List Integrator objects",
         "tags": [
           "Admin"
@@ -14454,6 +14919,7 @@
       },
       "post": {
         "operationId": "createIntegrator",
+        "x-sortyard-status": "design",
         "summary": "Create a Integrator",
         "tags": [
           "Admin"
@@ -14508,6 +14974,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "integrator.configure"
       }
     },
@@ -14527,6 +14998,7 @@
       ],
       "get": {
         "operationId": "getIntegrator",
+        "x-sortyard-status": "design",
         "summary": "Get a Integrator",
         "tags": [
           "Admin"
@@ -14584,6 +15056,7 @@
       },
       "patch": {
         "operationId": "updateIntegrator",
+        "x-sortyard-status": "design",
         "summary": "Update a Integrator",
         "tags": [
           "Admin"
@@ -14726,6 +15199,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        },
         "x-sortyard-capability": "integrator.instruct",
         "x-sortyard-mcp-tool": "instruct_integrator"
       }
@@ -14738,6 +15216,7 @@
       ],
       "get": {
         "operationId": "listSecrets",
+        "x-sortyard-status": "design",
         "summary": "List Secret objects",
         "tags": [
           "Admin"
@@ -14817,6 +15296,7 @@
       },
       "post": {
         "operationId": "createSecret",
+        "x-sortyard-status": "design",
         "summary": "Create a Secret",
         "tags": [
           "Admin"
@@ -14872,6 +15352,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "secret.edit"
       }
     },
@@ -14891,6 +15376,7 @@
       ],
       "get": {
         "operationId": "getSecret",
+        "x-sortyard-status": "design",
         "summary": "Get a Secret",
         "tags": [
           "Admin"
@@ -14948,6 +15434,7 @@
       },
       "patch": {
         "operationId": "updateSecret",
+        "x-sortyard-status": "design",
         "summary": "Update a Secret",
         "tags": [
           "Admin"
@@ -15007,6 +15494,7 @@
       },
       "delete": {
         "operationId": "deleteSecret",
+        "x-sortyard-status": "design",
         "summary": "Delete a Secret",
         "tags": [
           "Admin"
@@ -15049,6 +15537,7 @@
       ],
       "get": {
         "operationId": "listOperators",
+        "x-sortyard-status": "design",
         "summary": "List Operator objects",
         "tags": [
           "Admin"
@@ -15121,6 +15610,7 @@
       },
       "post": {
         "operationId": "createOperator",
+        "x-sortyard-status": "design",
         "summary": "Create a Operator",
         "tags": [
           "Admin"
@@ -15175,6 +15665,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "operator.edit"
       }
     },
@@ -15194,6 +15689,7 @@
       ],
       "get": {
         "operationId": "getOperator",
+        "x-sortyard-status": "design",
         "summary": "Get a Operator",
         "tags": [
           "Admin"
@@ -15244,6 +15740,7 @@
       },
       "patch": {
         "operationId": "updateOperator",
+        "x-sortyard-status": "design",
         "summary": "Update a Operator",
         "tags": [
           "Admin"
@@ -15310,6 +15807,7 @@
       ],
       "get": {
         "operationId": "listRoleBindings",
+        "x-sortyard-status": "design",
         "summary": "List RoleBinding objects",
         "tags": [
           "Admin"
@@ -15436,6 +15934,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "role_binding.edit"
       }
     },
@@ -15455,6 +15958,7 @@
       ],
       "get": {
         "operationId": "getRoleBinding",
+        "x-sortyard-status": "design",
         "summary": "Get a RoleBinding",
         "tags": [
           "Admin"
@@ -15505,6 +16009,7 @@
       },
       "patch": {
         "operationId": "updateRoleBinding",
+        "x-sortyard-status": "design",
         "summary": "Update a RoleBinding",
         "tags": [
           "Admin"
@@ -15564,6 +16069,7 @@
       },
       "delete": {
         "operationId": "deleteRoleBinding",
+        "x-sortyard-status": "design",
         "summary": "Delete a RoleBinding",
         "tags": [
           "Admin"
@@ -15689,6 +16195,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
         "x-sortyard-capability": "token.issue"
       }
     },
@@ -16492,6 +17003,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the body's `id`: the same body answers the item as admitted; another body is refused (409, `different_item`)",
+          "status": "200"
+        },
         "x-sortyard-mcp-tool": "admit_item"
       }
     },
@@ -17200,6 +17716,11 @@
           "filer",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the body's `id`: the same create body answers the entry as it now stands (after any update or rank); another body is refused (409, `different`)",
+          "status": "200"
+        },
         "x-sortyard-mcp-tool": "create_backlog_entry"
       }
     },
@@ -17510,7 +18031,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the entry the path names and the body's placement",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop": {
@@ -17601,7 +18127,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the backlog entry the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit": {
@@ -17783,7 +18314,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the path's `backlog_entry_id`: an admitted entry answers the item as admitted and the entry, whatever overrides the body names",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/items/{item_id}/requests": {
@@ -17912,7 +18448,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/provider-config": {
@@ -18955,7 +19496,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's credential `name`: one pending flow per name",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}": {
@@ -19349,7 +19895,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the deployment: one Claude sign-in runs at a time across every workspace, so a flow pending in any workspace refuses it",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}": {
@@ -19627,7 +20178,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the sign-in flow the path names: a code is taken while the flow waits for one",
+          "status": "409"
+        }
       },
       "delete": {
         "operationId": "cancelClaudeSignIn",
