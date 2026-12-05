@@ -578,3 +578,18 @@ def test_an_invite_expires_by_the_wall_clock_not_the_transaction_s_start(
         time.sleep(1.5)
         with refused("invite_expired"):
             p.accept_invite(late, WS, invite.code, assertion("late"))
+
+
+@requires_postgres
+def test_a_session_expires_by_the_wall_clock_not_the_transaction_s_start(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    session = p.start_session(conn, WS, assertion("mia"), ttl=dt.timedelta(seconds=1))
+    assert p.authenticate_session(conn, session.token) == member
+    with second_connection(conn) as late:
+        # Its transaction started before the deadline (second_connection began it).
+        assert p.authenticate_session(late, session.token) == member
+        time.sleep(1.5)
+        assert p.authenticate_session(late, session.token) is None

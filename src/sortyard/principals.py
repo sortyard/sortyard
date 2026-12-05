@@ -832,12 +832,14 @@ def start_session(
 
 def authenticate_session(conn: Conn, token: str) -> Member | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
-    principal no longer a member. The role is read at each check, never cached in the token."""
+    principal no longer a member. The role is read at each check, never cached in the token.
+    Expiry is judged by the wall clock as of the check (clock_timestamp()), never by the
+    transaction's start (now()), which a transaction begun before the deadline would still see."""
     row = conn.execute(
         "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
-        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > now()",
+        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()",
         [_sha256(token)],
     ).fetchone()
     return None if row is None else Member(row[0], row[1], row[2], row[3])
