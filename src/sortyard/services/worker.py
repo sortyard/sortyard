@@ -1132,7 +1132,41 @@ def _verified(
     ordinary = sum("kind" not in finding for finding in result["new"])
     result["noticed_dropped"] = len(found) - blocking - ordinary
     every = len(bits) == len(recorded) and "0" not in bits
-    return {"outcome": "approved" if every and not blocking else "findings", **result}
+    outcome = {"outcome": "approved" if every and not blocking else "findings", **result}
+    if redacted:  # its evidence goes with it, so the verify stay keeps its verdict too
+        outcome.update(_verify_evidence(verdict["evidence"], outcome), **{REDACTED: True})
+    return outcome
+
+
+def _verify_evidence(evidence: Sequence[Any], result: Mapping[str, Any]) -> dict[str, Any]:
+    """A redacted verify answer's `evidence` as its result carries it, beside `result` within
+    `RESULT_BUDGET` (the findings keep their room): each entry masked, without NUL or lone
+    surrogate and cut to `TEXT_LIMIT` characters as an approve's is; entries that do not fit
+    are counted in `evidence_dropped`, and the last one kept is cut until it fits."""
+    said = [
+        _no_surrogates(masked(str(entry).replace("\x00", "")).strip()[:TEXT_LIMIT])
+        for entry in evidence
+    ]
+    kept: dict[str, Any] = {"evidence": [], REDACTED: True}
+    if said:
+        kept["evidence_dropped"] = len(said)
+    used = len(json.dumps({**result, **kept}).encode())
+    for entry in said:
+        room = RESULT_BUDGET - used - 2  # the ", " before an entry, at most
+        if room <= 2:
+            break
+        cut = _clip(entry, room)
+        if not cut:
+            break
+        kept["evidence"].append(cut)
+        kept["evidence_dropped"] -= 1
+        used += len(json.dumps(cut).encode()) + 2
+        if cut != entry:
+            break
+    if not kept.get("evidence_dropped"):
+        kept.pop("evidence_dropped", None)
+    kept.pop(REDACTED)
+    return kept
 
 
 def _capacity(answer: str, head: str) -> dict[str, Any]:

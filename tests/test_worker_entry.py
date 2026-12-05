@@ -2425,6 +2425,9 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
             {"key": "edge-case", "text": "an edge"},
             {"key": "style", "text": "naming"},
         ],
+        # Redacted, its evidence goes with it, so the verify stay keeps its verdict.
+        "evidence": ["pytest: 3 passed"],
+        "redacted": True,
     }
     every = entry._verdict(verify_answer({"k1": True}, new[:1]), "a" * 40, ["k1"], True)
     assert (every["outcome"], every["fixed"]) == ("approved", "1")
@@ -2438,6 +2441,7 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     ]
     assert withheld["dropped"] == 1
     assert withheld["new"][0]["kind"] == "security"
+    assert "evidence" not in withheld and "redacted" not in withheld  # it could show a secret
     bare_fixed = entry._verdict(verify_answer({"k1": True}, []), "a" * 40, ["k1"])
     assert (bare_fixed["outcome"], bare_fixed["new"]) == ("approved", [])
     assert entry._verdict(verify_answer({}, []), "a" * 40, [])["outcome"] == "approved"
@@ -2476,10 +2480,17 @@ def test_a_verify_result_fits_the_termination_message_whatever_the_answer(
         {"key": "Z" * 200 + str(n), "text": texts[n % 4], **({"kind": "security"} if n % 2 else {})}
         for n in range(count)
     ]
-    answer = verify_answer(dict.fromkeys(keys, True), new)
+    evidence = [texts[n % 4] for n in range(60)]
+    answer = verify_answer(dict.fromkeys(keys, True), new, evidence=evidence)
     result = entry._verdict(answer, "f" * 64, keys, True)
     # As the entry point writes it to the termination log.
     assert len(json.dumps(result, separators=(",", ":")).encode()) <= entry.RESULT_BUDGET < 4096
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    # The evidence takes the room the findings leave, and what does not fit is counted.
+    assert len(result["evidence"]) + result.get("evidence_dropped", 0) == len(evidence)
+    assert all(texts[n % 4].startswith(said) for n, said in enumerate(result["evidence"]))
+    if count == 0 and recorded <= 3:
+        assert result["evidence"]
     assert result["fixed"] == "1" * min(recorded, entry.FIXED_LIMIT)
     blocking = count // 2
     carried = [found for found in result["new"] if "kind" in found]

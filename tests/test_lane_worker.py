@@ -917,6 +917,13 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             "new": [],
             "dropped": None,
             "noticed_dropped": 0,
+            # Its verdict too: what the verify round ran, kept on the reviewing stay.
+            "verdict": {
+                "verdict": "verify",
+                "evidence": ["ls: fix.txt"],
+                "findings": [],
+                "source": "worker-output",
+            },
         }
         assert reported[3]["detail"] == verified
         told = json.loads((tmp_path / "review.json").read_text())["stdin"]
@@ -1194,6 +1201,19 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     assert capacity is not None and capacity["outcome"] == "capacity"
     dropped = result("findings", finding="k", findings=[{"key": "k", "text": "t"}], dropped=4)
     assert outcome_of("reviewing", dropped, 0.0, full)["detail"]["dropped"] == 4  # type: ignore[index]
+    # A redacted verify report's evidence and new findings are its verdict, kept on the stay
+    # (bounded and masked as a full review's); one not marked redacted carries none.
+    long = ["x" * 3000] * 60
+    said = result("approved", fixed="1", new=new, noticed_dropped=0, evidence=long, redacted=True)
+    verdict = outcome_of("reviewing", said, 0.0, verifying)["detail"]["verdict"]  # type: ignore[index]
+    assert (verdict["verdict"], verdict["findings"], verdict["source"]) == (
+        "verify",
+        new,
+        "worker-output",
+    )
+    assert len(verdict["evidence"]) == 50 and len(verdict["evidence"][0]) == 2000
+    plain = result("approved", fixed="1", new=new, noticed_dropped=0, evidence=["ran"])
+    assert "verdict" not in outcome_of("reviewing", plain, 0.0, verifying)["detail"]  # type: ignore[index]
 
 
 TEMPLATES = {
