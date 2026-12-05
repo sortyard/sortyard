@@ -4,6 +4,9 @@ Endpoints:
   GET /healthz   200 while the process serves requests.
   GET /readyz    200 when Postgres answers, 503 otherwise (the Kubernetes readiness gate).
   GET /v1/info   name, version and the services of this package.
+  GET /metrics   the service's metrics in the Prometheus text format (sortyard.telemetry):
+                 requests and their durations by operation, project and status. A scrape
+                 carries the bearer token SORTYARD_METRICS_TOKEN when one is set.
   /v1/workspaces/{workspace_id}/...   the Phase 1 REST surface of spec/openapi.json — tasks,
                  lanes, policy read paths, the DecisionLog, decisions, a build worker's stage-run
                  calls, findings, the Integrator instruction, role bindings and service-account
@@ -36,6 +39,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -47,7 +51,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
-from sortyard import __version__, secrets
+from sortyard import __version__, secrets, telemetry
 from sortyard.api import auth, bootstrap, handlers, routing
 from sortyard.api.store import ApiError
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
@@ -259,6 +263,19 @@ class Server(ThreadingHTTPServer):
             claude,
         )
         self.connect: Connect = connect or (lambda: psycopg.connect(config.conninfo()))
+        self.metrics = telemetry.Registry()
+        self.metrics_token = telemetry.metrics_token()
+        self.requests = self.metrics.counter(
+            "sortyard_api_requests_total",
+            "API requests answered, by operation, project and status.",
+            ("operation", "project", "status"),
+        )
+        self.request_seconds = self.metrics.histogram(
+            "sortyard_api_request_duration_seconds",
+            "Seconds to answer an API request, by operation and project.",
+            ("operation", "project"),
+            telemetry.REQUEST_BUCKETS,
+        )
         self.signal_item = signal_item
         self.kernel = kernel
         self._engine: BlockingEngine | None = None
@@ -318,6 +335,18 @@ class Handler(BaseHTTPRequestHandler):
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {"status": "unavailable", "database": "unreachable"},
                 )
+        elif path == "/metrics":
+            if not telemetry.authorized(
+                self.headers.get("Authorization"), self.server.metrics_token
+            ):
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                return
+            body = self.server.metrics.render().encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", telemetry.CONTENT_TYPE)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/v1/info":
             self._json(
                 HTTPStatus.OK,
@@ -402,6 +431,19 @@ class Handler(BaseHTTPRequestHandler):
         self._operation("DELETE")
 
     def _operation(self, method: str) -> None:
+        started = time.monotonic()
+        routed = routing.match(method, self.path.split("?", 1)[0])
+        operation = routed[0].operation_id if routed else "unrouted"
+        project = routed[1].get("project_id", "") if routed else ""
+        status = HTTPStatus.INTERNAL_SERVER_ERROR
+        try:
+            status = self._answer(method)
+        finally:
+            labels = {"operation": operation, "project": project}
+            self.server.requests.inc(1, **labels, status=str(int(status)))
+            self.server.request_seconds.observe(time.monotonic() - started, **labels)
+
+    def _answer(self, method: str) -> HTTPStatus:
         length = int(self.headers.get("Content-Length") or 0)
         limit = routing.body_limit(method, self.path)
         if limit is not None and length > limit:
@@ -411,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
                 ApiError(413, "Content Too Large", f"the body may be at most {limit} bytes", "size")
             )
             self._json(HTTPStatus(problem.status), problem.body, problem.content_type)
-            return
+            return HTTPStatus(problem.status)
         raw = self.rfile.read(length) if length > 0 else b""
         answer = routing.dispatch(
             method,
@@ -426,8 +468,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-        else:
-            self._json(HTTPStatus(answer.status), answer.body, answer.content_type)
+            return HTTPStatus.NOT_FOUND
+        self._json(HTTPStatus(answer.status), answer.body, answer.content_type)
+        return HTTPStatus(answer.status)
 
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"

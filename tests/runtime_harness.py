@@ -41,6 +41,7 @@ from sortyard.kernel.item import start_item
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
+from sortyard.services.kernel_telemetry import KernelTelemetry
 from tests.api_harness import WS, Api, Response, running_api
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakeRepo, serving
 from tests.fake_jobs import FakeCluster
@@ -199,10 +200,12 @@ class Service:
     the database and the engine server.
     """
 
-    def __init__(self, world: World) -> None:
+    def __init__(self, world: World, telemetry: KernelTelemetry | None = None) -> None:
         self._passes = 0
         self._go = asyncio.Event()
-        self._task = asyncio.create_task(kernel.serve(world.settings(), sleep=self._sleep))
+        self._task = asyncio.create_task(
+            kernel.serve(world.settings(), sleep=self._sleep, telemetry=telemetry)
+        )
 
     async def _sleep(self, interval: float) -> None:
         self._passes += 1

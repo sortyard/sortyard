@@ -39,6 +39,11 @@ optional credentials.
   SORTYARD_KUBE_CA_FILE                       file is required and the CA file is for https.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
+  SORTYARD_METRICS_PORT                       serve Prometheus metrics at /metrics on this
+                                              port (sortyard.services.kernel_telemetry)
+  SORTYARD_METRICS_TOKEN                      the bearer token a scrape must carry
+  OTEL_EXPORTER_OTLP_ENDPOINT                 send each stay as a span to this OTLP/HTTP
+                                              collector (sortyard.telemetry)
 
 The worker configuration file says how workers run in this deployment
 (`sortyard.lane.worker.WorkerConfig`):
@@ -102,6 +107,9 @@ from sortyard.services.check_output import CheckOutput
 from sortyard.services.ci_status import github_actions_outage
 from sortyard.services.credential_pool import StoreCredentialPool
 from sortyard.services.github_apps import App, Apps, apps_from
+from sortyard.services.kernel_telemetry import SERVICE, KernelTelemetry
+from sortyard.telemetry import Registry as Metrics
+from sortyard.telemetry import Tracer, metrics_token, serve_metrics
 
 log = logging.getLogger("sortyard.kernel")
 
@@ -192,6 +200,10 @@ class Settings:
     # The credential store the API writes (SORTYARD_CREDENTIAL_STORE): Jobs run on its
     # credentials only when it is the kubernetes store, whose Secrets a Job references.
     credential_store: str = "kubernetes"
+    # Where /metrics is served (SORTYARD_METRICS_PORT; unset, nowhere), and the bearer token a
+    # scrape must carry (SORTYARD_METRICS_TOKEN; unset, none).
+    metrics_port: int | None = None
+    metrics_token: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -218,6 +230,9 @@ class Settings:
                 else policy.shipped()
             )
             interval = float(env.get("SORTYARD_OBSERVER_INTERVAL_SECONDS", 15))
+            metrics_port = (
+                int(env["SORTYARD_METRICS_PORT"]) if env.get("SORTYARD_METRICS_PORT") else None
+            )
             port = int(env.get("SORTYARD_DATABASE_PORT", 5432))
             apps = apps_from(
                 env.get("SORTYARD_GITHUB_APPS", ""), lambda at: pathlib.Path(at).read_bytes()
@@ -251,6 +266,8 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
+            metrics_port=metrics_port,
+            metrics_token=metrics_token(env),
         )
 
     def jobs(self) -> Jobs:
@@ -329,23 +346,25 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
 
 
-def assemble(settings: Settings) -> Runtime:
+def assemble(settings: Settings, telemetry: KernelTelemetry | None = None) -> Runtime:
     """Every owner of the shipped table on this deployment's database, GitHub Apps and
-    cluster. Nothing is contacted here."""
+    cluster, counted by `telemetry` when given. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
-    return build(
+    connect = functools.partial(psycopg.connect, settings.conninfo)
+    runtime = build(
         credentials=credential_pool(settings, jobs),
-        connect=functools.partial(psycopg.connect, settings.conninfo),
+        connect=connect,
         lanes=settings.lanes,
         github=github,
-        jobs=jobs,
+        jobs=telemetry.jobs(jobs) if telemetry else jobs,
         config=settings.worker,
         probes={RUNNER_POOL: runner_pool_probe(jobs)},
         choose=chosen(settings.conninfo),
         policy=settings.decisions,
         ci_outage=github_actions_outage,
     )
+    return telemetry.instrument(runtime, connect) if telemetry else runtime
 
 
 async def serve(
@@ -353,9 +372,21 @@ async def serve(
     *,
     stop: asyncio.Event | None = None,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    telemetry: KernelTelemetry | None = None,
 ) -> int:
-    """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1)."""
-    runtime = assemble(settings)
+    """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1).
+
+    Its metrics and spans go to `telemetry` (by default a new one, its spans sent to the OTLP
+    collector the environment names); the metrics are served on `metrics_port` when set."""
+    if telemetry is None:
+        metrics = Metrics()
+        telemetry = KernelTelemetry(metrics, Tracer.from_env(SERVICE, metrics, os.environ))
+    runtime = assemble(settings, telemetry)
+    scrape = (
+        serve_metrics(telemetry.registry, "0.0.0.0", settings.metrics_port, settings.metrics_token)
+        if settings.metrics_port is not None
+        else None
+    )
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
@@ -382,6 +413,9 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
+        if scrape is not None:
+            scrape.shutdown()
+            scrape.server_close()
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:

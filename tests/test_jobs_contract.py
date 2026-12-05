@@ -89,7 +89,9 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED)
+        assert jobs.status("sy-two-1") == JobStatus(
+            FAILED, reason="DeadlineExceeded"
+        )  # the cluster's reason
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)

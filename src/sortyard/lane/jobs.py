@@ -60,10 +60,12 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`) and its result container's message."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message and the
+    reason the cluster gave for the phase (`DeadlineExceeded`, say), when it gave one."""
 
     phase: str
     message: str = ""
+    reason: str = ""
 
 
 class Jobs(Protocol):
@@ -101,11 +103,12 @@ class Jobs(Protocol):
         """Replace the token of the per-job secret, if the secret exists."""
 
 
-def _phase(job: Mapping[str, Any]) -> str:
+def _phase(job: Mapping[str, Any]) -> tuple[str, str]:
     for condition in (job.get("status") or {}).get("conditions") or ():
         if condition.get("status") == "True" and condition.get("type") in ("Complete", "Failed"):
-            return SUCCEEDED if condition["type"] == "Complete" else FAILED
-    return RUNNING
+            phase = SUCCEEDED if condition["type"] == "Complete" else FAILED
+            return phase, str(condition.get("reason") or "")
+    return RUNNING, ""
 
 
 class KubeJobs:
@@ -194,7 +197,7 @@ class KubeJobs:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
         current = created or self.get(name)
-        if current is None or _phase(current) != RUNNING:
+        if current is None or _phase(current)[0] != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
@@ -221,15 +224,15 @@ class KubeJobs:
         job = self.get(name)
         if job is None:
             return None
-        phase = _phase(job)
+        phase, reason = _phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""))
-        return JobStatus(phase)
+                    return JobStatus(phase, str(terminated.get("message") or ""), reason)
+        return JobStatus(phase, reason=reason)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)

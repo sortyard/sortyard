@@ -1,0 +1,346 @@
+"""Metrics and traces the services export (OBS-010, OBS-012; SY-DEC-036 item 13).
+
+The deployment's observability stack reads two formats, and this module writes both on the
+standard library alone:
+
+- **metrics** in the Prometheus text exposition format (version 0.0.4), served at
+  `GET /metrics`: by the API on its own port, by the kernel on `SORTYARD_METRICS_PORT`. A scrape
+  needs network reach only, or the bearer token in `SORTYARD_METRICS_TOKEN` when one is set;
+- **traces** over OTLP/HTTP (JSON encoding) to `OTEL_EXPORTER_OTLP_ENDPOINT` (or
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full URL), the OpenTelemetry Collector's own
+  receiver, when one is set. Spans wait in a bounded outbox and are sent by one background
+  thread; a span that finds the outbox full, or a batch the collector refuses, is dropped and
+  counted (`sortyard_telemetry_spans_dropped_total`). Nothing waits on the collector.
+
+The ledger stays the record: these are projections of what the services already record, and
+nothing reads them back.
+"""
+
+from __future__ import annotations
+
+import collections
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import threading
+import urllib.request
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+#: Seconds: the time-in-state buckets run from a minute to a day, the request buckets from 5 ms.
+STATE_BUCKETS = (1.0, 10.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0, 21600.0, 86400.0)
+REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+OUTBOX = 5000  # spans waiting for the collector, at most
+BATCH = 256
+
+
+def _escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _labels(names: Sequence[str], values: Sequence[str], extra: str = "") -> str:
+    pairs = [f'{name}="{_escape(value)}"' for name, value in zip(names, values, strict=True)]
+    if extra:
+        pairs.append(extra)
+    return "{" + ",".join(pairs) + "}" if pairs else ""
+
+
+def _number(value: float) -> str:
+    if math.isinf(value):
+        return "+Inf"
+    return repr(int(value)) if float(value).is_integer() else repr(value)
+
+
+class Counter:
+    def __init__(self, name: str, help: str, labels: Sequence[str]) -> None:
+        self.name, self.help, self.labels = name, help, tuple(labels)
+        self._values: dict[tuple[str, ...], float] = {}
+        self._lock = threading.Lock()
+
+    def inc(self, amount: float = 1.0, **labels: str) -> None:
+        key = tuple(str(labels[name]) for name in self.labels)
+        with self._lock:
+            self._values[key] = self._values.get(key, 0.0) + amount
+
+    def value(self, **labels: str) -> float:
+        """The sum over every series whose labels include `labels`."""
+        with self._lock:
+            items = list(self._values.items())
+        return sum(v for key, v in items if _matches(self.labels, key, labels))
+
+    def render(self) -> list[str]:
+        lines = [f"# HELP {self.name} {self.help}", f"# TYPE {self.name} counter"]
+        with self._lock:
+            items = sorted(self._values.items())
+        lines += [f"{self.name}{_labels(self.labels, k)} {_number(v)}" for k, v in items]
+        return lines
+
+
+class Histogram:
+    def __init__(
+        self, name: str, help: str, labels: Sequence[str], buckets: Sequence[float]
+    ) -> None:
+        self.name, self.help, self.labels = name, help, tuple(labels)
+        self.buckets = (*sorted(buckets), math.inf)
+        # Per series: the count in each bucket (not cumulative), the sum.
+        self._values: dict[tuple[str, ...], tuple[list[int], list[float]]] = {}
+        self._lock = threading.Lock()
+
+    def observe(self, value: float, **labels: str) -> None:
+        key = tuple(str(labels[name]) for name in self.labels)
+        at = next(i for i, bound in enumerate(self.buckets) if value <= bound)
+        with self._lock:
+            counts, total = self._values.setdefault(key, ([0] * len(self.buckets), [0.0]))
+            counts[at] += 1
+            total[0] += value
+
+    def count(self, **labels: str) -> int:
+        with self._lock:
+            items = list(self._values.items())
+        return sum(sum(c) for key, (c, _) in items if _matches(self.labels, key, labels))
+
+    def sum(self, **labels: str) -> float:
+        with self._lock:
+            items = list(self._values.items())
+        return sum(s[0] for key, (_, s) in items if _matches(self.labels, key, labels))
+
+    def render(self) -> list[str]:
+        lines = [f"# HELP {self.name} {self.help}", f"# TYPE {self.name} histogram"]
+        with self._lock:
+            items = sorted((k, (list(c), s[0])) for k, (c, s) in self._values.items())
+        for key, (counts, total) in items:
+            running = 0
+            for bound, count in zip(self.buckets, counts, strict=True):
+                running += count
+                le = f'le="{_number(bound)}"'
+                lines.append(f"{self.name}_bucket{_labels(self.labels, key, le)} {running}")
+            lines.append(f"{self.name}_sum{_labels(self.labels, key)} {_number(total)}")
+            lines.append(f"{self.name}_count{_labels(self.labels, key)} {running}")
+        return lines
+
+
+def _matches(names: Sequence[str], key: Sequence[str], wanted: Mapping[str, str]) -> bool:
+    given = dict(zip(names, key, strict=True))
+    return all(given.get(name) == str(value) for name, value in wanted.items())
+
+
+class Registry:
+    """The metrics of one process, rendered together."""
+
+    def __init__(self) -> None:
+        self._metrics: dict[str, Counter | Histogram] = {}
+        self._lock = threading.Lock()
+
+    def counter(self, name: str, help: str, labels: Sequence[str] = ()) -> Counter:
+        with self._lock:
+            made = self._metrics.setdefault(name, Counter(name, help, labels))
+        assert isinstance(made, Counter) and made.labels == tuple(labels), name
+        return made
+
+    def histogram(
+        self, name: str, help: str, labels: Sequence[str], buckets: Sequence[float]
+    ) -> Histogram:
+        with self._lock:
+            made = self._metrics.setdefault(name, Histogram(name, help, labels, buckets))
+        assert isinstance(made, Histogram) and made.labels == tuple(labels), name
+        return made
+
+    def render(self) -> str:
+        with self._lock:
+            metrics = sorted(self._metrics.items())
+        return "".join(line + "\n" for _, metric in metrics for line in metric.render())
+
+
+def authorized(header: str | None, token: str | None) -> bool:
+    """A scrape is answered when no token is configured, or when it carries that token."""
+    if not token:
+        return True
+    return hmac.compare_digest((header or "").encode(), f"Bearer {token}".encode())
+
+
+def serve_metrics(
+    registry: Registry, host: str, port: int, token: str | None = None
+) -> ThreadingHTTPServer:
+    """Serve `GET /metrics` on a daemon thread; `shutdown()` the server to stop it."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] != "/metrics":
+                self.send_error(404)
+            elif not authorized(self.headers.get("Authorization"), token):
+                self.send_error(401)
+            else:
+                body = registry.render().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", CONTENT_TYPE)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="metrics", daemon=True).start()
+    return server
+
+
+# Traces.
+
+
+def trace_id(*parts: str) -> str:
+    """A W3C trace id (32 hex) fixed by its parts: an item's stays share one trace."""
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()[:32]
+
+
+def span_id(*parts: str) -> str:
+    return hashlib.sha256(("span\x00" + "\x00".join(parts)).encode()).hexdigest()[:16]
+
+
+def _nanos(moment: datetime) -> str:
+    return str(int(moment.timestamp() * 1_000_000) * 1000)
+
+
+def _attribute(key: str, value: Any) -> dict[str, Any]:
+    if isinstance(value, bool):
+        return {"key": key, "value": {"boolValue": value}}
+    if isinstance(value, int):
+        return {"key": key, "value": {"intValue": str(value)}}
+    return {"key": key, "value": {"stringValue": str(value)}}
+
+
+class Tracer:
+    """Finished spans of one service, held in a bounded outbox until `flush` sends them.
+
+    Without an endpoint the spans are kept (the newest `OUTBOX`) and never sent, which is how a
+    test reads them; with one, a daemon thread flushes every `interval` seconds."""
+
+    def __init__(
+        self,
+        service: str,
+        registry: Registry,
+        endpoint: str | None = None,
+        *,
+        interval: float = 5.0,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        self.service, self.endpoint = service, endpoint
+        self.headers = dict(headers or {})
+        self.outbox: collections.deque[dict[str, Any]] = collections.deque()
+        self._lock = threading.Lock()
+        self.dropped = registry.counter(
+            "sortyard_telemetry_spans_dropped_total",
+            "Spans not delivered to the collector: the outbox was full, or it refused them.",
+            ("service", "why"),
+        )
+        self.exported = registry.counter(
+            "sortyard_telemetry_spans_exported_total",
+            "Spans the collector accepted.",
+            ("service",),
+        )
+        if endpoint:
+            threading.Thread(target=self._run, args=(interval,), daemon=True).start()
+
+    @classmethod
+    def from_env(cls, service: str, registry: Registry, env: Mapping[str, str]) -> Tracer:
+        endpoint = env.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or None
+        if endpoint is None and env.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+            endpoint = env["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/") + "/v1/traces"
+        headers = dict(
+            pair.split("=", 1)
+            for pair in env.get("OTEL_EXPORTER_OTLP_HEADERS", "").split(",")
+            if "=" in pair
+        )
+        return cls(service, registry, endpoint, headers=headers)
+
+    def span(
+        self,
+        name: str,
+        *,
+        trace: str,
+        span: str,
+        start: datetime,
+        end: datetime,
+        attributes: Mapping[str, Any],
+        parent: str | None = None,
+        error: bool = False,
+    ) -> None:
+        record = {
+            "traceId": trace,
+            "spanId": span,
+            "name": name,
+            "kind": 1,  # SPAN_KIND_INTERNAL
+            "startTimeUnixNano": _nanos(start),
+            "endTimeUnixNano": _nanos(max(start, end)),
+            "attributes": [_attribute(k, v) for k, v in attributes.items() if v is not None],
+            "status": {"code": 2 if error else 1},
+        }
+        if parent:
+            record["parentSpanId"] = parent
+        with self._lock:
+            if len(self.outbox) >= OUTBOX:
+                self.outbox.popleft()
+                self.dropped.inc(service=self.service, why="outbox_full")
+            self.outbox.append(record)
+
+    def spans(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.outbox)
+
+    def payload(self, spans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """The OTLP ExportTraceServiceRequest (JSON encoding) of `spans`."""
+        resource = {"attributes": [_attribute("service.name", self.service)]}
+        scope = {"name": "sortyard", "version": _version()}
+        return {
+            "resourceSpans": [
+                {"resource": resource, "scopeSpans": [{"scope": scope, "spans": list(spans)}]}
+            ]
+        }
+
+    def flush(self) -> None:
+        if not self.endpoint:
+            return
+        while True:
+            with self._lock:
+                batch = [self.outbox.popleft() for _ in range(min(BATCH, len(self.outbox)))]
+            if not batch:
+                return
+            body = json.dumps(self.payload(batch)).encode()
+            request = urllib.request.Request(
+                self.endpoint,
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", **self.headers},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=10) as reply:
+                    reply.read()
+                self.exported.inc(len(batch), service=self.service)
+            except OSError as error:
+                log.warning("trace export to %s failed: %s", self.endpoint, error)
+                self.dropped.inc(len(batch), service=self.service, why="export_failed")
+                return
+
+    def _run(self, interval: float) -> None:
+        event = threading.Event()
+        while not event.wait(interval):
+            self.flush()
+
+
+def _version() -> str:
+    from sortyard import __version__
+
+    return __version__
+
+
+def metrics_token(env: Mapping[str, str] = os.environ) -> str | None:
+    return env.get("SORTYARD_METRICS_TOKEN") or None
