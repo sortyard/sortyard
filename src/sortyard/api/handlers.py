@@ -1473,11 +1473,31 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(row["detail"] or {}))),
+            "detail": _masked(_named(_shown(_unreviewed(row["detail"] or {})))),
         }
         for row in rows
     ]
     return Reply(200, {"items": runs})
+
+
+# What a reviewer wrote of what it looked at: an approve's `checked` and a review's `evidence`
+# (a verify report's too, wherever its detail holds it), and the review verdict that carries
+# them. getItem and getItemTimeline return the verdict as the chain view shows it
+# (`_verdict_shown`); a stay's detail in listItemRuns withholds it, as it does a worker's prose.
+REVIEWED = frozenset({"checked", "evidence"})
+
+
+def _unreviewed(value: Any) -> Any:
+    """`value` (a stored detail) without `REVIEWED` and an object `verdict`, at any depth."""
+    if isinstance(value, dict):
+        return {
+            key: _unreviewed(inner)
+            for key, inner in value.items()
+            if key not in REVIEWED and not (key == "verdict" and isinstance(inner, dict))
+        }
+    if isinstance(value, list):
+        return [_unreviewed(inner) for inner in value]
+    return value
 
 
 _ITEM = (

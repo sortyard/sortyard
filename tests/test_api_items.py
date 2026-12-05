@@ -132,6 +132,9 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
         )
     assert runs[2]["verdict"] == found and runs[4]["verdict"] == reviewed
     assert "verdict" not in (runs[5] or {})
+    # listItemRuns withholds it: a stay's detail never shows what a reviewer wrote of its review.
+    shown_runs = api.ws("GET", "/items/R/runs", "viewer").body["items"]
+    assert [run["detail"].get("verdict") for run in shown_runs] == [None] * 5
     item = api.ws("GET", "/items/R", "viewer")
     assert item.status == 200, item.body
     assert item.body["review_verdict"] == reviewed_shown and "verdict" not in item.body["detail"]
