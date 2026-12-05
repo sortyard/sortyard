@@ -85,6 +85,56 @@ def roles_with(api, capability):
             if op.get("x-sortyard-capability") == capability for r in op["x-sortyard-roles"]}
 
 
+IDEMPOTENCY = "x-sortyard-idempotency"
+# What a replayed POST does (NOTES.md, "Idempotency of POST operations").
+REPLAYS = {"returns-existing", "refused", "converges", "repeats"}
+
+
+def replay_problems(replay, status, responses):
+    """Why a replay mode and the status it answers disagree, or []."""
+    problems = []
+    if replay not in REPLAYS:
+        problems.append(f"replay {replay!r} is not one of {sorted(REPLAYS)}")
+    if status not in responses:
+        problems.append(f"the replay status {status!r} is not a declared response")
+    if replay == "refused" and status != "409":
+        problems.append("a refused replay answers 409")
+    if replay in REPLAYS - {"refused"} and not str(status).startswith("2"):
+        problems.append(f"a {replay} replay is accepted: it answers a 2xx status, not {status!r}")
+    return problems
+
+
+def idempotency_problems(op):
+    """Why an operation's idempotency declaration falls short, or [] when it is whole."""
+    declared = op.get(IDEMPOTENCY)
+    if declared is None:
+        return [f"no {IDEMPOTENCY}"]
+    if not isinstance(declared, dict) or not (
+        {"replay", "key", "status"} <= set(declared) <= {"replay", "key", "status", "by_state"}
+    ):
+        return [f"{IDEMPOTENCY} is exactly {{replay, key, status}} (and optionally by_state)"]
+    problems = []
+    replay, key, status = declared["replay"], declared["key"], declared["status"]
+    problems += replay_problems(replay, status, op.get("responses", {}))
+    if replay == "repeats" and key is not None:
+        problems.append("a repeating POST has no key (key: null)")
+    if replay != "repeats" and not (isinstance(key, str) and key.strip()):
+        problems.append("the key a replay is known by is named")
+    # by_state: a body `state` whose replay answers otherwise, with its own replay and status.
+    by_state = declared.get("by_state", {})
+    if not isinstance(by_state, dict) or (not by_state and "by_state" in declared):
+        return [*problems, "by_state maps a body `state` to {replay, status}"]
+    for state, case in by_state.items():
+        if not isinstance(case, dict) or set(case) != {"replay", "status"}:
+            problems.append(f"by_state[{state!r}] is exactly {{replay, status}}")
+        elif case["replay"] == "repeats":
+            problems.append(f"by_state[{state!r}]: a keyed operation does not repeat")
+        else:
+            problems += [f"by_state[{state!r}]: {p}" for p in
+                         replay_problems(case["replay"], case["status"], op.get("responses", {}))]
+    return problems
+
+
 class SpecStructureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -132,6 +182,30 @@ class SpecStructureTest(unittest.TestCase):
         ) if ids]
         if problems:
             self.fail("\n".join(problems))
+
+    def test_every_post_declares_its_idempotency(self):
+        # SY-DEC-036 API-first rule 5: a POST states what a replayed request does (NOTES.md).
+        problems = [f"{op['operationId']}: {problem}" for _, method, op in self.ops
+                    if method == "post" for problem in idempotency_problems(op)]
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_a_post_without_idempotency_is_refused(self):
+        post = next(op for _, method, op in self.ops if method == "post")
+        bare = {k: v for k, v in post.items() if k != IDEMPOTENCY}
+        self.assertEqual(idempotency_problems(bare), [f"no {IDEMPOTENCY}"])
+        for broken in ({"replay": "maybe", "key": "x", "status": "409"},
+                       {"replay": "refused", "key": None, "status": "409"},
+                       {"replay": "repeats", "key": "x", "status": "201"},
+                       {"replay": "refused", "key": "x", "status": "418"},
+                       {"replay": "refused", "key": "x"},
+                       {"replay": "converges", "key": "x", "status": "409"},
+                       {"replay": "returns-existing", "key": "x", "status": "409"},
+                       {"replay": "refused", "key": "x", "status": "409",
+                        "by_state": {"s": {"replay": "converges", "status": "409"}}},
+                       {"replay": "refused", "key": "x", "status": "409", "by_state": {}}):
+            with self.subTest(declared=broken):
+                self.assertTrue(idempotency_problems(dict(post, **{IDEMPOTENCY: broken})))
 
     def test_every_domain_schema_is_served(self):
         # Resource shapes are the frozen §3 schemas, referenced, never re-declared. Embedded
