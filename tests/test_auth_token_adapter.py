@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from sortyard.auth import AuthRefused, NotInteractive
+from sortyard.auth import AuthRefused, NotInteractive, signature
 from sortyard.auth.token import (
     EXPIRED,
     FIREBASE_JWKS_URL,
@@ -565,6 +565,37 @@ def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -
     for exp in (10**400, 1e300, -1e300):
         assert refused(provider, issuer.sign(claims(exp=exp))) == "malformed"
     assert refused(provider, issuer.sign(claims(auth_time=1e300))) == "malformed"
+    # Nested past the JSON parser's depth, yet short enough to be read: still refused.
+    shallow = b64(b"[" * 5_000 + b"]" * 5_000)
+    assert len(f"{head}.{shallow}.AAAA") <= signature.MAX_TOKEN_LENGTH
+    assert refused(provider, f"{head}.{shallow}.AAAA") == "malformed"
+
+
+def test_an_oversized_credential_is_refused_before_it_is_split_or_decoded(
+    issuer: Issuer, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = adapter(issuer, clock)
+    token = issuer.sign(claims())
+    decoded: list[str] = []
+    real = signature.b64url_decode
+
+    def counting(text: str) -> bytes:
+        decoded.append(text)
+        return real(text)
+
+    monkeypatch.setattr(signature, "b64url_decode", counting)
+    head, body, sig = token.split(".")
+    for big in (
+        f"{head}.{body}{'A' * signature.MAX_TOKEN_LENGTH}.{sig}",
+        "." * (signature.MAX_TOKEN_LENGTH + 1),
+        "Bearer " + " " * (signature.MAX_TOKEN_LENGTH * 4) + token,
+    ):
+        assert refused(provider, big) == "malformed"
+    assert decoded == []
+    with pytest.raises(AuthRefused):
+        signature.parse("A" * (signature.MAX_TOKEN_LENGTH + 1))
+    assert decoded == []
+    assert provider.complete(token).principal.subject == "user-1"
 
 
 def test_the_signature_segment_is_strict_base64url(issuer: Issuer, clock: Clock) -> None:

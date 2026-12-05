@@ -34,6 +34,10 @@ _CURVES: dict[str, tuple[str, ec.EllipticCurve, int]] = {
 }
 # RFC 7518 3.3 and 3.5: an RSA key of 2048 bits or more for RS* and PS*.
 MIN_RSA_BITS = 2048
+# The longest compact JWS read, in characters: refused by length before it is split or any part
+# decoded, so a credential of any size costs no more than this to refuse. A provider's token,
+# even one listing many groups, is a few kilobytes; HTTP servers cap a whole header near 8-16 KiB.
+MAX_TOKEN_LENGTH = 16384
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 SUPPORTED = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
@@ -77,8 +81,13 @@ def _json_object(raw: bytes, what: str) -> dict[str, Any]:
 
 
 def parse(token: str) -> Token:
-    """Split and decode a compact JWS; verifies nothing."""
-    parts = token.split(".") if isinstance(token, str) else []
+    """Split and decode a compact JWS; verifies nothing. A token longer than
+    `MAX_TOKEN_LENGTH`, or of other than three parts, is refused before any part is decoded."""
+    if not isinstance(token, str):
+        raise AuthRefused("malformed", "not a compact JWS (three dot-separated parts)")
+    if len(token) > MAX_TOKEN_LENGTH:
+        raise AuthRefused("malformed", f"the token is longer than {MAX_TOKEN_LENGTH} characters")
+    parts = token.split(".", 3)
     if len(parts) != 3:
         raise AuthRefused("malformed", "not a compact JWS (three dot-separated parts)")
     try:

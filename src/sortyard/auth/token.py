@@ -1199,6 +1199,10 @@ class TokenVerifyingProvider:
 
     def complete(self, presented: str) -> Assertion:
         config = self.config
+        # Bounded before it is copied, stripped or split: a credential of any size is refused
+        # at the cost of reading its length (the prefix and surrounding blanks allowed for).
+        if not isinstance(presented, str) or len(presented) > signature.MAX_TOKEN_LENGTH + 64:
+            raise AuthRefused("malformed", "the credential is not a token of a readable size")
         token = signature.parse(presented.removeprefix("Bearer ").strip())
         alg = token.header.get("alg")
         if not isinstance(alg, str) or alg not in config.algorithms:
