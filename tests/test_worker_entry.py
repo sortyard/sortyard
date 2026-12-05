@@ -1458,6 +1458,32 @@ def test_an_ended_writer_s_stream_ends_only_once_what_it_left_queued_is_read() -
     assert events[-2:] == [("s0", b"VALUE"), ("s0", b"<end>")], events
 
 
+def test_many_writers_at_once_are_looked_at_a_bounded_number_of_times_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new writer never makes every writer still tracked be looked at: with many processes
+    writing at once the looks grow with their number, not its square, and the ones that ended
+    are still dropped (SY-REVIEW-VERDICT-RECORDED)."""
+    looked: list[int] = []
+    alive = set(range(1, 2001))
+
+    def _ended(pid: int) -> bool:
+        looked.append(pid)
+        return pid not in alive
+
+    monkeypatch.setattr(entry, "_ended", _ended)
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with ours, theirs:
+        writers = entry._Writers(io.BytesIO, ours)
+        for pid in range(1, 2001):
+            writers.write((pid,), b"x")
+        assert len(looked) <= 4 * 2000, len(looked)
+        alive.clear()
+        for pid in range(2001, 3002):  # half as many again as are tracked: they are looked at
+            writers.write((pid,), b"x")
+        assert set(writers.streams) <= {(pid,) for pid in range(2001, 3002)}, len(writers.streams)
+
+
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
     printed = _Printed()
     log = entry._Log(["SECRET-VALUE-0123456789"], False, printed)

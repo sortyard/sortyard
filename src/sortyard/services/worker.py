@@ -2184,14 +2184,19 @@ class _Writers:
     """The stream of each process that writes to `sock` (made by `make`), each piece read to its
     writer's. A process that has exited has its stream ended (its `end`, else its `flush`) once
     everything it wrote has been read: what was queued when it was seen gone holds all of it.
-    Only the streams of processes still writing are kept, not one for every process that ever
-    wrote, so a command that runs many short processes does not grow what is held without end."""
+    Only the streams of processes still writing, and of at most as many again that ended since the
+    last look, are kept, so a command that runs many short processes does not grow what is held
+    without end; each new writer costs a bounded share of a look, so many at once cost no more."""
 
     def __init__(self, make: Callable[[], Any], sock: socket.socket) -> None:
         self._make, self._sock = make, sock
         self.streams: dict[tuple[int, ...], Any] = {}
         self._ending: dict[tuple[int, ...], int] = {}  # writer: bytes read once all of it is
         self._read = 0
+        # New writers seen since the tracked ones were last looked at: they are looked at again
+        # only once these reach half of those tracked, so each new writer costs a bounded share
+        # of a look, never a look at every writer still tracked, however many run at once.
+        self._new = 0
 
     def write(self, writer: tuple[int, ...], data: bytes) -> None:
         # Counted first: this piece is already off the socket, so what is queued, read when a
@@ -2199,14 +2204,20 @@ class _Writers:
         # would be ended this many bytes before the rest of what it wrote is read.
         self._read += len(data)
         if writer not in self.streams:
-            self._look()  # a new writer: the ones before may have ended
+            self._new += 1
+            if 2 * self._new >= len(self.streams):
+                self._new = 0
+                self._look()  # new writers: the ones before may have ended
             self.streams[writer] = self._make()
         self.streams[writer].write(data)
-        for ended, mark in list(self._ending.items()):
-            if self._read >= mark:
-                del self._ending[ended]
-                stream = self.streams.pop(ended)
-                getattr(stream, "end", stream.flush)()
+        # Marks are given as `_read` grows, so the writers ending are in the order they end in.
+        while self._ending:
+            ended, mark = next(iter(self._ending.items()))
+            if self._read < mark:
+                break
+            del self._ending[ended]
+            stream = self.streams.pop(ended)
+            getattr(stream, "end", stream.flush)()
 
     def _look(self) -> None:
         gone = [
