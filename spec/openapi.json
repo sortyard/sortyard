@@ -352,7 +352,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Only a filer token renews: it is exchanged for a fresh token of the same role binding with the lifetime --issue-operator-token gives by default (12 hours, and at most the server's SORTYARD_API_TOKEN_TTL_SECONDS), and the presented token is revoked in the same transaction, so it stops working at once. Any other role is refused (403); a revoked or expired token, or one whose binding is gone or disabled, is 401; one whose binding now grants another role is refused as that role (403). Like getSession it lives outside /v1/workspaces/{workspace_id}. Answers the new bearer token and its expiry, and nothing else secret; the token is returned once.",
+        "description": "Only a filer token renews: it is exchanged for a fresh token of the same role binding with the lifetime --issue-operator-token gives by default (12 hours, and at most the server's SORTYARD_API_TOKEN_TTL_SECONDS), and the presented token is not revoked: copies of one token are shared through the credential store, so it stays valid until its own expiry and no holder is stranded by another's renewal (SY-DEC-035); a token revoked outright, and expiry itself, still end it at once. Any other role is refused (403); a revoked or expired token, or one whose binding is gone or disabled, is 401; one whose binding now grants another role is refused as that role (403). Like getSession it lives outside /v1/workspaces/{workspace_id}. Answers the new bearer token and its expiry, and nothing else secret; the token is returned once.",
         "responses": {
           "201": {
             "description": "Created",
@@ -18399,10 +18399,9 @@
           "in": "path",
           "required": true,
           "schema": {
-            "type": "string",
-            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+            "type": "string"
           },
-          "description": "The credential's name within its kind: 1-40 lower-case letters, digits or inner dashes."
+          "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name addresses the same credential. A name with no letters or digits is refused."
         }
       ],
       "put": {
@@ -18835,7 +18834,7 @@
                 "properties": {
                   "name": {
                     "type": "string",
-                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name writes the same credential. A name with no letters or digits is refused.",
                     "x-sortyard-api-defined": true
                   }
                 }
@@ -19229,7 +19228,7 @@
                 "properties": {
                   "name": {
                     "type": "string",
-                    "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$",
+                    "description": "The credential's name as typed: it is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), so any spelling of a name writes the same credential. A name with no letters or digits is refused.",
                     "x-sortyard-api-defined": true
                   }
                 }
