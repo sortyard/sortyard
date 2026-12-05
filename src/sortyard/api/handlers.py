@@ -32,7 +32,7 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
-from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.kernel.item import INPUT_SIGNAL, REVIEWING, VERDICTS, workflow_id
 from sortyard.lane.mask import masked
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
@@ -1504,10 +1504,19 @@ _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
     "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
-    # The verdict of the item's last closed review, kept on that reviewing stay's run.
-    "       (SELECT v.detail -> 'verdict' FROM sortyard.item_run AS v"
+    # The verdict of the item's last closed review, kept on that reviewing stay's run: the last
+    # reviewing stay left with a verdict outcome (the Event of the run it went on to says which),
+    # whether or not its verdict was kept. One withheld (from a worker that redacts nothing)
+    # leaves none, so an earlier review's verdict is never shown as the latest.
+    "       (SELECT CASE WHEN jsonb_typeof(v.detail -> 'verdict') = 'object'"
+    "                    THEN v.detail -> 'verdict' END"
+    "          FROM sortyard.item_run AS v"
+    "          JOIN sortyard.item_run AS n ON (n.workspace_id, n.item_id, n.sequence)"
+    "            = (v.workspace_id, v.item_id, v.sequence + 1)"
+    "          JOIN sortyard.event AS e ON e.id = n.event_id"
     "         WHERE (v.workspace_id, v.item_id) = (i.workspace_id, i.id)"
-    "           AND jsonb_typeof(v.detail -> 'verdict') = 'object'"
+    f"          AND v.state = '{REVIEWING}' AND n.from_state = '{REVIEWING}'"
+    f"          AND e.doc -> 'facts' ->> 'outcome' IN {tuple(VERDICTS)!r}"
     "         ORDER BY v.sequence DESC LIMIT 1) AS review_verdict,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"

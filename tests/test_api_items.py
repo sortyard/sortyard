@@ -145,3 +145,7 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
     again = api.ws("GET", "/items/R/timeline", "viewer").body["items"]
     assert [e["facts"].get("verdict") for e in again][4] == reviewed_shown
+    # A later review that closed with findings but whose verdict was not kept (its worker
+    # redacts nothing) leaves getItem with no verdict: the earlier one is not the latest.
+    enter(ledger, "R", 7, "fixing", "reviewing", at[5], outcome="findings")
+    assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] is None
