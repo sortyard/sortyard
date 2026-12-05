@@ -4,7 +4,9 @@ Two shapes are read:
 
 - current (`thread.started`, `turn.completed`, ...): each `{"type":"turn.completed","usage":
   {"input_tokens":..., "cached_input_tokens":..., "output_tokens":...}}` is one turn's usage,
-  and the turns are summed;
+  and the turns are summed. The worker keeps only the end of a long output: the turns are all
+  there only when `thread.started`, Codex's first event, is. Turns without it are a cut
+  output, whose sum would be a part of the stay's usage: unreadable, not recorded as the whole;
 - earlier (`{"id":..., "msg":{"type":"token_count","info":{"total_token_usage":{...}}}}`): the
   running total, of which the last is read.
 
@@ -69,6 +71,10 @@ class CodexParser:
             None,
         )
         turns = [e for e in events if e.get("type") == "turn.completed" and "usage" in e]
+        if turns and not any(e.get("type") == "thread.started" for e in events):
+            raise UsageUnreadable(
+                "the output was cut before its first turn: not every turn is there"
+            )
         if turns:
             totals = [0, 0, 0, 0]
             for turn in turns:

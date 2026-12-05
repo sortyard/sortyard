@@ -754,8 +754,23 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             "reason": f"WorkerError: the agent command exited {status[:40]}",
         }
         return _with_usage(failed, brief, status, answer, seconds)
-    result = _report(brief, work, state, record, status, _answered(answer))
+    # Only a review's verdict and a fix's stuck line are read from the CLI's final message: a
+    # build reads nothing from its answer, so nothing in it can keep its commits from a push.
+    said = _answered(answer) if brief.get("mode") in ("review", "fix") else answer
+    try:
+        result = _report(brief, work, state, record, status, said)
+    except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
+        result = {"outcome": FAILED, "reason": _reason(error)}
     return _with_usage(result, brief, status, answer, seconds)
+
+
+def _reason(error: BaseException) -> str:
+    """The reason of a failed result: the error, with the token scrubbed out of it."""
+    try:
+        token = _token()
+    except OSError:
+        token = ""
+    return scrub(f"{type(error).__name__}: {error}", token)[:500]
 
 
 def _answered(answer: str) -> str:
@@ -763,11 +778,12 @@ def _answered(answer: str) -> str:
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
     usage is read from the whole output; the verdict or stuck line from the answer. JSON lines
-    end at a newline only: a JSON string may hold U+2028 or another line separator as it is."""
+    end at a newline only: a JSON string may hold U+2028 or another line separator as it is.
+    A line nested too deep to decode is not JSON (`RecursionError`), as a line that fails to is."""
     lines = [line for line in answer.split("\n") if line.strip()]
     try:
         last = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return answer
     if not isinstance(last, Mapping):
         return answer
@@ -783,7 +799,7 @@ def _answered(answer: str) -> str:
     for line in reversed(lines):  # Codex exec --json: its last agent message
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, Mapping):
             continue
@@ -894,11 +910,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run = clone if step == ["clone"] else push
             result = run(brief, work, pathlib.Path(os.environ[STATE_ENV]))
     except Exception as error:
-        try:
-            token = _token()
-        except OSError:
-            token = ""
-        reason = scrub(f"{type(error).__name__}: {error}", token)[:500]
+        reason = _reason(error)
         if step == ["agent"] and WORK_ENV in os.environ:
             # The agent never ran: leave an unsealed sentinel, so that `push` does not wait
             # for it and reports a failed result.

@@ -13,14 +13,16 @@ from sortyard.usage.ports import UsageUnreadable
 def objects(stdout: str) -> Iterator[dict[str, Any]]:
     """Each line of `stdout` that is one JSON object, in order; other lines are skipped. Lines
     end at a newline only (JSON lines): a JSON string may hold any other line separator
-    (U+2028, U+0085, a form feed) as it is, which `str.splitlines` would split it at."""
+    (U+2028, U+0085, a form feed) as it is, which `str.splitlines` would split it at. A line
+    nested too deep to decode (`RecursionError`) is skipped like any other line that is not
+    JSON: it does not lose the usage the other lines give."""
     for line in stdout.split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             found = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(found, dict):
             yield found

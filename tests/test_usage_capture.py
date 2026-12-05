@@ -310,6 +310,7 @@ def test_a_duration_that_is_not_finite_gives_no_wall_time_and_usage_is_plain_jso
 
 def test_codex_cache_writes_are_kept_and_its_default_zero_usage_is_none() -> None:
     turn = (
+        '{"type":"thread.started","thread_id":"t"}\n'
         '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":600,'
         '"cache_write_input_tokens":300,"output_tokens":50}}'
     )
@@ -321,6 +322,7 @@ def test_codex_cache_writes_are_kept_and_its_default_zero_usage_is_none() -> Non
         300,
     )
     zero = (
+        '{"type":"thread.started","thread_id":"t"}\n'
         '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,'
         '"cache_write_input_tokens":0,"output_tokens":0}}'
     )
@@ -424,3 +426,46 @@ def test_a_failed_job_with_usage_ends_the_stay_as_an_owner_that_failed_keeping_i
     left = [event for event in fakes.events if event.get("from_state") == "building"]
     assert left[0]["cause"] == "owner-failed" and left[0]["outcome"] is None
     assert left[0]["left_detail"] == {"usage": usage}  # kept on the failed building run
+
+
+def test_codex_turns_cut_from_the_start_of_the_output_are_no_usage_not_a_part_of_it() -> None:
+    """The worker keeps only the end of a long output: turns with no `thread.started` before
+    them are a part of the stay's usage, which is not recorded as the whole."""
+    whole = fixture("codex/exec-0.172.0.jsonl")
+    cut = whole[whole.index('{"type":"turn.started"}', whole.index("turn.completed")) :]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", cut, 0)
+    assert capture("codex", cut, 0) is None
+    assert capture("codex", whole, 0) is not None
+
+
+def test_a_line_nested_too_deep_neither_loses_usage_nor_fails_a_build(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep = "[" * 100_000 + "]" * 100_000
+    nested = '{"a":' + deep + "}"
+    output = fixture("claude/api-key-2.1.331.jsonl").rstrip("\n") + "\n" + nested
+    assert ClaudeCodeParser().parse("claude", output, 0) is not None
+    assert worker._answered(nested) == nested
+    # A build reads nothing from its answer: its commits are pushed whatever its last line is.
+    work, state = _sealed_stay(tmp_path, "0", output)
+    pushed = {"outcome": "built", "head": HEAD}
+    monkeypatch.setattr(worker, "_report", lambda *args: dict(pushed, whole=args[-1] == output))
+    monkeypatch.setattr(worker, "_answered", lambda answer: pytest.fail("read in a build"))
+    brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "claude"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == "built" and result["whole"]
+    assert result["usage"]["output_tokens"]
+
+
+def test_a_review_whose_verdict_cannot_be_read_fails_keeping_its_usage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = CLAUDE_REVIEW.replace("approve", "maybe")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    brief = {"mode": "review", "branch": "b", "clone_url": "file:///x", "provider": "claude"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED
+    assert result["reason"].startswith("WorkerError: ")
+    assert result["usage"]["output_tokens"] == 20
