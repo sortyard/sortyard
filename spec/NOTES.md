@@ -201,3 +201,23 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `files` (`setCredential`): a named credential's files, file name to value, exactly the file names of its kind (`CLAUDE_CODE_OAUTH_TOKEN`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). The value goes to the credential store (`sortyard.secrets`) only and is never read back or stored by the API.
 - `name` (`startCodexSignIn`, `startClaudeSignIn`): the named credential a sign-in writes, `byos/codex/<name>` or `byos/claude/<name>` in the credential store (owner intent I106: a kind holds any number of named credentials); the name as typed is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), and a name with no letters or digits is refused; default `default`. Credentials live in the credential store, not in a §3 object.
 - `code` (`submitClaudeSignIn`): the authorize code Claude shows once the person signed in at the sign-in's `authorize_url`. It is handed to the sign-in Job and is neither stored nor answered.
+
+## Idempotency of `POST` operations (`x-sortyard-idempotency`)
+
+Every `POST` operation states what a replayed request does (SY-DEC-036 API-first rule 5),
+as `x-sortyard-idempotency: {replay, key, status}`; `spec/test_openapi.py` refuses a `POST`
+without it, and `tests/test_api_contract.py` replays every implemented one and holds it to
+what it states. `key` is what makes two requests the same request; `status` is the status
+the replay answers, one the operation declares. `replay` is one of:
+
+- `returns-original`: the ledger pattern. The same key with the same body changes nothing
+  and answers `status` (200) with the stored result; the same key with another body is
+  refused (409, `different`). `admitItem`, `createBacklogEntry`, `admitBacklogEntry`.
+- `refused`: the Job-launch pattern. The first request's effect is keyed (a client-supplied
+  `id`, a state the path's object moves out of, one flow in flight); a replay finds it and is
+  refused (409) with nothing changed, so a client that lost the first response reads the
+  object rather than retrying.
+- `converges`: the request sets an outcome rather than stepping towards one. A replay is
+  accepted (`status`) and leaves the object as the first request left it.
+- `repeats`: no key (`key: null`). Every request is a new effect (a token, a request to an
+  item's workflow, a landing instruction, a run); a client retries only what it is willing to have twice.

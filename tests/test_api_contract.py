@@ -445,6 +445,31 @@ def test_the_scenario_covers_every_routed_operation() -> None:
     assert {op for op, _, _ in SCENARIO} == set(permissions.OPERATIONS)
 
 
+def check_replay(api: Api, op_id: str, role: str, path: str, body: Any, first: Response) -> None:
+    """A POST, replayed, does what its x-sortyard-idempotency states (spec/NOTES.md)."""
+    method, _, op = SPEC_OPS[op_id]
+    if method != "POST":
+        return
+    declared = op["x-sortyard-idempotency"]
+    again = api.call(method, path, role, body)
+    check_response(op_id, again)
+    assert str(again.status) == declared["status"], (op_id, declared, again.status, again.body)
+    replay = declared["replay"]
+    if replay == "refused":
+        # Refused with its reason, and nothing changed: the object is as the first call left it.
+        assert again.body.get("reason_code"), (op_id, again.body)
+    elif replay == "returns-original":
+        assert again.body == first.body, (op_id, first.body, again.body)
+    elif replay == "converges":
+        # The same object, as the first call left it (only the time it was last written moves).
+        def settled(doc: Any) -> Any:
+            return {k: v for k, v in doc.items() if k != "updated_at"}
+
+        assert settled(again.body) == settled(first.body), (op_id, first.body, again.body)
+    else:  # repeats: a new effect each time
+        assert again.status == first.status and again.body != first.body, (op_id, again.body)
+
+
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     flow = claude = ""
@@ -463,6 +488,7 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         r = api.call(method, path, role, body)
         assert r.status == expect, (op_id, r.status, r.body)
         check_response(op_id, r)
+        check_replay(api, op_id, role, path, body, r)
         if op_id == "startCodexSignIn":
             flow = r.body["flow_id"]
         if op_id == "startClaudeSignIn":
@@ -487,6 +513,7 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         r = api.call(method, path, "admin", BODIES.get(op_id))
         assert r.status == 200, (op_id, r.status, r.body)
         check_response(op_id, r)
+        check_replay(api, op_id, "admin", path, BODIES.get(op_id), r)
     # The entry the loop admits is dropped by then: admit one of its own.
     fresh = {**BODIES["createBacklogEntry"], "id": "bl-in"}
     created = api.ws("POST", "/backlog", "operator", fresh)
@@ -494,6 +521,14 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     admitted = api.ws("POST", "/backlog/bl-in/admit", "operator", BODIES["admitBacklogEntry"])
     assert admitted.status == 201, admitted.body
     check_response("admitBacklogEntry", admitted)
+    check_replay(
+        api,
+        "admitBacklogEntry",
+        "operator",
+        f"/v1/workspaces/{WS}/backlog/bl-in/admit",
+        BODIES["admitBacklogEntry"],
+        admitted,
+    )
     # The landing needs a task that reached merging, on its own chain.
     api.insert("task", task("task-m", state="todo", lane_id="lane-m"))
     api.insert(
@@ -529,6 +564,14 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     )
     assert landing.status == 202, landing.body
     check_response("instructIntegrator", landing)
+    check_replay(
+        api,
+        "instructIntegrator",
+        "conductor",
+        f"/v1/workspaces/{WS}/integrators/integrator-default/landings",
+        {"task_id": "task-m", "chain_id": chain.body["id"]},
+        landing,
+    )
 
 
 @requires_postgres

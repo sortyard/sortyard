@@ -392,6 +392,11 @@
         "x-sortyard-roles": [
           "filer"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
         "security": [
           {
             "operatorSession": [
@@ -525,7 +530,12 @@
         ],
         "x-sortyard-roles": [
           "admin"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}": {
@@ -810,7 +820,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/projects/{project_id}": {
@@ -1046,7 +1061,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the project the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/projects/{project_id}/archetype-upgrade": {
@@ -1135,7 +1155,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the project the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/repos": {
@@ -1303,7 +1328,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/repos/{repo_id}": {
@@ -1700,6 +1730,11 @@
           "sensor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.create",
         "x-sortyard-mcp-tool": "create_task"
       }
@@ -1921,6 +1956,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.groom",
         "x-sortyard-mcp-tool": "mark_task_ready"
       }
@@ -2009,6 +2049,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.claim",
         "x-sortyard-mcp-tool": "claim_task"
       }
@@ -2095,6 +2140,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the task the path names and the body's `state` and `stage`",
+          "status": "200"
+        },
         "x-sortyard-capability": "task.advance",
         "x-sortyard-mcp-tool": "advance_task"
       }
@@ -2183,6 +2233,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.hand_back",
         "x-sortyard-mcp-tool": "hand_back_task"
       }
@@ -2284,6 +2339,11 @@
           "conductor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.block",
         "x-sortyard-mcp-tool": "block_task"
       }
@@ -2386,6 +2446,11 @@
           "conductor",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.block",
         "x-sortyard-mcp-tool": "unblock_task"
       }
@@ -2476,6 +2541,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.cancel"
       }
     },
@@ -2566,6 +2636,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the task the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "task.requeue"
       }
     },
@@ -2672,6 +2747,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the task the path names and the body's sequence",
+          "status": "201"
+        },
         "x-sortyard-capability": "sequence.edit",
         "x-sortyard-mcp-tool": "resequence_task"
       }
@@ -2948,6 +3028,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "milestone.edit",
         "x-sortyard-mcp-tool": "create_milestone"
       }
@@ -3203,6 +3288,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the milestone the path names and the body's sequence",
+          "status": "201"
+        },
         "x-sortyard-capability": "sequence.edit",
         "x-sortyard-mcp-tool": "resequence_milestone"
       }
@@ -3563,6 +3653,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.create",
         "x-sortyard-mcp-tool": "create_decision"
       }
@@ -3727,6 +3822,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the decision the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.answer"
       }
     },
@@ -3786,6 +3886,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the decision the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "decision.default",
         "x-sortyard-mcp-tool": "apply_decision_default"
       }
@@ -4055,6 +4160,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.advance",
         "x-sortyard-mcp-tool": "advance_chain"
       }
@@ -4146,6 +4256,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.requeue"
       }
     },
@@ -4236,6 +4351,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the chain the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "chain.cancel"
       }
     },
@@ -4402,6 +4522,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "stage_run.launch",
         "x-sortyard-mcp-tool": "create_stage_run"
       }
@@ -4651,6 +4776,11 @@
         "x-sortyard-roles": [
           "build-worker"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the stage run the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "stage_run.submit",
         "x-sortyard-mcp-tool": "submit_stage_result"
       }
@@ -4817,6 +4947,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.open",
         "x-sortyard-mcp-tool": "create_escalation"
       }
@@ -4965,6 +5100,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the escalation the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.repair",
         "x-sortyard-mcp-tool": "record_escalation_repair_attempt"
       }
@@ -5064,6 +5204,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the escalation the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "escalation.resolve",
         "x-sortyard-mcp-tool": "resolve_escalation"
       }
@@ -5231,6 +5376,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "binding.compute",
         "x-sortyard-mcp-tool": "create_execution_binding"
       }
@@ -5480,6 +5630,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "grooming.schedule",
         "x-sortyard-mcp-tool": "create_grooming_pass"
       }
@@ -5665,6 +5820,11 @@
         "x-sortyard-roles": [
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the grooming pass the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "grooming.report",
         "x-sortyard-mcp-tool": "submit_grooming_pass_result"
       }
@@ -5831,6 +5991,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "self_heal.open",
         "x-sortyard-mcp-tool": "create_self_heal"
       }
@@ -6148,6 +6313,11 @@
           "conductor",
           "sensor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.file",
         "x-sortyard-mcp-tool": "file_finding"
       }
@@ -6365,6 +6535,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the alert the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.triage"
       }
     },
@@ -6452,6 +6627,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the alert the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "finding.triage"
       }
     },
@@ -6727,6 +6907,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        },
         "x-sortyard-capability": "eval.run",
         "x-sortyard-mcp-tool": "run_eval"
       }
@@ -7939,6 +8124,11 @@
           "operator",
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the mirror the path names: one refresh in flight",
+          "status": "409"
+        },
         "x-sortyard-capability": "mirror.refresh",
         "x-sortyard-mcp-tool": "refresh_mirror"
       }
@@ -8102,7 +8292,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/archetypes/{archetype_id}": {
@@ -8345,7 +8540,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/archetypes/{archetype_id}/versions/{version}": {
@@ -8594,7 +8794,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/workflows/{workflow_id}": {
@@ -8849,7 +9054,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions/{version}": {
@@ -9098,7 +9308,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/roles/{role_id}": {
@@ -9341,7 +9556,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/roles/{role_id}/versions/{version}": {
@@ -9583,6 +9803,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -9824,6 +10049,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -9993,7 +10223,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the policy the path names and the body",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/prioritization-policies": {
@@ -10161,6 +10396,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10415,6 +10655,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10669,6 +10914,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -10923,6 +11173,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        },
         "x-sortyard-capability": "policy.edit"
       }
     },
@@ -11171,7 +11426,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/context-recipes/{context_recipe_id}": {
@@ -11414,7 +11674,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/context-recipes/{context_recipe_id}/versions/{version}": {
@@ -11751,7 +12016,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/agents/{agent_id}": {
@@ -11994,7 +12264,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/agents/{agent_id}/versions/{version}": {
@@ -12237,7 +12512,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/extensions/{extension_id}": {
@@ -12480,7 +12760,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/extensions/{extension_id}/versions/{version}": {
@@ -12650,6 +12935,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the extension the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "extension.enable"
       }
     },
@@ -12739,6 +13029,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the extension the path names",
+          "status": "409"
+        },
         "x-sortyard-capability": "extension.enable"
       }
     },
@@ -12901,7 +13196,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/evals/{eval_id}": {
@@ -13144,7 +13444,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/evals/{eval_id}/versions/{version}": {
@@ -13387,7 +13692,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/scorecard-batteries/{scorecard_battery_id}": {
@@ -13630,7 +13940,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id` and `version`",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/scorecard-batteries/{scorecard_battery_id}/versions/{version}": {
@@ -13872,6 +14187,11 @@
           "admin",
           "operator"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "lane.edit"
       }
     },
@@ -14328,6 +14648,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "custody.edit"
       }
     },
@@ -14643,6 +14968,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "integrator.configure"
       }
     },
@@ -14863,6 +15193,11 @@
         "x-sortyard-roles": [
           "conductor"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        },
         "x-sortyard-capability": "integrator.instruct",
         "x-sortyard-mcp-tool": "instruct_integrator"
       }
@@ -15011,6 +15346,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "secret.edit"
       }
     },
@@ -15319,6 +15659,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "operator.edit"
       }
     },
@@ -15583,6 +15928,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's `id`",
+          "status": "409"
+        },
         "x-sortyard-capability": "role_binding.edit"
       }
     },
@@ -15839,6 +16189,11 @@
         "x-sortyard-roles": [
           "admin"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
         "x-sortyard-capability": "token.issue"
       }
     },
@@ -16642,6 +16997,11 @@
           "operator",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-original",
+          "key": "the body's `id`",
+          "status": "200"
+        },
         "x-sortyard-mcp-tool": "admit_item"
       }
     },
@@ -17343,6 +17703,11 @@
           "filer",
           "grooming-agent"
         ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-original",
+          "key": "the body's `id`",
+          "status": "200"
+        },
         "x-sortyard-mcp-tool": "create_backlog_entry"
       }
     },
@@ -17653,7 +18018,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "converges",
+          "key": "the entry the path names and the body's placement",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/drop": {
@@ -17744,7 +18114,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the state of the backlog entry the path names",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}/admit": {
@@ -17926,7 +18301,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-original",
+          "key": "the path's `backlog_entry_id`",
+          "status": "200"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/items/{item_id}/requests": {
@@ -18055,7 +18435,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "202"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/provider-config": {
@@ -19098,7 +19483,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the body's credential `name`: one pending flow per name",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/credentials/byos/codex/sign-in/{flow_id}": {
@@ -19492,7 +19882,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the workspace: one Claude sign-in runs at a time",
+          "status": "409"
+        }
       }
     },
     "/v1/workspaces/{workspace_id}/credentials/byos/claude/sign-in/{flow_id}": {
@@ -19770,7 +20165,12 @@
         "x-sortyard-roles": [
           "admin",
           "operator"
-        ]
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the sign-in flow the path names: a code is taken while the flow waits for one",
+          "status": "409"
+        }
       },
       "delete": {
         "operationId": "cancelClaudeSignIn",
