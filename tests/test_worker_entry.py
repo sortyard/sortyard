@@ -2655,6 +2655,24 @@ def test_a_finding_key_redaction_leaves_a_secret_in_is_replaced_not_searched_for
     assert keys == ["redacted", "redacted-2"]
 
 
+def test_a_suffix_search_secrets_block_everywhere_stops_and_withholds_the_findings() -> None:
+    """Secrets "k-10" to "k-99" are in every "k-<n>" past "k-99", and the recorded keys take the
+    rest: no suffix makes a second "k" unique safely. The search stops, and the answer is
+    sealed as one not marked redacted, its findings withheld, not searched forever."""
+    hidden = [f"k-{n}" for n in range(10, 100)]
+    recorded = [f"k-{n}" for n in range(2, 100)]
+    with pytest.raises(entry.UnsafeKeys):
+        safe = lambda key: entry.redact(key, hidden) == key  # noqa: E731
+        entry._unique([{"key": "k"}, {"key": "k"}], recorded, safe)
+    new = [{"key": "k", "text": "a", "kind": "security"}, {"key": "k", "text": "b"}]
+    answer = verify_answer({key: True for key in recorded}, new)
+    with pytest.raises(entry.UnsafeKeys):
+        entry.redact_answer(answer, hidden, recorded)
+    kept = entry._skeleton(answer, recorded)
+    result = entry._verdict(kept, "a" * 40, recorded, False)
+    assert [f["key"] for f in result["new"]] == [entry.WITHHELD, entry.WITHHELD + "-2"]
+
+
 def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
     """Redaction can turn many distinct keys into one ("redacted"): each is made unique from
     where the last search for that key ended, so the keys take time linear in their number."""

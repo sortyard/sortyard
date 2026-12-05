@@ -916,6 +916,14 @@ def _keys_made_unique(said: Any, values: Sequence[str], recorded: Any) -> None:
 # that is redacted (`SECRET_SHORTEST`), so it holds none.
 KEY_PASSES, UNSAFE_KEY = 4, "k"
 
+# How many suffixed keys that hold a secret `_unique` passes over, in all, before it stops.
+KEY_UNSAFE_TRIES = 1000
+
+
+class UnsafeKeys(Exception):
+    """The findings' keys could not be made unique with no secret in them (`_unique`): the
+    answer is then sealed as one not marked redacted, its findings withheld (fail closed)."""
+
 
 def _safe_key(key: str, hidden: Sequence[str], safe: Callable[[str], bool]) -> str:
     """`key` with no secret of `hidden` in it. Redacting one as `redacted` and slugging the
@@ -1149,16 +1157,24 @@ def _unique(
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
     then never stands for two findings, and a new finding never merges into a recorded one.
-    A suffixed key that is not `safe` (it holds a secret, `_keys_made_unique`) is passed over."""
+    A suffixed key that is not `safe` (it holds a secret, `_keys_made_unique`) is passed over;
+    past `KEY_UNSAFE_TRIES` such keys the search stops with `UnsafeKeys`, for secrets can spell
+    every suffix there is (each of "k-10" to "k-99" is in every "k-<n>" past "k-99")."""
     seen = set(taken)
     # The highest suffix each stem's candidates reached: every "<stem>-k" up to it is taken.
     # Redaction can make many keys one ("redacted"), and distinct keys can share a stem once
     # cut to fit their suffix; each search goes on from where that stem's last one ended, not
     # from "-2" again, so n findings take time linear in n.
     last: dict[str, int] = {}
+    unsafe = 0
     for finding in found:
         said, key, n = finding["key"], finding["key"], 1
         while key in seen or (n > 1 and not safe(key)):
+            if key not in seen:
+                unsafe += 1
+                if unsafe > KEY_UNSAFE_TRIES:
+                    # Secrets can spell every suffix this search would go on to: it stops.
+                    raise UnsafeKeys(f"no suffix makes the finding key {said!r} unique safely")
             n += 1
             stem = said[: 80 - len(str(n)) - 1]
             if n <= last.get(stem, 1):
@@ -1837,7 +1853,13 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         log.close()
         if cut:
             answer = _after_cut(answer, hidden)
-        answer = redact_answer(answer, hidden, brief.get("recorded"))
+        try:
+            answer = redact_answer(answer, hidden, brief.get("recorded"))
+        except UnsafeKeys:
+            # Findings whose keys cannot be made unique without spelling a secret are not
+            # given up one by one: the answer is sealed as one not marked redacted, so they
+            # are withheld, counted dropped, and the item's next review is a full one.
+            redacted = False
         if not redacted:
             # The sentinel is on the volume both containers share: an answer from which a
             # secret may not have been removed does not go there, only its last line's form.
