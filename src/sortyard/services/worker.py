@@ -793,9 +793,13 @@ def _after_cut(answer: str, values: Sequence[str]) -> str:
     """An answer kept only from where its byte limit cut it, without the start that could be
     the rest of a secret the cut began before (whole, `redact` would find it; its rest alone it
     cannot): as many characters as the widest form of a secret could span (`_Log`), and one
-    for a character the cut split."""
+    for a character the cut split. It is kept from the first line that starts after them: the
+    line the cut (or that trim) began inside is no line the agent wrote, and the end of a line
+    read as a whole one could parse as an answer the agent never gave."""
     forms = [form for value in values for form in _encodings(value)]
-    return answer[ESCAPED_WIDEST * max((len(form) for form in forms), default=0) + 1 :]
+    start = ESCAPED_WIDEST * max((len(form) for form in forms), default=0) + 1
+    end = answer.find("\n", start - 1)
+    return "" if end < 0 else answer[end + 1 :]
 
 
 def _last_said(answer: str) -> Any:

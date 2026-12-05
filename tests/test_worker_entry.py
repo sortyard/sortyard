@@ -2201,6 +2201,19 @@ def test_an_answer_cut_inside_a_secret_keeps_none_of_its_rest() -> None:
     assert child.wait() == 0 and not output.cut
 
 
+def test_an_answer_cut_is_kept_from_a_line_the_agent_began() -> None:
+    """What is kept of a cut answer starts at a line's start: the end of a line the trim began
+    inside is not read as the agent's whole line, so it is never taken for its answer."""
+    approve = json.dumps({"outcome": "approve", "checked": ["a"], "evidence": ["b"]})
+    width = entry.ESCAPED_WIDEST * max(map(len, entry._encodings("x"))) + 1  # the trim
+    said = "n" * width + approve  # no answer: its one line is not JSON
+    assert entry._last_said(said) is None
+    assert entry._after_cut(said, ["x"]) == ""
+    kept = entry._after_cut(said + "\n" + approve, ["x"])
+    assert kept == approve  # a whole line after the trim is kept
+    assert entry._after_cut("\n" * width + approve, ["x"]) == approve
+
+
 def test_another_writers_output_between_does_not_split_a_secret_in_the_log() -> None:
     """Each process writing to the command's output has its own stream in the log: a piece of
     another written in the middle of a secret the child is printing does not leave it plain."""
