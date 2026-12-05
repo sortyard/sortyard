@@ -546,16 +546,17 @@ def create_invite(
     if not dt.timedelta(0) < ttl <= INVITE_TTL_MAX:
         raise store.unprocessable(f"an invite lives more than 0 and at most {INVITE_TTL_MAX}")
     code = INVITE_PREFIX + secrets.token_urlsafe(32)
-    expires = _now(conn) + ttl
-    invite = Invite(
-        f"invite-{uuid.uuid4().hex}", actor.workspace_id, role, actor.principal_id, expires, code
-    )
-    conn.execute(
+    invite_id = f"invite-{uuid.uuid4().hex}"
+    # The expiry is counted from the row's own created_at (one now()), never from an earlier
+    # statement's clock: a slow moment between the two cannot put it before its creation.
+    row = conn.execute(
         "INSERT INTO sortyard.workspace_invite"
         " (id, workspace_id, code_sha256, role, invited_by, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s)",
-        [invite.id, invite.workspace_id, _sha256(code), role, actor.principal_id, expires],
-    )
+        " VALUES (%s, %s, %s, %s, %s, now() + %s) RETURNING expires_at",
+        [invite_id, actor.workspace_id, _sha256(code), role, actor.principal_id, ttl],
+    ).fetchone()
+    assert row is not None
+    invite = Invite(invite_id, actor.workspace_id, role, actor.principal_id, row[0], code)
     store.record(
         conn,
         actor.workspace_id,
