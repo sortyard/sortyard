@@ -412,6 +412,16 @@ _KNOWN_PROJECT = (
 _ITEM_PROJECT = "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s"
 
 
+@dataclass(frozen=True)
+class _Answer:
+    """An operation's answer before it is written, and the request body it read."""
+
+    status: HTTPStatus
+    body: object
+    content_type: str
+    raw: bytes
+
+
 class Handler(BaseHTTPRequestHandler):
     server: Server
     server_version = f"sortyard-api/{__version__}"
@@ -528,10 +538,15 @@ class Handler(BaseHTTPRequestHandler):
         started, wall = time.monotonic(), datetime.now(UTC)
         routed = routing.match(method, self.path.split("?", 1)[0])
         operation = routed[0].operation_id if routed else "unrouted"
-        status, raw = HTTPStatus.INTERNAL_SERVER_ERROR, b""
+        answer: _Answer | None = None
         try:
-            status, raw = self._answer(method)
+            answer = self._answer(method)
         finally:
+            # Counted before the answer is written: a caller that has its answer finds the
+            # request in the metrics and the spans it reads next.
+            status, raw = (
+                (answer.status, answer.raw) if answer else (HTTPStatus.INTERNAL_SERVER_ERROR, b"")
+            )
             seconds = time.monotonic() - started
             # The project label is only ever a project the database holds, read after the
             # caller was let through: a request refused at authentication, or one naming a
@@ -551,9 +566,10 @@ class Handler(BaseHTTPRequestHandler):
                 wall,
                 wall + timedelta(seconds=seconds),
             )
+        self._json(answer.status, answer.body, answer.content_type)
 
-    def _answer(self, method: str) -> tuple[HTTPStatus, bytes]:
-        """Answer the request; the status and the body it read."""
+    def _answer(self, method: str) -> _Answer:
+        """The answer to the request, not yet written, with the body it read."""
         length = int(self.headers.get("Content-Length") or 0)
         limit = routing.body_limit(method, self.path)
         if limit is not None and length > limit:
@@ -562,8 +578,7 @@ class Handler(BaseHTTPRequestHandler):
             problem = routing.problem(
                 ApiError(413, "Content Too Large", f"the body may be at most {limit} bytes", "size")
             )
-            self._json(HTTPStatus(problem.status), problem.body, problem.content_type)
-            return HTTPStatus(problem.status), b""
+            return _Answer(HTTPStatus(problem.status), problem.body, problem.content_type, b"")
         raw = self.rfile.read(length) if length > 0 else b""
         answer = routing.dispatch(
             method,
@@ -577,10 +592,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.credential_access,
         )
         if answer is None:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-            return HTTPStatus.NOT_FOUND, raw
-        self._json(HTTPStatus(answer.status), answer.body, answer.content_type)
-        return HTTPStatus(answer.status), raw
+            return _Answer(HTTPStatus.NOT_FOUND, {"error": "not_found"}, "application/json", raw)
+        return _Answer(HTTPStatus(answer.status), answer.body, answer.content_type, raw)
 
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"
