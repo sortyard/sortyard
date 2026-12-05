@@ -593,3 +593,51 @@ def test_a_session_expires_by_the_wall_clock_not_the_transaction_s_start(
         assert p.authenticate_session(late, session.token) == member
         time.sleep(1.5)
         assert p.authenticate_session(late, session.token) is None
+
+
+def repeatable_read(conn: psycopg.Connection[Any]) -> psycopg.Connection[Any]:
+    """A Repeatable Read connection whose transaction, and so its snapshot, has begun."""
+    held = psycopg.connect(psycopg.conninfo.make_conninfo(dbname=conn.info.dbname))
+    held.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+    held.execute("SELECT 1")
+    return held
+
+
+@requires_postgres
+def test_a_stale_snapshot_never_authenticates_a_signed_out_or_removed_session(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    signed_out = p.start_session(conn, WS, assertion("mia"))
+    with repeatable_read(conn) as stale:
+        assert p.revoke_session(conn, signed_out.token)
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            p.authenticate_session(stale, signed_out.token)
+    removed = p.start_session(conn, WS, assertion("mia"))
+    with repeatable_read(conn) as stale:
+        p.remove_member(conn, owner, None, member.principal_id)
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            p.authenticate_session(stale, removed.token)
+    assert p.authenticate_session(conn, removed.token) is None
+
+
+@requires_postgres
+def test_a_removal_begun_before_an_issuance_never_misses_it(
+    conn: psycopg.Connection[Any],
+) -> None:
+    owner = owner_of(conn)
+    member = join(conn, owner, "mia", "member")
+    with repeatable_read(conn) as early:
+        # Issued after the removal's snapshot was taken: the removal could not see it to revoke
+        # it, so it fails to serialize instead of removing the member.
+        session = p.start_session(conn, WS, assertion("mia"))
+        twin = p.create_identity(conn, member, "twin", "mia-twin", {p.VIEW})
+        with pytest.raises(psycopg.errors.SerializationFailure):
+            p.remove_member(early, owner, None, member.principal_id)
+    removal = p.remove_member(conn, owner, None, member.principal_id)
+    assert (removal.sessions_revoked, removal.identities_revoked) == (1, 1)
+    p.add_member(conn, WS, member.principal_id, "member", actor={"kind": "system", "id": "t"})
+    assert p.authenticate_session(conn, session.token) is None
+    stored = p.get_identity(conn, WS, twin.id)
+    assert stored is not None and stored.revoked_at is not None

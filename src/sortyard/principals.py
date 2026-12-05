@@ -689,13 +689,31 @@ def _identity(row: Any) -> ActingIdentity:
     return ActingIdentity(row[0], row[1], row[2], row[3], row[4], frozenset(row[5]), row[6])
 
 
+def _issuing(conn: Conn, actor: Member) -> Member:
+    """The acting member as stored now, for issuing it a session or an acting identity: its
+    row is rewritten (unchanged), not only locked. A removal that already holds the row makes
+    this wait and then find no member (or, under Repeatable Read, fail to serialize); one whose
+    snapshot predates this issuance's commit fails to serialize on the rewritten row instead of
+    deleting the membership without seeing, and so without revoking, what was issued. A locked
+    read alone would leave that second case open: a lock leaves no row version a later
+    snapshot's update can conflict with."""
+    row = conn.execute(
+        "UPDATE sortyard.workspace_member SET role = role"
+        " WHERE workspace_id = %s AND principal_id = %s RETURNING role, project_scope",
+        [actor.workspace_id, actor.principal_id],
+    ).fetchone()
+    if row is None:
+        raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
+    return Member(actor.principal_id, actor.workspace_id, row[0], row[1])
+
+
 @_atomic
 def create_identity(
     conn: Conn, actor: Member, kind: str, name: str, rights: Iterable[str]
 ) -> ActingIdentity:
     """An acting identity of ``actor``'s principal. Its rights must be a subset of the
     principal's: a wider set is refused, never clipped silently."""
-    actor = _current(conn, actor)
+    actor = _issuing(conn, actor)
     wanted = frozenset(rights)
     unknown = sorted(wanted - set(ACTIONS))
     if unknown:
@@ -813,11 +831,10 @@ def start_session(
     _accepted(assertion, now)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
-    # Locked until the session is written: a removal waits for it (and then revokes it), or
-    # lands first and the principal is no longer found.
-    found = member(conn, workspace_id, principal_id, lock="SHARE")
-    if found is None:
-        raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
+    # Rewritten and locked until the session is written: a removal waits for it (and then
+    # revokes it), lands first and the principal is no longer found, or, begun before this
+    # commits, fails to serialize rather than miss the session (`_issuing`).
+    found = _issuing(conn, Member(principal_id, workspace_id, VIEWER))
     expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"session-{uuid.uuid4().hex}"
@@ -830,16 +847,21 @@ def start_session(
     return Session(session_id, found, expires, token)
 
 
+@_atomic
 def authenticate_session(conn: Conn, token: str) -> Member | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
     principal no longer a member. The role is read at each check, never cached in the token.
     Expiry is judged by the wall clock as of the check (clock_timestamp()), never by the
-    transaction's start (now()), which a transaction begun before the deadline would still see."""
+    transaction's start (now()), which a transaction begun before the deadline would still see.
+    The session and membership rows are read locked, so as stored now, not as a snapshot: under
+    Read Committed a sign-out or removal committed since the snapshot is seen, and under
+    Repeatable Read the read fails to serialize rather than trust the stale rows."""
     row = conn.execute(
         "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
-        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()",
+        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()"
+        " FOR SHARE OF s, m",
         [_sha256(token)],
     ).fetchone()
     return None if row is None else Member(row[0], row[1], row[2], row[3])
