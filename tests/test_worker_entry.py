@@ -1189,7 +1189,7 @@ def test_a_log_write_that_stalls_in_a_reader_does_not_hold_up_close(
 
     class Stalling(_Printed):
         def write(self, text: str) -> None:
-            if threading.current_thread() is reader:
+            if not stalled.is_set():
                 stalled.set()
                 release.wait()
             super().write(text)
@@ -1197,7 +1197,12 @@ def test_a_log_write_that_stalls_in_a_reader_does_not_hold_up_close(
     printed = Stalling()
     log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
     stream = log.stream()
-    reader = threading.Thread(target=stream.write, args=(b"line\nSECRET-VAL",), daemon=True)
+
+    def read() -> None:  # a reader still running at `close`, its first piece's write stalled
+        stream.write(b"line\nSECRET-VAL")
+        release.wait()
+
+    reader = threading.Thread(target=read, daemon=True)
     log.readers.append(reader)
     reader.start()
     try:
@@ -1214,6 +1219,46 @@ def test_a_log_write_that_stalls_in_a_reader_does_not_hold_up_close(
         printed.changed.wait(0.1)
     assert printed.text.startswith("line\n") and "withheld" in printed.text, printed.text
     assert "SECRET" not in printed.text, printed.text
+
+
+def test_a_log_that_takes_no_more_does_not_stop_the_answer_being_collected(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The thread that collects the command's answer on its standard output never writes the
+    log itself: what it reads is made ready and written by the log's own writer, so a log
+    that takes no more holds up neither the answer nor `close` (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "LOG_WRITE_SECONDS", 0.05)
+    release = threading.Event()
+
+    class Stuck(_Printed):
+        def write(self, text: str) -> None:
+            release.wait()
+            super().write(text)
+
+    printed = Stuck()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    command = "import sys\nfor n in range(50): print('line', n, flush=True)\nprint('done')\n"
+    ran: list[tuple[int, str, bool]] = []
+    runner = threading.Thread(
+        target=lambda: ran.append(
+            entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
+        ),
+        daemon=True,
+    )
+    try:
+        runner.start()
+        runner.join(30)
+        assert ran and ran[0][0] == 0 and ran[0][1].endswith("done\n"), ran
+        closer = threading.Thread(target=log.close, daemon=True)
+        closer.start()
+        closer.join(10)
+        assert not closer.is_alive()
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while "done\n" not in printed.text and time.monotonic() < deadline:
+        printed.changed.wait(0.1)
+    assert "line 49\n" in printed.text and "done\n" in printed.text, printed.text
 
 
 def test_a_writer_a_running_reader_adds_while_close_cuts_short_does_not_break_close(
@@ -1282,13 +1327,13 @@ def test_the_log_keeps_no_stream_of_a_process_that_has_ended(tmp_path: pathlib.P
     secret, printed = "SECRET-VALUE-0123456789", _Printed()
     log = entry._Log([secret], True, printed)
     held: list[int] = []
-    put = log._put
+    post = log._post
 
-    def _put(stream: Any, data: bytes, final: bool = False) -> None:
+    def _post(stream: Any, data: bytes, final: bool = False) -> None:
         held.append(len(log._streams))
-        put(stream, data, final)
+        post(stream, data, final)
 
-    log._put = _put  # type: ignore[method-assign]
+    log._post = _post  # type: ignore[method-assign]
     command = (
         "import subprocess, sys, time\n"
         "for n in range(12):\n"

@@ -1900,6 +1900,12 @@ class _Log:
         # under `_lock`: a write that stalls holds up only the writes after it, never `close`,
         # so the answer is sealed even when the log cannot take more.
         self._ready, self._writing = collections.deque[str](), threading.Lock()
+        # What the readers make ready is written by a thread of its own (`_post`), never by
+        # the reader: a log that takes no more never stops the reader collecting the answer.
+        self._wake, self._writer = (
+            threading.Event(),
+            threading.Thread(target=self._write_on, daemon=True),
+        )
         self._whole = _Stream(self)  # the log as written: every stream's pieces in order
         self.readers = list[threading.Thread]()
         self._closed = False  # set by `close`: nothing a reader still running reads is written
@@ -1921,7 +1927,7 @@ class _Log:
         """`stream` has ended (its process is gone and all it wrote was read): what it held back
         is written, as at `close`, and nothing of it is kept, so a command that runs many short
         processes is not left holding every one's history until it exits."""
-        self._put(stream, b"", final=True)
+        self._post(stream, b"", final=True)
         with self._lock:
             self._streams.pop(stream, None)
 
@@ -1948,6 +1954,22 @@ class _Log:
     def _put(self, stream: _Stream, data: bytes, final: bool = False) -> None:
         self._ready_from(stream, data, final)
         self._flush()
+
+    def _post(self, stream: _Stream, data: bytes, final: bool = False) -> None:
+        """`_put` for a reader: `data` is made ready here and written by the log's own writer
+        thread (`_write_on`), so a write that stalls holds up neither this reader nor, through
+        it, the collection of the answer on the command's standard output."""
+        self._ready_from(stream, data, final)
+        with self._lock:
+            if not self._writer.is_alive() and self._writer.ident is None:
+                self._writer.start()
+        self._wake.set()
+
+    def _write_on(self) -> None:
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            self._flush()
 
     def _ready_from(self, stream: _Stream, data: bytes, final: bool) -> None:
         """`data`, come on `stream`, redacted and made ready to be written (`_emit`)."""
@@ -2173,7 +2195,7 @@ class _Stream:
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def write(self, data: bytes) -> None:
-        self.log._put(self, data)
+        self.log._post(self, data)
 
     def flush(self) -> None:
         pass
