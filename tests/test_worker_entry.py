@@ -1646,6 +1646,37 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
 
+def test_a_secret_that_is_a_protocol_word_is_redacted_where_the_worker_does_not_read_it() -> None:
+    """A protocol word is kept only where the worker reads it (the verdict, the outcome, a
+    finding's kind): under a field of that name inside an object the worker ignores, or a
+    finding's own members, a secret that is the word is redacted, from the redacted answer and
+    from what an answer not marked redacted leaves in the sentinel."""
+    hidden = ["approve", "security", "stuck"]
+    said = {
+        "verdict": "approve",
+        "checked": ["tests"],
+        "evidence": ["ran"],
+        "extra": {"verdict": "approve", "kind": "security", "outcome": "stuck"},
+        "findings": [],
+    }
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    kept = json.loads(answer)
+    assert kept["verdict"] == "approve"
+    assert kept[entry.WITHHELD] == {
+        "verdict": entry.WITHHELD,
+        "kind": entry.WITHHELD,
+        "outcome": entry.WITHHELD,
+    }, answer
+    assert entry._verdict(answer, "abc", None, True)["outcome"] == "approved"
+    skeleton = json.loads(entry._skeleton(json.dumps(said)))
+    assert skeleton["verdict"] == "approve"
+    assert skeleton[entry.WITHHELD] == {
+        "verdict": entry.WITHHELD,
+        "kind": entry.WITHHELD,
+        "outcome": entry.WITHHELD,
+    }
+
+
 def test_an_object_name_the_worker_does_not_read_is_withheld_from_the_answer() -> None:
     """The redacted answer is written whole to the sentinel both containers share: an object
     name the worker does not read is a stand-in there (it could hold a credential no secret

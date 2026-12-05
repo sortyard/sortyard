@@ -594,6 +594,20 @@ PROTOCOL = {
     "kind": set(BLOCKING),
     "outcome": {"stuck"},
 }
+# Where in the last line the worker reads each of them (a list's item is ""): a field of the
+# same name anywhere else (inside an object the worker ignores, a finding's own members) is
+# no protocol, and a secret that is one of its words is redacted there as any other string.
+PROTOCOL_AT = {
+    ("verdict",): PROTOCOL["verdict"],
+    ("outcome",): PROTOCOL["outcome"],
+    ("findings", "", "kind"): PROTOCOL["kind"],
+    ("new", "", "kind"): PROTOCOL["kind"],
+}
+
+
+def _protocol(path: tuple[str, ...]) -> set[str]:
+    """The protocol words the worker reads at `path` in an answer's last line (none: empty)."""
+    return PROTOCOL_AT.get(path, set())
 
 
 def _slug(key: str, limit: int | None = 80) -> str:
@@ -640,22 +654,24 @@ def _redact_said(
     values: Sequence[str],
     field: str = "",
     known: frozenset[str] = frozenset(),
-    depth: int = 0,
+    path: tuple[str, ...] = (),
 ) -> Any:
-    """The parsed last line of an answer with every string in it redacted, except a protocol
-    word in its field (`PROTOCOL`). Each string is redacted as the worker keeps it, so that
-    nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
-    and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays
-    a slug. An object's names are strings too: one of `known` (`_fields`) is left as it is,
-    every other one, which the worker never reads, is a stand-in (`_StandIns`), as the answer
-    is written whole to the shared sentinel and a name could hold a credential no secret read
-    named; it never leaves its object emptier than the answer gave it (a findings object with
-    a member is not one with none). A container deeper than the worker reads is `_collapsed`."""
+    """The parsed last line of an answer with every string in it redacted, except a protocol word
+    where the worker reads it (`PROTOCOL_AT`: `path` is where `node` is, an ignored name's member
+    under a stand-in, which no protocol word is). Each string is redacted as the worker keeps it, so
+    that nothing done to it afterwards can join a secret again: with no NUL (the worker drops one),
+    and a finding's key as its slug, a secret's slug redacted from it too, to a word that stays a
+    slug. An object's names are strings too: one of `known` (`_fields`) is left as it is, every
+    other one, which the worker never reads, is a stand-in (`_StandIns`), as the answer is written
+    whole to the shared sentinel and a name could hold a credential no secret read named; it never
+    leaves its object emptier than the answer gave it (a findings object with a member is not one
+    with none). A container deeper than the worker reads is `_collapsed`."""
+    depth = len(path)
     if isinstance(node, (Mapping, list)) and depth >= READ_DEPTH:
         return _collapsed(node)
     if isinstance(node, Mapping):
         kept = {
-            name: _redact_said(item, values, str(name), known, depth + 1)
+            name: _redact_said(item, values, str(name), known, (*path, str(name)))
             for name, item in node.items()
             if name in known
         }
@@ -664,13 +680,15 @@ def _redact_said(
             stand_ins.take(name)
         for name, item in node.items():
             if name not in known:
-                kept[stand_ins.next()] = _redact_said(item, values, str(name), known, depth + 1)
+                kept[stand_ins.next()] = _redact_said(
+                    item, values, str(name), known, (*path, WITHHELD)
+                )
         return kept
     if isinstance(node, list):
-        items = [_redact_said(item, values, field, known, depth + 1) for item in node]
+        items = [_redact_said(item, values, field, known, (*path, "")) for item in node]
         return _redact_adjacent(items, values)
     if isinstance(node, str):
-        if node in PROTOCOL.get(field, ()):
+        if node in _protocol(path):
             return node
         # A lone surrogate is read as U+FFFD before redaction, as the result keeps it
         # (`_no_surrogates`): replaced after, it could make a secret whole again.
@@ -756,10 +774,10 @@ class _StandIns:
 def _skeleton(answer: str, recorded: Any = None) -> str:
     """What is kept of an answer that is not marked redacted (a secret the launcher named may
     still be in it): its last line's form alone, every string in it `WITHHELD` except a protocol
-    word in its field (`PROTOCOL`), a blank one (empty left empty, any other a space, so that it
-    is still no text and still as empty as it was), every number 1 or 0 of its type, and a
-    capacity line's reset time as the worker reads it (that line's alone, none elsewhere),
-    every container deeper than the worker reads `_collapsed`, and
+    word where the worker reads it (`PROTOCOL_AT`), a blank one (empty left empty, any other a
+    space, so that it is still no text and still as empty as it was), every number 1 or 0 of its
+    type, and a capacity line's reset time as the worker reads it (that line's alone, none
+    elsewhere), every container deeper than the worker reads `_collapsed`, and
     of an object's names only those that are no answer's own words: the fields the worker
     reads, and the recorded findings' keys the brief names; every other one is a stand-in
     (`_StandIns`), so that a findings object with a member is not one with none, and an
@@ -792,7 +810,7 @@ def _skeleton(answer: str, recorded: Any = None) -> str:
         if isinstance(node, list):
             return [form(item, field, (*path, "")) for item in node]
         if isinstance(node, str):
-            if node in PROTOCOL.get(field, ()):
+            if node in _protocol(path):
                 return node
             if path == ("capacity", "reset"):  # the one reset the worker reads
                 return _capacity(json.dumps({"capacity": {"reset": node}}), "")["reset"]
