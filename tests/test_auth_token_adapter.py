@@ -1788,3 +1788,28 @@ def test_a_tenant_present_as_null_is_not_the_project_pool(issuer: Issuer, clock:
         clock.now += 31
         present = claims(firebase={"sign_in_second_factor": "phone", "tenant": tenant})
         assert refused(provider, issuer.sign(present)) == "untrusted_tenant"
+
+
+def test_a_tenant_path_through_a_non_object_is_not_the_project_pool(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = amr_adapter(
+        issuer,
+        clock,
+        "https://id.example.test",
+        second_factor_claim="factor",
+        second_factor_values=("otp",),
+        tenant_claim="org.id",
+        trusted_tenants=("", "t1"),
+    )
+    base = claims(iss="https://id.example.test", aud="app", factor="otp")
+    assert provider.complete(issuer.sign(base)).principal.key[0] == "https://id.example.test"
+    assert provider.complete(issuer.sign({**base, "org": {}})).principal.key[0] == (
+        "https://id.example.test"
+    )
+    in_t1 = provider.complete(issuer.sign({**base, "org": {"id": "t1"}}))
+    assert in_t1.principal.key[0] == "https://id.example.test#t1"
+    containers: tuple[Any, ...] = (None, "", "t1", 0, False, [], ["t1"])
+    for org in containers:
+        clock.now += 31
+        assert refused(provider, issuer.sign({**base, "org": org})) == "untrusted_tenant"

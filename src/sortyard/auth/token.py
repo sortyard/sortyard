@@ -1036,11 +1036,17 @@ class KeySet:
 _ABSENT = object()
 """`_path`'s `absent`: the claim is not in the token at all (a claim present as `null` is)."""
 
+_MALFORMED = object()
+"""`_path`'s `malformed`: a field on the claim's path is present but is no object (`org: null`
+under `org.id`), so the claim is neither present nor absent."""
 
-def _path(claims: Mapping[str, Any], dotted: str, absent: Any = None) -> Any:
+
+def _path(claims: Mapping[str, Any], dotted: str, absent: Any = None, malformed: Any = None) -> Any:
     value: Any = claims
     for part in dotted.split("."):
-        if not isinstance(value, Mapping) or part not in value:
+        if not isinstance(value, Mapping):
+            return malformed
+        if part not in value:
             return absent
         value = value[part]
     return value
@@ -1214,16 +1220,19 @@ class TokenVerifyingProvider:
         if config.tenant_claim:
             # Only the claim's absence is the project-level pool: a tenant present as `null`,
             # as `""` or as any non-string names no tenant, and is refused, never taken for
-            # that pool.
-            found = _path(claims, config.tenant_claim, _ABSENT)
+            # that pool; nor is a path through a field present as no object (`org: null`
+            # under `org.id`).
+            found = _path(claims, config.tenant_claim, _ABSENT, _MALFORMED)
             tenant = "" if found is _ABSENT else found
             present_but_empty = found is not _ABSENT and found == ""
             if (
-                not isinstance(tenant, str)
+                found is _MALFORMED
+                or not isinstance(tenant, str)
                 or present_but_empty
                 or tenant not in config.trusted_tenants
             ):
-                raise AuthRefused("untrusted_tenant", f"{config.tenant_claim} {tenant!r}")
+                shown = "malformed" if found is _MALFORMED else repr(tenant)
+                raise AuthRefused("untrusted_tenant", f"{config.tenant_claim} {shown}")
             if tenant:
                 principal_issuer = f"{config.issuer}#{tenant}"
 
