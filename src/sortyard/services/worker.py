@@ -216,6 +216,15 @@ def _member_values(pairs: list[tuple[str, Any]]) -> list[Any]:
     return [value for _, value in pairs]
 
 
+def _credential_json(text: str) -> Any:
+    """`text` read as JSON the way a credentials file is: every member's value, a duplicate
+    name's earlier ones too (a reader of the file may take any of them, so none is dropped as a
+    dict would drop it), and each integer as the text that writes it, so that an integer too
+    long for Python to convert (more digits than its limit, a ValueError that is not a decode
+    error) is still read and redacted, never taken for text that is not JSON."""
+    return json.loads(text, object_pairs_hook=_member_values, parse_int=str)
+
+
 def _pieces(value: str) -> set[str]:
     """The pieces of a secret's value that are redacted: the value, each of its lines, and when
     it is JSON (a credentials file) every string in it and each of that string's lines (a PEM
@@ -223,11 +232,10 @@ def _pieces(value: str) -> set[str]:
     as each is long enough."""
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
-        # Every member's value, a duplicate name's earlier ones too: a reader of the file may
-        # take any of them, so none is dropped as a dict would drop it.
-        stack: list[Any] = [json.loads(value, object_pairs_hook=_member_values)]
+        stack: list[Any] = [_credential_json(value)]
     except (ValueError, RecursionError):
-        # Not JSON, or nested deeper than Python parses: it is redacted as text (its lines).
+        # Not JSON, or JSON that cannot be read (`_secrets` then marks the inventory
+        # incomplete): it is redacted as text (its lines).
         stack = []
     while stack:
         node = stack.pop()
@@ -275,13 +283,15 @@ def _secrets() -> tuple[list[str], bool]:
     found: set[str] = set()
     for value in values:
         try:
-            json.loads(value)
-        except ValueError:
+            _credential_json(value)
+        except json.JSONDecodeError:
+            # Not JSON: it is redacted as text, whole and by its lines.
             pass
-        except RecursionError:
-            # JSON nested deeper than Python parses, a file's or an environment variable's:
-            # its strings cannot be read out of it, so what they hold, decoded, is not
-            # redacted (the value is, as text, by `_pieces`).
+        except (ValueError, RecursionError):
+            # JSON that cannot be read, a file's or an environment variable's (nested deeper
+            # than Python parses, or any other error than not being JSON): its strings cannot
+            # be read out of it, so what they hold, decoded, is not redacted (the value is, as
+            # text, by `_pieces`), and the answer is not marked redacted (fail closed).
             complete = False
         found |= _pieces(value)
         if 0 < len(_whole(value)) < SECRET_SHORTEST:
@@ -296,7 +306,7 @@ def _whole(value: str) -> str:
     alone (a credentials file holding one), that string stripped."""
     whole = value.strip()
     try:
-        decoded = json.loads(whole)
+        decoded = _credential_json(whole)
     except (ValueError, RecursionError):
         return whole
     return decoded.strip() if isinstance(decoded, str) else whole

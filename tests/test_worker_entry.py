@@ -1506,6 +1506,25 @@ def test_an_environment_secret_nested_too_deep_to_parse_leaves_the_answer_not_ma
     assert entry._secrets()[1]
 
 
+def test_a_credentials_file_with_an_integer_past_the_digit_limit_is_read_as_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JSON whose integer has more digits than Python converts raises a ValueError that is not a
+    decode error: it is still read as JSON, so its strings and the integer are redacted and the
+    inventory is complete, never read as text whose decoded strings go unredacted."""
+    long_number = "7" * 5_000
+    value = '{"token": "tok\\u0041-SECRET-value", "n": ' + long_number + "}"
+    with pytest.raises(ValueError):
+        json.loads(value)
+    pieces = entry._pieces(value)
+    assert {"tokA-SECRET-value", long_number} <= pieces
+    monkeypatch.setenv("LONG_KEY", value)
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "LONG_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, "[]")
+    hidden, complete = entry._secrets()
+    assert complete and "tokA-SECRET-value" in hidden
+
+
 def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
