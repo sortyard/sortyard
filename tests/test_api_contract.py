@@ -1,7 +1,8 @@
 """Contract tests: spec/openapi.json run against the implementation.
 
 - Static: every operation the API service routes is an operation of the spec with the same
-  method, path, roles (``x-sortyard-roles``) and capability; the Phase 1 surface (tasks, lanes,
+  method, path, roles (``x-sortyard-roles``) and capability, and every spec operation it does
+  not route is marked ``x-sortyard-status: design``; the Phase 1 surface (tasks, lanes,
   policy read paths, decision-log read) is all routed.
 - Live: every routed operation is called by every role. A role outside the operation's
   ``x-sortyard-roles`` gets 403; a role inside never gets 401/403 (its token scoped to the
@@ -121,6 +122,18 @@ def test_every_routed_operation_is_the_spec_operation() -> None:
         assert (op.method, op.path) == (method, path), op.operation_id
         assert op.roles == frozenset(spec_op["x-sortyard-roles"]), op.operation_id
         assert op.capability == spec_op.get("x-sortyard-capability"), op.operation_id
+
+
+def test_the_implemented_set_is_the_spec_s_unmarked_operations() -> None:
+    """SY-DEC-036 item 11: the matrix routes exactly the operations the spec does not mark
+    ``x-sortyard-status: design``; a design-marked operation is not routed."""
+    unmarked = {i for i, (_, _, op) in SPEC_OPS.items() if "x-sortyard-status" not in op}
+    marked = {i for i, (_, _, op) in SPEC_OPS.items() if op.get("x-sortyard-status") == "design"}
+    assert unmarked | marked == set(SPEC_OPS), "x-sortyard-status is design or absent"
+    implemented = set(permissions.OPERATIONS)
+    assert sorted(unmarked - implemented) == [], "declared, not implemented, not marked design"
+    assert sorted(implemented & marked) == [], "implemented, yet marked design"
+    assert implemented == unmarked
 
 
 def test_the_phase_1_surface_is_routed() -> None:
