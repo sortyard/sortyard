@@ -497,31 +497,53 @@ def test_an_approve_carries_what_it_checked_and_its_evidence_cut_to_fit_the_mess
         entry._verdict(json.dumps({**nul, "evidence": ["\u0000"]}), "a" * 40)
 
 
-def test_a_long_approve_is_cut_to_fit_in_time_proportional_to_its_length() -> None:
-    """Trimming an approve does not serialize what remains for each entry it drops: a valid
-    answer of many entries is cut to its budget at once, keeping as many as fit."""
-    import time
+def serializing_at_most(
+    monkeypatch: pytest.MonkeyPatch, limit: int
+) -> collections.abc.Callable[..., str]:
+    """Make `json.dumps` fail the test once what it has written in all passes `limit`
+    characters: work measured, not a wall clock a loaded runner misses. Returns the real one."""
+    real = json.dumps
+    written = [0]
 
+    def counted(*args: Any, **kwargs: Any) -> str:
+        text = real(*args, **kwargs)
+        written[0] += len(text)
+        assert written[0] <= limit, "serialized what remains again for each entry dropped"
+        return text
+
+    monkeypatch.setattr(json, "dumps", counted)
+    return real
+
+
+def test_a_long_approve_is_cut_to_fit_in_time_proportional_to_its_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trimming an approve does not serialize what remains for each entry it drops: a valid
+    answer of many entries is cut to its budget at once, keeping as many as fit. What is
+    serialized is bounded by a few times the answer's length (serializing what remains for
+    each entry dropped is thousands of times it)."""
     many = {"verdict": "approve", "checked": ["c" * 600] * 20000, "evidence": ["e"] * 30000}
-    started = time.monotonic()
-    result = entry._verdict(json.dumps(many), "a" * 40, None, True)
-    assert time.monotonic() - started < 5
+    said = json.dumps(many)
+    serialize = serializing_at_most(monkeypatch, 4 * len(said))
+    result = entry._verdict(said, "a" * 40, None, True)
+    monkeypatch.setattr(json, "dumps", serialize)
     assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
     assert result["dropped"] == 50000 - len(result["checked"]) - len(result["evidence"])
     assert result["checked"] == ["c" * 600] * len(result["checked"]) and result["evidence"]
 
 
-def test_a_long_findings_report_is_cut_to_fit_in_time_proportional_to_its_length() -> None:
+def test_a_long_findings_report_is_cut_to_fit_in_time_proportional_to_its_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Trimming a full review's findings does not serialize what remains for each finding it
     drops: a valid report of many findings is cut to its budget at once, keeping as many as fit,
-    and the same as when the whole result was measured for each one."""
-    import time
-
+    and the same as when the whole result was measured for each one. What is serialized is
+    bounded by a few times the report's length, not measured on a wall clock."""
     said = [{"key": f"k-{n}", "text": "t" * 600} for n in range(20000)]
-    many = {"verdict": "findings", "findings": said}
-    started = time.monotonic()
-    result = entry._verdict(json.dumps(many), "a" * 40, None, True)
-    assert time.monotonic() - started < 5
+    many = json.dumps({"verdict": "findings", "findings": said})
+    serialize = serializing_at_most(monkeypatch, 4 * len(many))
+    result = entry._verdict(many, "a" * 40, None, True)
+    monkeypatch.setattr(json, "dumps", serialize)
     assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
     kept = result["findings"]
     assert 1 < len(kept) < 20000 and result["dropped"] == 20000 - len(kept)
