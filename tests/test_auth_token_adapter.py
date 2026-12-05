@@ -940,6 +940,11 @@ def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_e
     assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 0"}) == EXPIRED
     assert response_lifetime({"Cache-Control": "max-age=600", "Age": "100, 100"}) == 500
     assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == EXPIRED
+    # Not told when it was received: now, so its Date still ages it (never Age alone).
+    past = email.utils.formatdate(time.time() - 360, usegmt=True)
+    assert response_lifetime({"Cache-Control": "max-age=300", "Date": past}) == EXPIRED
+    remaining = response_lifetime({"Cache-Control": "max-age=600", "Date": past})
+    assert remaining is not None and 230 <= remaining <= 240
 
 
 def test_dates_given_twice_or_padded_are_read_strictly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1997,6 +2002,25 @@ def test_a_claim_every_token_carries_is_no_second_factor(issuer: Issuer, clock: 
             second_factor_values=("otp",),
             second_factor_at_claim="factor",
         )
+    # Nor a provider's identity claim (Entra's app id, Google's hosted domain).
+    for path in ("appid", "hd", "upn"):
+        with pytest.raises(ConfigError, match="second_factor_claim"):
+            amr_adapter(
+                issuer, clock, custom, second_factor_claim=path, second_factor_values=("v",)
+            )
+    # Nor, under any claim, a value the configuration names the token by: an issuer copying
+    # its own id, the audience or a tenant into a claim of its own copies it into every token.
+    for value in (custom, "app", "t1"):
+        with pytest.raises(ConfigError, match="second_factor_values"):
+            amr_adapter(
+                issuer,
+                clock,
+                custom,
+                second_factor_claim="factor",
+                second_factor_values=("otp", value),
+                tenant_claim="org",
+                trusted_tenants=("t1",),
+            )
 
 
 def test_a_sender_constrained_token_is_not_taken_as_a_bearer_token(

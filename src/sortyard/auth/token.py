@@ -222,6 +222,7 @@ STRUCTURAL_CLAIMS = frozenset(
         "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "auth_time", "nonce", "azp",
         "at_hash", "c_hash", "s_hash", "sid", "tid", "oid", "client_id", "typ", "cnf",
         "scope", "scp", "ver", "email", "email_verified", "name", "user_id",
+        "appid", "uti", "rh", "idtyp", "upn", "unique_name", "preferred_username", "hd",
     }
 )  # fmt: skip
 
@@ -411,6 +412,18 @@ class TokenConfig:
                 f"second_factor_claim: {self.second_factor_claim!r} is a claim every token "
                 "carries alike (issuer, audience, subject, times, ids, tenant); it is no "
                 "evidence of a second factor"
+            )
+        # Nor is a value this configuration names the token by (its issuer, audience, a trusted
+        # audience or tenant), under whatever claim: an issuer writing it there writes it into
+        # every token alike.
+        identities = {self.issuer, self.audience, *self.trusted_audiences}
+        identities.update(t for t in self.trusted_tenants if t)
+        named = sorted(identities.intersection(self.second_factor_values))
+        if named:
+            raise ConfigError(
+                "second_factor_values: "
+                f"{', '.join(map(repr, named))} names the issuer, an audience or a tenant; it "
+                "is no evidence of a second factor"
             )
         if self.second_factor_at_claim and self.second_factor_at_claim == self.second_factor_claim:
             raise ConfigError("second_factor_at_claim: the factor's time is not the factor")
@@ -815,9 +828,9 @@ def response_freshness(
     Its freshness lifetime is `max-age`, else `Expires` less `Date`, never more than `cap`
     (`cap` alone when the headers name none); from it is taken the response's age when
     received (§4.2.3): the larger of its `Age` plus the `delay` between request and response,
-    and `received` (the wall clock then) less its `Date`. The rest is returned (never more,
-    even when the response may not be reused: its keys serve no one past it), with whether
-    it may be reused; or, as the remaining freshness:
+    and `received` (the wall clock then, now when not given) less its `Date`. The rest is
+    returned (never more, even when the response may not be reused: its keys serve no one past
+    it), with whether it may be reused; or, as the remaining freshness:
 
     EXPIRED: that age is the whole lifetime or more, so the response was stale on arrival; or
     a directive, `Age`, `Date` or `Expires` cannot be read or is given twice with different
@@ -828,6 +841,10 @@ def response_freshness(
     fetch was made for, at once. `no-store` and `no-cache` make a response not reusable, and
     keep its remaining freshness.
     None: the headers say nothing and there is no `cap`."""
+    # The time since its Date counts toward its age always: without the reading of when it was
+    # received, Age alone would leave a response held anywhere but in a cache (Age 0) fresh.
+    if received is None:
+        received = time.time()
     found: dict[str, str] = {}
     for name, value in headers.items():
         # The same field given twice under names differing only in case: one value, or the
