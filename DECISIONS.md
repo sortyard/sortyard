@@ -2391,3 +2391,94 @@ the entry's existing spec that this record requires before it is admitted.
   `tests/test_api_contract.py` and `spec/test_openapi.py` hold the operation to the spec.
 - **To reverse:** restore the `revoked_at` update in `renew_filer_token` — and accept
   that any holder renewing strands every other holder of the same token.
+
+<a id="sy-dec-037"></a>
+
+## SY-DEC-037 — Items, backlog entries and Tasks: one model per write (2026-12-05)
+
+- **Context:** SY-TRACKER-MODEL-RULE (backlog entry `sy-tracker-model-rule`; SY-DEC-036
+  keep/harden item 7). Three models of "a piece of work" stand in the repository at once: the
+  kernel item (`sortyard.item`, `item_spec`, `item_run`, `item_link`; migrations 0003–0004),
+  the backlog entry (`sortyard.backlog_entry`, SY-DEC-021) and the Phase-1 Task
+  (`spec/task.schema.json`, DESIGN.md §3.3, the `/tasks` operations). SY-DEC-021 already kept
+  the entry apart from the Task; nothing said how all three relate, so a caller could not tell
+  which one a write belongs to, and the routed Task operations read as live work tracking that
+  the kernel never reads.
+- **Decision — the rule:**
+  1. **A backlog entry is work not yet admitted.** It is ranked, edited and dropped in
+     `sortyard.backlog_entry` and nowhere else. Its writes: `createBacklogEntry`,
+     `updateBacklogEntry`, `rankBacklogEntry`, `dropBacklogEntry`, and `admitBacklogEntry`,
+     the one write that ends it as an entry.
+  2. **An entry becomes an item when, and only when, it is admitted — and creating the item
+     is not the same write as admitting the entry.** `admitBacklogEntry` builds the admission
+     from the entry (`sortyard.kernel.admission`) and either writes the item under the entry's
+     own id or, when an item of that id was already admitted with the same content, reuses
+     it (content that differs is refused, an ended item is refused); either way the entry is
+     marked `admitted` and from then on orders nothing and holds no state of the item.
+     `admitItem` writes an item with no entry, and may write one under the id of an entry
+     that is still open: that creates the item and leaves the entry `open` — the entry is
+     admitted only by a later `admitBacklogEntry`, which reuses the item
+     (`tests/test_api_backlog.py`, an entry whose item was admitted already). So an item
+     exists only by admission, and an entry stops being backlog work only by
+     `admitBacklogEntry`. There is no write that turns an item back into an entry.
+  3. **An item is admitted work, and its state belongs to the item workflow alone.** Every
+     state change is one `sortyard.record_item_transition` call from the workflow
+     (`sortyard.kernel.item`); a direct write of an item's state columns is refused. From
+     outside, an item is written by admission (`admitItem`, `admitBacklogEntry`) and its
+     workflow-owned state (state, runs, spec) is changed only by a request
+     (`requestItemChange`), which the workflow answers as a decision. Its order is its
+     `blocked_by` links (`item_link`), never a rank. The links are not workflow-owned state:
+     admission writes them — a new item's own links, and, when it is admitted with
+     `replaces`, the `blocked_by` links of existing items that waited on the replaced item,
+     which are moved to wait on the new one (`sortyard.kernel.admission`). That rewrite is the
+     one change admission makes to an item it does not create; it moves no state and starts
+     no run.
+  4. **A Task is not a stored object.** Inside an item's run, "the task" is the item's spec
+     (`item_spec`: the outcome and the needs the lane checks; `TaskNeeds` in
+     `sortyard.kernel.preflight`) as handed to each work stay. Each stay is an `item_run` row,
+     written by the workflow's transition, so a Task has no state, no claim, no lease and no
+     write of its own. The Phase-1 Task model — its state machine, claim, execution binding,
+     Chain, StageRun and DecisionLog — belongs to the conductor the kernel replaced
+     (SY-DEC-027 removed that conductor).
+- **Surfaces the rule retires** (routed today, read by nothing in the kernel, the worker or
+  the console; their removal from `spec/openapi.json`, `sortyard.api.permissions.OPERATIONS`,
+  `handlers.py` and the README is its own follow-up item, and until it lands they are
+  retired surface, not a second work store):
+  - the Task operations: `listTasks`, `createTask`, `getTask`, `updateTask`,
+    `markTaskReady`, `claimTask`, `advanceTask`, `handBackTask`, `blockTask`, `unblockTask`,
+    `cancelTask`, `requeueTask`, `listTaskDecisionLog`, and the design-marked
+    `resequenceTask`;
+  - the DecisionLog reads `listDecisionLog` and `getDecisionLogEntry`: only `claimTask` and
+    `handBackTask` write DecisionLog entries, so they retire with them (an item's decisions are
+    in its timeline and the ledger);
+  - the StageRun operations of a Task's Chain, `getStageRunContextPacket` and
+    `submitStageRunResult`, with the design-marked Chain, StageRun and ExecutionBinding
+    operations: a worker's brief and result reach the kernel through the item's run, not a
+    StageRun;
+  - the `build-worker` agent role and the `stage_run_id` field of
+    `issueServiceAccountToken`: the role is confined to one existing StageRun and may call
+    only the two StageRun operations above, so it has nothing to do once they go. Until the
+    follow-up lands, issuing a `build-worker` token stays as it is (it still needs an
+    existing StageRun, which nothing in the kernel creates); the follow-up removes the role
+    from `AGENT_ROLES` and the field from the request, and `issueServiceAccountToken` keeps
+    its name and its other roles. Nothing in the kernel, the lane or the worker issues or
+    presents a token of this role;
+  - `instructIntegrator`: it takes a `task_id` and `chain_id`, and lands only a stored Task
+    in `merging` state on its current Chain, so it cannot serve an item — an item is landed
+    by its own workflow's merge stay, in its lane. It is retired with the Task operations,
+    not kept as a legacy exception, and has no item replacement route; the Integrator
+    object (`spec/integrator.schema.json`) is not removed by this rule;
+  - the `create_and_claim` refusal on service-account tokens and the `conductor` agent
+    role's claim rights, which guard only `claimTask`; the follow-up removes them with it.
+- **Surfaces the rule renames:** none. The item, backlog and admission operations keep their
+  names; the kernel's use of "task" for an item's spec and needs (`TaskNeeds`,
+  `Lane.needs_for`) is the meaning point 4 gives the word, and stays.
+- **Kept, not touched by the rule:** `spec/task.schema.json` and the §3 `task` table stay
+  until the follow-up removes the operations that read and write them; Decisions, lanes,
+  policies, alerts and the Integrator object are outside this rule (its Task-bound
+  instruction is not — it retires above).
+- **Amends:** DESIGN.md §3.3's Task and Chain/Run objects (the new §3.3b states the rule
+  there); SY-DEC-021 point 1, whose "not the Phase-1 Task" this record generalises.
+- **To reverse:** a later record that gives the Task a stored lifecycle again must say which
+  of the three models then owns an admitted piece of work's state; two writers of it is the
+  defect this record removes.
