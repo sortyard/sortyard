@@ -212,9 +212,15 @@ def scrub(text: str, token: str) -> str:
     return text
 
 
+class _Name(str):
+    """A member name in a credentials file."""
+
+
 def _member_values(pairs: list[tuple[str, Any]]) -> list[Any]:
-    """A JSON object read as its members' values, each one a duplicate name gives included."""
-    return [value for _, value in pairs]
+    """A JSON object read as its members' names (`_Name`) and values, each one a duplicate name
+    gives included: a member's name may itself be the credential (a file mapping tokens to what
+    they grant), so it is redacted as a string value is, as far as it is long enough."""
+    return [part for name, value in pairs for part in (_Name(name), value)]
 
 
 class _Fraction(str):
@@ -222,11 +228,11 @@ class _Fraction(str):
 
 
 def _credential_json(text: str) -> Any:
-    """`text` read as JSON the way a credentials file is: every member's value, a duplicate
-    name's earlier ones too (a reader of the file may take any of them, so none is dropped as a
-    dict would drop it), each integer as the text that writes it, so that an integer too long
-    for Python to convert (more digits than its limit, a ValueError that is not a decode error)
-    is still read and redacted, never taken for text that is not JSON, and each fractional
+    """`text` read as JSON the way a credentials file is: every member's name and value, a
+    duplicate name's earlier ones too (a reader of the file may take any of them, so none is
+    dropped as a dict would drop it), each integer as the text that writes it, so that an integer
+    too long for Python to convert (more digits than its limit, a ValueError that is not a decode
+    error) is still read and redacted, never taken for text that is not JSON, and each fractional
     number as its spelling in the file (`_Fraction`), which a binary float would round away."""
     return json.loads(text, object_pairs_hook=_member_values, parse_int=str, parse_float=_Fraction)
 
@@ -234,8 +240,8 @@ def _credential_json(text: str) -> Any:
 def _pieces(value: str) -> set[str]:
     """The pieces of a secret's value that are redacted: the value, each of its lines, and when
     it is JSON (a credentials file) every string in it and each of that string's lines (a PEM
-    key's) and every number in it, under a member name given twice each value it is given, as far
-    as each is long enough."""
+    key's), every member name and every number in it, under a member name given twice each value
+    it is given, as far as each is long enough."""
     found = {value.strip(), *(line.strip() for line in value.splitlines())}
     try:
         stack: list[Any] = [_credential_json(value)]
@@ -313,14 +319,18 @@ def _secrets() -> tuple[list[str], bool]:
 
 
 def _short_member(value: str) -> bool:
-    """Whether `value` is JSON (a credentials file) holding, at any depth, a nonblank string or
-    a number shorter than the shortest redacted piece: a member `_pieces` does not redact."""
+    """Whether `value` is JSON (a credentials file) holding, at any depth, a nonblank string or a
+    number shorter than the shortest redacted piece: a member `_pieces` does not redact. A short
+    member name is not counted: it is a field's label ("id", "key") in nearly every such file, and
+    a credential that short is not told from one anywhere it is printed."""
     try:
         stack: list[Any] = [_credential_json(value)]
     except (ValueError, RecursionError):
         return False
     while stack:
         node = stack.pop()
+        if isinstance(node, _Name):
+            continue
         if isinstance(node, str):
             if 0 < len(node.strip()) < SECRET_SHORTEST:
                 return True

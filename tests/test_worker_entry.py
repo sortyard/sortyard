@@ -2751,3 +2751,28 @@ def test_a_fractional_credential_is_inventoried_as_the_file_spells_it() -> None:
     assert spelled not in entry.redact_answer(
         json.dumps({"verdict": "approve", "evidence": [spelled]}), sorted(pieces, key=len)[::-1]
     )
+
+
+def test_a_credential_that_is_a_member_name_is_inventoried(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A credentials file whose member name is itself the secret (a map of tokens) has that
+    name redacted as a value is; a short member name, a field's label, is not redacted and
+    leaves the answer marked redacted."""
+    token = "sk-member-name-SECRET"
+    assert token in entry._pieces(json.dumps({token: {"scope": "repo-write"}}))
+    assert token not in entry.redact_answer(
+        json.dumps({"verdict": "approve", "evidence": [f"saw {token}"]}),
+        sorted(entry._pieces(json.dumps({token: True})), key=len)[::-1],
+    )
+    named = tmp_path / "named.json"
+    named.write_text(json.dumps({token: "granted-scope"}))
+    short = tmp_path / "short.json"
+    short.write_text(json.dumps({"ab": "long-enough-value"}))
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(named)]))
+    found, complete = entry._secrets()
+    assert token in found and complete
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(short)]))
+    found, complete = entry._secrets()
+    assert complete and "ab" not in found and "long-enough-value" in found
