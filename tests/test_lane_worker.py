@@ -645,6 +645,12 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     recorded = {"head": HEAD, "recorded": [{"key": "k1"}, {"key": "k2"}]}
     kept = outcome_of("reviewing", marked, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
     assert kept["fixed"] == "10" and kept["noticed_dropped"] == 2
+    # Each decision names the recorded finding it answers, in their order, so the verdict says
+    # which finding was fixed wherever it is read; a key the bits leave out is not fixed.
+    assert kept["decisions"] == [{"key": "k1", "fixed": "1"}, {"key": "k2", "fixed": "0"}]
+    short = result("findings", fixed="1", new=[], evidence=["ran"], redacted=True)
+    kept = outcome_of("reviewing", short, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["decisions"] == [{"key": "k1", "fixed": "1"}, {"key": "k2", "fixed": "0"}]
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
@@ -863,7 +869,10 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
                         ),
                         f"idle in {state}",
                     )
-                    stay = {key: events[-1][key] for key in ("tenant", "item", "state", "dispatch")}
+                    stay = {
+                        key: events[-1][key]
+                        for key in ("tenant", "item", "state", "dispatch", "detail")
+                    }
                     assert launcher.observe(stay) is None  # the Job is running
                     # What the cluster would do: start the pod with its brief and its token,
                     # and keep the container's termination message.
@@ -931,6 +940,11 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
                 "evidence": ["ls: fix.txt"],
                 "findings": [],
                 "fixed": "11",
+                # each beside the recorded finding it answers, in the full review's order
+                "decisions": [
+                    {"key": found["key"], "fixed": "1"}
+                    for found in reported[1]["detail"]["findings"]
+                ],
                 "source": "worker-output",
             },
         }

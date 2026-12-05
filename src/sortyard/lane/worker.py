@@ -508,7 +508,10 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
         if result.get(REDACTED) is True and "evidence" in result:
-            detail["verdict"] = review_verdict(result)
+            found = pin.get("recorded")
+            found = found if isinstance(found, list) else []
+            keys = [f.get("key") if isinstance(f, Mapping) else f for f in found]
+            detail["verdict"] = review_verdict(result, keys)
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
@@ -547,11 +550,11 @@ def _bounded(entries: Any) -> list[Any]:
     return kept
 
 
-def review_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
+def review_verdict(result: Mapping[str, Any], recorded: Sequence[Any] = ()) -> dict[str, Any]:
     """The review's verdict as the reviewing stay keeps it (SY-REVIEW-VERDICT-RECORDED): for an
     approve what the reviewer checked and its evidence, for findings the findings, for a verify
-    round its evidence, new findings, fixed decisions and noticed count (`verdict` "verify");
-    bounded, and
+    round its evidence, new findings, fixed decisions and noticed count (`verdict` "verify"),
+    each decision beside the key of the `recorded` finding it answers, in their order; bounded, and
     marked as the worker's output (what an agent wrote, not something Sortyard checked). The
     worker redacts only the secrets it was named, so credential-shaped text left in it (one the
     agent came by as it ran) is masked here too, before the item, its Event or an API keeps it."""
@@ -565,6 +568,13 @@ def review_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
         # worker gives them, and how many findings it noticed it could not carry
         if isinstance(result.get("fixed"), str) and re.fullmatch("[01]*", result["fixed"]):
             said["fixed"] = result["fixed"]
+        # the bits alone say nothing once read away from the stay: each beside the recorded
+        # finding's key it answers (a key the bits leave out is not fixed, as the kernel reads it)
+        bits = said.get("fixed", "")
+        said["decisions"] = [
+            {"key": key, "fixed": bits[n : n + 1] or "0"}
+            for n, key in enumerate(_bounded(list(recorded)))
+        ]
         if isinstance(result.get("evidence_dropped"), int) and result["evidence_dropped"]:
             said["evidence_dropped"] = result["evidence_dropped"]
         noticed = result.get("noticed_dropped")
