@@ -120,11 +120,15 @@ work is tracked by. The rule, recorded in [SY-DEC-037](DECISIONS.md#sy-dec-037):
 - **Backlog entry** (`sortyard.backlog_entry`, SY-DEC-021) — work not yet admitted. Ranked
   per project; created, edited, ranked and dropped by the backlog writes, and nothing else
   writes it.
-- **Item** (`sortyard.item`, `item_spec`, `item_run`, `item_link`) — admitted work. An entry
-  becomes an item only by admission (`admitBacklogEntry`, under the entry's id; `admitItem`
-  admits with no entry). Its state is written only by the item workflow's transitions; from
-  outside it is changed only by a request (`requestItemChange`). Its order is its
-  `blocked_by` links, never a rank.
+- **Item** (`sortyard.item`, `item_spec`, `item_run`, `item_link`) — admitted work. An item
+  exists only by admission: `admitBacklogEntry` writes it under the entry's id (or reuses an
+  item already admitted there with the same content), and `admitItem` writes one with no
+  entry. Creating the item and admitting the entry are separate: `admitItem` under an open
+  entry's id leaves the entry `open` until `admitBacklogEntry` marks it `admitted`. Its
+  workflow-owned state is written only by the item workflow's transitions; from outside it is
+  changed only by a request (`requestItemChange`). Its order is its `blocked_by` links, never
+  a rank; admission writes them, and an admission with `replaces` moves the links that
+  waited on the replaced item onto the new one.
 - **Task** — not a stored object. Inside an item's run, the task is the item's spec (outcome
   and needs) as handed to each work stay; each stay is an `item_run` row. A Task has no state,
   claim or write of its own.
