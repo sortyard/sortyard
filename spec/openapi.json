@@ -20430,6 +20430,570 @@
           }
         }
       }
+    },
+    "/v1/workspaces/{workspace_id}/members": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listMembers",
+        "x-sortyard-status": "design",
+        "summary": "The workspace's members: principal and role",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every member of the workspace (SY-DEC-028 (2).3): one human principal each, with its workspace role and project scope. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Member"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/members/{principal_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "principal_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "patch": {
+        "operationId": "changeMemberRole",
+        "x-sortyard-status": "design",
+        "summary": "Change a member's role",
+        "tags": [
+          "Admin"
+        ],
+        "description": "An owner moves any member to any role; an admin only between `member` and `viewer` (source and destination both in that set), never to or from `admin` or `owner`. The workspace's last owner cannot be demoted (409, `last_owner`). The member's acting identities keep their stored rights; what they may do shrinks with the role at once (effective rights are `principal_rights ∩ identity_rights`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "$ref": "#/components/schemas/WorkspaceRole",
+                    "description": "The member's new workspace role.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "removeMember",
+        "x-sortyard-status": "design",
+        "summary": "Remove a member",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Removes the principal from the workspace: in the same transaction its sessions in the workspace end and its acting identities there are revoked (kept, with `revoked_at`, so what they did stays attributable). An owner removes anyone; an admin a `member` or `viewer` only. The last owner cannot be removed (409, `last_owner`). Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/invites": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "createInvite",
+        "x-sortyard-status": "design",
+        "summary": "Invite someone to the workspace with a role",
+        "tags": [
+          "Admin"
+        ],
+        "description": "A single-use, expiring invite carrying one role. An owner invites to any role, an admin to `admin`, `member` or `viewer`; an invite never carries a role above the inviter's own (403, `above_inviter`). The code is answered once and only its SHA-256 is stored. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "role"
+                ],
+                "properties": {
+                  "role": {
+                    "$ref": "#/components/schemas/WorkspaceRole",
+                    "description": "The role the invite carries.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2592000,
+                    "description": "How long the invite lives; default 7 days, at most 30.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Invite"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "repeats",
+          "key": null,
+          "status": "201"
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/invites/accept": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "post": {
+        "operationId": "acceptInvite",
+        "x-sortyard-status": "design",
+        "summary": "Redeem an invite as the signed-in invitee",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The invitee is a person who holds no workspace role and no RoleBinding yet. They authenticate with the `inviteeAssertion` scheme: a sign-in assertion from the configured auth adapter carrying a verified second factor (SY-DEC-028 (1).3), checked again when the invite is granted. The code in the body is their other credential. An invite is used once and only in the workspace that issued it. An expired or revoked invite is refused (403), and so is one whose inviter could no longer grant its role. The invitee's principal is keyed by the assertion's issuer and subject. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017; redemption is `sortyard.principals.accept_invite`), but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The invite's code, as `createInvite` answered it.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        },
+        "x-sortyard-roles": [
+          "invitee"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the invite's code",
+          "status": "409"
+        },
+        "security": [
+          {
+            "inviteeAssertion": [
+              "invitee"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/acting-identities": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        }
+      ],
+      "get": {
+        "operationId": "listActingIdentities",
+        "x-sortyard-status": "design",
+        "summary": "The calling principal's acting identities",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The acting identities (digital twin, agent) of the calling principal in this workspace, revoked ones included. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ActingIdentity"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createActingIdentity",
+        "x-sortyard-status": "design",
+        "summary": "Create an acting identity of the calling principal",
+        "tags": [
+          "Admin"
+        ],
+        "description": "An acting identity always belongs to exactly one principal, which answers for it. Its `rights` must be a subset of the principal's: a wider set is refused (403, `widening`), never clipped silently. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "name",
+                  "rights"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "What the identity is (`twin`, `agent`, ...); open.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Its name, unique among the principal's identities in the workspace.",
+                    "x-sortyard-api-defined": true
+                  },
+                  "rights": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/components/schemas/Right"
+                    },
+                    "description": "The rights it may use, within its principal's.",
+                    "x-sortyard-api-defined": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActingIdentity"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "refused",
+          "key": "the principal and `name`",
+          "status": "409"
+        },
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ]
+      }
+    },
+    "/v1/workspaces/{workspace_id}/acting-identities/{acting_identity_id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "acting_identity_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "$ref": "common.schema.json#/$defs/id"
+          }
+        }
+      ],
+      "delete": {
+        "operationId": "revokeActingIdentity",
+        "x-sortyard-status": "design",
+        "summary": "Revoke one of the calling principal's acting identities",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The identity is kept, with `revoked_at`; it can do nothing from then on. Designed, not routed: workspace roles (`owner`, `admin`, `member`, `viewer`) and principal sessions are built (`src/sortyard/principals.py`, migration 0017) but the API still authenticates operator tokens; the cutover is SY-DEC-028 build entry 8. Under sessions every call is authorized by `sortyard.principals.can(principal, identity, action, resource)`; `x-sortyard-roles` names the token roles meanwhile.",
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -20443,6 +21007,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Scoped service-account token issued per agent role (§7): conductor, build-worker, sensor or grooming-agent. The listed role is the token's agent role."
+      },
+      "inviteeAssertion": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A person redeeming an invite before they hold any workspace role or RoleBinding: a sign-in assertion from the installation's auth adapter (SY-DEC-028 (1)), with a verified second factor. The only role listed is `invitee`, and only `acceptInvite` accepts this scheme."
       }
     },
     "parameters": {
@@ -21110,6 +21679,141 @@
             ],
             "format": "date-time",
             "description": "When it was last written; null for a built-in view."
+          }
+        }
+      },
+      "WorkspaceRole": {
+        "description": "A principal's role in a workspace (SY-DEC-028 (2).2). Not the operator/admin token roles, which stay for machine tokens.",
+        "enum": [
+          "owner",
+          "admin",
+          "member",
+          "viewer"
+        ]
+      },
+      "Right": {
+        "description": "A right of the SY-DEC-028 (2).4 table, as `sortyard.principals` names it.",
+        "enum": [
+          "member.invite",
+          "member.change_role",
+          "member.remove",
+          "credential.shared.write",
+          "credential.personal.write",
+          "stage.start",
+          "view"
+        ]
+      },
+      "Member": {
+        "description": "A human principal's membership of a workspace.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspace_id",
+          "principal_id",
+          "role",
+          "project_scope"
+        ],
+        "properties": {
+          "workspace_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "principal_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "role": {
+            "$ref": "#/components/schemas/WorkspaceRole"
+          },
+          "project_scope": {
+            "description": "The project the member's writes are confined to; null for the whole workspace.",
+            "oneOf": [
+              {
+                "$ref": "common.schema.json#/$defs/id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "Invite": {
+        "description": "A single-use, expiring, role-carrying invite. `code` is answered once, at creation.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "workspace_id",
+          "role",
+          "invited_by",
+          "expires_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "workspace_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "role": {
+            "$ref": "#/components/schemas/WorkspaceRole"
+          },
+          "invited_by": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ActingIdentity": {
+        "description": "An acting identity (digital twin, agent) of one principal. What it may do is `principal_rights ∩ rights`, computed at each check.",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "workspace_id",
+          "principal_id",
+          "kind",
+          "name",
+          "rights",
+          "revoked_at"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "workspace_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "principal_id": {
+            "$ref": "common.schema.json#/$defs/id"
+          },
+          "kind": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "rights": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/Right"
+            }
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         }
       }
