@@ -328,7 +328,17 @@ def _secrets() -> tuple[list[str], bool]:
             # ordinary words is not redacted (`_pieces`), so an answer that may hold it is not
             # marked redacted (fail closed): which of a file's members are secret is not known.
             complete = False
+    if any(form in word for piece in found for form in _encodings(piece) for word in JSON_WORDS):
+        # A secret JSON spells as a literal (`true`, `false`, `null`), in any form it is redacted
+        # in, is in every sentinel (the seal's own `redacted` is one) and in every answer that
+        # says one, where it cannot be masked (`_redact_said`): it is not told from JSON's own
+        # words, so the answer is not marked redacted (fail closed), as a too short one is not.
+        complete = False
     return sorted(found, key=len, reverse=True), complete
+
+
+# The literals JSON writes that are not strings or numbers (`_secrets`).
+JSON_WORDS = ("true", "false", "null")
 
 
 def _line_ends(value: str) -> tuple[str, str, str]:
@@ -930,6 +940,14 @@ def _redact_said(
         if redact(text, values) == text:
             return node
         return type(node)(1 if node else 0)
+    if (node is None or isinstance(node, bool)) and redact(json.dumps(node), values) != json.dumps(
+        node
+    ):
+        # `true`, `false` and `null` have no other form JSON writes them in and no form as true
+        # as they were that is not one of them: a secret one of them spells (`_secrets` marks
+        # such an inventory incomplete) cannot be redacted from the answer, which is then sealed
+        # not marked redacted (fail closed), never as the literal that spells it.
+        raise UnsafeText(f"the JSON literal {json.dumps(node)} spells a secret")
     return node
 
 

@@ -1613,6 +1613,25 @@ def test_a_secret_of_digits_given_as_a_json_number_is_redacted() -> None:
     assert pin not in entry.redact_answer(floated, [pin])
 
 
+@pytest.mark.parametrize("word", ["true", "false", "null"])
+def test_a_secret_json_spells_as_a_literal_is_never_sealed_marked_redacted(
+    monkeypatch: pytest.MonkeyPatch, word: str
+) -> None:
+    """A secret whose spelling is `true`, `false` or `null` cannot be masked where the answer
+    gives that literal: the inventory holding it is not complete, and an answer saying it is
+    never sealed as one marked redacted."""
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "WORD_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, "[]")
+    monkeypatch.setenv("WORD_KEY", word)
+    hidden, complete = entry._secrets()
+    assert word in hidden and not complete
+    said = json.dumps({"verdict": "approve", "checked": ["x"], "evidence": ["y", json.loads(word)]})
+    with pytest.raises(entry.UnsafeText):
+        entry.redact_answer(said, hidden)
+    plain = json.dumps({"verdict": "approve", "checked": ["x"], "evidence": ["y", None]})
+    assert json.loads(entry.redact_answer(plain, ["s3cret-value"]))["evidence"] == ["y", None]
+
+
 def test_a_number_redacted_as_evidence_does_not_make_an_approval() -> None:
     """A number of evidence is no evidence: redacting a secret from it does not turn it into
     text the worker reads as evidence. It stays a number, as true as it was."""
