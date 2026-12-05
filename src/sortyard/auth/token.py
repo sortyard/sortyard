@@ -1032,6 +1032,21 @@ class KeySet:
                 return None
             return self._served.get(kid)
 
+    def current(self, kid: str, key: dict[str, Any]) -> bool:
+        """Whether `key` is still the set's key for `kid`, now: fresh in the cached set, or
+        among the keys the latest finished fetch got while they serve. Asked again once the
+        token is verified, so a key a fetch retired (or that aged out) meanwhile, while the
+        token was checked without the lock, verifies nothing."""
+        with self._lock:
+            now = self._clock()
+            fetched = self._fetched_at
+            fresh = fetched is not None and fetched <= now < fetched + self._lifetime
+            if fresh and self._keys.get(kid) == key:
+                return True
+            if self._served_at <= now < self._served_until:
+                return self._served.get(kid) == key
+            return False
+
 
 _ABSENT = object()
 """`_path`'s `absent`: the claim is not in the token at all (a claim present as `null` is)."""
@@ -1098,17 +1113,17 @@ class TokenVerifyingProvider:
         token = signature.parse(presented.removeprefix("Bearer ").strip())
         alg = token.header.get("alg")
         if not isinstance(alg, str) or alg not in config.algorithms:
-            raise AuthRefused("algorithm_not_allowed", f"alg {alg!r} is not in the allow-list")
+            raise AuthRefused("algorithm_not_allowed", "the token's alg is not in the allow-list")
         if "crit" in token.header:
             raise AuthRefused("malformed", "a critical header extension is not understood")
         # Refused by name before any key lookup: a refusal only, never an acceptance.
         issuer = token.claims.get("iss")
         if isinstance(issuer, str) and issuer in config.refused_issuers:
-            raise AuthRefused(config.refused_issuers[issuer], f"issuer {issuer!r}")
+            raise AuthRefused(config.refused_issuers[issuer], "the token's issuer is refused")
         kid = token.header.get("kid")
         # WorkOS's key names are its own on any domain: a token signed by one is WorkOS's.
         if isinstance(kid, str) and _WORKOS_KID.fullmatch(kid.strip()):
-            raise AuthRefused("refused_issuer", f"kid {kid!r} is a WorkOS key: {WORKOS}")
+            raise AuthRefused("refused_issuer", f"the token's kid is a WorkOS key: {WORKOS}")
 
         def accepted(candidate: dict[str, Any]) -> bool:
             # Signed by that key *and* acceptable by its claims: an expired, wrong-audience or
@@ -1122,9 +1137,14 @@ class TokenVerifyingProvider:
 
         key = self._keys.get(kid, accepted) if isinstance(kid, str) else None
         if key is None:
-            raise AuthRefused("unknown_kid", f"kid {kid!r} is not in the issuer's key set")
+            raise AuthRefused("unknown_kid", "the token's kid is not in the issuer's key set")
         signature.verify(token, alg, key)
-        return self._assertion(token.claims, issuer)
+        assertion = self._assertion(token.claims, issuer)
+        # The key was looked up before the token was checked: a fetch in the meantime may have
+        # retired it (or it aged out). Only a key still the set's for its kid vouches.
+        if not (isinstance(kid, str) and self._keys.current(kid, key)):
+            raise AuthRefused("unknown_kid", "the token's key was retired while it was checked")
+        return assertion
 
     def _amr_factor(self, claims: Mapping[str, Any], provider: str) -> str:
         """Entra's or Google's factor: `amr` a list holding `mfa` (Entra's beside a first-factor
@@ -1133,13 +1153,13 @@ class TokenVerifyingProvider:
         if amr is None:
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
         if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
-            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is not a list of methods")
         if AMR_MFA not in amr:
-            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} lacks {AMR_MFA!r}")
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} lacks {AMR_MFA!r}")
         if provider == "entra" and not set(amr) & set(ENTRA_FIRST_FACTORS):
             raise AuthRefused(
                 "no_second_factor",
-                f"{AMR_CLAIM} {amr!r}: {AMR_MFA!r} without a first-factor method "
+                f"{AMR_CLAIM}: {AMR_MFA!r} without a first-factor method "
                 f"({', '.join(ENTRA_FIRST_FACTORS)})",
             )
         return AMR_MFA
@@ -1152,7 +1172,7 @@ class TokenVerifyingProvider:
         if amr is None:
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
         if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
-            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is not a list of methods")
         kinds = {AMR_FACTOR_KINDS[m] for m in amr if m in AMR_FACTOR_KINDS}
         # `mfa` stands for two factors only when the mapping accepts it and the issuer
         # documents it so: documentation of another value says nothing of `mfa`.
@@ -1165,35 +1185,34 @@ class TokenVerifyingProvider:
         if not documented_mfa and len(kinds) < 2:
             raise AuthRefused(
                 "no_second_factor",
-                f"{AMR_CLAIM} {amr!r} reports factors of {len(kinds)} kind(s), not two",
+                f"{AMR_CLAIM} reports factors of {len(kinds)} kind(s), not two",
             )
         for method in self.config.second_factor_values:
             if method in amr:
                 return method
         raise AuthRefused(
             "no_second_factor",
-            f"{AMR_CLAIM} {amr!r} holds no accepted value "
-            f"({', '.join(self.config.second_factor_values)})",
+            f"{AMR_CLAIM} holds no accepted value ({', '.join(self.config.second_factor_values)})",
         )
 
     def _assertion(self, claims: Mapping[str, Any], issuer: Any) -> Assertion:
         """The token's claims checked (its signature already checked, or being checked)."""
         config = self.config
         if issuer != config.issuer:
-            raise AuthRefused("wrong_issuer", f"issuer {issuer!r}")
+            raise AuthRefused("wrong_issuer", "the token's issuer is not the configured one")
         # A WorkOS token on a custom domain: refused by the ids WorkOS writes into it.
         workos = _workos_claim(claims)
         if workos is not None:
-            raise AuthRefused("refused_issuer", f"{workos} is a WorkOS id: {WORKOS}")
+            raise AuthRefused("refused_issuer", f"the token holds a WorkOS id: {WORKOS}")
         github = _github_claim(claims)
         if github is not None:
-            raise AuthRefused("refused_issuer", f"{github} is a GitHub Actions claim: {GITHUB}")
+            raise AuthRefused("refused_issuer", f"the token holds a GitHub Actions claim: {GITHUB}")
         audience = claims.get("aud")
         firebase_token = config.firebase_project is not None
         # A Firebase ID token's audience is the project id, a string; elsewhere a list may hold it.
         audiences = audience if isinstance(audience, list) and not firebase_token else [audience]
         if config.audience not in audiences:
-            raise AuthRefused("wrong_audience", f"audience {audience!r}")
+            raise AuthRefused("wrong_audience", "the token's audience is not the configured one")
         now, leeway = self._clock(), config.leeway_seconds
         expires = _number(claims, "exp")
         if expires is None:
@@ -1231,8 +1250,8 @@ class TokenVerifyingProvider:
                 or present_but_empty
                 or tenant not in config.trusted_tenants
             ):
-                shown = "malformed" if found is _MALFORMED else repr(tenant)
-                raise AuthRefused("untrusted_tenant", f"{config.tenant_claim} {shown}")
+                shown = "malformed" if found is _MALFORMED else "not a trusted tenant"
+                raise AuthRefused("untrusted_tenant", f"{config.tenant_claim}: {shown}")
             if tenant:
                 principal_issuer = f"{config.issuer}#{tenant}"
 
@@ -1254,7 +1273,7 @@ class TokenVerifyingProvider:
         if not isinstance(method, str) or method not in config.second_factor_values:
             raise AuthRefused(
                 "no_second_factor",
-                f"{config.second_factor_claim} {method!r} is not an accepted value "
+                f"{config.second_factor_claim} is not an accepted value "
                 f"({', '.join(config.second_factor_values)})",
             )
         at = (

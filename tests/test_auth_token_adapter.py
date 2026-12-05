@@ -201,7 +201,49 @@ def test_a_missing_or_unlisted_second_factor_is_refused(issuer: Issuer, clock: C
     with pytest.raises(AuthRefused) as caught:
         provider.complete(issuer.sign(other))
     assert caught.value.code == "no_second_factor"
-    assert "'email'" in caught.value.reason
+    assert "is not an accepted value" in caught.value.reason
+    assert "email" not in caught.value.reason  # the token's value is not echoed
+
+
+def test_a_refusal_never_echoes_the_token_s_values(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock)
+    marker = "secret-looking-value"
+    tokens = (
+        issuer.sign(claims(iss=f"https://{marker}.example")),
+        issuer.sign(claims(aud=marker)),
+        issuer.sign(claims(firebase={"sign_in_second_factor": marker})),
+        issuer.sign(claims(firebase={"sign_in_second_factor": "totp", "tenant": marker})),
+    )
+    _, _, rest = issuer.sign(claims()).partition(".")
+    # An unverified header's alg and kid: an alg off the allow-list, a kid in no key set.
+    headers = ({"alg": marker, "kid": "k1"}, {"alg": "RS256", "kid": marker})
+    forged = tuple(f"{b64(json.dumps(h).encode())}.{rest}" for h in headers)
+    for token in (*tokens, *forged):
+        with pytest.raises(AuthRefused) as caught:
+            provider.complete(token)
+        assert marker not in str(caught.value), caught.value
+
+
+def test_a_key_retired_while_its_token_was_checked_vouches_for_nothing(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = adapter(issuer, clock)
+    token = issuer.sign(claims())
+    assert provider.complete(token).principal.key == (ISSUER, "user-1")
+    keys = provider._keys
+    looked_up = keys.get
+
+    def get_then_retire(kid: str, accepted: Any = None) -> Any:
+        # The lookup finds k1 fresh; then, before the token is checked, another lookup's
+        # unknown kid fetches the set again, k1 rotated out of it.
+        key = looked_up(kid, accepted)
+        issuer.add("k2")
+        issuer.published.remove("k1")
+        assert looked_up("k2") is not None
+        return key
+
+    keys.get = get_then_retire  # type: ignore[method-assign]
+    assert refused(provider, token) == "unknown_kid"
 
 
 def test_the_algorithm_must_be_on_the_allow_list(issuer: Issuer, clock: Clock) -> None:
