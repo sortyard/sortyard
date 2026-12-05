@@ -1,0 +1,150 @@
+// The view runtime's rules (owner intent I96): what a view spec must hold before the console
+// renders it, how a console path names a view and its route parameters, and the one URL each
+// binding reads. Pure functions; ViewPage.tsx does the fetching and rendering.
+import { CATALOG_ID, REGISTRY } from "../catalog/registry";
+import { isValidComponent } from "../catalog/components";
+import type { Binding, ConsoleView } from "./api";
+import GET_OPERATIONS from "./get-operations.json";
+
+export const REFRESH_MIN_SECONDS = 5;
+const CATALOG = new Set(REGISTRY.map((e) => e.name));
+const PLACEHOLDER = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The template's parameter names, in order ("/projects/{project_id}" → ["project_id"]). */
+export const routeParamNames = (route: string): string[] =>
+  route
+    .split("/")
+    .map((s) => PLACEHOLDER.exec(s)?.[1])
+    .filter((s): s is string => s !== undefined);
+
+/**
+ * Every way a view spec breaks the console's rules, checked against the same catalog the renderer
+ * uses (empty when it holds). A component outside the catalog, or one the catalog's schema refuses,
+ * keeps the whole view from rendering.
+ */
+export function viewErrors(spec: unknown): string[] {
+  if (!isObject(spec)) return ["the view has no spec"];
+  const out: string[] = [];
+  if (typeof spec.route !== "string" || !spec.route.startsWith("/")) out.push("route: a console route template");
+  if (!Array.isArray(spec.a2ui) || spec.a2ui.length === 0) return [...out, "a2ui: a list of A2UI messages"];
+  const surfaces = new Set<string>();
+  spec.a2ui.forEach((m, i) => {
+    const where = `a2ui/${i}`;
+    if (!isObject(m) || m.version !== "1.0") return void out.push(`${where}: an A2UI v1.0 message`);
+    const kinds = Object.keys(m).filter((k) => k !== "version");
+    if (kinds.length !== 1 || (kinds[0] !== "createSurface" && kinds[0] !== "updateComponents"))
+      return void out.push(`${where}: only createSurface and updateComponents`);
+    const body = m[kinds[0]];
+    if (!isObject(body) || typeof body.surfaceId !== "string") return void out.push(`${where}: a surfaceId`);
+    if (kinds[0] === "createSurface") {
+      if (body.catalogId !== CATALOG_ID) out.push(`${where}/createSurface: catalogId must be ${CATALOG_ID}`);
+      surfaces.add(body.surfaceId);
+      // A surface may carry its first components inline: they are held to the catalog the same way.
+      if (body.components === undefined) return;
+    } else if (!surfaces.has(body.surfaceId))
+      out.push(`${where}/updateComponents: surface ${JSON.stringify(body.surfaceId)} is not created first`);
+    if (!Array.isArray(body.components)) return void out.push(`${where}/${kinds[0]}: a list of components`);
+    body.components.forEach((c, j) => {
+      const name = isObject(c) ? c.component : undefined;
+      const id = isObject(c) && typeof c.id === "string" ? c.id : `#${j}`;
+      if (typeof name !== "string" || !CATALOG.has(name))
+        out.push(`${where}/components/${j}: component ${JSON.stringify(name ?? null)} (${id}) is outside the catalog`);
+      else if (!isValidComponent(c)) out.push(`${where}/components/${j}: ${name} (${id}) does not match the catalog`);
+    });
+  });
+  const bindings = spec.bindings ?? [];
+  if (!Array.isArray(bindings)) return [...out, "bindings: a list"];
+  bindings.forEach((b, i) => {
+    const where = `bindings/${i}`;
+    if (!isObject(b) || typeof b.path !== "string" || !b.path.startsWith("/") || typeof b.operation !== "string")
+      out.push(`${where}: a data-model path and an operation`);
+    else if (b.params !== undefined && !isObject(b.params)) out.push(`${where}/params: an object`);
+    else if (b.refresh_seconds !== undefined && !Number.isInteger(b.refresh_seconds)) out.push(`${where}/refresh_seconds: an integer`);
+  });
+  return out;
+}
+
+/** The console path after /console/, as segments: the pathname's, else the hash's (`#/board`). */
+export function consoleSegments(loc: { pathname: string; hash: string } = window.location): string[] | null {
+  const raw = loc.hash.replace(/^#\/*/, "") || loc.pathname.replace(/^\/console\/?/, "");
+  try {
+    return raw.split("/").filter((s, i, a) => s !== "" || i < a.length - 1).map(decodeURIComponent);
+  } catch {
+    return null;
+  }
+}
+
+export interface ViewTarget {
+  viewId: string;
+  /** The route parameters by name, or (for `v/<view_id>/...`) the positional segments. */
+  params?: Record<string, string>;
+  positional?: string[];
+}
+
+/** Positional route segments named by the view's route template. */
+export const paramsFromPositional = (route: string, segments: string[]): Record<string, string> =>
+  Object.fromEntries(routeParamNames(route).flatMap((n, i) => (segments[i] === undefined ? [] : [[n, segments[i]]])));
+
+/**
+ * The view a console path opens: `v/<view_id>/<route params...>` (positional, in the order of the
+ * view's route template) always names that view, as the navigation links every view; any other
+ * path matching a listed view's own route (`board` → the view whose route is /board) opens that
+ * view. Null when the path names no view.
+ */
+export function viewTarget(segments: string[], views: readonly Pick<ConsoleView, "id" | "spec">[]): ViewTarget | null {
+  // A saved route under /v/ never shadows the canonical path of a view.
+  if (segments[0] === "v" && segments.length >= 2 && segments[1] !== "") {
+    return { viewId: segments[1], positional: segments.slice(2) };
+  }
+  for (const v of views) {
+    const parts = typeof v.spec?.route === "string" ? v.spec.route.split("/").slice(1) : [];
+    if (parts.length === 0 || parts.length !== segments.length) continue;
+    const params: Record<string, string> = {};
+    const ok = parts.every((p, i) => {
+      const name = PLACEHOLDER.exec(p)?.[1];
+      if (!name) return p === segments[i];
+      params[name] = segments[i];
+      return segments[i] !== "";
+    });
+    if (ok) return { viewId: v.id, params };
+  }
+  return null;
+}
+
+export class BindingError extends Error {}
+
+/**
+ * The URL a binding reads: its GET operation's path with the workspace and the binding's params
+ * (literals, or "{name}" taken from the route parameters) filled in; params the path does not take
+ * go in the query string. Throws BindingError when the binding names no GET operation or a route
+ * parameter the page does not have.
+ */
+export function bindingUrl(b: Binding, workspaceId: string, routeParams: Record<string, string>): string {
+  const ops = GET_OPERATIONS as Record<string, string>;
+  const template = Object.hasOwn(ops, b.operation) ? ops[b.operation] : undefined;
+  if (!template) throw new BindingError(`${b.operation} is not an operation the console can read`);
+  const values: Record<string, string> = { workspace_id: workspaceId };
+  for (const [k, v] of Object.entries(b.params ?? {})) {
+    if (k === "workspace_id") throw new BindingError("the workspace is never a binding parameter");
+    const ref = typeof v === "string" ? PLACEHOLDER.exec(v)?.[1] : undefined;
+    if (ref !== undefined && !Object.hasOwn(routeParams, ref)) throw new BindingError(`the route has no parameter ${ref}`);
+    values[k] = ref !== undefined ? routeParams[ref] : String(v);
+  }
+  const used = new Set<string>();
+  const path = template.replace(/\{([^}]+)\}/g, (_, name: string) => {
+    if (!Object.hasOwn(values, name)) throw new BindingError(`${b.operation} needs its parameter ${name}`);
+    used.add(name);
+    // A dot segment ("." or "..", also when percent-encoded) would let the browser resolve the
+    // request to another path than the named operation's, so such a value is never sent.
+    if (values[name] === "" || /^(\.|%2e){1,2}$/i.test(values[name]))
+      throw new BindingError(`${b.operation}: ${JSON.stringify(values[name])} is not a value for ${name}`);
+    return encodeURIComponent(values[name]);
+  });
+  const query = new URLSearchParams(Object.entries(values).filter(([k]) => !used.has(k))).toString();
+  return query ? `${path}?${query}` : path;
+}
+
+/** A binding's refresh period in ms, never under the minimum; null when it does not refresh. */
+export const refreshMs = (b: Binding): number | null =>
+  typeof b.refresh_seconds === "number" ? Math.max(REFRESH_MIN_SECONDS, b.refresh_seconds) * 1000 : null;
