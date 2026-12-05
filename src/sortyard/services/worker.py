@@ -834,7 +834,15 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
     # spanning lines (a PEM key, each of whose lines may be too short to be redacted alone) is
     # found whole.
     before = redact("\n".join(lines[:last]).replace("\x00", ""), values) if last else ""
-    kept = json.dumps(_redact_said(said, values, known=frozenset(_fields(recorded))))
+    redacted = _redact_said(said, values, known=frozenset(_fields(recorded)))
+    capacity = said.get("capacity")
+    if isinstance(capacity, Mapping) and isinstance(capacity.get("reset"), str):
+        # The capacity line's reset (that line's alone, as `_skeleton` keeps it) is kept as the
+        # worker reads it, a time in one short form or none: a secret that happens to match part
+        # of it must not turn a genuine reset into no time, which loses when capacity returns.
+        reset = _capacity(json.dumps({"capacity": {"reset": capacity["reset"]}}), "")["reset"]
+        redacted["capacity"]["reset"] = reset
+    kept = json.dumps(redacted)
     return f"{before}\n{kept}" if last else kept
 
 

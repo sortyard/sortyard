@@ -1249,6 +1249,18 @@ def test_skeleton_keeps_only_the_capacity_lines_own_reset() -> None:
     assert kept[entry.WITHHELD] == {"reset": entry.WITHHELD}
 
 
+def test_a_secret_matching_part_of_the_capacity_reset_leaves_the_reset_readable() -> None:
+    """An inventoried value that is part of the capacity line's reset does not turn a genuine
+    reset into no time: it is kept as the worker reads it, and only that line's reset is."""
+    said = {
+        "meta": {"reset": "2026-12-05T10:00:00+01:00"},
+        "capacity": {"reset": "2026-12-05T10:00:00+01:00"},
+    }
+    kept = entry.redact_answer(f"working\n{json.dumps(said)}", ["12-05T10:00"])
+    assert entry._capacity(kept, "abc")["reset"] == "2026-12-05T09:00:00+00:00"
+    assert "12-05T10:00" not in kept.replace(json.dumps({"reset": "2026-12-05T09:00:00+00:00"}), "")
+
+
 def test_a_lone_surrogate_in_approval_evidence_does_not_block_the_result() -> None:
     """Escaped JSON can give a lone surrogate, which UTF-8 cannot encode: an approve's evidence
     keeps U+FFFD in its place, so the result can be written and the item can record it."""
