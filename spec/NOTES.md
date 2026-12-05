@@ -201,6 +201,21 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `files` (`setCredential`): a named credential's files, file name to value, exactly the file names of its kind (`CLAUDE_CODE_OAUTH_TOKEN`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). The value goes to the credential store (`sortyard.secrets`) only and is never read back or stored by the API.
 - `name` (`startCodexSignIn`, `startClaudeSignIn`): the named credential a sign-in writes, `byos/codex/<name>` or `byos/claude/<name>` in the credential store (owner intent I106: a kind holds any number of named credentials); the name as typed is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), and a name with no letters or digits is refused; default `default`. Credentials live in the credential store, not in a §3 object.
 - `code` (`submitClaudeSignIn`): the authorize code Claude shows once the person signed in at the sign-in's `authorize_url`. It is handed to the sign-in Job and is neither stored nor answered.
+- `role` (`changeMemberRole`, `createInvite`): a workspace role, `owner`, `admin`, `member` or
+  `viewer` (SY-DEC-028 (2).2). Roles bind to principals through their membership of a workspace
+  (`sortyard.workspace_member`, migration 0017); they are not the RoleBinding's operator roles,
+  which stay for tokens, so the field is not RoleBinding's `role`.
+- `ttl_seconds` (`createInvite`): how long an invite lives, at most 30 days; 7 days when absent.
+- `code` (`createInvite`'s answer, `acceptInvite`): the single-use code, given once. Only its
+  SHA-256 is stored (`sortyard.workspace_invite`). The invitee redeeming it holds no RoleBinding
+  yet, so `acceptInvite` uses its own security scheme, `inviteeAssertion`, with the one role
+  `invitee`. That is a sign-in assertion from the auth adapter, carrying a verified second
+  factor, and the code is the invitee's other credential. `sortyard.principals.accept_invite(conn,
+  workspace_id, code, assertion)` does the redemption, bound to the workspace named.
+- `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
+  `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
+  subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are
+  `sortyard.acting_identity` rows (migration 0017).
 
 ## Idempotency of `POST` operations (`x-sortyard-idempotency`)
 

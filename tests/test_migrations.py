@@ -37,8 +37,9 @@ FIRST = ["installation", "workspace"]
 # the backlog of entries not yet admitted (migration 0006), saved console views and their
 # version history (migration 0007), the provider configuration per
 # stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
-# which stored credentials are out of capacity (migration 0014), and each failed check run's
-# read (migration 0016).
+# which stored credentials are out of capacity (migration 0014), each failed check run's
+# read (migration 0016), and principals, their memberships, acting identities, invites and
+# sessions (migration 0017).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -57,6 +58,11 @@ INFRASTRUCTURE = {
     "credential_status",
     "credential_capacity",
     "check_run_read",
+    "principal",
+    "workspace_member",
+    "acting_identity",
+    "workspace_invite",
+    "principal_session",
 }
 
 
