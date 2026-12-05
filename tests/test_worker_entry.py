@@ -2097,8 +2097,9 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
 ) -> None:
     """A whole inventoried secret shorter than the shortest redacted piece is never redacted,
     so the inventory is not complete and the answer is not marked redacted, as a short string
-    or number inside a credentials file, at any depth, does too, as a typed true, false or null
-    there does; longer ones leave it complete."""
+    or number inside a credentials file, at any depth, does too, as a typed true or false there
+    does; longer ones, and a typed null (it holds nothing), leave it complete: the Codex
+    sign-in's auth.json, whose OPENAI_API_KEY is always null, is read whole."""
     monkeypatch.setenv("SHORT_PIN", " ab1 ")
     monkeypatch.setenv("LONG_KEY", "long-SECRET")
     monkeypatch.setenv(entry.SECRET_NAMES_ENV, "SHORT_PIN,LONG_KEY")
@@ -2115,12 +2116,22 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     for short in ({"type": "x"}, {"auth": {"pin": "ab1"}}, {"keys": [" 7z "]}, {"pin": 123}):
         credential.write_text(json.dumps({**short, "token": "tok-SECRET"}))
         assert not entry._secrets()[1]
-    for literal in ({"on": True}, {"off": False}, {"auth": {"pin": None}}, {"keys": [True]}):
-        # A typed literal member cannot be masked where an answer says it: not complete.
+    for literal in ({"on": True}, {"off": False}, {"auth": {"on": False}}, {"keys": [True]}):
+        # A typed true or false member cannot be masked where an answer says it: not complete.
         credential.write_text(json.dumps({**literal, "token": "tok-SECRET"}))
         assert not entry._secrets()[1]
-    credential.write_text(json.dumps({"type": "user", "port": 4430, "token": ""}))
+    credential.write_text(json.dumps({"type": "user", "port": 4430, "token": "", "pin": None}))
     assert entry._secrets()[1]
+    from sortyard.api.subscriptions import codex_auth_json
+
+    claims = base64.urlsafe_b64encode(json.dumps({"email": "a@b.example"}).encode()).decode()
+    auth, _ = codex_auth_json(
+        {"id_token": f"h.{claims}.s", "access_token": "acc-SECRET", "refresh_token": "ref-SECRET"}
+    )
+    assert json.loads(auth)["OPENAI_API_KEY"] is None
+    credential.write_bytes(auth)
+    hidden, complete = entry._secrets()
+    assert complete and "acc-SECRET" in hidden
 
 
 def test_a_long_run_of_overlapping_matches_is_redacted_whole_in_linear_time() -> None:

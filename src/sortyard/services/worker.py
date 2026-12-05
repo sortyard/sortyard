@@ -358,8 +358,8 @@ def _line_ends(value: str) -> tuple[str, str, str]:
 
 def _short_member(value: str) -> bool:
     """Whether `value` is JSON (a credentials file) holding, at any depth, a nonblank string or a
-    number shorter than the shortest redacted piece, or a typed `true`, `false` or `null`: a
-    member `_pieces` does not redact. A short
+    number shorter than the shortest redacted piece, or a typed `true` or `false`: a member
+    `_pieces` does not redact (a typed `null` holds nothing to redact). A short
     member name is not counted: it is a field's label ("id", "key") in nearly every such file, and
     a credential that short is not told from one anywhere it is printed."""
     try:
@@ -373,11 +373,16 @@ def _short_member(value: str) -> bool:
         if isinstance(node, str):
             if 0 < len(node.strip()) < SECRET_SHORTEST:
                 return True
-        elif node is None or isinstance(node, bool):
-            # A typed `true`, `false` or `null` member is in every sentinel and in every answer
-            # that says one, where it cannot be masked (`_redact_said`), as a secret spelling one
-            # is not (`JSON_WORDS`): which of a file's members are secret is not known, so it is
-            # counted as one `_pieces` does not redact.
+        elif node is None:
+            # A typed `null` member holds no value, as an empty string does not: there is nothing
+            # of it to redact or to disclose (the Codex sign-in's auth.json always has a null
+            # `OPENAI_API_KEY`), so it leaves the inventory complete.
+            continue
+        elif isinstance(node, bool):
+            # A typed `true` or `false` member is in every sentinel and in every answer that says
+            # one, where it cannot be masked (`_redact_said`), as a secret spelling one is not
+            # (`JSON_WORDS`): which of a file's members are secret is not known, so it is counted
+            # as one `_pieces` does not redact.
             return True
         elif isinstance(node, (int, float)):
             if len(str(node)) < SECRET_SHORTEST:
