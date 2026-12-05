@@ -88,6 +88,8 @@ class Issuer:
     token_redirect_status: int = 302
     # What /token answers instead, when set: its status and JSON body (an error response).
     token_answer: tuple[int, dict[str, Any]] | None = None
+    # What /token writes instead, when set: raw bytes, status line and all, then it closes.
+    token_raw: bytes | None = None
     # Every request served: method, path and Authorization header.
     hits: list[tuple[str, str, str | None]] = field(default_factory=list)
 
@@ -219,6 +221,11 @@ def serve() -> Iterator[Issuer]:
                 self.send_header("Location", issuer.token_redirect)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+            if issuer.token_raw is not None:
+                self.wfile.write(issuer.token_raw)
+                self.wfile.flush()
+                self.close_connection = True
                 return
             if issuer.token_answer is not None:
                 issuer.handle_token(form, self.headers.get("Authorization"))

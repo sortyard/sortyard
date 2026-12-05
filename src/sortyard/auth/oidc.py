@@ -34,6 +34,7 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import math
@@ -271,9 +272,16 @@ def _http_json(
             code = payload.get("error") if isinstance(payload, dict) else None
             if code in _TOKEN_ERROR_CODES:
                 detail = f" ({code})"
-        except (ValueError, OSError):
+        except (ValueError, OSError, http.client.HTTPException):
             pass
         raise AuthRefused("issuer_error", f"{url} answered {error.code}{detail}") from None
+    except http.client.HTTPException as error:
+        # Not an OSError, and its text is the response's own (BadStatusLine carries the raw
+        # status line, which an issuer may fill with an echoed credential): only its kind is
+        # repeated.
+        raise AuthRefused(
+            "issuer_error", f"{url} answered malformed HTTP ({type(error).__name__})"
+        ) from None
     except (urllib.error.URLError, OSError) as error:
         raise AuthRefused("issuer_unreachable", f"{url} could not be reached: {error}") from None
     if len(raw) > MAX_BODY:

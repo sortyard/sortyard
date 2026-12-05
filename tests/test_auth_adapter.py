@@ -532,6 +532,25 @@ def test_oidc_refusal_never_repeats_an_unregistered_token_error(issuer: Issuer) 
     assert "(invalid_grant)" in refused(provider, issuer, {"amr": ["mfa"]}).reason
 
 
+def test_oidc_refusal_never_repeats_a_malformed_http_response(issuer: Issuer) -> None:
+    secret = "s3cret-client-secret"
+    provider = adapter(issuer, MFA, client_secret=secret)
+    issuer.client_secret = secret
+    # A status line echoing the credential (http.client.BadStatusLine carries it), and a body
+    # cut short of its Content-Length (IncompleteRead): each an issuer_error naming neither.
+    for raw in (
+        f"HTTP/1.1 {secret}\r\n\r\n".encode(),
+        f"{secret}\r\n\r\n".encode(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
+        f"HTTP/1.1 400 Bad\r\nContent-Length: 100\r\n\r\n{secret}".encode(),
+    ):
+        issuer.token_raw = raw
+        error = refused(provider, issuer, {"amr": ["mfa"]})
+        assert error.code == "issuer_error"
+        assert secret not in error.reason and secret not in str(error)
+        assert error.__cause__ is None and error.__suppress_context__
+
+
 def test_oidc_refuses_alg_none_and_hmac(issuer: Issuer) -> None:
     provider = adapter(issuer, MFA)
     now = int(time.time())
