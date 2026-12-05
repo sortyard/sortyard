@@ -1801,6 +1801,7 @@ class _Log:
         self._lock, self._streams = threading.Lock(), dict[_Stream, None]()
         self._whole = _Stream(self)  # the log as written: every stream's pieces in order
         self.readers = list[threading.Thread]()
+        self._closed = False  # set by `close`: nothing a reader still running reads is written
         if not complete:
             self._emit("the agent command's output is withheld: not every secret was read\n")
 
@@ -1827,6 +1828,8 @@ class _Log:
         if not self._complete:
             return
         with self._lock:
+            if self._closed:
+                return
             redacted = self._redacted(
                 stream, stream.decoder.decode(data, final=final).replace("\x00", ""), final
             )
@@ -1916,11 +1919,29 @@ class _Log:
         until = time.monotonic() + DRAIN_SECONDS
         for reader in self.readers:
             reader.join(max(until - time.monotonic(), 0))
+        if any(reader.is_alive() for reader in self.readers):
+            self._cut_short()
+            return
         for stream in list(self._streams):
             self._put(stream, b"", final=True)
         if self._complete:
             with self._lock:
                 self._emit(self._redacted(self._whole, "", True))
+
+    def _cut_short(self) -> None:
+        """`close` with a reader still running past its wait: what any stream holds back could
+        be the start of a secret whose rest that reader has not delivered, so none of it is
+        written, plain or otherwise; a note says so in its place, and nothing the reader still
+        reads is written after it."""
+        with self._lock:
+            self._closed = True
+            if not self._complete:
+                return
+            for stream in self._streams:
+                stream.pending = ""
+            self._whole.pending = ""
+            note = "\nthe rest of the agent command's output is withheld: it was still being read\n"
+            self._emit(self._redacted(self._whole, note, True))
 
 
 def _ended(pid: int) -> bool:

@@ -1097,6 +1097,30 @@ def test_a_run_of_overlapping_secrets_is_not_held_back_while_the_command_prints_
     assert secret not in printed.text and printed.text.startswith("***"), printed.text
 
 
+def test_a_reader_still_running_at_close_has_no_held_back_start_of_a_secret_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader that has delivered only the start of a secret and is still running when the
+    wait at `close` ends has what it held back withheld, not written plain, and nothing it
+    reads after is written (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "DRAIN_SECONDS", 0.05)
+    secret, printed = "SECRET-VALUE-0123456789", _Printed()
+    log = entry._Log([secret], True, printed)
+    stream, release = log.stream(), threading.Event()
+    reader = threading.Thread(target=release.wait, daemon=True)
+    reader.start()
+    log.readers.append(reader)
+    try:
+        stream.write(b"line\nSECRET-VAL")
+        log.close()
+        stream.write(b"UE-0123456789\n")
+    finally:
+        release.set()
+        reader.join(5)
+    assert "SECRET" not in printed.text and printed.text.startswith("line\n"), printed.text
+    assert "withheld" in printed.text and "0123" not in printed.text, printed.text
+
+
 def test_overlapping_secrets_are_redacted_whole_not_one_after_another() -> None:
     """Two secrets that overlap are redacted as one run: replacing one first never breaks up
     the other and leaves the rest of it plain (SY-REVIEW-VERDICT-RECORDED)."""
