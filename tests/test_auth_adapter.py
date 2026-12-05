@@ -1197,3 +1197,100 @@ def test_an_evidence_refusal_never_repeats_a_rejected_claim_value() -> None:
     with pytest.raises(AuthRefused) as caught:
         EvidenceRule.parse({"rule": "amr_mfa", "source": src}).evaluate({"amr": ["pwd", secret]})
     assert "['pwd'] (and 1 unregistered method(s))" in caught.value.reason
+
+
+def test_oidc_refusal_never_repeats_discovery_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Discovery is re-read after a code is redeemed (an unknown kid): an issuer could fill its
+    # issuer, endpoints or auth methods with that code. No refusal repeats any of them.
+    secret = "s3cret-redeemed-code"
+    https_issuer = "https://idp.example"
+    good: dict[str, Any] = {
+        "issuer": https_issuer,
+        "authorization_endpoint": f"{https_issuer}/authorize",
+        "token_endpoint": f"{https_issuer}/token",
+        "jwks_uri": f"{https_issuer}/jwks",
+    }
+    documents = [
+        {**good, "issuer": f"https://{secret}.example"},
+        {**good, "token_endpoint": f"http://{secret}.example/token"},
+        {**good, "jwks_uri": f"ftp://{secret}/jwks"},
+        {**good, "authorization_endpoint": f"http://127.0.0.1/{secret}"},
+    ]
+    for document in documents:
+        monkeypatch.setattr(oidc, "_http_json", lambda url, *a, d=document, **k: d)
+        provider = OidcProvider(
+            issuer=https_issuer, client_id=CLIENT_ID, evidence=EvidenceRule.parse(MFA)
+        )
+        with pytest.raises(AuthRefused) as caught:
+            provider.discovery()
+        assert secret not in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+    # Auth methods the adapter cannot speak: refused without listing them.
+    document = {**good, "token_endpoint_auth_methods_supported": [secret]}
+    monkeypatch.setattr(oidc, "_http_json", lambda url, *a, **k: dict(document))
+    provider = OidcProvider(
+        issuer=https_issuer, client_id=CLIENT_ID, evidence=EvidenceRule.parse(MFA),
+        client_secret="cs",
+    )  # fmt: skip
+    request = provider.begin(REDIRECT, STATE)
+    with pytest.raises(AuthRefused) as caught:
+        provider.complete(Callback(request=request, state=STATE, code="c"))
+    assert caught.value.code == "issuer_error" and secret not in str(caught.value)
+
+
+def test_oidc_refusal_never_repeats_a_discovered_endpoint_url(issuer: Issuer) -> None:
+    # A discovered endpoint that fails (here the JWKS, after the code was redeemed) is named by
+    # its role, never its URL, which the issuer could fill with the redeemed code.
+    secret = "s3cret-redeemed-code"
+    issuer.jwks_moved_to = f"/gone?{secret}"  # answers 404: no route has that path
+    error = refused(adapter(issuer, MFA), issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and "JWKS" in error.reason
+    assert secret not in str(error)
+
+
+def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A redirect announcing a body far past MAX_BODY, and never finishing it: the redirect is
+    # followed without reading that body, so the fetch neither stalls nor buffers it.
+    import socket
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    port = server.getsockname()[1]
+    done = threading.Event()
+
+    def answer() -> None:
+        held = []
+        for _ in range(2):
+            connection, _ = server.accept()
+            request = connection.recv(65536)
+            if b"GET /first" in request:
+                connection.sendall(
+                    (
+                        f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
+                        f"Content-Length: {100 * oidc.MAX_BODY}\r\n\r\n"
+                    ).encode()
+                    + b"x" * (oidc.MAX_BODY + 1)
+                )
+                held.append(connection)  # the rest of the body never comes
+            else:
+                body = b'{"keys": []}'
+                connection.sendall(
+                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                )
+                connection.close()
+        done.wait(15)
+        for connection in held:
+            connection.close()
+
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(oidc, "TIMEOUT", 3.0)
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    try:
+        assert oidc._http_json(f"http://127.0.0.1:{port}/first") == {"keys": []}
+    finally:
+        done.set()
+        thread.join(5)
+        server.close()

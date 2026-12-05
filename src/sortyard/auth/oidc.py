@@ -176,7 +176,9 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
     """Every redirect target is checked as the starting URL was, and never downgrades https.
     A request carrying a body or credentials (the token request) is never redirected: urllib
     would carry its Authorization header to whatever host the redirect names. A followed
-    redirect never carries a proxy's credentials."""
+    redirect never carries a proxy's credentials, and the redirect's own body is never read.
+    No refusal repeats a URL: after a redirect the request's URL is the issuer's choice, and the
+    target always is; an issuer may fill either with an echoed credential."""
 
     def http_error_302(
         self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: Any
@@ -187,7 +189,7 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
         # endpoint may fill with an echoed credential.
         if req.data is not None or req.has_header("Authorization"):
             raise AuthRefused(
-                "issuer_error", f"{req.full_url} redirected a token request; it is not followed"
+                "issuer_error", "the issuer redirected a token request; it is not followed"
             )
         target = headers.get("location", headers.get("uri")) if headers is not None else None
         if target is not None:
@@ -198,7 +200,7 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
             except ValueError:
                 malformed = True
             if malformed:  # raised outside the handler: the ValueError is not even its context
-                raise AuthRefused("issuer_error", f"{req.full_url} redirected to a malformed URL")
+                raise AuthRefused("issuer_error", "the issuer redirected to a malformed URL")
         return super().http_error_302(req, fp, code, msg, headers)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
@@ -214,14 +216,20 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         if req.data is not None or req.has_header("Authorization"):
             raise AuthRefused(
-                "issuer_error", f"{req.full_url} redirected a token request; it is not followed"
+                "issuer_error", "the issuer redirected a token request; it is not followed"
             )
         try:
             _check_url(newurl, "redirect target")
-        except AuthConfigError as error:
-            raise AuthRefused("issuer_error", f"{req.full_url} redirected: {error}") from None
+            insecure = False
+        except AuthConfigError:
+            insecure = True
+        if insecure:  # raised outside the handler: the error naming the target is not context
+            raise AuthRefused(
+                "issuer_error",
+                "the issuer redirected to a URL that is not https (http only on a loopback host)",
+            )
         if req.type == "https" and urllib.parse.urlsplit(newurl).scheme != "https":
-            raise AuthRefused("issuer_error", f"{req.full_url} redirected from https to {newurl!r}")
+            raise AuthRefused("issuer_error", "the issuer redirected from https to plain http")
         followed = super().redirect_request(req, fp, code, msg, headers, newurl)
         if followed is not None:
             # urllib's ProxyHandler puts an authenticated proxy's credentials among the
@@ -231,6 +239,9 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
             for held in (followed.headers, followed.unredirected_hdrs):
                 for name in [name for name in held if name.lower() == "proxy-authorization"]:
                     del held[name]
+            # urllib reads the redirect's whole body (unbounded, past MAX_BODY) before it
+            # follows; closed here, that read finds nothing. Its body is never used.
+            fp.close()
         return followed
 
 
@@ -285,6 +296,16 @@ _TOKEN_ERROR_CODES = frozenset(
     }
 )  # fmt: skip
 
+# The token endpoint's registered client authentication methods (OAuth Token Endpoint
+# Authentication Methods registry): the only values of a discovery document's
+# `token_endpoint_auth_methods_supported` a refusal repeats.
+_TOKEN_AUTH_METHODS = frozenset(
+    {
+        "none", "client_secret_post", "client_secret_basic", "client_secret_jwt",
+        "private_key_jwt", "tls_client_auth", "self_signed_tls_client_auth",
+    }
+)  # fmt: skip
+
 # The authorization endpoint's registered error codes (RFC 6749 4.1.2.1, OIDC Core 3.1.2.6,
 # RFC 9126 2.3, RFC 8707 2): the only values of a callback's `error` a refusal repeats. The
 # callback is the browser's, so its `error` is anyone's text, a pasted code or credential included.
@@ -300,9 +321,24 @@ _CALLBACK_ERROR_CODES = frozenset(
 
 
 def _http_json(
-    url: str, data: Mapping[str, str] | None = None, headers: Mapping[str, str] | None = None
+    url: str,
+    data: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
+    *,
+    what: str = "the issuer",
 ) -> Any:
-    _check_url(url, "issuer URL")
+    """The JSON an issuer URL answers. A refusal names the request by `what`, never by its URL:
+    a discovered endpoint's URL is the issuer's text, and discovery may be re-read after a code
+    was redeemed, so an issuer could fill it with the code or another echoed credential."""
+    try:
+        _check_url(url, "issuer URL")
+        insecure = False
+    except AuthConfigError:
+        insecure = True
+    if insecure:
+        raise AuthRefused(
+            "issuer_error", f"{what} is not an https URL (http only on a loopback host)"
+        )
     body = urllib.parse.urlencode(data).encode() if data is not None else None
     request = urllib.request.Request(url, data=body, headers={"Accept": "application/json"})
     for name, value in (headers or {}).items():
@@ -326,26 +362,26 @@ def _http_json(
         except (ValueError, RecursionError, OSError, http.client.HTTPException):
             # RecursionError: deeply nested JSON exhausts the decoder within the 4096 bytes.
             pass
-        raise AuthRefused("issuer_error", f"{url} answered {error.code}{detail}") from None
+        raise AuthRefused("issuer_error", f"{what} answered {error.code}{detail}") from None
     except http.client.HTTPException as error:
         # Not an OSError, and its text is the response's own (BadStatusLine carries the raw
         # status line, which an issuer may fill with an echoed credential): only its kind is
         # repeated.
         raise AuthRefused(
-            "issuer_error", f"{url} answered malformed HTTP ({type(error).__name__})"
+            "issuer_error", f"{what} answered malformed HTTP ({type(error).__name__})"
         ) from None
     except (urllib.error.URLError, OSError) as error:
         # Only the failure's kind is repeated: its text can be the network's own (a proxy's
         # refused CONNECT carries the proxy's raw reason phrase, which may echo a credential).
         cause = error.reason if isinstance(error, urllib.error.URLError) else error
         kind = type(cause).__name__ if isinstance(cause, BaseException) else type(error).__name__
-        raise AuthRefused("issuer_unreachable", f"{url} could not be reached ({kind})") from None
+        raise AuthRefused("issuer_unreachable", f"{what} could not be reached ({kind})") from None
     if len(raw) > MAX_BODY:
-        raise AuthRefused("issuer_error", f"{url} answered more than {MAX_BODY} bytes")
+        raise AuthRefused("issuer_error", f"{what} answered more than {MAX_BODY} bytes")
     try:
         return json.loads(raw)
     except (ValueError, RecursionError):
-        raise AuthRefused("issuer_error", f"{url} did not answer JSON") from None
+        raise AuthRefused("issuer_error", f"{what} did not answer JSON") from None
 
 
 @dataclass
@@ -412,12 +448,14 @@ class OidcProvider:
         stale = abs(self.clock() - self._discovery_at) >= DISCOVERY_TTL
         if self._discovery is None or refresh or stale:
             url = self.issuer.rstrip("/") + "/.well-known/openid-configuration"
-            document = _http_json(url)
+            # No refusal here repeats the document's values (its issuer, endpoints or
+            # methods): discovery is re-read after a code is redeemed (an unknown kid), so an
+            # issuer could fill them with that code or another echoed credential. Only the
+            # configured issuer and the member's name are repeated.
+            document = _http_json(url, what=f"the discovery document of {self.issuer!r}")
             if not isinstance(document, dict) or document.get("issuer") != self.issuer:
-                seen = document.get("issuer") if isinstance(document, dict) else None
                 raise AuthRefused(
-                    "issuer_mismatch",
-                    f"discovery document names issuer {seen!r}, not {self.issuer!r}",
+                    "issuer_mismatch", f"the discovery document's issuer is not {self.issuer!r}"
                 )
             for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
                 value = document.get(name)
@@ -425,8 +463,15 @@ class OidcProvider:
                     raise AuthRefused("issuer_error", f"discovery document has no {name}")
                 try:
                     _check_endpoint(self.issuer, value, name)
-                except AuthConfigError as error:
-                    raise AuthRefused("issuer_error", str(error)) from None
+                    insecure = False
+                except AuthConfigError:
+                    insecure = True
+                if insecure:  # outside the handler: the error naming the URL is not context
+                    raise AuthRefused(
+                        "issuer_error",
+                        f"the discovery document's {name} is not an https URL (http only on "
+                        "a loopback host, and only for an http issuer)",
+                    )
             methods = document.get("code_challenge_methods_supported")
             if isinstance(methods, list) and "S256" not in methods:
                 raise AuthRefused("issuer_error", "the issuer does not support PKCE S256")
@@ -458,7 +503,7 @@ class OidcProvider:
             if self._keys is None or refresh or stale or uri != self._keys_uri:
                 self._keys = None
                 self._keys_uri = None
-                document = _http_json(uri)
+                document = _http_json(uri, what="the issuer's JWKS endpoint")
                 keys = document.get("keys") if isinstance(document, dict) else None
                 if not isinstance(keys, list):
                     raise AuthRefused("issuer_error", "the issuer's JWKS has no keys")
@@ -541,12 +586,21 @@ class OidcProvider:
             elif "client_secret_post" in methods:
                 form["client_secret"] = self.client_secret
             else:
+                # Only registered method names are repeated: the list is the issuer's text.
+                offered = sorted(
+                    {m for m in methods if isinstance(m, str) and m in _TOKEN_AUTH_METHODS}
+                )
                 raise AuthRefused(
                     "issuer_error",
-                    f"the issuer offers no client-secret authentication this adapter speaks "
-                    f"(token_endpoint_auth_methods_supported: {methods})",
+                    "the issuer offers no client-secret authentication this adapter speaks "
+                    f"(token_endpoint_auth_methods_supported: {offered})",
                 )
-        tokens = _http_json(str(self.discovery()["token_endpoint"]), data=form, headers=headers)
+        tokens = _http_json(
+            str(self.discovery()["token_endpoint"]),
+            data=form,
+            headers=headers,
+            what="the issuer's token endpoint",
+        )
         id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
         if not isinstance(id_token, str):
             raise AuthRefused("invalid_token", "the token endpoint answered no id_token")
