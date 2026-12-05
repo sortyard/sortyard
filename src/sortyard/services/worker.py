@@ -434,6 +434,15 @@ def _forms_of(values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(form for value in values for form in _encodings(value)))
 
 
+@functools.lru_cache(maxsize=16)
+def _key_hidden(values: tuple[str, ...]) -> tuple[str, ...]:
+    """What a finding key is redacted of once slugged: `values` and each one's slug, longest
+    first. Slugged uncut, so that no cut leaves a piece of a secret behind. Made once for a set
+    of secrets, not again for each finding key (`_forms_of`)."""
+    slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
+    return tuple(sorted({*values, *slugs}, key=len, reverse=True))
+
+
 def _secret_spans(text: str, values: Sequence[str]) -> list[tuple[int, int]]:
     """Where in `text` one of `values` is, in any of its `_encodings` (`redact`)."""
     forms = _forms_of(tuple(values))
@@ -906,9 +915,7 @@ def _redact_said(
                 # never made the valid slug "redacted" by a secret that is all punctuation, so
                 # that what the worker accepts of the answer does not depend on its secrets.
                 return ""
-            # Slugged uncut, so that no cut leaves a piece of a secret behind.
-            slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
-            hidden = sorted({*values, *slugs}, key=len, reverse=True)
+            hidden = _key_hidden(tuple(values))
             slugged = _key_slug(redact(node, values, "redacted"), None)
             return _key_slug(redact(slugged, hidden, "redacted"), None)
         # Masked here too, where the secrets are known (`_hidden`): the result masks it again.

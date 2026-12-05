@@ -1826,6 +1826,34 @@ def test_redacting_an_answer_encodes_each_secret_once_not_per_entry(
     entry._forms_of.cache_clear()
 
 
+def test_redacting_finding_keys_slugs_the_secrets_once_not_per_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A findings answer of many keys is redacted with the secrets slugged and sorted once for
+    the answer, not again for every finding key."""
+    calls: list[str] = []
+    slug = entry._slug
+
+    def counted(value: str, cut: int | None) -> str:
+        calls.append(value)
+        return slug(value, cut)
+
+    monkeypatch.setattr(entry, "_slug", counted)
+    entry._key_hidden.cache_clear()
+    hidden = [f"Secret_Value_{n:02d}" for n in range(20)]
+    said = {
+        "verdict": "findings",
+        "findings": [{"key": f"k-{n}-secret-value-03", "text": f"finding {n}"} for n in range(50)],
+    }
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    kept = entry._last_said(answer)
+    assert all("secret-value-03" not in item["key"] for item in kept["findings"]), kept
+    secret_slugs = [value for value in calls if value in hidden]
+    # Once for the secrets as given, once more for those with other line ends.
+    assert len(secret_slugs) <= 2 * len(hidden), len(secret_slugs)
+    entry._key_hidden.cache_clear()
+
+
 def test_a_mask_that_spells_a_secret_with_the_text_around_it_is_redacted_too() -> None:
     """Two secrets masked in one string leave the mark and the text between them, which can be
     a third secret: it is redacted as well, in evidence and in every other string of the
