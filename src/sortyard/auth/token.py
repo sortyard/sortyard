@@ -108,12 +108,19 @@ _GOOGLE_CLIENT_SUFFIX = ".apps.googleusercontent.com"
 ENTRA_FIRST_FACTORS = ("pwd", "rsa", "wia", "fido")
 # Providers whose second factor no claim of theirs reports: refused, never configured.
 WORKOS = "WorkOS reports no second factor in its tokens"
+GITHUB = "GitHub's tokens are for Actions workloads, not people"
 UNREPORTABLE_HOSTS = {
     "api.workos.com": WORKOS,
-    "token.actions.githubusercontent.com": "GitHub's tokens are for Actions workloads, not people",
+    "token.actions.githubusercontent.com": GITHUB,
 }
-# WorkOS Connect and AuthKit advertise issuers (and serve their key sets) on AuthKit domains.
-UNREPORTABLE_HOST_SUFFIXES = {".authkit.app": WORKOS}
+# WorkOS Connect and AuthKit advertise issuers (and serve their key sets) on AuthKit domains;
+# GitHub Enterprise Cloud with data residency issues Actions tokens on its ghe.com hosts.
+UNREPORTABLE_HOST_SUFFIXES = {".authkit.app": WORKOS, ".ghe.com": GITHUB}
+# GitHub Enterprise Server issues Actions tokens on the enterprise's own host, any hostname:
+# its issuer is `https://<host>/_services/token`, its key set below that path.
+_GITHUB_PATH = re.compile(r"/_services/token(?:/|$)", re.IGNORECASE)
+# And an Actions token is GitHub's by the workflow claims it carries, whatever its issuer.
+_GITHUB_CLAIMS = ("job_workflow_ref", "workflow_ref", "runner_environment")
 
 
 def _unreportable(host: str) -> str | None:
@@ -150,10 +157,24 @@ _WORKOS_CLAIMS = {
 }
 
 
-def _workos_url(url: str) -> bool:
-    """Whether a URL's path is one WorkOS serves on any domain, its own or a custom one."""
+def _unreportable_url(url: str) -> str | None:
+    """Why a URL whose path is one WorkOS (on any domain, its own or a custom one) or GitHub
+    Enterprise Server's Actions (on the enterprise's host) serves is refused, if it is."""
     path = urllib.parse.urlsplit(url if "://" in url else f"//{url}").path
-    return any(pattern.search(path) for pattern in _WORKOS_PATHS)
+    if any(pattern.search(path) for pattern in _WORKOS_PATHS):
+        return WORKOS
+    if _GITHUB_PATH.search(path):
+        return GITHUB
+    return None
+
+
+def _github_claim(claims: Mapping[str, Any]) -> str | None:
+    """The GitHub Actions workflow claim the token carries, if any: such a token is a
+    workload's, whatever its issuer."""
+    for name in _GITHUB_CLAIMS:
+        if name in claims:
+            return name
+    return None
 
 
 def _workos_claim(claims: Mapping[str, Any]) -> str | None:
@@ -305,10 +326,12 @@ class TokenConfig:
             reason = _unreportable(host)
             if reason is not None:
                 raise ConfigError(f"{name}: {reason}; refused, never trusted")
-        # On a custom AuthKit domain the host names nothing: WorkOS's paths and client ids do.
+        # On a custom AuthKit domain, or a GitHub Enterprise Server's host, the host names
+        # nothing: WorkOS's and GitHub's paths (and WorkOS's client ids) do.
         for name in ("issuer", "jwks_url"):
-            if _workos_url(getattr(self, name)):
-                raise ConfigError(f"{name}: {WORKOS}; refused, never trusted")
+            reason = _unreportable_url(getattr(self, name))
+            if reason is not None:
+                raise ConfigError(f"{name}: {reason}; refused, never trusted")
         if _WORKOS_CLIENT.fullmatch(self.audience):
             raise ConfigError(f"audience: a WorkOS client id; {WORKOS}; refused, never trusted")
         provider = self.amr_provider
@@ -607,7 +630,12 @@ def response_freshness(
     fetch was made for, at once. `no-store` and `no-cache` make a response not reusable, and
     keep its remaining freshness.
     None: the headers say nothing and there is no `cap`."""
-    found = {name.lower(): value for name, value in headers.items()}
+    found: dict[str, str] = {}
+    for name, value in headers.items():
+        # The same field given twice under names differing only in case: one value, or the
+        # response's age or freshness is unknown (never the last copy's, nor the smaller).
+        if found.setdefault(name.lower(), value) != value:
+            return EXPIRED, False
     directives = _cache_directives(found.get("cache-control", ""))
     if directives is None:
         return EXPIRED, False
@@ -997,6 +1025,25 @@ class TokenVerifyingProvider:
             )
         return AMR_MFA
 
+    def _generic_amr_factor(self, claims: Mapping[str, Any]) -> str:
+        """A generic mapping's `amr` factor: a list of methods naming an accepted value, and
+        two factors (`mfa`, or two methods at least), else refused."""
+        amr = claims.get(AMR_CLAIM)
+        if amr is None:
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
+        if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
+        if AMR_MFA not in amr and len(set(amr)) < 2:
+            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} reports one factor")
+        for method in self.config.second_factor_values:
+            if method in amr:
+                return method
+        raise AuthRefused(
+            "no_second_factor",
+            f"{AMR_CLAIM} {amr!r} holds no accepted value "
+            f"({', '.join(self.config.second_factor_values)})",
+        )
+
     def _assertion(self, claims: Mapping[str, Any], issuer: Any) -> Assertion:
         """The token's claims checked (its signature already checked, or being checked)."""
         config = self.config
@@ -1006,6 +1053,9 @@ class TokenVerifyingProvider:
         workos = _workos_claim(claims)
         if workos is not None:
             raise AuthRefused("refused_issuer", f"{workos} is a WorkOS id: {WORKOS}")
+        github = _github_claim(claims)
+        if github is not None:
+            raise AuthRefused("refused_issuer", f"{github} is a GitHub Actions claim: {GITHUB}")
         audience = claims.get("aud")
         firebase_token = config.firebase_project is not None
         # A Firebase ID token's audience is the project id, a string; elsewhere a list may hold it.
@@ -1050,6 +1100,10 @@ class TokenVerifyingProvider:
         if provider and not config.amr_provider and config.second_factor_claim != AMR_CLAIM:
             # The deployer's own rule must hold too, beside the provider's.
             method = None
+        if method is None and config.second_factor_claim == AMR_CLAIM:
+            # RFC 8176: `amr` is a list of methods, whoever's the token. A scalar, or a lone
+            # method other than `mfa`, reports one factor, never two.
+            method = self._generic_amr_factor(claims)
         if method is None:
             method = _path(claims, config.second_factor_claim)
         if method is None:

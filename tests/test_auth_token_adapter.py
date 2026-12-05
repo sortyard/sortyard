@@ -1537,3 +1537,72 @@ def test_a_token_signed_by_a_workos_key_is_refused(issuer: Issuer, clock: Clock)
         claims(iss=custom, aud="app", firebase=None, mfa_method="totp", sub=WORKOS_CLIENT)
     )
     assert refused(provider, signed) == "refused_issuer"
+
+
+def test_a_github_enterprise_actions_issuer_is_refused(issuer: Issuer, clock: Clock) -> None:
+    # GitHub Enterprise Server issues Actions tokens on the enterprise's own host, GitHub
+    # Enterprise Cloud with data residency on ghe.com: refused however configured.
+    ghes = "https://github.example.test/_services/token"
+    for iss, jwks_url in (
+        (ghes, f"{ghes}/.well-known/jwks"),
+        (ghes, FIREBASE_JWKS_URL),
+        ("https://auth.example.test", f"{ghes}/.well-known/jwks"),
+        ("https://token.actions.acme.ghe.com", FIREBASE_JWKS_URL),
+        ("https://auth.example.test", "https://token.actions.acme.ghe.com/.well-known/jwks"),
+    ):
+        with pytest.raises(ConfigError, match=r"GitHub.*refused"):
+            amr_adapter(issuer, clock, iss, jwks_url=jwks_url)
+
+    # Configured as a generic issuer nonetheless: an Actions token is refused by its claims.
+    custom = "https://auth.example.test"
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_claim="mfa_method", second_factor_values=("totp",)
+    )
+
+    def token(**changes: Any) -> str:
+        base: dict[str, Any] = {"iss": custom, "aud": "app", "firebase": None}
+        return issuer.sign(claims(mfa_method="totp", **{**base, **changes}))
+
+    assert provider.complete(token()).principal.subject == "user-1"
+    for changes in (
+        {"job_workflow_ref": "acme/repo/.github/workflows/ci.yml@refs/heads/main"},
+        {"workflow_ref": "acme/repo/.github/workflows/ci.yml@refs/heads/main"},
+        {"runner_environment": "self-hosted"},
+    ):
+        clock.now += 31
+        assert refused(provider, token(**changes)) == "refused_issuer"
+
+
+def test_a_generic_amr_mapping_needs_a_list_of_two_factors(issuer: Issuer, clock: Clock) -> None:
+    custom = "https://auth.example.test"
+    provider = amr_adapter(issuer, clock, custom, second_factor_values=("otp", "mfa"))
+
+    def token(amr: Any) -> str:
+        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
+
+    assert provider.complete(token(["pwd", "otp"])).second_factor.method == "otp"
+    assert provider.complete(token(["mfa"])).second_factor.method == "mfa"
+    # A scalar, a lone method other than mfa, no accepted value, or no amr: refused.
+    for amr in ("otp", "mfa", ["otp"], ["otp", "otp"], ["pwd", "hwk"], [1, "otp"], None):
+        clock.now += 31
+        assert refused(provider, token(amr)) == "no_second_factor"
+
+
+def test_a_header_given_twice_under_differing_case_is_unreadable() -> None:
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    at = email.utils.parsedate_to_datetime(date).timestamp()
+    # The same field under names differing in case, with differing values: age unknown.
+    headers = {"Cache-Control": "max-age=600", "Age": "0", "age": "400"}
+    assert response_lifetime(headers, at) == EXPIRED
+    later = "Thu, 01 Jan 2032 00:00:00 GMT"
+    headers = {"Cache-Control": "max-age=600", "Date": date, "date": later}
+    assert response_lifetime(headers, at + 360) == EXPIRED
+    assert response_freshness({"Age": "1", "AGE": "1"}, at, cap=60) == (59, True)
+
+
+def test_a_response_stale_on_arrival_is_told_from_one_not_to_cache() -> None:
+    # Stale when received: EXPIRED, unusable even once; fresh but not to be cached: 0.
+    assert response_lifetime({"Cache-Control": "no-store, max-age=60", "Age": "61"}) == EXPIRED
+    assert response_lifetime({"Cache-Control": "no-store, max-age=60", "Age": "1"}) == 0
+    assert response_lifetime({"Cache-Control": "max-age=60", "Age": "60"}) == EXPIRED
+    assert EXPIRED < 0
