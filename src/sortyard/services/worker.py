@@ -719,6 +719,11 @@ def _redact_said(
             # worker reads of the answer must not become one by redaction.
             return WITHHELD
         if field == "key":
+            if not _key_slug(node, None):
+                # A key that slugs to nothing is no key (`_finding` rejects it): it stays one,
+                # never made the valid slug "redacted" by a secret that is all punctuation, so
+                # that what the worker accepts of the answer does not depend on its secrets.
+                return ""
             # Slugged uncut, so that no cut leaves a piece of a secret behind.
             slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
             hidden = sorted({*values, *slugs}, key=len, reverse=True)

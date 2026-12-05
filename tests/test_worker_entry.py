@@ -2673,6 +2673,20 @@ def test_a_suffix_search_secrets_block_everywhere_stops_and_withholds_the_findin
     assert [f["key"] for f in result["new"]] == [entry.WITHHELD, entry.WITHHELD + "-2"]
 
 
+def test_a_punctuation_key_is_no_key_whether_or_not_a_secret_is_that_punctuation() -> None:
+    """A finding key of punctuation alone slugs to nothing and is rejected. A secret that is
+    that punctuation does not make it the valid slug "redacted" in a redacted answer: the answer
+    is rejected there as it is unmarked."""
+    findings = [{"key": "!!!!", "text": "a"}]
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    with pytest.raises(entry.WorkerError, match="no key"):
+        entry._verdict(said, "a" * 40, None, False)
+    answer = entry.redact_answer(said, ["!!!!"])
+    assert "redacted" not in answer
+    with pytest.raises(entry.WorkerError, match="no key"):
+        entry._verdict(answer, "a" * 40, None, True)
+
+
 def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
     """Redaction can turn many distinct keys into one ("redacted"): each is made unique from
     where the last search for that key ended, so the keys take time linear in their number."""
