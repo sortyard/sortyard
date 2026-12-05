@@ -182,6 +182,9 @@ DRAIN_SECONDS = 5.0
 # How long closing the log waits for what is ready of it to be written: a write that stalls
 # (what reads the container's log is slow, or gone) never holds up sealing the answer longer.
 LOG_WRITE_SECONDS = 5.0
+# How many characters of the log, redacted and ready, are held while its writes stall: past it
+# what comes is dropped, a note in its place saying how much, until half of it is written.
+LOG_READY_LIMIT = 1 << 20
 PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER, PR_SET_NO_NEW_PRIVS = 4, 36, 38  # <linux/prctl.h>
 # Capabilities with which the agent command could read the entry point's memory (the key),
 # write as another process, or open a file of the state volume by its handle (open_by_handle_at
@@ -1899,7 +1902,11 @@ class _Log:
         # What is redacted and ready, in order, written under its own lock (`_flush`), never
         # under `_lock`: a write that stalls holds up only the writes after it, never `close`,
         # so the answer is sealed even when the log cannot take more.
-        self._ready, self._writing = collections.deque[str](), threading.Lock()
+        self._ready, self._writing = collections.deque[str | list[int]](), threading.Lock()
+        # Characters held in `_ready`, bounded by `LOG_READY_LIMIT`: while the log takes no
+        # more, what comes past it is counted in one dropped mark (a one-item list) in its
+        # place, never held, so a stalled log never grows the container's memory without end.
+        self._held, self._dropping = 0, False
         # What the readers make ready is written by a thread of its own (`_post`), never by
         # the reader: a log that takes no more never stops the reader collecting the answer.
         self._wake, self._writer = (
@@ -1933,9 +1940,29 @@ class _Log:
 
     def _emit(self, text: str) -> None:
         """`text` is ready to be written, after what is ready already (`_flush` writes it).
-        Called under `_lock`, so it is ready in the order it was redacted."""
-        if text:
+        Called under `_lock`, so it is ready in the order it was redacted. Past
+        `LOG_READY_LIMIT` held it is dropped, counted in a mark that is written in its place
+        (`_dropped_note`); nothing more is held until half of what is held is written."""
+        if not text:
+            return
+        resumed = not self._dropping or self._held <= LOG_READY_LIMIT // 2
+        if resumed and self._held + len(text) <= LOG_READY_LIMIT:
+            self._dropping = False
             self._ready.append(text)
+            self._held += len(text)
+            return
+        self._dropping = True
+        mark = self._ready[-1] if self._ready else None
+        if isinstance(mark, list):
+            mark[0] += len(text)
+        else:
+            self._ready.append([len(text)])
+
+    @staticmethod
+    def _dropped_note(count: int) -> str:
+        return (
+            f"\n[{count} characters of the agent command's output dropped: the log took no more]\n"
+        )
 
     def _flush(self) -> None:
         """Write what is ready, in order, outside `_lock`: a write under way in another thread
@@ -1947,7 +1974,12 @@ class _Log:
                     with self._lock:
                         if not self._ready:
                             break
-                        text = self._ready.popleft()
+                        item = self._ready.popleft()
+                        if isinstance(item, list):
+                            text = self._dropped_note(item[0])
+                        else:
+                            text = item
+                            self._held -= len(item)
                     self._out.write(text)
                     self._out.flush()
 
@@ -2436,6 +2468,26 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     return {"outcome": "built" if mode == "build" else "fixed", "head": head}
 
 
+def _print_result(text: str) -> None:
+    """`text` (the result, already in the termination log) printed to the container's log, by
+    a thread of its own that is waited for only `LOG_WRITE_SECONDS`, straight to its handle:
+    a log left stalled (by the agent command's output, `_Log`) never keeps the step from ending."""
+
+    def write() -> None:
+        data = (text + "\n").encode()
+        with contextlib.suppress(OSError):
+            while data:
+                data = data[os.write(sys.stdout.fileno(), data) :]
+
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        sys.stdout.fileno()
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(LOG_WRITE_SECONDS)
+        return
+    print(text, flush=True)  # a stdout with no handle (captured): it is written as before
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -2469,8 +2521,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _put(pathlib.Path(os.environ[WORK_ENV]) / SENTINEL, "no agent")
         result = {"outcome": FAILED, "reason": reason}
     text = json.dumps(result, separators=(",", ":"))
-    print(text, flush=True)
     pathlib.Path(os.environ.get(RESULT_ENV) or TERMINATION_LOG).write_text(text)
+    _print_result(text)
     return 1 if result["outcome"] == FAILED and step != ["agent"] else 0
 
 

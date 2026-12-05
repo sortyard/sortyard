@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import collections.abc
+import contextlib
 import hashlib
 import hmac
 import io
@@ -720,6 +721,34 @@ def test_a_missing_brief_is_a_failed_result(
     assert (tmp_path / "agent-done").read_text() != "0"
 
 
+def test_a_stalled_log_does_not_keep_the_step_from_ending(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result goes to the termination log first, and is printed to the container's log
+    only for as long as `LOG_WRITE_SECONDS`: a log left stalled (a pipe no one reads, full)
+    never keeps the step from ending (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "LOG_WRITE_SECONDS", 0.1)
+    monkeypatch.setenv("SORTYARD_BRIEF", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("SORTYARD_RESULT", str(tmp_path / "result.json"))
+    monkeypatch.setenv("SORTYARD_WORKDIR", str(tmp_path))
+    read, write = os.pipe()
+    os.set_blocking(write, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(write, b"x" * 65536)
+    os.set_blocking(write, True)
+    ended: list[int] = []
+    with open(write, "w", closefd=True) as full:
+        monkeypatch.setattr(sys, "stdout", full)
+        step = threading.Thread(target=lambda: ended.append(entry.main(["agent"])), daemon=True)
+        step.start()
+        step.join(10)
+        monkeypatch.undo()
+        assert ended == [0], ended
+        assert json.loads((tmp_path / "result.json").read_text())["outcome"] == "failed"
+        os.close(read)  # the stalled write ends, its pipe gone
+
+
 def test_sortyard_worker_is_a_console_script_of_the_package() -> None:
     """`sortyard-worker` is a console script that resolves to the entry point."""
     scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
@@ -1259,6 +1288,47 @@ def test_a_log_that_takes_no_more_does_not_stop_the_answer_being_collected(
     while "done\n" not in printed.text and time.monotonic() < deadline:
         printed.changed.wait(0.1)
     assert "line 49\n" in printed.text and "done\n" in printed.text, printed.text
+
+
+def test_a_log_that_takes_no_more_holds_no_more_than_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the log's writes stall, what is redacted and ready is held only up to
+    `LOG_READY_LIMIT`: what comes past it is dropped, a note in its place saying how much, so a
+    command that prints without end never grows the container's memory without end; once the
+    log takes more what comes is written again (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "LOG_READY_LIMIT", 100)
+    release, stalled = threading.Event(), threading.Event()
+
+    class Stuck(_Printed):
+        def write(self, text: str) -> None:
+            stalled.set()
+            release.wait()
+            super().write(text)
+
+    printed = Stuck()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    stream = log.stream()
+    stream.write(b"first\n")
+    assert stalled.wait(5)
+    for n in range(1000):
+        stream.write(b"line %d\n" % n)
+    with log._lock:
+        held = sum(len(item) for item in log._ready if isinstance(item, str))
+        marks = [item for item in log._ready if isinstance(item, list)]
+    assert held <= 100 and len(marks) == 1, (held, marks)
+    release.set()
+    deadline = time.monotonic() + 5
+    while log._ready and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stream.write(b"after\n")
+    log.close()
+    deadline = time.monotonic() + 5
+    while "after\n" not in printed.text and time.monotonic() < deadline:
+        printed.changed.wait(0.1)
+    assert printed.text.startswith("first\nline 0\n"), printed.text
+    assert "characters of the agent command's output dropped" in printed.text, printed.text
+    assert "line 999\n" not in printed.text and printed.text.endswith("after\n"), printed.text
 
 
 def test_a_writer_a_running_reader_adds_while_close_cuts_short_does_not_break_close(
