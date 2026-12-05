@@ -13,6 +13,7 @@ import base64
 import email.utils
 import hmac
 import json
+import math
 import threading
 import time
 from importlib import metadata
@@ -27,6 +28,7 @@ from sortyard.auth import AuthRefused, NotInteractive
 from sortyard.auth.token import (
     EXPIRED,
     FIREBASE_JWKS_URL,
+    FIREBASE_SECOND_FACTORS,
     ConfigError,
     Fetched,
     TokenConfig,
@@ -371,6 +373,39 @@ def test_no_configuration_accepts_anything_unnamed() -> None:
         }
     )
     assert firebase_settings == firebase(PROJECT, ("", "tenant-a"))
+
+
+def test_a_firebase_factor_allow_list_set_empty_allows_no_preset() -> None:
+    settings = {
+        "SORTYARD_AUTH_TOKEN_PRESET": "firebase",
+        "SORTYARD_AUTH_FIREBASE_PROJECT": PROJECT,
+        "SORTYARD_AUTH_TOKEN_TRUSTED_TENANTS": '[""]',
+    }
+    # Set but naming nothing: refused, never read as unset (both preset factors).
+    for empty in ("", ",", " , ,"):
+        with pytest.raises(ConfigError):
+            config_from_settings({**settings, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": empty})
+    totp = config_from_settings({**settings, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "totp"})
+    assert totp.second_factor_values == ("totp",)
+    assert config_from_settings(settings).second_factor_values == FIREBASE_SECOND_FACTORS
+
+
+def test_timing_settings_are_finite_seconds_within_bounds() -> None:
+    for name in ("leeway_seconds", "jwks_max_age_seconds", "jwks_min_refetch_seconds"):
+        bads: tuple[Any, ...] = (math.inf, -math.inf, math.nan, -1, 10**9, True, "60", None)
+        for bad in bads:
+            override: dict[str, Any] = {name: bad}
+            with pytest.raises(ConfigError):
+                firebase(PROJECT, **override)
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, jwks_max_age_seconds=0)
+    with pytest.raises(ConfigError):
+        firebase(PROJECT, jwks_max_age_seconds=60, jwks_min_refetch_seconds=120)
+    config = firebase(
+        PROJECT, leeway_seconds=0, jwks_max_age_seconds=600, jwks_min_refetch_seconds=0
+    )
+    assert config.leeway_seconds == 0
+    assert firebase(PROJECT, leeway_seconds=30.5).leeway_seconds == 30.5
 
 
 def test_the_adapter_has_no_browser_flow_and_is_an_entry_point(

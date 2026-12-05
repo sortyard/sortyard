@@ -294,6 +294,14 @@ Fetch = Callable[[str], "bytes | Fetched"]
 _NAME_LISTS = ("algorithms", "second_factor_values", "trusted_tenants", "trusted_audiences")
 
 
+# TokenConfig's timing settings, each in seconds, with its least and greatest allowed value.
+_TIMING_BOUNDS = (
+    ("leeway_seconds", 0, 300),
+    ("jwks_max_age_seconds", 1, 86400),
+    ("jwks_min_refetch_seconds", 0, 86400),
+)
+
+
 class ConfigError(ValueError):
     """The adapter's configuration is incomplete or unsafe; it does not start."""
 
@@ -340,6 +348,7 @@ class TokenConfig:
             if not all(isinstance(entry, str) for entry in value):
                 raise ConfigError(f"{name}: each entry is a name (a string)")
             object.__setattr__(self, name, tuple(value))
+        self._check_timing()
         if not isinstance(self.refused_issuers, Mapping) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in self.refused_issuers.items()
         ):
@@ -374,6 +383,19 @@ class TokenConfig:
             raise ConfigError("trusted_tenants: set tenant_claim too")
         self._check_firebase()
         self._check_documentation()
+
+    def _check_timing(self) -> None:
+        # Each a finite number of seconds within its bound: an infinite or NaN leeway would let
+        # every expired or future-dated token through (`now >= inf` is never true, nor is any
+        # comparison with NaN), an infinite key-set age would keep a retired key forever.
+        for name, low, high in _TIMING_BOUNDS:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(f"{name}: a number of seconds, not {type(value).__name__}")
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ConfigError(f"{name}: between {low} and {high} seconds")
+        if self.jwks_min_refetch_seconds > self.jwks_max_age_seconds:
+            raise ConfigError("jwks_min_refetch_seconds: no longer than jwks_max_age_seconds")
 
     def _check_structural(self) -> None:
         # A claim that says what the token is (who issued it, for whom, when, about whom, in
@@ -1418,7 +1440,13 @@ def config_from_settings(environ: Mapping[str, str] = os.environ) -> TokenConfig
         tenants = tuple(parsed)
     preset = get("PRESET")
     if preset == "firebase":
-        values = _list(get("SECOND_FACTOR_VALUES")) or FIREBASE_SECOND_FACTORS
+        values: tuple[str, ...] = FIREBASE_SECOND_FACTORS
+        if (name := PREFIX + "SECOND_FACTOR_VALUES") in environ:
+            # Set, it is the allow-list: set empty (or to commas alone), it names no factor,
+            # and is refused rather than read as unset (which would allow both presets').
+            values = _list(environ[name])
+            if not values:
+                raise ConfigError(f"{name} is set but names no second factor")
         if not tenants:
             raise ConfigError(
                 f'{PREFIX}TRUSTED_TENANTS is required (a JSON array; "" is the project-level pool)'
