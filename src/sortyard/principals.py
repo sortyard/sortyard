@@ -1,0 +1,779 @@
+"""Principals, acting identities and workspaces (SY-DEC-028 (2); build entry 3).
+
+A **principal** is one accountable human, keyed by the (issuer, subject) an auth adapter
+asserts. It is a **member** of a workspace with one role, `owner`, `admin`, `member` or
+`viewer` (these name rights over the workspace; the kernel's operator/admin/grooming token
+roles stay for machine tokens). It acts directly, or through **acting identities** (a digital
+twin, an agent): separate records, each belonging to exactly one principal in one workspace.
+
+Roles bind to the principal, never to an identity. An identity carries a rights set, and what
+it may do is always ``principal_rights ∩ identity_rights`` computed at the time of the check
+(`effective_rights`): it can only narrow, a principal's later loss of a right removes it from
+every identity at once, and creating an identity with a right its principal does not hold is
+refused, not clipped.
+
+Every authorization question goes through one function, `can(principal, identity, action,
+resource)`; the store operations below (invites, role changes, removal, identities, sessions)
+ask it before they write, and each write leaves an AuditLog entry and a ledger Event
+(`sortyard.api.store.record`). The tables are migration 0017.
+
+The rights of the (2).4 table, by role:
+
+=================================  =====  =====  ======  ======
+right                              owner  admin  member  viewer
+=================================  =====  =====  ======  ======
+``member.invite``                  any    admin, member, viewer (never owner)
+``member.change_role``             any    only between member and viewer
+``member.remove``                  any    only a member or viewer
+``credential.shared.write``        yes    yes    no      no
+``credential.personal.write``      own    own    own     no
+``stage.start``                    yes    yes    yes     no
+``view``                           yes    yes    yes     yes
+=================================  =====  =====  ======  ======
+
+No role acts on another principal's personal credential. An invite never carries a role above
+the inviter's own and a role change never moves anyone above the changer's own. The last owner
+of a workspace cannot be removed or demoted. A member confined to a project (SY-DEC-021's
+project scope) writes only within it: workspace roles add to that check and never lift it.
+
+Open points of the build entry, settled here for now: an invite lives 7 days unless the inviter
+asks for less (at most 30); an admin removes only a `role=member` or `viewer` principal, as it
+changes roles only between those two.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import secrets
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from sortyard.api import store
+from sortyard.api.store import ApiError, Conn
+from sortyard.auth import session as auth_session
+from sortyard.auth.ports import Assertion, AuthRefused
+
+OWNER, ADMIN, MEMBER, VIEWER = "owner", "admin", "member", "viewer"
+ROLES = (OWNER, ADMIN, MEMBER, VIEWER)
+#: Higher is wider; a grant never goes above its granter's rank.
+RANK = {VIEWER: 0, MEMBER: 1, ADMIN: 2, OWNER: 3}
+
+INVITE = "member.invite"
+CHANGE_ROLE = "member.change_role"
+REMOVE = "member.remove"
+SHARED_CREDENTIAL_WRITE = "credential.shared.write"
+PERSONAL_CREDENTIAL_WRITE = "credential.personal.write"
+START_STAGE = "stage.start"
+VIEW = "view"
+ACTIONS = (
+    INVITE,
+    CHANGE_ROLE,
+    REMOVE,
+    SHARED_CREDENTIAL_WRITE,
+    PERSONAL_CREDENTIAL_WRITE,
+    START_STAGE,
+    VIEW,
+)
+
+_MEMBER_RIGHTS = frozenset({PERSONAL_CREDENTIAL_WRITE, START_STAGE, VIEW})
+_MANAGER_RIGHTS = _MEMBER_RIGHTS | {INVITE, CHANGE_ROLE, REMOVE, SHARED_CREDENTIAL_WRITE}
+ROLE_RIGHTS: dict[str, frozenset[str]] = {
+    OWNER: _MANAGER_RIGHTS,
+    ADMIN: _MANAGER_RIGHTS,
+    MEMBER: _MEMBER_RIGHTS,
+    VIEWER: frozenset({VIEW}),
+}
+#: The roles an invite by each role may carry.
+INVITABLE: dict[str, frozenset[str]] = {
+    OWNER: frozenset(ROLES),
+    ADMIN: frozenset({ADMIN, MEMBER, VIEWER}),
+    MEMBER: frozenset(),
+    VIEWER: frozenset(),
+}
+#: The roles an admin moves between, source and destination (and the ones it may remove).
+ADMIN_MANAGED = frozenset({MEMBER, VIEWER})
+
+INVITE_TTL = dt.timedelta(days=7)
+INVITE_TTL_MAX = dt.timedelta(days=30)
+SESSION_TTL = dt.timedelta(hours=8)
+SESSION_PREFIX = "sys_"
+INVITE_PREFIX = "syi_"
+
+
+# --- the model ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Member:
+    """A principal as a member of one workspace: its role there, and its project scope."""
+
+    principal_id: str
+    workspace_id: str
+    role: str
+    project_scope: str | None = None
+
+    @property
+    def rights(self) -> frozenset[str]:
+        return ROLE_RIGHTS.get(self.role, frozenset())
+
+
+@dataclass(frozen=True)
+class ActingIdentity:
+    id: str
+    workspace_id: str
+    principal_id: str
+    kind: str
+    name: str
+    rights: frozenset[str]
+    revoked_at: dt.datetime | None = None
+
+    def body(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "workspace_id": self.workspace_id,
+            "principal_id": self.principal_id,
+            "kind": self.kind,
+            "name": self.name,
+            "rights": sorted(self.rights),
+            "revoked_at": _iso(self.revoked_at),
+        }
+
+
+@dataclass(frozen=True)
+class Resource:
+    """What an action is on. Only the fields an action reads matter:
+
+    - ``workspace_id``: the resource's workspace (a principal acts only in its own);
+    - ``project_id``: the project a write lands in, for a project-scoped member;
+    - ``owner_id``: the principal a personal credential belongs to;
+    - ``role``: the role an invite carries, or a role change's destination;
+    - ``current_role``: the target member's role now (role change, removal);
+    - ``last_owner``: the target is the workspace's only owner.
+    """
+
+    kind: str = "workspace"
+    workspace_id: str | None = None
+    project_id: str | None = None
+    owner_id: str | None = None
+    role: str | None = None
+    current_role: str | None = None
+    last_owner: bool = False
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason: str | None = None
+    detail: str = ""
+
+    def __bool__(self) -> bool:
+        return self.allowed
+
+    def require(self) -> None:
+        """Raise the refusal as a problem, if it is one."""
+        if self.allowed:
+            return
+        status = 409 if self.reason == "last_owner" else 403
+        title = "Conflict" if status == 409 else "Forbidden"
+        raise ApiError(status, title, self.detail, self.reason)
+
+
+ALLOWED = Decision(True)
+
+
+def _no(reason: str, detail: str) -> Decision:
+    return Decision(False, reason, detail)
+
+
+def effective_rights(member: Member | None, identity: ActingIdentity | None) -> frozenset[str]:
+    """What the principal may do now, directly or through ``identity``: narrowing only."""
+    if member is None:
+        return frozenset()
+    if identity is None:
+        return member.rights
+    if identity.revoked_at is not None or not _belongs(identity, member):
+        return frozenset()
+    return member.rights & identity.rights
+
+
+def _belongs(identity: ActingIdentity, member: Member) -> bool:
+    return (
+        identity.principal_id == member.principal_id
+        and identity.workspace_id == member.workspace_id
+    )
+
+
+def can(
+    principal: Member | None,
+    identity: ActingIdentity | None,
+    action: str,
+    resource: Resource | None = None,
+) -> Decision:
+    """May ``principal`` (acting directly, or through ``identity``) do ``action`` on
+    ``resource``? The one authorization function of SY-DEC-028 (2)."""
+    res = resource or Resource()
+    if action not in ACTIONS:
+        return _no("unknown_action", f"no action {action!r}")
+    if principal is None:
+        return _no("not_a_member", "the principal is not a member of this workspace")
+    if principal.role not in ROLE_RIGHTS:
+        return _no("role", f"no workspace role {principal.role!r}")
+    if res.workspace_id is not None and res.workspace_id != principal.workspace_id:
+        return _no("workspace", "the resource belongs to another workspace")
+    if identity is not None:
+        if not _belongs(identity, principal):
+            return _no("identity", f"acting identity {identity.id!r} is not this principal's")
+        if identity.revoked_at is not None:
+            return _no("identity_revoked", f"acting identity {identity.id!r} is revoked")
+    if action not in principal.rights:
+        return _no("role", f"role {principal.role!r} may not {action}")
+    if identity is not None and action not in identity.rights:
+        return _no("narrowed", f"acting identity {identity.id!r} does not hold {action}")
+    scope = principal.project_scope
+    if (
+        scope is not None
+        and action not in (VIEW, PERSONAL_CREDENTIAL_WRITE)
+        and res.project_id != scope
+    ):
+        return _no("out_of_scope", f"the principal writes only within project {scope!r}")
+    return _rule(principal, action, res)
+
+
+def _rule(principal: Member, action: str, res: Resource) -> Decision:
+    role = principal.role
+    if action == INVITE:
+        if res.role not in RANK:
+            return _no("invalid", f"no workspace role {res.role!r} to invite to")
+        if res.role not in INVITABLE[role] or RANK[res.role] > RANK[role]:
+            return _no("above_inviter", f"a {role} may not invite to role {res.role!r}")
+    elif action == CHANGE_ROLE:
+        if res.role not in RANK or res.current_role not in RANK:
+            return _no("invalid", "a role change names the current and the new role")
+        if role != OWNER and not {res.current_role, res.role} <= ADMIN_MANAGED:
+            return _no(
+                "above_changer",
+                f"a {role} changes roles only between member and viewer, "
+                f"not {res.current_role!r} to {res.role!r}",
+            )
+        if res.last_owner and res.role != OWNER:
+            return _no("last_owner", "the workspace's last owner cannot be demoted")
+    elif action == REMOVE:
+        if res.current_role not in RANK:
+            return _no("invalid", "a removal names the member's current role")
+        if role != OWNER and res.current_role not in ADMIN_MANAGED:
+            return _no("above_changer", f"a {role} may not remove a {res.current_role!r}")
+        if res.last_owner:
+            return _no("last_owner", "the workspace's last owner cannot be removed")
+    elif action == PERSONAL_CREDENTIAL_WRITE and res.owner_id != principal.principal_id:
+        return _no("not_owner", "a personal credential is acted on by its owner only")
+    return ALLOWED
+
+
+# --- the store ----------------------------------------------------------------------------
+
+
+def _iso(value: dt.datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+def _sha256(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _actor(principal_id: str) -> dict[str, str]:
+    return {"kind": "operator", "id": principal_id}
+
+
+def _now(conn: Conn) -> dt.datetime:
+    row = conn.execute("SELECT now()").fetchone()
+    assert row is not None
+    value: dt.datetime = row[0]
+    return value
+
+
+def ensure_principal(
+    conn: Conn,
+    issuer: str,
+    subject: str,
+    display_name: str | None = None,
+    email: str | None = None,
+) -> str:
+    """The id of the human principal (issuer, subject), recorded on first sight. Display name
+    and email are hints, refreshed on each sign-in, never keys."""
+    if not issuer or not subject:
+        raise store.unprocessable("a principal is keyed by a non-empty issuer and subject")
+    row = conn.execute(
+        "INSERT INTO sortyard.principal (id, issuer, subject, display_name, email)"
+        " VALUES (%s, %s, %s, %s, %s)"
+        " ON CONFLICT (issuer, subject) DO UPDATE SET"
+        " display_name = COALESCE(EXCLUDED.display_name, sortyard.principal.display_name),"
+        " email = COALESCE(EXCLUDED.email, sortyard.principal.email)"
+        " RETURNING id, kind",
+        [f"principal-{uuid.uuid4().hex}", issuer, subject, display_name, email],
+    ).fetchone()
+    assert row is not None
+    if row[1] != "human":
+        raise store.forbidden(f"({issuer}, {subject}) is a {row[1]} principal", "system")
+    return str(row[0])
+
+
+def member(
+    conn: Conn, workspace_id: str, principal_id: str, *, lock: bool = False
+) -> Member | None:
+    row = conn.execute(
+        "SELECT role, project_scope FROM sortyard.workspace_member"
+        " WHERE workspace_id = %s AND principal_id = %s" + (" FOR UPDATE" if lock else ""),
+        [workspace_id, principal_id],
+    ).fetchone()
+    return None if row is None else Member(principal_id, workspace_id, row[0], row[1])
+
+
+def members(conn: Conn, workspace_id: str) -> list[Member]:
+    rows = conn.execute(
+        "SELECT principal_id, role, project_scope FROM sortyard.workspace_member"
+        " WHERE workspace_id = %s ORDER BY principal_id",
+        [workspace_id],
+    ).fetchall()
+    return [Member(r[0], workspace_id, r[1], r[2]) for r in rows]
+
+
+def add_member(
+    conn: Conn,
+    workspace_id: str,
+    principal_id: str,
+    role: str,
+    *,
+    actor: dict[str, str],
+    project_scope: str | None = None,
+) -> Member:
+    """Make a principal a member, unchecked: for invite redemption (`accept_invite`) and the
+    first owner's bootstrap (build entry 6) only. Every other grant goes through `can`."""
+    if role not in RANK:
+        raise store.unprocessable(f"no workspace role {role!r}")
+    found = conn.execute(
+        "SELECT kind FROM sortyard.principal WHERE id = %s", [principal_id]
+    ).fetchone()
+    if found is None:
+        raise store.not_found("principal", principal_id)
+    if found[0] != "human":
+        raise store.forbidden("a system principal holds no role", "system")
+    inserted = conn.execute(
+        "INSERT INTO sortyard.workspace_member (workspace_id, principal_id, role, project_scope)"
+        " VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING 1",
+        [workspace_id, principal_id, role, project_scope],
+    ).fetchone()
+    if inserted is None:
+        raise store.conflict(f"{principal_id!r} is already a member", "already_member")
+    made = Member(principal_id, workspace_id, role, project_scope)
+    store.record(
+        conn,
+        workspace_id,
+        actor,
+        "workspace_member",
+        principal_id,
+        action="create",
+        transition="member.added",
+        before=None,
+        after=_member_doc(made),
+    )
+    return made
+
+
+def _member_doc(m: Member) -> dict[str, Any]:
+    return {
+        "workspace_id": m.workspace_id,
+        "principal_id": m.principal_id,
+        "role": m.role,
+        "project_scope": m.project_scope,
+    }
+
+
+def _target(conn: Conn, actor: Member, target_id: str) -> tuple[Member, Member, bool]:
+    """The acting member as stored now, the target member, both locked, and whether the target
+    is the workspace's last owner. The owner rows are locked first, so two owners demoting or
+    removing each other cannot both pass, and the actor's role is read after them."""
+    owners = conn.execute(
+        "SELECT principal_id FROM sortyard.workspace_member"
+        " WHERE workspace_id = %s AND role = 'owner' ORDER BY principal_id FOR UPDATE",
+        [actor.workspace_id],
+    ).fetchall()
+    actor = _current(conn, actor, lock=True)
+    target = member(conn, actor.workspace_id, target_id, lock=True)
+    if target is None:
+        raise store.not_found("member", target_id)
+    owner_ids = {r[0] for r in owners}
+    return actor, target, target.role == OWNER and owner_ids <= {target_id}
+
+
+def _current(conn: Conn, actor: Member, *, lock: bool = False) -> Member:
+    """The acting member as stored now (a stale role is never trusted)."""
+    now = member(conn, actor.workspace_id, actor.principal_id, lock=lock)
+    if now is None:
+        raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
+    return now
+
+
+def change_role(
+    conn: Conn,
+    actor: Member,
+    identity: ActingIdentity | None,
+    target_id: str,
+    role: str,
+) -> Member:
+    actor, target, last_owner = _target(conn, actor, target_id)
+    can(
+        actor,
+        identity,
+        CHANGE_ROLE,
+        Resource("workspace_member", actor.workspace_id, None, None, role, target.role, last_owner),
+    ).require()
+    if target.role == role:
+        return target
+    conn.execute(
+        "UPDATE sortyard.workspace_member SET role = %s"
+        " WHERE workspace_id = %s AND principal_id = %s",
+        [role, actor.workspace_id, target_id],
+    )
+    changed = Member(target_id, actor.workspace_id, role, target.project_scope)
+    store.record(
+        conn,
+        actor.workspace_id,
+        _actor(actor.principal_id),
+        "workspace_member",
+        target_id,
+        action="update",
+        transition="member.role_changed",
+        before=_member_doc(target),
+        after=_member_doc(changed),
+    )
+    return changed
+
+
+@dataclass(frozen=True)
+class Removal:
+    principal_id: str
+    sessions_revoked: int
+    identities_revoked: int
+
+
+def remove_member(
+    conn: Conn, actor: Member, identity: ActingIdentity | None, target_id: str
+) -> Removal:
+    """Remove a member: its membership goes, and its sessions and acting identities in this
+    workspace are revoked in the same transaction. (Its personal credentials are entry 4's.)"""
+    actor, target, last_owner = _target(conn, actor, target_id)
+    can(
+        actor,
+        identity,
+        REMOVE,
+        Resource(
+            "workspace_member", actor.workspace_id, current_role=target.role, last_owner=last_owner
+        ),
+    ).require()
+    ws = actor.workspace_id
+    conn.execute(
+        "DELETE FROM sortyard.workspace_member WHERE workspace_id = %s AND principal_id = %s",
+        [ws, target_id],
+    )
+    sessions = conn.execute(
+        "UPDATE sortyard.principal_session SET revoked_at = now()"
+        " WHERE workspace_id = %s AND principal_id = %s AND revoked_at IS NULL",
+        [ws, target_id],
+    ).rowcount
+    identities = conn.execute(
+        "UPDATE sortyard.acting_identity SET revoked_at = now()"
+        " WHERE workspace_id = %s AND principal_id = %s AND revoked_at IS NULL",
+        [ws, target_id],
+    ).rowcount
+    store.record(
+        conn,
+        ws,
+        _actor(actor.principal_id),
+        "workspace_member",
+        target_id,
+        action="delete",
+        transition="member.removed",
+        before=_member_doc(target),
+        after=None,
+        facts={"sessions_revoked": sessions, "identities_revoked": identities},
+    )
+    return Removal(target_id, sessions, identities)
+
+
+# --- invites ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Invite:
+    id: str
+    workspace_id: str
+    role: str
+    invited_by: str
+    expires_at: dt.datetime
+    #: The code, given once, to the inviter; only its SHA-256 is stored.
+    code: str = field(default="", repr=False)
+
+    def body(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "workspace_id": self.workspace_id,
+            "role": self.role,
+            "invited_by": self.invited_by,
+            "expires_at": _iso(self.expires_at),
+        }
+        if self.code:
+            out["code"] = self.code
+        return out
+
+
+def create_invite(
+    conn: Conn,
+    actor: Member,
+    identity: ActingIdentity | None,
+    role: str,
+    ttl: dt.timedelta = INVITE_TTL,
+) -> Invite:
+    """A single-use, expiring invite carrying ``role``; never a role above the inviter's."""
+    actor = _current(conn, actor)
+    can(
+        actor, identity, INVITE, Resource("workspace_invite", actor.workspace_id, role=role)
+    ).require()
+    if not dt.timedelta(0) < ttl <= INVITE_TTL_MAX:
+        raise store.unprocessable(f"an invite lives more than 0 and at most {INVITE_TTL_MAX}")
+    code = INVITE_PREFIX + secrets.token_urlsafe(32)
+    expires = _now(conn) + ttl
+    invite = Invite(
+        f"invite-{uuid.uuid4().hex}", actor.workspace_id, role, actor.principal_id, expires, code
+    )
+    conn.execute(
+        "INSERT INTO sortyard.workspace_invite"
+        " (id, workspace_id, code_sha256, role, invited_by, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        [invite.id, invite.workspace_id, _sha256(code), role, actor.principal_id, expires],
+    )
+    store.record(
+        conn,
+        actor.workspace_id,
+        _actor(actor.principal_id),
+        "workspace_invite",
+        invite.id,
+        action="create",
+        transition="invite.created",
+        before=None,
+        after={k: v for k, v in invite.body().items() if k != "code"},
+    )
+    return invite
+
+
+def _accepted(assertion: Assertion, now: dt.datetime | None) -> None:
+    """Core's own check of a sign-in (second factor asserted, not expired), as a problem."""
+    try:
+        auth_session.accept(assertion, now)
+    except AuthRefused as refused:
+        raise ApiError(401, "Unauthorized", refused.reason, refused.code) from None
+
+
+def accept_invite(
+    conn: Conn, code: str, assertion: Assertion, now: dt.datetime | None = None
+) -> Member:
+    """Redeem an invite as the signed-in human of ``assertion`` (second factor asserted, or
+    refused by core). The invite is used once; an expired, used or revoked one is refused, and
+    so is one whose inviter could no longer grant its role."""
+    _accepted(assertion, now)
+    row = conn.execute(
+        "SELECT id, workspace_id, role, invited_by, expires_at, accepted_at, revoked_at,"
+        " expires_at <= now() FROM sortyard.workspace_invite WHERE code_sha256 = %s FOR UPDATE",
+        [_sha256(code)],
+    ).fetchone()
+    if row is None:
+        raise store.forbidden("no such invite", "invite_invalid")
+    invite_id, ws, role, invited_by, _expires, accepted_at, revoked_at, expired = row
+    if accepted_at is not None:
+        raise store.conflict("the invite has been used", "invite_used")
+    if revoked_at is not None:
+        raise store.forbidden("the invite was revoked", "invite_revoked")
+    if expired:
+        raise store.forbidden("the invite has expired", "invite_expired")
+    inviter = member(conn, ws, invited_by)
+    can(inviter, None, INVITE, Resource("workspace_invite", ws, role=role)).require()
+    who = assertion.principal
+    principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
+    made = add_member(conn, ws, principal_id, role, actor=_actor(principal_id))
+    conn.execute(
+        "UPDATE sortyard.workspace_invite SET accepted_at = now(), accepted_by = %s WHERE id = %s",
+        [principal_id, invite_id],
+    )
+    return made
+
+
+# --- acting identities --------------------------------------------------------------------
+
+
+_IDENTITY = (
+    "SELECT id, workspace_id, principal_id, kind, name, rights, revoked_at"
+    " FROM sortyard.acting_identity"
+)
+
+
+def _identity(row: Any) -> ActingIdentity:
+    return ActingIdentity(row[0], row[1], row[2], row[3], row[4], frozenset(row[5]), row[6])
+
+
+def create_identity(
+    conn: Conn, actor: Member, kind: str, name: str, rights: Iterable[str]
+) -> ActingIdentity:
+    """An acting identity of ``actor``'s principal. Its rights must be a subset of the
+    principal's: a wider set is refused, never clipped silently."""
+    actor = _current(conn, actor)
+    wanted = frozenset(rights)
+    unknown = sorted(wanted - set(ACTIONS))
+    if unknown:
+        raise store.unprocessable(f"no such rights: {', '.join(unknown)}")
+    wider = sorted(wanted - actor.rights)
+    if wider:
+        raise store.forbidden(
+            f"an acting identity never exceeds its principal: role {actor.role!r} does not hold "
+            f"{', '.join(wider)}",
+            "widening",
+        )
+    if not kind or not name:
+        raise store.unprocessable("an acting identity has a kind and a name")
+    made = ActingIdentity(
+        f"identity-{uuid.uuid4().hex}", actor.workspace_id, actor.principal_id, kind, name, wanted
+    )
+    inserted = conn.execute(
+        "INSERT INTO sortyard.acting_identity (id, workspace_id, principal_id, kind, name, rights)"
+        " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING 1",
+        [made.id, made.workspace_id, made.principal_id, kind, name, sorted(wanted)],
+    ).fetchone()
+    if inserted is None:
+        raise store.conflict(f"the principal already has an identity named {name!r}", "exists")
+    store.record(
+        conn,
+        actor.workspace_id,
+        _actor(actor.principal_id),
+        "acting_identity",
+        made.id,
+        action="create",
+        transition="identity.created",
+        before=None,
+        after=made.body(),
+    )
+    return made
+
+
+def get_identity(conn: Conn, workspace_id: str, identity_id: str) -> ActingIdentity | None:
+    row = conn.execute(
+        _IDENTITY + " WHERE workspace_id = %s AND id = %s", [workspace_id, identity_id]
+    ).fetchone()
+    return None if row is None else _identity(row)
+
+
+def identities(conn: Conn, workspace_id: str, principal_id: str) -> list[ActingIdentity]:
+    rows = conn.execute(
+        _IDENTITY + " WHERE workspace_id = %s AND principal_id = %s ORDER BY created_at, id",
+        [workspace_id, principal_id],
+    ).fetchall()
+    return [_identity(r) for r in rows]
+
+
+def revoke_identity(conn: Conn, actor: Member, identity_id: str) -> ActingIdentity:
+    """Revoke one of the actor's own acting identities (removal revokes them all)."""
+    actor = _current(conn, actor)
+    found = get_identity(conn, actor.workspace_id, identity_id)
+    if found is None or found.principal_id != actor.principal_id:
+        raise store.not_found("acting identity", identity_id)
+    if found.revoked_at is not None:
+        return found
+    row = conn.execute(
+        "UPDATE sortyard.acting_identity SET revoked_at = now() WHERE id = %s RETURNING revoked_at",
+        [identity_id],
+    ).fetchone()
+    assert row is not None
+    revoked = ActingIdentity(
+        found.id,
+        found.workspace_id,
+        found.principal_id,
+        found.kind,
+        found.name,
+        found.rights,
+        row[0],
+    )
+    store.record(
+        conn,
+        actor.workspace_id,
+        _actor(actor.principal_id),
+        "acting_identity",
+        identity_id,
+        action="update",
+        transition="identity.revoked",
+        before=found.body(),
+        after=revoked.body(),
+    )
+    return revoked
+
+
+# --- sessions -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Session:
+    id: str
+    member: Member
+    expires_at: dt.datetime
+    token: str = field(default="", repr=False)
+
+
+def start_session(
+    conn: Conn,
+    workspace_id: str,
+    assertion: Assertion,
+    ttl: dt.timedelta = SESSION_TTL,
+    now: dt.datetime | None = None,
+) -> Session:
+    """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
+    core accepts (second factor asserted), only for a member, and never past the assertion."""
+    _accepted(assertion, now)
+    who = assertion.principal
+    principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
+    found = member(conn, workspace_id, principal_id)
+    if found is None:
+        raise store.forbidden("the principal is not a member of this workspace", "not_a_member")
+    expires = min(_now(conn) + ttl, assertion.expires_at)
+    token = SESSION_PREFIX + secrets.token_urlsafe(32)
+    session_id = f"session-{uuid.uuid4().hex}"
+    conn.execute(
+        "INSERT INTO sortyard.principal_session"
+        " (id, workspace_id, principal_id, token_sha256, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s)",
+        [session_id, workspace_id, principal_id, _sha256(token), expires],
+    )
+    return Session(session_id, found, expires, token)
+
+
+def authenticate_session(conn: Conn, token: str) -> Member | None:
+    """The member a session token stands for now, or None: unknown, expired, revoked, or its
+    principal no longer a member. The role is read at each check, never cached in the token."""
+    row = conn.execute(
+        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope"
+        " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
+        " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
+        " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL AND s.expires_at > now()",
+        [_sha256(token)],
+    ).fetchone()
+    return None if row is None else Member(row[0], row[1], row[2], row[3])
+
+
+def revoke_session(conn: Conn, token: str) -> bool:
+    """Sign out: the session ends now. True if a live session was revoked."""
+    row = conn.execute(
+        "UPDATE sortyard.principal_session SET revoked_at = now()"
+        " WHERE token_sha256 = %s AND revoked_at IS NULL RETURNING 1",
+        [_sha256(token)],
+    ).fetchone()
+    return row is not None
