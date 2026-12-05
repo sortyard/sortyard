@@ -899,10 +899,29 @@ def _keys_made_unique(said: Any, values: Sequence[str], recorded: Any) -> None:
     hidden = sorted({*values, *slugs}, key=len, reverse=True)
     keyed = [f for f in found if isinstance(f, dict) and isinstance(f.get("key"), str)]
     keyed = [f for f in keyed if _key_slug(f["key"])]
-    keys = [{"key": _key_slug(f["key"])} for f in keyed]
-    safe = lambda key: redact(key, hidden, "redacted") == key  # noqa: E731
+    # Checked with a mark no key can hold, so that a secret that is the mark itself is found.
+    safe = lambda key: redact(key, hidden) == key  # noqa: E731
+    keys = [{"key": _safe_key(_key_slug(f["key"]), hidden, safe)} for f in keyed]
     for finding, made in zip(keyed, _unique(keys, taken, safe), strict=True):
         finding["key"] = made["key"]
+
+
+# How many times a finding's key is redacted and slugged again while that still leaves a secret
+# in it (`_safe_key`); and the key it gets when that does not end, one shorter than any secret
+# that is redacted (`SECRET_SHORTEST`), so it holds none.
+KEY_PASSES, UNSAFE_KEY = 4, "k"
+
+
+def _safe_key(key: str, hidden: Sequence[str], safe: Callable[[str], bool]) -> str:
+    """`key` with no secret of `hidden` in it. Redacting one as `redacted` and slugging the
+    rest can join what makes another (or the same) secret again: it is redacted again, a few
+    times, and then given up for `UNSAFE_KEY`. A key that holds a secret is never kept, and
+    never a stem from which `_unique` could find no suffixed key that holds none."""
+    for _ in range(KEY_PASSES):
+        if safe(key):
+            return key
+        key = _key_slug(redact(key, hidden, "redacted"))
+    return key if safe(key) and key else UNSAFE_KEY
 
 
 def _after_cut(answer: str, values: Sequence[str]) -> str:
@@ -1760,6 +1779,14 @@ def _run(
     return code, answer.decode(errors="replace"), output.cut
 
 
+def _inventories(*taken: tuple[list[str], bool]) -> tuple[list[str], bool]:
+    """Every secret in any of these inventories, longest first, and whether each was complete:
+    a secret read before the command ran is still redacted when its file changed since, and one
+    written since is too."""
+    found = {value for hidden, _ in taken for value in hidden}
+    return sorted(found, key=len, reverse=True), all(complete for _, complete in taken)
+
+
 def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     """Run the agent command in the clone; once it and everything it started are gone, seal
     its exit status and its answer in the sentinel."""
@@ -1783,7 +1810,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     # What the command prints reaches the container's log as it comes, so that a Job killed at
     # its deadline keeps it, but only redacted, and only when every secret was read: otherwise
     # nothing of it does (fail closed).
-    log = _Log(*_secrets())
+    # The inventory is taken before the command runs, so that what it does to a credentials
+    # file (rewriting or removing it, or pointing a path at another) cannot take a secret it
+    # already read out of what is redacted (`_inventories`).
+    before = _secrets()
+    log = _Log(*before)
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
@@ -1797,7 +1828,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         # No secret of this container leaves in the answer. It is marked redacted only when
         # every secret the launcher named was read (`_secrets`): otherwise the answer could
         # still hold one of them.
-        hidden, redacted = _secrets()
+        hidden, redacted = _inventories(before, _secrets())
         log.close()
         if cut:
             answer = _after_cut(answer, hidden)

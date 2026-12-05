@@ -960,6 +960,43 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     assert "SECRET" not in log and "progress: ***" in log and "trace: ***" in log, log
 
 
+def test_a_credentials_file_the_agent_command_rewrites_is_still_redacted_as_it_was_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The inventory of secrets is taken before the command runs: a reviewer that empties a
+    credentials file it can write, then prints what the file held, still has that secret
+    redacted from the sealed answer (SY-REVIEW-VERDICT-RECORDED)."""
+    bare = make_remote(tmp_path)
+    head = push_branch(tmp_path, bare, "feature.txt")
+    credential = tmp_path / "credentials.txt"
+    credential.write_text("sk-rotated-SECRET-0123456789")
+    script = tmp_path / "rewriting.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        f"path = pathlib.Path({str(credential)!r})\n"
+        "said = path.read_text()\n"
+        "path.write_text('nothing')\n"
+        "print(json.dumps({'verdict': 'approve', 'checked': ['the diff'],\n"
+        "                  'evidence': ['credential: ' + said]}))\n"
+    )
+    agent_env = {entry.SECRET_NAMES_ENV: "", entry.SECRET_FILES_ENV: json.dumps([str(credential)])}
+    review = brief(bare, "review", [sys.executable, str(script)])
+    status, text = run_worker(tmp_path / "job", review, agent_env=agent_env)
+    result = json.loads(text)
+    assert (status, result["outcome"], result["head"]) == (0, "approved", head), text
+    assert "SECRET" not in text and "***" in result["evidence"][0], text
+    sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
+    assert "SECRET" not in sealed["answer"] and sealed["redacted"] is True
+
+
+def test_inventories_taken_before_and_after_the_command_are_joined() -> None:
+    assert entry._inventories((["long-secret", "a"], True), (["other", "a"], True)) == (
+        ["long-secret", "other", "a"],
+        True,
+    )
+    assert entry._inventories((["x"], True), (["x"], False)) == (["x"], False)
+
+
 class _Printed:
     """A container's log: what was written to it, as it was written."""
 
@@ -2578,6 +2615,27 @@ def test_a_suffix_that_makes_a_finding_key_unique_never_makes_it_a_secret() -> N
     answer = entry.redact_answer(verify_answer({"k1": True}, new), hidden, ["k1"])
     result = entry._verdict(answer, "a" * 40, ["k1"], True)
     assert [f["key"] for f in result["new"]] == ["k1-3"]
+
+
+def test_a_finding_key_redaction_leaves_a_secret_in_is_replaced_not_searched_forever() -> None:
+    """A secret that is the mark itself ("redacted") is still in a key after any number of
+    redactions: the key is given up for one that holds no secret, and two such findings are
+    still made unique, with no suffix search that could never end."""
+    hidden = ["hunter2-SECRET-a", "redacted"]
+    findings = [{"key": "hunter2-SECRET-a", "text": "a"}, {"key": "hunter2-SECRET-a", "text": "b"}]
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    result = entry._verdict(entry.redact_answer(said, hidden), "a" * 40, None, True)
+    keys = [f["key"] for f in result["findings"]]
+    assert keys == [entry.UNSAFE_KEY, entry.UNSAFE_KEY + "-2"]
+    assert all(entry.redact(key, hidden) == key for key in keys)
+    # Each redaction joins what makes another secret: after the passes `redact_answer` makes,
+    # the key still holds one, and is redacted again before any suffix is searched for.
+    hidden = ["secretxyz", "ab-redacted", "q-redacted"]
+    findings = [{"key": "q-ab-secretxyz", "text": "a"}, {"key": "q-ab-secretxyz", "text": "b"}]
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    result = entry._verdict(entry.redact_answer(said, hidden), "a" * 40, None, True)
+    keys = [f["key"] for f in result["findings"]]
+    assert keys == ["redacted", "redacted-2"]
 
 
 def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
