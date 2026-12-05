@@ -387,6 +387,9 @@ def _encodings(value: str) -> list[str]:
         json.dumps(value)[1:-1],
         json.dumps(value, ensure_ascii=False)[1:-1],
         urllib.parse.quote(raw, safe=""),
+        # As a text with every percent escape of an ASCII byte decoded reads it (`_spans`):
+        # its ASCII characters plain, every other byte an escape with uppercase digits.
+        "".join(chr(byte) if byte < 0x80 else f"%{byte:02X}" for byte in raw),
         raw.hex(),
         raw.hex().upper(),
     ]
@@ -505,16 +508,19 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
     another, so that a form replaced first never breaks up another it overlaps and leaves part
     of that one plain."""
     found = []
-    # A percent escape's hex digits may be either case (`%2f` decodes as `%2F` does), and the
-    # percent-encoded form is written with uppercase ones: the text is searched again with every
-    # escape's digits uppercase, which keeps each character where it was.
-    upper = _percent_upper(text)
-    for searched in dict.fromkeys((text, upper)):
+    # A secret may be percent-encoded with any of its characters escaped, unreserved ones too
+    # (`%73ecret`), and with an escape's hex digits either case (`%2f` decodes as `%2F` does):
+    # the text is searched again with every escape of an ASCII byte decoded and every other
+    # escape's digits uppercase (`_percent_plain`), as `_encodings` writes a form, each span
+    # found there taken back to where it is in the text.
+    view, starts, ends = _percent_plain(text)
+    for searched in dict.fromkeys((text, view)):
+        mapped = searched is view and view != text
         for form in dict.fromkeys(forms):
             width, period = len(form), _period(form)
             at = searched.find(form)
             while at >= 0:
-                found.append((at, at + width))
+                found.append((starts[at], ends[at + width - 1]) if mapped else (at, at + width))
                 # No occurrence starts nearer than the form's shortest period after this one,
                 # and one starts there when the period's characters past this one's end follow:
                 # a run of overlapping occurrences is read once, not again from each character.
@@ -535,12 +541,42 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
 _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
-def _percent_upper(text: str) -> str:
-    """`text` with the hex digits of every percent escape in it uppercase: the same length,
-    each character where it was, so a span found in it is the same span of `text`."""
+def _percent_plain(text: str) -> tuple[str, list[int], list[int]]:
+    """`text` with every percent escape of an ASCII byte decoded (`%73` read as `s`, `%2f` as
+    `/`) and every other escape's hex digits uppercase, with where in `text` each character of
+    it starts and ends (and, last in the starts, the end of `text`): a secret percent-encoded
+    with any of its characters escaped, unreserved ones too, is found there in a form it is
+    redacted in (`_encodings`), and redacted in `text` where it is."""
     if "%" not in text:
-        return text
-    return _PERCENT_ESCAPE.sub(lambda escape: escape.group().upper(), text)
+        return text, [*range(len(text) + 1)], [*range(1, len(text) + 1)]
+    plain: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    at = 0
+    for escape in _PERCENT_ESCAPE.finditer(text):
+        for index in range(at, escape.start()):
+            plain.append(text[index])
+            starts.append(index)
+            ends.append(index + 1)
+        byte = int(escape.group()[1:], 16)
+        if byte < 0x80:
+            plain.append(chr(byte))
+            starts.append(escape.start())
+            ends.append(escape.end())
+        else:
+            plain.append(escape.group().upper())
+            starts += range(escape.start(), escape.end())
+            ends += range(escape.start() + 1, escape.end() + 1)
+        at = escape.end()
+    for index in range(at, len(text)):
+        plain.append(text[index])
+        starts.append(index)
+        ends.append(index + 1)
+    starts.append(len(text))
+    return "".join(plain), starts, ends
+
+
+_PERCENT_BEGUN = re.compile(r"%[0-9a-fA-F]?\Z")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1737,10 +1773,22 @@ class _Log:
         the longest end of `text` shorter than it that begins it, found by reading the last
         characters through the form's prefix automaton (`_borders`) once, in time linear in the
         form's length, never by comparing a new end at each position."""
+        cut = self._begins(text)
+        # An escape begun at the end (`%`, `%7`) could become a character of a secret's
+        # percent-encoded form (`_spans`): it is kept back, and so is what before it could
+        # start a secret together with the character it will be.
+        begun = _PERCENT_BEGUN.search(text)
+        if begun:
+            cut = min(cut, begun.start(), self._begins(text[: begun.start()]))
+        return cut
+
+    def _begins(self, text: str) -> int:
+        """`_started` for `text` as it is: read too with its percent escapes decoded
+        (`_percent_plain`), so that an end in escapes of any character, unreserved ones too,
+        that could start a secret's percent-encoded form is found."""
         cut = len(text)
-        # An end in percent escapes of either case could start a secret's percent-encoded form
-        # (`_spans`): it is read with their digits uppercase too.
-        for searched in dict.fromkeys((text, _percent_upper(text))):
+        view, starts, _ = _percent_plain(text)
+        for searched in dict.fromkeys((text, view)):
             for form, borders in zip(self._forms, self._borders, strict=True):
                 matched = 0
                 for char in searched[max(len(searched) - len(form) + 1, 0) :]:
@@ -1748,7 +1796,8 @@ class _Log:
                         matched = borders[matched - 1]
                     if form[matched] == char:
                         matched += 1
-                cut = min(cut, len(searched) - matched)
+                start = len(searched) - matched
+                cut = min(cut, starts[start] if searched is view and view != text else start)
         return cut
 
     @staticmethod

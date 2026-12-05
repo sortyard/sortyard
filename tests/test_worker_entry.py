@@ -1912,6 +1912,34 @@ def test_a_secret_percent_encoded_with_lowercase_or_mixed_case_escapes_is_redact
         assert printed.text == "x *** y\n", printed.text
 
 
+def test_a_secret_percent_encoded_with_its_unreserved_characters_escaped_is_redacted() -> None:
+    """A percent-encoder may escape every character, unreserved ones too (`%73ecret`): such a
+    form decodes to the same secret, so it is redacted from an answer and from the log, written
+    whole or a byte a time, as the form `urllib.parse.quote` writes is."""
+    secret = "pass/word/key SECRET"
+    every = "".join(f"%{byte:02x}" for byte in secret.encode())
+    some = "pass%2Fw%6Frd%2fkey%20%53ECRET"
+    unicode = "clé/secrète"
+    spelled = "".join(f"%{byte:02X}" for byte in unicode.encode())
+    for shown, value in (
+        (every, secret),
+        (some, secret),
+        (f"x {every} y", secret),
+        (spelled, unicode),
+    ):
+        assert entry.redact(shown, [value]).count("***") == 1, shown
+        assert all(char not in entry.redact(shown, [value]) for char in "%"), shown
+    for step in (1, 2, len(every) + 4):
+        printed = _Printed()
+        log = entry._Log([secret], True, printed)
+        stream = log.stream()
+        data = f"x {every} y\n".encode()
+        for at in range(0, len(data), step):
+            stream.write(data[at : at + step])
+        log.close()
+        assert printed.text == "x *** y\n", printed.text
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:
