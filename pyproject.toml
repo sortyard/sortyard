@@ -63,6 +63,12 @@ sortyard-backlog = "sortyard.services.backlog:main"
 [project.entry-points."sortyard.credential_stores"]
 kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 
+# Auth provider adapters (sortyard.auth, SY-DEC-028 (1)): SORTYARD_AUTH_PROVIDER names one of
+# these (default `oidc`); a deployer adds its own under the same group. The fake adapter of the
+# tests is deliberately not here.
+[project.entry-points."sortyard.auth_providers"]
+oidc = "sortyard.auth.oidc:from_environ"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
