@@ -40,6 +40,9 @@ OAuth client in `azp`/`aud`: such a token is held to the `amr` rule beside the d
 Any other `amr` mapping needs methods of two factor kinds (known, held, inherent), or `mfa`
 when the configuration names the issuer's documentation of it: two methods of one kind, as
 `hwk` and `swk`, are one factor. A documentation reference is an https URL naming a host.
+No claim every token carries alike (`iss`, `aud`, `sub`, the times and ids, the tenant claim)
+is mapped as the factor, and a tenant claim present as `null` names no tenant: only its
+absence is the project-level pool.
 """
 
 from __future__ import annotations
@@ -208,6 +211,17 @@ AMR_FACTOR_KINDS: Mapping[str, str] = {
     **dict.fromkeys(("fpt", "face", "iris", "retina", "vbm"), "inherence"),
 }
 
+# Claims that say what a token is, not how its user signed in (RFC 7519 §4.1, OpenID Connect
+# Core §2 and the providers' ids): in every token alike, their values fixed by the
+# configuration (`iss` is the issuer, `aud` the audience), none is evidence of a factor.
+STRUCTURAL_CLAIMS = frozenset(
+    {
+        "iss", "sub", "aud", "exp", "nbf", "iat", "jti", "auth_time", "nonce", "azp",
+        "at_hash", "c_hash", "s_hash", "sid", "tid", "oid", "client_id", "typ", "cnf",
+        "scope", "scp", "ver", "email", "email_verified", "name", "user_id",
+    }
+)  # fmt: skip
+
 # `acr` names an assurance level whose meaning is the issuer's own: a generic rule taking it as
 # a second factor records where the issuer documents that value as one.
 ACR_CLAIM = "acr"
@@ -334,7 +348,26 @@ class TokenConfig:
         self._check_firebase()
         self._check_documentation()
 
+    def _check_structural(self) -> None:
+        # A claim that says what the token is (who issued it, for whom, when, about whom, in
+        # which tenant) is in every token alike, its value fixed by this configuration: mapped
+        # as the factor, every valid token would assert one. None is a claim to map, nor any
+        # path into one.
+        claim, tenant = self.second_factor_claim, self.tenant_claim
+        overlaps_tenant = tenant is not None and (
+            claim == tenant or claim.startswith(f"{tenant}.") or tenant.startswith(f"{claim}.")
+        )
+        if claim.split(".", 1)[0] in STRUCTURAL_CLAIMS or overlaps_tenant:
+            raise ConfigError(
+                f"second_factor_claim: {self.second_factor_claim!r} is a claim every token "
+                "carries alike (issuer, audience, subject, times, ids, tenant); it is no "
+                "evidence of a second factor"
+            )
+        if self.second_factor_at_claim and self.second_factor_at_claim == self.second_factor_claim:
+            raise ConfigError("second_factor_at_claim: the factor's time is not the factor")
+
     def _check_documentation(self) -> None:
+        self._check_structural()
         # `amr` and `acr` are read whole, by their own rules: a path into either (`amr.method`,
         # `acr.level`) would assert a factor past those rules, so none is a claim to map.
         head = self.second_factor_claim.split(".", 1)[0]
@@ -1000,11 +1033,15 @@ class KeySet:
             return self._served.get(kid)
 
 
-def _path(claims: Mapping[str, Any], dotted: str) -> Any:
+_ABSENT = object()
+"""`_path`'s `absent`: the claim is not in the token at all (a claim present as `null` is)."""
+
+
+def _path(claims: Mapping[str, Any], dotted: str, absent: Any = None) -> Any:
     value: Any = claims
     for part in dotted.split("."):
         if not isinstance(value, Mapping) or part not in value:
-            return None
+            return absent
         value = value[part]
     return value
 
@@ -1175,8 +1212,10 @@ class TokenVerifyingProvider:
 
         principal_issuer = config.issuer
         if config.tenant_claim:
-            found = _path(claims, config.tenant_claim)
-            tenant = "" if found is None else found
+            # Only the claim's absence is the project-level pool: a tenant present as `null`
+            # (or any non-string) names no tenant, and is refused, never taken for that pool.
+            found = _path(claims, config.tenant_claim, _ABSENT)
+            tenant = "" if found is _ABSENT else found
             if not isinstance(tenant, str) or tenant not in config.trusted_tenants:
                 raise AuthRefused("untrusted_tenant", f"{config.tenant_claim} {tenant!r}")
             if tenant:

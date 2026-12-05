@@ -1739,3 +1739,52 @@ def test_a_response_stale_on_arrival_is_told_from_one_not_to_cache() -> None:
     assert response_lifetime({"Cache-Control": "no-store, max-age=60", "Age": "1"}) == 0
     assert response_lifetime({"Cache-Control": "max-age=60", "Age": "60"}) == EXPIRED
     assert EXPIRED < 0
+
+
+def test_a_claim_every_token_carries_is_no_second_factor(issuer: Issuer, clock: Clock) -> None:
+    custom = "https://auth.example.test"
+    # `iss` mapped to the issuer, `aud` to the audience: every valid token would assert one.
+    for path, value in (
+        ("iss", custom),
+        ("aud", "app"),
+        ("sub", "u"),
+        ("jti", "j"),
+        ("iss.x", "v"),
+    ):
+        with pytest.raises(ConfigError, match="second_factor_claim"):
+            amr_adapter(
+                issuer, clock, custom, second_factor_claim=path, second_factor_values=(value,)
+            )
+    # Nor the tenant claim, nor a path into it.
+    for path in ("org", "org.id"):
+        with pytest.raises(ConfigError, match="second_factor_claim"):
+            amr_adapter(
+                issuer,
+                clock,
+                custom,
+                second_factor_claim=path,
+                second_factor_values=("t1",),
+                tenant_claim="org",
+                trusted_tenants=("t1",),
+            )
+    # Nor the claim that is the factor's time.
+    with pytest.raises(ConfigError, match="second_factor_at_claim"):
+        amr_adapter(
+            issuer,
+            clock,
+            custom,
+            second_factor_claim="factor",
+            second_factor_values=("otp",),
+            second_factor_at_claim="factor",
+        )
+
+
+def test_a_tenant_present_as_null_is_not_the_project_pool(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock, tenants=("",))
+    absent = claims(firebase={"sign_in_second_factor": "phone"})
+    assert provider.complete(issuer.sign(absent)).principal.key[0] == ISSUER
+    tenants: tuple[Any, ...] = (None, 0, False, [], {})
+    for tenant in tenants:
+        clock.now += 31
+        present = claims(firebase={"sign_in_second_factor": "phone", "tenant": tenant})
+        assert refused(provider, issuer.sign(present)) == "untrusted_tenant"
