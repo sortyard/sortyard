@@ -2,17 +2,25 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 
-const SESSION = { workspace_id: "ws-estate", role: "admin", project_id: null, expires_at: "x" };
+const SESSION = {
+  workspace_id: "ws-estate",
+  role: "admin",
+  actor: { kind: "operator", id: "principal-1" },
+  project_id: null,
+  expires_at: "x",
+};
 
 // The API as the browser sees it after an identity-provider sign-in: the session is a cookie the
 // console never reads, so a request with no Authorization header is the signed-in person.
-function mockApi({ provider = true, signedIn = false } = {}) {
+function mockApi({ provider = true, signedIn = false, signOutStatus = 204, authStalls = false } = {}) {
   let session = signedIn;
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
+    if (url === "/v1/auth" && authStalls) return new Promise<Response>(() => {});
     if (url === "/v1/auth")
       return new Response(JSON.stringify({ enabled: provider, label: provider ? "Google" : null }), { status: 200 });
     if (url === "/v1/auth/sign-out") {
+      if (signOutStatus !== 204) return new Response("{}", { status: signOutStatus });
       session = false;
       return new Response(null, { status: 204 });
     }
@@ -65,18 +73,18 @@ test("with no identity provider configured, the token field is shown", async () 
   expect(screen.getByText(/No identity provider is configured/)).toBeTruthy();
 });
 
-test("the session cookie signs in: no token is kept, every call carries the console header", async () => {
+test("the session cookie signs in: no token is kept, calls name the checked principal", async () => {
   const fn = mockApi({ signedIn: true });
   render(<App />);
   await screen.findByText("p1");
   expect(screen.getByTestId("workspace").textContent).toBe("ws-estate");
   expect(sessionStorage.getItem("sortyard.token")).toBeNull();
-  for (const [url, init] of fn.mock.calls) {
-    if (String(url) === "/v1/auth") continue;
-    const headers = init?.headers as Record<string, string>;
-    expect(headers.Authorization).toBeUndefined();
-    expect(headers["X-Sortyard-Console"]).toBe("1");
-  }
+  const calls = fn.mock.calls.filter(([url]) => String(url) !== "/v1/auth");
+  const header = (init?: RequestInit) => (init?.headers as Record<string, string>)["X-Sortyard-Console"];
+  for (const [, init] of calls) expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+  // The startup check is sent before the console knows whose session it holds; then its actor.
+  expect(header(calls[0][1])).toBe("1");
+  expect(header(calls[calls.length - 1][1])).toBe("principal-1");
   fireEvent.click(screen.getByText("Sign out"));
   await screen.findByText("Sign in with Google");
   expect(fn.mock.calls.some(([url, init]) => url === "/v1/auth/sign-out" && init?.method === "POST")).toBe(true);
@@ -98,4 +106,21 @@ test("an unknown or malformed reason is shown as a plain refusal", async () => {
   render(<App />);
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toBe("The sign-in was refused (refused). Try again.");
+});
+
+test("a sign-out the API did not confirm does not claim to be signed out", async () => {
+  const fn = mockApi({ signedIn: true, signOutStatus: 503 });
+  render(<App />);
+  await screen.findByText("p1");
+  fireEvent.click(screen.getByText("Sign out"));
+  await screen.findByText("Sortyard is unavailable");
+  expect(screen.queryByText("Sign in with Google")).toBeNull();
+  expect(fn.mock.calls.some(([url]) => url === "/v1/auth/sign-out")).toBe(true);
+});
+
+test("break-glass stays reachable while the console asks whether a provider is configured", async () => {
+  mockApi({ authStalls: true });
+  render(<App />);
+  fireEvent.click(await screen.findByText("Break-glass: sign in with an API token"));
+  expect(screen.getByLabelText("API token")).toBeTruthy();
 });

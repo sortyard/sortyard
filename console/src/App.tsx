@@ -15,6 +15,7 @@ import {
   getToken,
   onSessionRejected,
   readSignInError,
+  setSessionPrincipal,
   setToken,
   type Session,
 } from "./shell/session";
@@ -48,14 +49,22 @@ export function App() {
   }, []);
 
   const signOut = useCallback(() => {
-    if (getToken() === null) void endCookieSession();
-    clearSession();
-    resetProviders();
-    resetCredentials();
-    fresh.current = false;
-    setSession(null);
-    setError(null);
-    setPhase("out");
+    const done = () => {
+      clearSession();
+      resetProviders();
+      resetCredentials();
+      fresh.current = false;
+      setSession(null);
+      setError(null);
+      setPhase("out");
+    };
+    if (getToken() !== null) {
+      done();
+      return;
+    }
+    // An identity-provider session ends only when the API confirms it: until then the cookie
+    // may still be live, so the console does not claim to be signed out (Retry, Sign out).
+    void endCookieSession().then((ended) => (ended ? done() : setPhase("unavailable")));
   }, []);
   // Called only when apiGet cleared the current token after a 401 for it.
   const rejected = useCallback(() => {
@@ -82,6 +91,7 @@ export function App() {
     fetchSession(token, probe).then(
       (s) => {
         if (!current()) return;
+        if (probe) setSessionPrincipal(s.actor?.id ?? null);
         fresh.current = false;
         setSession(s);
         setPhase("in");

@@ -11,6 +11,7 @@ export const THEME_KEY = "sortyard.theme";
 export interface Session {
   workspace_id: string;
   role: string;
+  actor?: { kind: string; id: string };
   project_id: string | null;
   expires_at: string;
 }
@@ -57,7 +58,17 @@ export function setToken(token: string): void {
 export function clearSession(): void {
   sessionEpoch++;
   sessionStorage.removeItem(TOKEN_KEY);
+  sessionPrincipal = null;
 }
+
+// Whose cookie session this tab checked (GET /v1/session's actor id), sent in the console
+// header: the API refuses a request whose cookie now holds someone else's session (another tab
+// signed out and in as another person), and any write before the check ("1").
+let sessionPrincipal: string | null = null;
+export function setSessionPrincipal(id: string | null): void {
+  sessionPrincipal = id;
+}
+const consoleHeader = (): string => sessionPrincipal ?? "1";
 
 /** GET an API path with the bearer token (or the session cookie when there is none); a 401
  * clears the session and throws Unauthorized. A `probe` (the startup check of the cookie) throws
@@ -80,7 +91,7 @@ async function apiRequest<T>(
   // A request that never answers ends as a network error (unavailable), not a hang.
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
-  const headers: Record<string, string> = { Accept: "application/json", [CONSOLE_HEADER]: "1" };
+  const headers: Record<string, string> = { Accept: "application/json", [CONSOLE_HEADER]: consoleHeader() };
   // No token: the session cookie (same origin) authenticates, sent by the browser itself.
   if (token !== null) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -138,22 +149,37 @@ export interface SignInInfo {
 }
 
 export async function fetchSignInInfo(): Promise<SignInInfo> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch("/v1/auth", { headers: { Accept: "application/json" } });
+    const res = await fetch("/v1/auth", { headers: { Accept: "application/json" }, signal: ctl.signal });
     if (!res.ok) return { enabled: false, label: null };
     const body = (await res.json()) as Partial<SignInInfo>;
     return { enabled: body.enabled === true, label: typeof body.label === "string" ? body.label : null };
   } catch {
     return { enabled: false, label: null };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/** End the identity-provider session (the API clears its cookie); a token session has none. */
-export async function endCookieSession(): Promise<void> {
+/** End the identity-provider session (the API revokes it and clears its cookie). True only
+ * when the API confirmed it: otherwise the session may still be live, and the console says so. */
+export async function endCookieSession(): Promise<boolean> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
   try {
-    await fetch("/v1/auth/sign-out", { method: "POST", headers: { [CONSOLE_HEADER]: "1" }, credentials: "same-origin" });
+    const res = await fetch("/v1/auth/sign-out", {
+      method: "POST",
+      headers: { [CONSOLE_HEADER]: consoleHeader() },
+      credentials: "same-origin",
+      signal: ctl.signal,
+    });
+    return res.ok;
   } catch {
-    // Offline: the cookie expires by itself; the console has signed out either way.
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

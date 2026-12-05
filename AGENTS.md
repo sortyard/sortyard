@@ -304,7 +304,11 @@ Read these before you trust a green run.
   chart `kernel.auth`; README "Signing in to the console"), and the API takes their session
   cookie, but human operator tokens are still accepted everywhere until the session cutover
   (SY-DEC-028 build entry 8), and operator tokens carry no `--on-behalf-of` attribution yet.
-  The way a deployment gets its first operator (`sortyard-api --bootstrap`) is interim too. The bootstrap creates and never changes or removes: an object
+  The way a deployment gets its first operator (`sortyard-api --bootstrap`) is interim too.
+- The replica runs with browser sign-in off: it has no fake identity provider (the OIDC
+  adapter needs an https issuer, which a fake in the replica would have to serve with its own
+  certificate). The full flow is tested in process against a real-HTTP local issuer
+  (`tests/test_browser_sign_in.py`), not on a deployed origin. The bootstrap creates and never changes or removes: an object
   that differs from the file is refused, and is changed through the API.
 - The chart deploys the API, the engine server, the kernel service and the red-main observer.
   The four other services are stubs with no Deployment.

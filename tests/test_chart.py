@@ -1720,6 +1720,7 @@ def test_browser_sign_in_reaches_the_api_only_with_a_public_url() -> None:
     ):
         ref = env[name]["valueFrom"]["secretKeyRef"]
         assert ref == {"name": "sortyard-auth-oidc", "key": key, "optional": True}
+    assert env["SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED"]["value"] == "true"
     assert "SORTYARD_AUTH_OIDC_EVIDENCE" in env
     assert "value" not in env["SORTYARD_AUTH_OIDC_CLIENT_SECRET"]
 

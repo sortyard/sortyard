@@ -137,8 +137,10 @@ def session_of(answer: Answer) -> str:
     return held[0]
 
 
-def with_cookie(session: str, **extra: str) -> dict[str, str]:
-    return {"Cookie": f"{signin.SESSION_COOKIE}={session}", **extra}
+def with_cookie(session: str, console: str = "1", **extra: str) -> dict[str, str]:
+    """The session cookie, and the console header naming whose session the tab checked (`1`:
+    not yet known, reads only)."""
+    return {"Cookie": f"{signin.SESSION_COOKIE}={session}", signin.CSRF_HEADER: console, **extra}
 
 
 def member(
@@ -182,6 +184,10 @@ def test_sign_in_is_off_while_the_adapter_is_not_configured_at_all() -> None:
     assert signin.open_sign_in(env) is None
     env["SORTYARD_AUTH_OIDC_ISSUER"] = "https://accounts.google.com"
     assert signin.open_sign_in(env) is None  # no client id yet
+    # A client id but the confidential client's secret not yet provided (the Secret is missing).
+    env["SORTYARD_AUTH_OIDC_CLIENT_ID"] = "client.apps.googleusercontent.com"
+    env["SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED"] = "true"
+    assert signin.open_sign_in(env) is None
 
 
 def test_a_wrong_configuration_stops_the_service() -> None:
@@ -337,28 +343,70 @@ def test_the_issuers_refusal_is_reported_as_a_fixed_word(api: Api, fake: FakePro
 
 
 @requires_postgres
-def test_the_session_cookie_needs_the_console_header_to_write(api: Api, fake: FakeProvider) -> None:
-    member(api, "alice", "owner")
+def test_a_write_by_the_cookie_names_the_sessions_own_principal(
+    api: Api, fake: FakeProvider
+) -> None:
+    pid = member(api, "alice", "owner")
     token = session_of(fake_sign_in(api, fake, "alice"))
     path = f"/v1/workspaces/{WS}/items/no-such-item/requests"
     body = b'{"answer": "withdraw", "reason": "test"}'
     json_type = {"Content-Type": "application/json"}
-    refused = send(api, "POST", path, body, with_cookie(token, **json_type))
+    bare = {"Cookie": f"{signin.SESSION_COOKIE}={token}", **json_type}
+    refused = send(api, "POST", path, body, bare)
     assert refused.status == 403 and b'"csrf"' in refused.body
-    allowed = send(
-        api, "POST", path, body, with_cookie(token, **json_type, **{signin.CSRF_HEADER: "1"})
-    )
-    assert b'"csrf"' not in allowed.body and allowed.status != 401, allowed.body
+    unknown = send(api, "POST", path, body, with_cookie(token, "1", **json_type))
+    assert unknown.status == 401 and b'"session_changed"' in unknown.body
+    allowed = send(api, "POST", path, body, with_cookie(token, pid, **json_type))
+    assert allowed.status not in (401, 403), allowed.body
+    # A read with no console header at all is not the console's either.
+    assert send(api, "GET", "/v1/session", headers={"Cookie": bare["Cookie"]}).status == 401
+
+
+@requires_postgres
+def test_a_tab_whose_cookie_now_holds_another_persons_session_is_refused(
+    api: Api, fake: FakeProvider
+) -> None:
+    alice = member(api, "alice", "owner")
+    member(api, "bob", "viewer")
+    bobs = session_of(fake_sign_in(api, fake, "bob"))
+    # The tab checked Alice's session; the browser's cookie is now Bob's.
+    for method in ("GET", "POST"):
+        answer = send(
+            api,
+            method,
+            "/v1/session" if method == "GET" else f"/v1/workspaces/{WS}/items/x/requests",
+            b"" if method == "GET" else b'{"answer": "withdraw", "reason": "t"}',
+            with_cookie(bobs, alice, **{"Content-Type": "application/json"}),
+        )
+        assert answer.status == 401 and b'"session_changed"' in answer.body, answer.body
+
+
+@requires_postgres
+def test_a_stale_callback_leaves_the_newer_sign_ins_binding(api: Api, fake: FakeProvider) -> None:
+    member(api, "alice", "owner")
+    old_state, _, _ = begin(api)
+    new_state, new_browser, _ = begin(api)  # the same browser begins again: a new binding
+    stale = callback(api, {"state": old_state, "code": "x"}, new_browser)
+    assert stale.error == "other_browser"
+    assert stale.cookie(signin.BROWSER_COOKIE) is None  # the newer binding is not cleared
+    code = fake.issue("alice", factor="otp", nonce=nonce(api, new_state))
+    assert callback(api, {"state": new_state, "code": code}, new_browser).location == "/console/"
+
+
+@requires_postgres
+def test_an_oversized_callback_query_is_an_invalid_callback(api: Api) -> None:
+    query = "&".join(f"f{i}=x" for i in range(20))
+    answer = send(api, "GET", "/v1/auth/callback?" + query)
+    assert answer.status == 303 and answer.error == "invalid_callback"
 
 
 @requires_postgres
 def test_sign_out_ends_the_session(api: Api, fake: FakeProvider) -> None:
     member(api, "alice", "owner")
     token = session_of(fake_sign_in(api, fake, "alice"))
-    assert send(api, "POST", "/v1/auth/sign-out", headers=with_cookie(token)).status == 403
-    out = send(
-        api, "POST", "/v1/auth/sign-out", headers=with_cookie(token, **{signin.CSRF_HEADER: "1"})
-    )
+    bare = {"Cookie": f"{signin.SESSION_COOKIE}={token}"}
+    assert send(api, "POST", "/v1/auth/sign-out", headers=bare).status == 403
+    out = send(api, "POST", "/v1/auth/sign-out", headers=with_cookie(token))
     assert out.status == 204
     cleared = out.cookie(signin.SESSION_COOKIE)
     assert cleared is not None and cleared[0] == "" and "Max-Age=0" in cleared[1]

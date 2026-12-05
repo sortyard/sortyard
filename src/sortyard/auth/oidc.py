@@ -16,6 +16,9 @@ Configuration (`from_environ`):
   client (unset: a public client, PKCE alone). The secret goes as the issuer advertises
   (`token_endpoint_auth_methods_supported`, default `client_secret_basic`): HTTP Basic when
   offered, else `client_secret_post`.
+- `SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED` (`true`): the client is confidential and its
+  secret has not been provided while it is unset (the chart sets it with a Secret reference):
+  the adapter is then not configured (`AuthNotConfigured`), never opened without it.
 - `SORTYARD_AUTH_OIDC_TRUSTED_AUDIENCES`: audiences besides the client id an ID token may also
   name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
@@ -738,6 +741,10 @@ def from_environ(environ: Mapping[str, str] = os.environ) -> OidcProvider:
         raise AuthNotConfigured(f"{ENV_PREFIX}ISSUER is not set")
     if not get("CLIENT_ID"):
         raise AuthNotConfigured(f"{ENV_PREFIX}CLIENT_ID is not set")
+    if get("CLIENT_SECRET_REQUIRED").lower() == "true" and not get("CLIENT_SECRET"):
+        # A confidential client whose secret has not been provided yet (the chart's Secret
+        # reference is unresolved): sign-in stays off rather than failing at every exchange.
+        raise AuthNotConfigured(f"{ENV_PREFIX}CLIENT_SECRET is not set (the client needs one)")
     return OidcProvider(
         issuer=get("ISSUER"),
         client_id=get("CLIENT_ID"),

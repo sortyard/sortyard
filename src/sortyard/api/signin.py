@@ -220,8 +220,11 @@ def session_token(headers: Mapping[str, str]) -> str | None:
     return value if value.startswith(principals.SESSION_PREFIX) else None
 
 
-def console_header(headers: Mapping[str, str]) -> bool:
-    return bool(headers.get(CSRF_HEADER) or headers.get(CSRF_HEADER.lower()))
+def console_header(headers: Mapping[str, str]) -> str:
+    """The console header's value: ``1`` before the console knows whose session it holds, then
+    the principal id `GET /v1/session` named, so a tab whose cookie now holds another person's
+    session is refused rather than acting as them (`sortyard.api.routing`)."""
+    return (headers.get(CSRF_HEADER) or headers.get(CSRF_HEADER.lower()) or "").strip()
 
 
 def info(signin: SignIn | None) -> Reply:
@@ -305,10 +308,15 @@ def callback(
     unbind = _cookie(
         BROWSER_COOKIE, "", path=CALLBACK_PATH, max_age=0, same_site="Lax", secure=secure
     )
-    params = dict(urllib.parse.parse_qsl(query, max_num_fields=8))
+    # The browser binding is cleared only once this callback is known to own it: a stale
+    # callback of an earlier sign-in in the same browser leaves the newer one's cookie alone.
+    try:
+        params = dict(urllib.parse.parse_qsl(query, max_num_fields=8))
+    except ValueError:
+        return _to_console("invalid_callback")
     state = params.get("state", "")
     if not state:
-        return _to_console("invalid_callback", unbind)
+        return _to_console("invalid_callback")
     browser = cookies(headers).get(BROWSER_COOKIE, "")
     try:
         with connect() as conn:
@@ -321,12 +329,12 @@ def callback(
             ).fetchone()
     except psycopg.Error as error:
         log.warning("sign-in could not be read: %s", type(error).__name__)
-        return _to_console("unavailable", unbind)
+        return _to_console("unavailable")
     if row is None:
-        return _to_console("unknown_sign_in", unbind)
+        return _to_console("unknown_sign_in")
     kept, workspace_id, redirect_uri, nonce, verifier, claim_sha, created, live = row
     if not browser or not hmac.compare_digest(_sha256(browser), kept):
-        return _to_console("other_browser", unbind)
+        return _to_console("other_browser")
     if not live:
         return _to_console("expired", unbind)
     request = AuthRequest(

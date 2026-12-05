@@ -781,8 +781,19 @@ def declare_owner(
     return OwnerClaim(claim_id, workspace_id, row[0], code)
 
 
+def _first_owner_lock(conn: Conn, workspace_id: str) -> None:
+    """A transaction-scoped lock on the workspace's first-owner bootstrap (re-entrant)."""
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        ["sortyard.first_owner:" + workspace_id],
+    )
+
+
 def _owners(conn: Conn, workspace_id: str) -> list[str]:
-    """The workspace's owners, their rows locked until the transaction ends."""
+    """The workspace's owners, their rows locked until the transaction ends. A workspace-level
+    lock is taken first and held as long: with no owner there is no row to lock, so two first-
+    owner declarations or claims of one workspace would otherwise both see none."""
+    _first_owner_lock(conn, workspace_id)
     rows = conn.execute(
         "SELECT principal_id FROM sortyard.workspace_member"
         " WHERE workspace_id = %s AND role = 'owner' FOR UPDATE",
@@ -840,6 +851,9 @@ def redeem_owner_claim_by_hash(
     ``owner_exists``. A refusal grants nothing; a mismatch's attempt is written in the caller's
     transaction, which it is expected to commit (so the reason is answered, not raised)."""
     _accepted(assertion, now)
+    # The workspace's first-owner lock before the claim's row, in the order a declaration
+    # takes them (`_owners`, then the earlier claims it deletes): no deadlock between the two.
+    _first_owner_lock(conn, workspace_id)
     row = conn.execute(
         "SELECT id, issuer, email, subject, attempts, redeemed_at,"
         " expires_at <= clock_timestamp() FROM sortyard.owner_claim"

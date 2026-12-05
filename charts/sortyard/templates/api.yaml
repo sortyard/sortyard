@@ -146,6 +146,9 @@ spec:
                   optional: true
             {{- end }}
             {{- with .existingSecret }}
+            # The client is confidential: until the Secret holds its secret, sign-in stays off.
+            - name: SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED
+              value: "true"
             - name: SORTYARD_AUTH_OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:

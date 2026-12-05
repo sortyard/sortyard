@@ -11,7 +11,8 @@ const LINK = "self-start text-sm text-slate-600 underline dark:text-slate-400";
 // People sign in through the identity provider: a form post to the API, which sends the browser
 // there and back (sortyard.api.signin) and keeps the session as a cookie. A first owner adds the
 // claim code they were given. Pasting an API token is for break-glass only, behind a link; it is
-// the only way in when no identity provider is configured.
+// the only way in when no identity provider is configured, and stays reachable while the
+// console is still asking whether one is.
 export function SignIn({
   onSubmit,
   error,
@@ -70,14 +71,13 @@ export function SignIn({
               No identity provider is configured on this installation: sign in with an API token.
             </p>
           )}
-          {info !== null &&
-            (provider && !breakGlass ? (
-              <button type="button" className={LINK} onClick={() => setBreakGlass(true)}>
-                Break-glass: sign in with an API token
-              </button>
-            ) : (
-              <TokenForm onSubmit={onSubmit} />
-            ))}
+          {(info === null || provider) && !breakGlass ? (
+            <button type="button" className={LINK} onClick={() => setBreakGlass(true)}>
+              Break-glass: sign in with an API token
+            </button>
+          ) : (
+            <TokenForm onSubmit={onSubmit} />
+          )}
         </CardContent>
       </Card>
     </div>
