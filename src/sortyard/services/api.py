@@ -7,7 +7,7 @@ Endpoints:
   GET /metrics   the service's metrics in the Prometheus text format (sortyard.telemetry):
                  requests and their durations by operation, project and status. A scrape
                  carries the bearer token SORTYARD_METRICS_TOKEN when one is set. The project
-                 label is the path's, the admission body's or the stored item's project, and
+                 label is the path's, the path item's stored one or the admission body's, and
                  only one the database holds, read once the caller was let through (empty on a
                  401). Each request is also one span sent to the OTLP collector named by
                  OTEL_EXPORTER_OTLP_ENDPOINT, in the caller's trace when it sent `traceparent`.
@@ -332,14 +332,15 @@ class Server(ThreadingHTTPServer):
     def project_label(self, params: Mapping[str, str], raw: bytes) -> str:
         """The project a request was about, when the database holds it; else empty.
 
-        The project is the path's, else the body's `project_id` (an admission), else the stored
-        item's of the path's item. Telemetry never fails the request it watches."""
+        The project is the path's, else the stored item's of the path's item (never the body's
+        for a request about an item), else the body's `project_id` (an admission). Telemetry
+        never fails the request it watches."""
         workspace = params.get("workspace_id")
         if not workspace:
             return ""
         try:
             named = params.get("project_id")
-            if named is None and raw:
+            if named is None and raw and not params.get("item_id"):
                 body = json.loads(raw)
                 if isinstance(body, dict) and isinstance(body.get("project_id"), str):
                     named = body["project_id"]

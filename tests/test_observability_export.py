@@ -246,6 +246,10 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert api.ws("GET", f"/items/{ITEM}", "viewer").status == 200
         refused = api.ws("POST", "/items", "operator", {"id": "X-1", "project_id": "proj-a"})
         assert 400 <= refused.status < 500 and refused.status != 401
+        # A request about an item is labelled with the stored item's project, never with
+        # another project its body names.
+        swapped = api.ws("GET", f"/items/{ITEM}", "viewer", {"project_id": "proj-b"})
+        assert swapped.status == 200
         # Another workspace's token is refused before any project is looked up for it: the
         # denied item's project is in no series and no span.
         theirs = role_binding("rb-theirs", "operator", "op-theirs", "admin")
@@ -269,7 +273,8 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert 'operation="getProjectQueue",project="",status="401"} 4' in text
         assert f"sortyard_api_request_duration_seconds_count{{{series}}} 2" in text
         assert "made-up" not in text and "invented" not in text
-        assert 'operation="getItem",project="proj-a",status="200"} 1' in text
+        assert 'operation="getItem",project="proj-a",status="200"} 2' in text
+        assert 'operation="getItem",project="proj-b"' not in text
         assert 'operation="getItem",project="",status="403"} 1' in text
         assert 'project="proj-a",status="403"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
@@ -278,7 +283,9 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
         assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 9
-        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 3
+        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 4
+        proj_b = {"key": "sortyard.project", "value": {"stringValue": "proj-b"}}
+        assert all(proj_b not in s["attributes"] for s in spans)
         (refusal,) = [
             s
             for s in spans
@@ -510,3 +517,66 @@ def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is
         )
         == 1
     )
+
+
+def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (
+    None
+):
+    now = [0.0]
+    telemetry, ledger, jobs = KernelTelemetry(clock=lambda: now[0]), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    job = {"metadata": {"name": name}}
+    telemetry._owner(
+        "worker-launcher",
+        _launching(counted, job),
+        connect,
+    )(stay)
+    # The stay's limit passes and the item waits elsewhere; no look reads this Job again.
+    elsewhere = {"tenant": "ws-b", "item": "OTHER", "state": "reviewing"}
+    look = telemetry._owner("look:reviewer", lambda s: None, connect)
+    look(elsewhere)  # before the sweep is due: the running Job is not read
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    now[0] += 61
+    look(elsewhere)  # the sweep reads it, as of the stay that launched it
+    del jobs.jobs[name]  # then the cluster's ttlSecondsAfterFinished removes it
+    now[0] += 61
+    look(elsewhere)
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_job_gone_before_the_sweep_read_it_is_forgotten() -> None:
+    now = [0.0]
+    telemetry, ledger, jobs = KernelTelemetry(clock=lambda: now[0]), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    job = {"metadata": {"name": name}}
+    launcher = telemetry._owner(
+        "worker-launcher",
+        _launching(counted, job),
+        connect,
+    )
+    launcher(stay)
+    del jobs.jobs[name]
+    telemetry.sweep(force=True)
+    assert not telemetry._open
+    assert telemetry.job_outcomes.value(stage="building") == 0
+
+
+def _launching(counted: Any, job: dict[str, Any]) -> Any:
+    """The worker launcher's owner call: it launches `job` and answers nothing yet."""
+
+    def launch(stay: Any) -> None:
+        counted.launch(job, brief="{}", token=lambda: "t", stamp="0")
+
+    return launch

@@ -21,7 +21,10 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
   sortyard_job_outcomes_total{project,lane,stage,outcome,reason}
       each worker Job seen to end, once: `succeeded` or `failed`, with the reason the cluster
       gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read before the kernel
-      deletes it, so one that ended unobserved (its stay timed out first) is counted too.
+      deletes it, so one that ended unobserved (its stay timed out first) is counted too;
+      and every Job launched and not yet seen to end is read again at most every
+      `SWEEP_SECONDS`, after an owner call or a look, so one the cluster removes itself
+      (`ttlSecondsAfterFinished`) before any delete is counted before it goes.
 
 These counts are the process's own (as every Prometheus counter is): a step another process
 ran before this one started is counted by that one.
@@ -37,6 +40,7 @@ import functools
 import logging
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -57,6 +61,7 @@ log = logging.getLogger(__name__)
 UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # transitions, dispatches and job ends counted, kept to count each once
+SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
 _LANDED = (
@@ -81,7 +86,12 @@ class Where:
 
 
 class KernelTelemetry:
-    def __init__(self, registry: Registry | None = None, tracer: Tracer | None = None) -> None:
+    def __init__(
+        self,
+        registry: Registry | None = None,
+        tracer: Tracer | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.registry = registry or Registry()
         self.tracer = tracer or Tracer(SERVICE, self.registry)
         r = self.registry
@@ -116,6 +126,11 @@ class KernelTelemetry:
         self._launched: OrderedDict[str, None] = OrderedDict()
         self._recorded: OrderedDict[tuple[str, str, int], None] = OrderedDict()
         self._stages: OrderedDict[str, str] = OrderedDict()
+        # The Jobs launched and not yet seen to end, with the stay that launched each.
+        self._open: OrderedDict[str, Payload] = OrderedDict()
+        self._counted_jobs: _CountedJobs | None = None
+        self._clock, self._swept_at = clock, clock()
+        self._sweeping = threading.Lock()
         self._lock = threading.Lock()
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
@@ -172,6 +187,7 @@ class KernelTelemetry:
             finally:
                 _STAY.reset(token)
                 self._count_call(name, stay, result, connect)
+                self.sweep()
 
         return wrapped
 
@@ -252,7 +268,35 @@ class KernelTelemetry:
         )
 
     def jobs(self, jobs: JobsPort) -> JobsPort:
-        return _CountedJobs(jobs, self)
+        self._counted_jobs = _CountedJobs(jobs, self)
+        return self._counted_jobs
+
+    def sweep(self, force: bool = False) -> None:
+        """Read again each Job launched and not yet seen to end (at most every SWEEP_SECONDS),
+        so one that ends after its stay timed out is counted even when the cluster removes it
+        (its `ttlSecondsAfterFinished`) before the kernel deletes it. One gone unread is
+        forgotten. Telemetry never fails the call it follows."""
+        counted = self._counted_jobs
+        if counted is None or not self._sweeping.acquire(blocking=False):
+            return
+        try:
+            if not force and self._clock() - self._swept_at < SWEEP_SECONDS:
+                return
+            self._swept_at = self._clock()
+            with self._lock:
+                pending = list(self._open.items())
+            for name, stay in pending:
+                token = _STAY.set(stay)
+                try:
+                    if counted.settle(name) == "gone":
+                        with self._lock:
+                            self._open.pop(name, None)
+                finally:
+                    _STAY.reset(token)
+        except Exception:
+            log.debug("sweep of the open Jobs", exc_info=True)
+        finally:
+            self._sweeping.release()
 
     def _job_labels(self, name: str) -> tuple[Where, str]:
         """The project, lane and stage of the Job `name`: of the item whose stay or record step
@@ -288,10 +332,13 @@ class KernelTelemetry:
             return
         stage = str(stay.get("state"))
         self._claim(self._stages, name, stage)
+        self._claim(self._open, name, dict(stay))
         where, _ = self._job_labels(name)
         self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
 
     def ended(self, name: str, status: JobStatus) -> None:
+        with self._lock:
+            self._open.pop(name, None)
         if not self._claim(self._ended, name):
             return
         where, stage = self._job_labels(name)
@@ -331,25 +378,34 @@ class _CountedJobs:
     def delete_secret(self, name: str) -> None:
         self._inner.delete_secret(name)
 
-    def _read_before_delete(self, names: list[str]) -> None:
-        """A Job that ended unobserved (its stay timed out first) is counted before it goes.
+    def settle(self, name: str) -> str:
+        """Read the Job `name`, counting it when it has ended: `running`, `ended`, `gone` (no
+        such Job) or `unread`.
 
         Its full status reads its pods too; when that read fails, the Job's own conditions
-        still say how it ended and why, so the delete that follows loses no outcome."""
+        still say how it ended and why. Telemetry never fails the call it watches."""
+        try:
+            status = self.status(name)
+            return "gone" if status is None else "running" if status.phase == RUNNING else "ended"
+        except Exception:
+            log.debug("status of %s", name, exc_info=True)
+        try:
+            job = self._inner.get(name)
+            if job is None:
+                return "gone"
+            phase, reason = job_phase(job)
+            if phase == RUNNING:
+                return "running"
+            self._telemetry.ended(name, JobStatus(phase, reason=reason))
+            return "ended"
+        except Exception:
+            log.debug("conditions of %s", name, exc_info=True)
+            return "unread"
+
+    def _read_before_delete(self, names: list[str]) -> None:
+        """A Job that ended unobserved (its stay timed out first) is counted before it goes."""
         for name in names:
-            try:
-                self.status(name)
-                continue
-            except Exception:  # telemetry never fails the delete it watches
-                log.debug("status of %s before its delete", name, exc_info=True)
-            try:
-                job = self._inner.get(name)
-                if job is not None:
-                    phase, reason = job_phase(job)
-                    if phase != RUNNING:
-                        self._telemetry.ended(name, JobStatus(phase, reason=reason))
-            except Exception:
-                log.debug("conditions of %s before its delete", name, exc_info=True)
+            self.settle(name)
 
     def delete(self, name: str) -> None:
         self._read_before_delete([name])
