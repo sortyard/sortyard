@@ -2191,7 +2191,11 @@ class _Writers:
     def __init__(self, make: Callable[[], Any], sock: socket.socket) -> None:
         self._make, self._sock = make, sock
         self.streams: dict[tuple[int, ...], Any] = {}
-        self._ending: dict[tuple[int, ...], int] = {}  # writer: bytes read once all of it is
+        # The writers seen gone, by look: the bytes read once all they wrote is, and who they are,
+        # oldest first; each is ended and dropped once from the front, never found by a scan
+        # (a dict's first key, sought after many are deleted, costs a walk past each of them).
+        self._ending: collections.deque[tuple[int, list[tuple[int, ...]]]] = collections.deque()
+        self._seen_gone: set[tuple[int, ...]] = set()
         self._read = 0
         # New writers seen since the tracked ones were last looked at: they are looked at again
         # only once these reach half of those tracked, so each new writer costs a bounded share
@@ -2210,20 +2214,19 @@ class _Writers:
                 self._look()  # new writers: the ones before may have ended
             self.streams[writer] = self._make()
         self.streams[writer].write(data)
-        # Marks are given as `_read` grows, so the writers ending are in the order they end in.
-        while self._ending:
-            ended, mark = next(iter(self._ending.items()))
-            if self._read < mark:
-                break
-            del self._ending[ended]
-            stream = self.streams.pop(ended)
-            getattr(stream, "end", stream.flush)()
+        # Marks are given as `_read` grows, so the looks are queued in the order they end in.
+        while self._ending and self._read >= self._ending[0][0]:
+            _, ended = self._ending.popleft()
+            for writer in ended:
+                self._seen_gone.discard(writer)
+                stream = self.streams.pop(writer)
+                getattr(stream, "end", stream.flush)()
 
     def _look(self) -> None:
-        gone = [
+        gone: list[tuple[int, ...]] = [
             writer
             for writer in self.streams
-            if writer not in self._ending
+            if writer not in self._seen_gone
             and len(writer) == 1
             and writer[0] > 0
             and _ended(writer[0])
@@ -2233,8 +2236,8 @@ class _Writers:
         # Seen gone first, then what is queued: all it wrote is in that.
         queued = fcntl.ioctl(self._sock.fileno(), termios.FIONREAD, b"\0" * 4)
         mark = self._read + struct.unpack("i", queued)[0]
-        for writer in gone:
-            self._ending[writer] = mark
+        self._ending.append((mark, gone))
+        self._seen_gone.update(gone)
 
 
 class _Stream:

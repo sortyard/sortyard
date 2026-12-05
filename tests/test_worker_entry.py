@@ -1484,6 +1484,48 @@ def test_many_writers_at_once_are_looked_at_a_bounded_number_of_times_each(
         assert set(writers.streams) <= {(pid,) for pid in range(2001, 3002)}, len(writers.streams)
 
 
+def test_many_writers_ended_at_one_mark_are_each_ended_once_from_the_queue_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Writers seen gone in one look share a mark: once it is read each is ended exactly once,
+    taken from the front of a queue, never by seeking the first of what remains after many
+    deletions (SY-REVIEW-VERDICT-RECORDED)."""
+    alive = set(range(1, 4001))
+    monkeypatch.setattr(entry, "_ended", lambda pid: pid not in alive)
+    ended: list[int] = []
+
+    class _Counted:
+        def __init__(self) -> None:
+            self.pid = len(made) + 1
+            made.append(self)
+
+        def write(self, data: bytes) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+        def end(self) -> None:
+            ended.append(self.pid)
+
+    made: list[_Counted] = []
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with ours, theirs:
+        writers = entry._Writers(_Counted, ours)
+        for pid in range(1, 4001):
+            writers.write((pid,), b"x")
+        alive.clear()
+        alive.update(range(4001, 6002))
+        theirs.sendall(b"q" * 10)  # still queued when they are seen gone: their mark is past it
+        for pid in range(4001, 6002):
+            writers.write((pid,), b"")
+        assert not ended, len(ended)
+        writers.write((6001,), ours.recv(64))
+    assert sorted(ended) == list(range(1, 4001)), len(ended)
+    assert not writers._ending and not writers._seen_gone
+    assert set(writers.streams) <= {(pid,) for pid in range(4001, 6002)}
+
+
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
     printed = _Printed()
     log = entry._Log(["SECRET-VALUE-0123456789"], False, printed)
