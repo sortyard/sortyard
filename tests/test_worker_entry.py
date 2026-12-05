@@ -1117,6 +1117,37 @@ def test_a_secret_overlapping_one_already_logged_is_redacted_when_its_end_comes(
     assert printed.text.startswith("x ***") and printed.text.endswith(" y\n"), printed.text
 
 
+def test_the_log_keeps_no_stream_of_a_process_that_has_ended(tmp_path: pathlib.Path) -> None:
+    """Each process the command runs that writes and exits has its stream ended and dropped
+    while the command still runs, what it held back written then: the log does not hold every
+    finished process's history until the command exits (SY-REVIEW-VERDICT-RECORDED)."""
+    secret, printed = "SECRET-VALUE-0123456789", _Printed()
+    log = entry._Log([secret], True, printed)
+    held: list[int] = []
+    put = log._put
+
+    def _put(stream: Any, data: bytes, final: bool = False) -> None:
+        held.append(len(log._streams))
+        put(stream, data, final)
+
+    log._put = _put  # type: ignore[method-assign]
+    command = (
+        "import subprocess, sys\n"
+        "for n in range(12):\n"
+        "    subprocess.run([sys.executable, '-c', "
+        "f'import sys; sys.stderr.write(\"step {n} SECRET-VALUE-\")'])\n"
+        "sys.stderr.write('done\\n')\n"
+    )
+    code, *_ = entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
+    log.close()
+    assert code == 0
+    assert max(held) <= 4, held  # never one stream per process that has written
+    # What each held back is written once it has ended, not only when the command exits.
+    before = printed.text.partition("done\n")[0]
+    assert all(f"step {n} " in before for n in range(12)), printed.text
+    assert before.count("SECRET-VALUE-") >= 11 and printed.text.count("SECRET-VALUE-") == 12
+
+
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:
     printed = _Printed()
     log = entry._Log(["SECRET-VALUE-0123456789"], False, printed)

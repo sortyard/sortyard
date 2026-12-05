@@ -1614,7 +1614,7 @@ class AttestedOutput:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
-        self._echoes: dict[tuple[int, ...], Any] = {}
+        self._echoes: _Writers | None = None if echo is None else _Writers(echo, self._ours)
         self.cut = False  # whether `collect` kept only the end of what the child wrote
 
     @property
@@ -1667,16 +1667,14 @@ class AttestedOutput:
                 for level, kind, body in extra
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
             ]
-            if self._echo is not None:
-                if tuple(writer) not in self._echoes:
-                    self._echoes[tuple(writer)] = self._echo()
-                self._echoes[tuple(writer)].write(data)
+            if self._echoes is not None:
+                self._echoes.write(tuple(writer), data)
             if writer == [child.pid]:
                 answer = answer + data
                 if len(answer) > self._limit:
                     answer, self.cut = answer[-self._limit :], True
             left -= len(data) if left > 0 else 0
-        for echo in self._echoes.values():
+        for echo in self._echoes.streams.values() if self._echoes is not None else ():
             echo.flush()
         return answer
 
@@ -1711,7 +1709,7 @@ class _Log:
         # longest form with each character as a JSON escape (`_unescaped`), a pair for one
         # outside the basic plane.
         self._longest = ESCAPED_WIDEST * max((len(form) for form in self._forms), default=0)
-        self._lock, self._streams = threading.Lock(), list[_Stream]()
+        self._lock, self._streams = threading.Lock(), dict[_Stream, None]()
         self._whole = _Stream(self)  # the log as written: every stream's pieces in order
         self.readers = list[threading.Thread]()
         if not complete:
@@ -1720,8 +1718,16 @@ class _Log:
     def stream(self) -> _Stream:
         """One stream of the command's (its output, its errors): what it holds back is its own,
         so a piece of another stream written between never makes it whole or ends it."""
-        self._streams.append(stream := _Stream(self))
+        self._streams[stream := _Stream(self)] = None
         return stream
+
+    def _end(self, stream: _Stream) -> None:
+        """`stream` has ended (its process is gone and all it wrote was read): what it held back
+        is written, as at `close`, and nothing of it is kept, so a command that runs many short
+        processes is not left holding every one's history until it exits."""
+        self._put(stream, b"", final=True)
+        with self._lock:
+            self._streams.pop(stream, None)
 
     def _emit(self, text: str) -> None:
         if text:
@@ -1827,6 +1833,63 @@ class _Log:
                 self._emit(self._redacted(self._whole, "", True))
 
 
+def _ended(pid: int) -> bool:
+    """Whether process `pid` (in our pid namespace) has exited, a zombie not yet reaped too."""
+    try:
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # not known: it is kept as if alive
+    try:
+        return bool(select.select([handle], [], [], 0)[0])
+    finally:
+        os.close(handle)
+
+
+class _Writers:
+    """The stream of each process that writes to `sock` (made by `make`), each piece read to its
+    writer's. A process that has exited has its stream ended (its `end`, else its `flush`) once
+    everything it wrote has been read: what was queued when it was seen gone holds all of it.
+    Only the streams of processes still writing are kept, not one for every process that ever
+    wrote, so a command that runs many short processes does not grow what is held without end."""
+
+    def __init__(self, make: Callable[[], Any], sock: socket.socket) -> None:
+        self._make, self._sock = make, sock
+        self.streams: dict[tuple[int, ...], Any] = {}
+        self._ending: dict[tuple[int, ...], int] = {}  # writer: bytes read once all of it is
+        self._read = 0
+
+    def write(self, writer: tuple[int, ...], data: bytes) -> None:
+        if writer not in self.streams:
+            self._look()  # a new writer: the ones before may have ended
+            self.streams[writer] = self._make()
+        self.streams[writer].write(data)
+        self._read += len(data)
+        for ended, mark in list(self._ending.items()):
+            if self._read >= mark:
+                del self._ending[ended]
+                stream = self.streams.pop(ended)
+                getattr(stream, "end", stream.flush)()
+
+    def _look(self) -> None:
+        gone = [
+            writer
+            for writer in self.streams
+            if writer not in self._ending
+            and len(writer) == 1
+            and writer[0] > 0
+            and _ended(writer[0])
+        ]
+        if not gone:
+            return
+        # Seen gone first, then what is queued: all it wrote is in that.
+        queued = fcntl.ioctl(self._sock.fileno(), termios.FIONREAD, b"\0" * 4)
+        mark = self._read + struct.unpack("i", queued)[0]
+        for writer in gone:
+            self._ending[writer] = mark
+
+
 class _Stream:
     """One stream of what the agent command prints, written to its `_Log`."""
 
@@ -1840,6 +1903,10 @@ class _Stream:
     def flush(self) -> None:
         pass
 
+    def end(self) -> None:
+        """Its process is gone and everything it wrote was read: end it (`_Log._end`)."""
+        self.log._end(self)
+
 
 class _Errors:
     """The standard error of the agent command and of every process that holds it, each
@@ -1852,7 +1919,7 @@ class _Errors:
     def __init__(self, log: _Log) -> None:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        self._log, self._streams = log, dict[tuple[int, ...], _Stream]()
+        self._log, self._writers = log, _Writers(log.stream, self._ours)
         self.thread = threading.Thread(target=self._copy, daemon=True)
 
     @property
@@ -1877,9 +1944,7 @@ class _Errors:
                     for level, kind, body in extra
                     if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
                 )
-                if writer not in self._streams:
-                    self._streams[writer] = self._log.stream()
-                self._streams[writer].write(data)
+                self._writers.write(writer, data)
 
 
 def _run(
