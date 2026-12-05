@@ -1559,6 +1559,23 @@ def test_a_secret_spanning_adjacent_evidence_entries_is_redacted_whole() -> None
         assert result["outcome"] == "approved", result
 
 
+def test_a_blank_evidence_entry_a_secret_spans_stays_blank_and_is_no_approval() -> None:
+    """A multiline secret with a blank line, given one line an entry of an approve's evidence,
+    is redacted from those entries, but the blank entry stays blank, not the mark: it is still
+    no evidence, so the approve is no approval."""
+    for blank in ("", "  "):
+        secret = f"ab1\n{blank}\ncd2"
+        hidden = sorted(entry._pieces(secret), key=len, reverse=True)
+        said = {"verdict": "approve", "checked": ["the diff"], "evidence": ["ab1", blank, "cd2"]}
+        answer = entry.redact_answer(json.dumps(said), hidden)
+        kept = entry._last_said(answer)
+        assert kept["evidence"][0] == "***" and kept["evidence"][2] == "***", kept
+        assert not kept["evidence"][1].strip(), kept
+        with pytest.raises(entry.WorkerError):
+            entry._verdict(answer, "abc", None, True)
+    assert entry._redact_adjacent(["ab", "", "cd"], ["ab\n\ncd"]) == ["***", "", "***"]
+
+
 def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says() -> None:
     """A secret whose value is `security` (or `findings`) is not redacted where the answer's
     last line uses it as its protocol: the blocking finding stays blocking, the verdict stays

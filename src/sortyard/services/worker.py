@@ -358,7 +358,7 @@ def _redact_adjacent(items: list[Any], values: Sequence[str], mark: str = "***")
     secret whose lines are each too short to be redacted alone (`SECRET_SHORTEST`) would be
     whole again where its entries stand next to each other. The strings are read as one text,
     a line each, and of each the part a secret found there covers is `mark`; an entry covered
-    whole is `mark`, never empty."""
+    whole is `mark`, never empty, and a blank entry stays blank."""
     texts = [(n, item) for n, item in enumerate(items) if isinstance(item, str)]
     if len(texts) < 2:
         return items
@@ -381,7 +381,12 @@ def _redact_adjacent(items: list[Any], values: Sequence[str], mark: str = "***")
         while last < len(spans) and spans[last][0] < end:
             last += 1
         if last > first:
-            kept[n] = _masked(joined, spans[first:last], mark, at, end) or mark
+            # A blank entry is no evidence (`_evidenced`): one a secret's span crosses stays
+            # blank, never the nonblank mark, or an approval the answer did not give passes.
+            if not item.strip():
+                kept[n] = " " if item else item
+            else:
+                kept[n] = _masked(joined, spans[first:last], mark, at, end) or mark
         at = end + 1
     return kept
 
