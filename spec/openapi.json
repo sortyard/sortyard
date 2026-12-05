@@ -2141,9 +2141,15 @@
           "conductor"
         ],
         "x-sortyard-idempotency": {
-          "replay": "converges",
-          "key": "the task the path names and the body's `state` and `stage`",
-          "status": "200"
+          "replay": "refused",
+          "key": "the state of the task the path names: an advance into in_review, merging or done finds the task already there and is refused",
+          "status": "409",
+          "by_state": {
+            "in_progress": {
+              "replay": "converges",
+              "status": "200"
+            }
+          }
         },
         "x-sortyard-capability": "task.advance",
         "x-sortyard-mcp-tool": "advance_task"
@@ -2749,7 +2755,7 @@
         ],
         "x-sortyard-idempotency": {
           "replay": "converges",
-          "key": "the task the path names and the body's sequence",
+          "key": "the task the path names and the body's destination: its `milestone_id` and `sequence`",
           "status": "201"
         },
         "x-sortyard-capability": "sequence.edit",
@@ -16998,8 +17004,8 @@
           "grooming-agent"
         ],
         "x-sortyard-idempotency": {
-          "replay": "returns-original",
-          "key": "the body's `id`",
+          "replay": "returns-existing",
+          "key": "the body's `id`: the same body answers the item as admitted; another body is refused (409, `different_item`)",
           "status": "200"
         },
         "x-sortyard-mcp-tool": "admit_item"
@@ -17704,8 +17710,8 @@
           "grooming-agent"
         ],
         "x-sortyard-idempotency": {
-          "replay": "returns-original",
-          "key": "the body's `id`",
+          "replay": "returns-existing",
+          "key": "the body's `id`: the same create body answers the entry as it now stands (after any update or rank); another body is refused (409, `different`)",
           "status": "200"
         },
         "x-sortyard-mcp-tool": "create_backlog_entry"
@@ -18303,8 +18309,8 @@
           "operator"
         ],
         "x-sortyard-idempotency": {
-          "replay": "returns-original",
-          "key": "the path's `backlog_entry_id`",
+          "replay": "returns-existing",
+          "key": "the path's `backlog_entry_id`: an admitted entry answers the item as admitted and the entry, whatever overrides the body names",
           "status": "200"
         }
       }
@@ -19885,7 +19891,7 @@
         ],
         "x-sortyard-idempotency": {
           "replay": "refused",
-          "key": "the workspace: one Claude sign-in runs at a time",
+          "key": "the deployment: one Claude sign-in runs at a time across every workspace, so a flow pending in any workspace refuses it",
           "status": "409"
         }
       }

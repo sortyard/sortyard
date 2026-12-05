@@ -208,16 +208,24 @@ Every `POST` operation states what a replayed request does (SY-DEC-036 API-first
 as `x-sortyard-idempotency: {replay, key, status}`; `spec/test_openapi.py` refuses a `POST`
 without it, and `tests/test_api_contract.py` replays every implemented one and holds it to
 what it states. `key` is what makes two requests the same request; `status` is the status
-the replay answers, one the operation declares. `replay` is one of:
+the replay answers, one the operation declares (409 for `refused`, a 2xx for the others).
+An operation whose replay depends on the body's `state` adds `by_state: {<state>: {replay,
+status}}` for the states that differ (`advanceTask`: a replayed advance into `in_progress`
+is a stage step and converges, one into `in_review`, `merging` or `done` is refused).
+`replay` is one of:
 
-- `returns-original`: the ledger pattern. The same key with the same body changes nothing
-  and answers `status` (200) with the stored result; the same key with another body is
-  refused (409, `different`). `admitItem`, `createBacklogEntry`, `admitBacklogEntry`.
+- `returns-existing`: the ledger pattern. The same key changes nothing and answers `status`
+  (200) with what is stored under it; `key` says what is compared. `admitItem` answers the
+  item as admitted and refuses another body (409, `different_item`); `createBacklogEntry`
+  answers the entry as it now stands, after any update or rank, and refuses another create
+  body (409, `different`); `admitBacklogEntry` answers an admitted entry's item as admitted,
+  whatever overrides the body names.
 - `refused`: the Job-launch pattern. The first request's effect is keyed (a client-supplied
   `id`, a state the path's object moves out of, one flow in flight); a replay finds it and is
   refused (409) with nothing changed, so a client that lost the first response reads the
   object rather than retrying.
 - `converges`: the request sets an outcome rather than stepping towards one. A replay is
-  accepted (`status`) and leaves the object as the first request left it.
+  accepted (`status`) and recorded as a request of its own (a ledger event; `updated_at`
+  moves), and leaves the object's other fields as the first request left them.
 - `repeats`: no key (`key: null`). Every request is a new effect (a token, a request to an
   item's workflow, a landing instruction, a run); a client retries only what it is willing to have twice.

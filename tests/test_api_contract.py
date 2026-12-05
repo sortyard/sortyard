@@ -445,29 +445,83 @@ def test_the_scenario_covers_every_routed_operation() -> None:
     assert {op for op, _, _ in SCENARIO} == set(permissions.OPERATIONS)
 
 
+def persisted(api: Api) -> dict[str, str]:
+    """What the store holds, table by table (a digest of each), to tell a replay's effects."""
+    with api.db() as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'sortyard'"
+                " AND table_type = 'BASE TABLE' ORDER BY 1"
+            ).fetchall()
+        ]
+        return {
+            table: conn.execute(
+                f"SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), ''))"
+                f" FROM sortyard.{table} AS t"
+            ).fetchone()[0]  # type: ignore[index]
+            for table in tables
+        }
+
+
+def settled(doc: Any) -> Any:
+    """An object without the time it was last written."""
+    return {k: v for k, v in doc.items() if k != "updated_at"} if isinstance(doc, dict) else doc
+
+
+# A replay under the same key with another body, for the operations that compare the body:
+# (the other body, the status, the reason code).
+DIFFERENT: dict[str, tuple[Any, int, str | None]] = {
+    "admitItem": ({**BODIES["admitItem"], "title": "Another title"}, 409, "different_item"),
+    "createBacklogEntry": (
+        {**BODIES["createBacklogEntry"], "title": "Another title"},
+        409,
+        "different",
+    ),
+    "admitBacklogEntry": ({"repository": "example/other", "needs": ["x"]}, 200, None),
+}
+
+
 def check_replay(api: Api, op_id: str, role: str, path: str, body: Any, first: Response) -> None:
-    """A POST, replayed, does what its x-sortyard-idempotency states (spec/NOTES.md)."""
+    """A POST, replayed, does what its x-sortyard-idempotency states (spec/NOTES.md), in its
+    answer and in what the store holds afterwards."""
     method, _, op = SPEC_OPS[op_id]
     if method != "POST":
         return
     declared = op["x-sortyard-idempotency"]
+    case = declared.get("by_state", {}).get(body.get("state") if isinstance(body, dict) else None)
+    replay, status = (case or declared)["replay"], (case or declared)["status"]
+    before = persisted(api)
     again = api.call(method, path, role, body)
+    after = persisted(api)
     check_response(op_id, again)
-    assert str(again.status) == declared["status"], (op_id, declared, again.status, again.body)
-    replay = declared["replay"]
+    assert str(again.status) == status, (op_id, declared, again.status, again.body)
+    changed = sorted(t for t in before if before[t] != after[t])
     if replay == "refused":
-        # Refused with its reason, and nothing changed: the object is as the first call left it.
+        # Refused with its reason, and nothing changed.
         assert again.body.get("reason_code"), (op_id, again.body)
-    elif replay == "returns-original":
+        assert changed == [], (op_id, "a refused replay changed", changed)
+    elif replay == "returns-existing":
+        # The stored object, and nothing changed.
         assert again.body == first.body, (op_id, first.body, again.body)
+        assert changed == [], (op_id, "a returning replay changed", changed)
     elif replay == "converges":
-        # The same object, as the first call left it (only the time it was last written moves).
-        def settled(doc: Any) -> Any:
-            return {k: v for k, v in doc.items() if k != "updated_at"}
-
+        # Recorded again (an event, updated_at), the object otherwise as the first left it.
         assert settled(again.body) == settled(first.body), (op_id, first.body, again.body)
-    else:  # repeats: a new effect each time
+    else:  # repeats: a new effect each time, kept
         assert again.status == first.status and again.body != first.body, (op_id, again.body)
+        assert changed, (op_id, "a repeating replay kept no second effect")
+    if op_id in DIFFERENT:
+        other, other_status, reason = DIFFERENT[op_id]
+        held = persisted(api)
+        r = api.call(method, path, role, other)
+        check_response(op_id, r)
+        assert r.status == other_status, (op_id, r.status, r.body)
+        if reason is None:
+            assert r.body == first.body, (op_id, first.body, r.body)
+        else:
+            assert r.body.get("reason_code") == reason, (op_id, r.body)
+        assert persisted(api) == held, (op_id, "a replay with another body changed the store")
 
 
 @requires_postgres
@@ -543,6 +597,7 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     )
     eb = api.doc("execution_binding", "eb-1") or {}
     api.insert("execution_binding", {**eb, "id": "eb-m", "task_id": "task-m"})
+    tasks = f"/v1/workspaces/{WS}/tasks"
     chain = api.ws(
         "POST",
         "/tasks/task-m/claim",
@@ -555,7 +610,9 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         {"state": "in_review"},
         {"state": "merging"},
     ):
-        assert api.ws("POST", "/tasks/task-m/advance", "conductor", body).status == 200
+        advanced = api.ws("POST", "/tasks/task-m/advance", "conductor", body)
+        assert advanced.status == 200, advanced.body
+        check_replay(api, "advanceTask", "conductor", f"{tasks}/task-m/advance", body, advanced)
     landing = api.ws(
         "POST",
         "/integrators/integrator-default/landings",
@@ -571,6 +628,12 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         f"/v1/workspaces/{WS}/integrators/integrator-default/landings",
         {"task_id": "task-m", "chain_id": chain.body["id"]},
         landing,
+    )
+    # The task lands: its advance into done, replayed, finds it done.
+    done = api.ws("POST", "/tasks/task-m/advance", "conductor", {"state": "done"})
+    assert done.status == 200, done.body
+    check_replay(
+        api, "advanceTask", "conductor", f"{tasks}/task-m/advance", {"state": "done"}, done
     )
 
 
