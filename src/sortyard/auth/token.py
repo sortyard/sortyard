@@ -35,10 +35,10 @@ refused), never another claim or value; a WorkOS or GitHub Actions issuer is ref
 
 from __future__ import annotations
 
-import email.utils
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -325,11 +325,17 @@ def _fetch(url: str) -> Fetched:
     request = urllib.request.Request(url, headers={"User-Agent": "sortyard-auth"})
     with _OPENER.open(request, timeout=10) as response:
         body: bytes = response.read(1 << 20)
-        headers = {
-            name: ", ".join(response.headers.get_all(name) or ())
-            for name in ("Cache-Control", "Age", "Expires", "Date")
-            if response.headers.get(name) is not None
-        }
+        headers: dict[str, str] = {}
+        for name in ("Cache-Control", "Age", "Expires", "Date"):
+            values = [value.strip() for value in response.headers.get_all(name) or ()]
+            if not values:
+                continue
+            if name in ("Expires", "Date"):
+                # A date holds commas of its own, so repeated fields are not joined into one
+                # list: the same date twice is that date, differing ones are no date at all
+                # (`_http_date` reads no list, so the response's age or freshness is unknown).
+                values = list(dict.fromkeys(values))
+            headers[name] = ", ".join(values)
         return Fetched(body, headers)
 
 
@@ -343,6 +349,52 @@ def _seconds(value: str) -> int | None:
         return None
     digits = value.lstrip("0")
     return _MAX_DELTA if len(digits) > 10 else min(int(digits or "0"), _MAX_DELTA)
+
+
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_MONTH = "|".join(_MONTHS)
+_DAY = "Mon|Tue|Wed|Thu|Fri|Sat|Sun"
+_DAY_NAME = "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+_TIME = r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})"
+_HTTP_DATES = (
+    # IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+    re.compile(rf"(?:{_DAY}), (?P<d>\d{{2}}) (?P<mo>{_MONTH}) (?P<y>\d{{4}}) {_TIME} GMT"),
+    # obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+    re.compile(rf"(?:{_DAY_NAME}), (?P<d>\d{{2}})-(?P<mo>{_MONTH})-(?P<y>\d{{2}}) {_TIME} GMT"),
+    # obsolete asctime: Sun Nov  6 08:49:37 1994
+    re.compile(rf"(?:{_DAY}) (?P<mo>{_MONTH}) (?P<d>[ \d]\d) {_TIME} (?P<y>\d{{4}})"),
+)
+
+
+def _http_date(value: str, now: float | None = None) -> float | None:
+    """An HTTP-date's epoch seconds (RFC 9110 §5.6.7: one date in one of its three formats,
+    nothing before or after it); None for anything else, a list of dates included. A permissive
+    parser reads the first date of `d1 , d2` and ignores the rest: this one reads none."""
+    for pattern in _HTTP_DATES:
+        match = pattern.fullmatch(value.strip(" \t"))
+        if match is None:
+            continue
+        year = int(match["y"])
+        if len(match["y"]) == 2:
+            # RFC 9110 §5.6.7: a two-digit year more than 50 years ahead is the past century's.
+            this_year = datetime.fromtimestamp(time.time() if now is None else now, UTC).year
+            year += this_year - this_year % 100
+            if year > this_year + 50:
+                year -= 100
+        try:
+            found = datetime(
+                year,
+                _MONTHS.index(match["mo"]) + 1,
+                int(match["d"].strip()),
+                int(match["h"]),
+                int(match["mi"]),
+                int(match["s"]),
+                tzinfo=UTC,
+            )
+        except ValueError:
+            return None
+        return found.timestamp()
+    return None
 
 
 def _age(value: str) -> int | None:
@@ -471,16 +523,13 @@ def response_freshness(
         return EXPIRED, False
     date = None
     if "date" in found:
-        try:
-            date = email.utils.parsedate_to_datetime(found["date"])
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return EXPIRED, False
-        if date.tzinfo is None:
+        date = _http_date(found["date"], received)
+        if date is None:
             return EXPIRED, False
     delay = max(0.0, delay)
     initial_age = age + delay
     if date is not None and received is not None:
-        initial_age = max(initial_age, received - date.timestamp())
+        initial_age = max(initial_age, received - date)
     freshness = math.inf if cap is None else max(0.0, float(cap))
     if "max-age" in directives:
         values = directives["max-age"]
@@ -489,13 +538,11 @@ def response_freshness(
             return EXPIRED, False
         freshness = min(freshness, float(max_age))
     elif "expires" in found:
-        try:
-            expires = email.utils.parsedate_to_datetime(found["expires"])
-        except (TypeError, ValueError, IndexError, OverflowError):
-            return EXPIRED, False  # RFC 9111 §5.3: an invalid Expires is a time in the past
-        if expires.tzinfo is None or date is None:
+        # RFC 9111 §5.3: an invalid Expires is a time in the past.
+        expires = _http_date(found["expires"], received)
+        if expires is None or date is None:
             return EXPIRED, False
-        from_expires = (expires - date).total_seconds()
+        from_expires = expires - date
         if from_expires < 0:
             return EXPIRED, False
         freshness = min(freshness, from_expires)

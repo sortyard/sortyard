@@ -726,6 +726,62 @@ def test_a_response_s_age_counts_the_time_since_its_date_and_an_unreadable_age_e
     assert response_lifetime({"Cache-Control": "max-age=600", "Date": "yesterday"}) == EXPIRED
 
 
+def test_dates_given_twice_or_padded_are_read_strictly(monkeypatch: pytest.MonkeyPatch) -> None:
+    from http.client import HTTPMessage
+
+    from sortyard.auth import token as module
+
+    date = "Wed, 01 Jan 2031 00:00:00 GMT"
+    later = "Wed, 01 Jan 2031 00:10:00 GMT"
+    at = email.utils.parsedate_to_datetime(date).timestamp()
+    # Two Dates joined, the first padded: no first-date reading makes the response younger.
+    for joined in (f"{date} , {later}", f"{date}\t, {later}", f"{date}, {later}"):
+        assert response_lifetime({"Cache-Control": "max-age=600", "Date": joined}, at) == EXPIRED
+        assert response_lifetime({"Date": date, "Expires": joined}, at) == EXPIRED
+        assert response_lifetime({"Date": joined, "Expires": later}, at) == EXPIRED
+    # Anything around a date, or a date out of HTTP's three formats, is no date.
+    for odd in (f"{date} x", "Wed, 01 Jan 2031 00:00:00 +0000", "Wed, 32 Jan 2031 00:00:00 GMT"):
+        assert response_lifetime({"Cache-Control": "max-age=600", "Date": odd}, at) == EXPIRED
+    # The obsolete formats are still dates (RFC 9110 §5.6.7).
+    for same in ("Wednesday, 01-Jan-31 00:00:00 GMT", "Wed Jan  1 00:00:00 2031", f" {date} "):
+        assert response_lifetime({"Cache-Control": "max-age=600", "Date": same}, at + 60) == 540
+
+    # The fetch keeps a repeated date as one when the copies agree, never merges differing ones.
+    class Response:
+        def __init__(self, fields: list[tuple[str, str]]) -> None:
+            self.headers = HTTPMessage()
+            for name, value in fields:
+                self.headers[name] = value
+
+        def read(self, size: int) -> bytes:
+            return b"{}"
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    class Opener:
+        def __init__(self) -> None:
+            self.fields: list[tuple[str, str]] = []
+
+        def open(self, request: Any, timeout: float) -> Response:
+            return Response(self.fields)
+
+    opener = Opener()
+    monkeypatch.setattr(module, "_OPENER", opener)
+    opener.fields = [("Date", f"{date} "), ("Date", date), ("Cache-Control", "max-age=600")]
+    fetched = module._fetch("https://keys.example/jwks")
+    assert fetched.headers["Date"] == date
+    assert response_lifetime(fetched.headers, at + 60) == 540
+    opener.fields = [("Date", f"{date} "), ("Date", later), ("Cache-Control", "max-age=600")]
+    fetched = module._fetch("https://keys.example/jwks")
+    assert response_lifetime(fetched.headers, at + 60) == EXPIRED
+    opener.fields = [("Date", date), ("Expires", f"{later} "), ("Expires", date)]
+    assert response_lifetime(module._fetch("https://keys.example/jwks").headers, at) == EXPIRED
+
+
 def test_a_key_set_stale_when_received_serves_not_even_the_lookup_that_fetched_it(
     issuer: Issuer, clock: Clock
 ) -> None:
