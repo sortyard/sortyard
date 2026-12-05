@@ -284,6 +284,9 @@ class Fetched:
 
     body: bytes
     headers: Mapping[str, str] = field(default_factory=dict)
+    # Each redirect followed to it, in order: its status and its cache headers. The keys are
+    # cached under the URL first asked for, so each hop's freshness bounds theirs too.
+    redirects: tuple[tuple[int, Mapping[str, str]], ...] = ()
 
 
 # A fetch returns the body alone (no cache headers: the configured lifetime applies) or with
@@ -633,6 +636,7 @@ def _fetch(url: str) -> Fetched:
     """The key set at `url`, over https only: each redirect followed as a new request (to an
     https URL alone, at most `_MAX_REDIRECTS`), its body never read; the set's body read to
     `_MAX_BODY` bytes at most."""
+    redirects: list[tuple[int, Mapping[str, str]]] = []
     for _ in range(_MAX_REDIRECTS + 1):
         if urllib.parse.urlsplit(url).scheme.lower() != "https":
             raise ValueError("the key set is fetched over https only")
@@ -644,10 +648,14 @@ def _fetch(url: str) -> Fetched:
             error.close()
             if error.code not in _REDIRECTS or not location:
                 raise
+            # The redirect's own freshness is kept: it says how long the URL first asked for
+            # may be taken to lead to the keys (`no-store` on it, not a moment after).
+            redirects.append((error.code, _cache_headers(error.headers)))
             url = urllib.parse.urljoin(url, location.strip())
             continue
         with response:
-            return _read(response)
+            fetched = _read(response)
+        return Fetched(fetched.body, fetched.headers, tuple(redirects))
     raise ValueError("the key set is fetched over too many redirects")
 
 
@@ -655,9 +663,14 @@ def _read(response: Any) -> Fetched:
     body: bytes = response.read(_MAX_BODY + 1)
     if len(body) > _MAX_BODY:
         raise ValueError("the key set is larger than allowed")
+    return Fetched(body, _cache_headers(response.headers))
+
+
+def _cache_headers(message: Any) -> dict[str, str]:
+    """The response's fields that say how long it may be cached, each repeated field joined."""
     headers: dict[str, str] = {}
     for name in ("Cache-Control", "Age", "Expires", "Date"):
-        values = [value.strip() for value in response.headers.get_all(name) or ()]
+        values = [value.strip() for value in message.get_all(name) or ()]
         if not values:
             continue
         if name in ("Expires", "Date"):
@@ -666,7 +679,7 @@ def _read(response: Any) -> Fetched:
             # (`_http_date` reads no list, so the response's age or freshness is unknown).
             values = list(dict.fromkeys(values))
         headers[name] = ", ".join(values)
-    return Fetched(body, headers)
+    return headers
 
 
 # RFC 9111 §1.2.2: a delta-seconds past 2**31 is taken as 2**31 (and a huge one is no error).
@@ -894,6 +907,36 @@ def response_freshness(
     return freshness - initial_age, not no_reuse
 
 
+# Redirects a cache may store without being told how long (RFC 9110 §15.4: heuristically
+# cacheable); any other redirect is followed anew each time unless its headers say otherwise.
+_PERMANENT_REDIRECTS = (301, 308)
+
+
+def _chain_freshness(
+    response: Fetched, received: float, delay: float, cap: float
+) -> tuple[float, bool] | None:
+    """`response_freshness` of the keys reached through `response.redirects`: the least of
+    every hop's remaining freshness and the final response's, reusable only when every hop is.
+    A redirect stale when received, or unreadable, makes the keys so (EXPIRED); a `no-store`
+    or `no-cache` redirect, or a temporary one naming no freshness of its own (`max-age`,
+    `Expires`), lets them serve only the lookups this fetch was made for."""
+    found = response_freshness(response.headers, received, delay, cap)
+    for status, headers in response.redirects:
+        if found is None or found[0] < 0:
+            return found
+        hop = response_freshness(headers, received, delay, cap)
+        if hop is None or hop[0] < 0:
+            return hop
+        remaining, reusable = hop
+        if status not in _PERMANENT_REDIRECTS:
+            fields = {name.lower(): value for name, value in headers.items()}
+            directives = _cache_directives(fields.get("cache-control", "")) or {}
+            if "max-age" not in directives and "expires" not in fields:
+                reusable = False
+        found = (min(found[0], remaining), found[1] and reusable)
+    return found
+
+
 _AT_ONCE = 1.0
 """How long after it arrives a response of no freshness (`max-age=0`) still serves the lookups
 it was fetched for: the one second of `Date`'s resolution, as `response_freshness` allows."""
@@ -911,8 +954,9 @@ class KeySet:
     """An issuer's JWKS by `kid`, cached, fetched again when old or on an unknown `kid`.
 
     Keys are trusted for `jwks_max_age_seconds` after the fetch that last succeeded, or for
-    less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), less
-    the response's age when received, never longer: keys fetched for a verification serve
+    less when that response's cache headers say so (`max-age`, `Expires`, `no-cache`), or a
+    redirect's on the way to it (`_chain_freshness`), less the response's age when received,
+    never longer: keys fetched for a verification serve
     that verification even when the issuer says not to cache them, and none after. A
     response already stale when received, or whose age cannot be read, is not used at all,
     not even for the verification that fetched it. When the set cannot be fetched again by
@@ -993,8 +1037,8 @@ class KeySet:
             if isinstance(key, dict) and isinstance(key.get("kid"), str)
         }
         try:
-            found = response_freshness(
-                response.headers, received, delay, float(self._config.jwks_max_age_seconds)
+            found = _chain_freshness(
+                response, received, delay, float(self._config.jwks_max_age_seconds)
             )
         except Exception:  # headers that cannot be read: the response's age is unknown
             found = None

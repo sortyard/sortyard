@@ -554,6 +554,56 @@ def test_keys_that_may_not_be_cached_serve_only_the_lookup_that_fetched_them(
     assert issuer.fetches == 2
 
 
+def test_a_redirect_s_freshness_bounds_the_keys_reached_through_it(
+    issuer: Issuer, clock: Clock
+) -> None:
+    final = {"Cache-Control": "max-age=3600"}
+    hops: list[tuple[int, dict[str, str]]] = []
+
+    def fetch(url: str) -> Fetched:
+        return Fetched(issuer.fetch(url), dict(final), tuple(hops))
+
+    provider = TokenVerifyingProvider(firebase(PROJECT), fetch=fetch, clock=clock, monotonic=clock)
+
+    def fresh() -> str:
+        return issuer.sign(
+            claims(iat=clock.now - 60, exp=clock.now + 3000, auth_time=clock.now - 120)
+        )
+
+    # A no-store redirect: its keys serve the lookup that fetched them, and are not kept.
+    hops = [(301, {"Cache-Control": "no-store"})]
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == 2
+    # A temporary redirect naming no freshness of its own is followed anew each time.
+    hops = [(302, {})]
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == 4
+    # A redirect fresh for a minute: the keys for a minute, not the final response's hour.
+    hops = [(308, {}), (307, {"Cache-Control": "max-age=60"})]
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    clock.now += 59
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == 5
+    clock.now += 1
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == 6
+    # A redirect stale when received, or unreadable: its keys serve no lookup at all.
+    for stale in ({"Cache-Control": "max-age=60", "Age": "600"}, {"Age": "ten"}):
+        hops = [(301, stale)]
+        clock.now += 3600
+        assert refused(provider, fresh()) == "unknown_kid"
+    # A permanent redirect naming nothing: the final response's freshness, capped.
+    hops = [(301, {})]
+    clock.now += 3600
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    fetches = issuer.fetches
+    clock.now += 3000
+    assert provider.complete(fresh()).principal.subject == "user-1"
+    assert issuer.fetches == fetches
+
+
 def test_malformed_tokens_are_refused_not_raised(issuer: Issuer, clock: Clock) -> None:
     provider = adapter(issuer, clock)
     deep = b64(b"[" * 100_000 + b"]" * 100_000)
@@ -717,6 +767,8 @@ def test_the_key_set_is_not_fetched_over_a_redirect_away_from_https(
     monkeypatch.setattr(module, "_OPENER", opener)
     fetched = module._fetch("https://keys.example/jwks")
     assert fetched.body == b'{"keys": []}' and fetched.headers == {"Cache-Control": "max-age=60"}
+    # Each redirect's cache headers kept with its status: they bound the keys' freshness.
+    assert fetched.redirects == ((302, {}), (302, {}))
     assert [url for url, _ in opener.seen] == [
         "https://keys.example/jwks",
         "https://cdn.example/jwks",
