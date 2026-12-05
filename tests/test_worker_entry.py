@@ -1491,6 +1491,21 @@ def test_a_credentials_file_nested_too_deep_to_parse_does_not_stop_the_worker(
     assert not complete and hidden
 
 
+def test_an_environment_secret_nested_too_deep_to_parse_leaves_the_answer_not_marked_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named environment variable whose JSON is nested deeper than Python parses is read as
+    text, as such a file is: its strings cannot be read out of it, so the inventory is not
+    complete and the answer is not marked redacted."""
+    monkeypatch.setenv("DEEP_KEY", "[" * 100_000 + '"deep-SECRET-token"' + "]" * 100_000)
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "DEEP_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, "[]")
+    hidden, complete = entry._secrets()
+    assert not complete and hidden
+    monkeypatch.setenv("DEEP_KEY", json.dumps({"token": "tok-SECRET"}))
+    assert entry._secrets()[1]
+
+
 def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

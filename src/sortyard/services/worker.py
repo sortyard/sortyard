@@ -272,17 +272,17 @@ def _secrets() -> tuple[list[str], bool]:
             values.append(pathlib.Path(path).read_text())
         except (OSError, UnicodeDecodeError, ValueError):
             complete = False
-            continue
+    found: set[str] = set()
+    for value in values:
         try:
-            json.loads(values[-1])
+            json.loads(value)
         except ValueError:
             pass
         except RecursionError:
-            # JSON nested deeper than Python parses: its strings cannot be read out of it, so
-            # what they hold, decoded, is not redacted (the file is, as text, by `_pieces`).
+            # JSON nested deeper than Python parses, a file's or an environment variable's:
+            # its strings cannot be read out of it, so what they hold, decoded, is not
+            # redacted (the value is, as text, by `_pieces`).
             complete = False
-    found: set[str] = set()
-    for value in values:
         found |= _pieces(value)
         if 0 < len(_whole(value)) < SECRET_SHORTEST:
             # A whole secret too short to tell from ordinary words is not redacted
