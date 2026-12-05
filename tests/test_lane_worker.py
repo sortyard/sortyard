@@ -637,6 +637,14 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
     assert "verdict" not in outcome_of("reviewing", report, 0.0, verifying)["detail"]  # type: ignore[index]
+    # A marked verify round's verdict keeps its decision on each recorded finding and how many
+    # findings it noticed but could not carry, as the stay's verdict says them.
+    marked = result(
+        "findings", fixed="10", new=[], noticed_dropped=2, evidence=["ran"], redacted=True
+    )
+    recorded = {"head": HEAD, "recorded": [{"key": "k1"}, {"key": "k2"}]}
+    kept = outcome_of("reviewing", marked, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["fixed"] == "10" and kept["noticed_dropped"] == 2
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
@@ -922,6 +930,7 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
                 "verdict": "verify",
                 "evidence": ["ls: fix.txt"],
                 "findings": [],
+                "fixed": "11",
                 "source": "worker-output",
             },
         }

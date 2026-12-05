@@ -550,18 +550,26 @@ def _bounded(entries: Any) -> list[Any]:
 def review_verdict(result: Mapping[str, Any]) -> dict[str, Any]:
     """The review's verdict as the reviewing stay keeps it (SY-REVIEW-VERDICT-RECORDED): for an
     approve what the reviewer checked and its evidence, for findings the findings, for a verify
-    round its evidence and new findings (`verdict` "verify"); bounded, and
+    round its evidence, new findings, fixed decisions and noticed count (`verdict` "verify");
+    bounded, and
     marked as the worker's output (what an agent wrote, not something Sortyard checked). The
     worker redacts only the secrets it was named, so credential-shaped text left in it (one the
     agent came by as it ran) is masked here too, before the item, its Event or an API keeps it."""
     if "fixed" in result:  # a verify round's: its evidence and its new findings
-        said = {
+        said: dict[str, Any] = {
             "verdict": "verify",
             "evidence": _bounded(result.get("evidence")),
             "findings": _bounded(result.get("new")),
         }
+        # its decision on each recorded finding, one "1" (fixed) or "0" per finding as the
+        # worker gives them, and how many findings it noticed it could not carry
+        if isinstance(result.get("fixed"), str) and re.fullmatch("[01]*", result["fixed"]):
+            said["fixed"] = result["fixed"]
         if isinstance(result.get("evidence_dropped"), int) and result["evidence_dropped"]:
             said["evidence_dropped"] = result["evidence_dropped"]
+        noticed = result.get("noticed_dropped")
+        if isinstance(noticed, int) and not isinstance(noticed, bool) and noticed:
+            said["noticed_dropped"] = noticed
     elif result.get("outcome") == "approved":
         said = {"verdict": "approve", **{k: _bounded(result.get(k)) for k in VERDICT_PARTS}}
     else:
