@@ -880,8 +880,29 @@ def redact_answer(answer: str, values: Sequence[str], recorded: Any = None) -> s
         # of it must not turn a genuine reset into no time, which loses when capacity returns.
         reset = _capacity(json.dumps({"capacity": {"reset": capacity["reset"]}}), "")["reset"]
         redacted["capacity"]["reset"] = reset
+    _keys_made_unique(redacted, values, recorded)
     kept = json.dumps(redacted)
     return f"{before}\n{kept}" if last else kept
+
+
+def _keys_made_unique(said: Any, values: Sequence[str], recorded: Any) -> None:
+    """The findings' keys of the redacted last line `said` made unique here, where the secrets
+    are known, as the worker would make them (`_unique`, against the `recorded` keys of a verify
+    round), never with a suffix that makes a key a secret's value: redaction can make many keys
+    one, and "<stem>-<n>" can be a secret the answer never said. The worker, which knows no
+    secret, then finds the keys unique already and adds no suffix."""
+    taken = [str(key) for key in recorded] if isinstance(recorded, list) else []
+    found = said.get("new" if recorded is not None else "findings")
+    if not isinstance(found, list):
+        return
+    slugs = {slug for value in values if len(slug := _slug(value, None)) >= SECRET_SHORTEST}
+    hidden = sorted({*values, *slugs}, key=len, reverse=True)
+    keyed = [f for f in found if isinstance(f, dict) and isinstance(f.get("key"), str)]
+    keyed = [f for f in keyed if _key_slug(f["key"])]
+    keys = [{"key": _key_slug(f["key"])} for f in keyed]
+    safe = lambda key: redact(key, hidden, "redacted") == key  # noqa: E731
+    for finding, made in zip(keyed, _unique(keys, taken, safe), strict=True):
+        finding["key"] = made["key"]
 
 
 def _after_cut(answer: str, values: Sequence[str]) -> str:
@@ -1096,10 +1117,15 @@ def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str
     return summary
 
 
-def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str, str]]:
+def _unique(
+    found: list[dict[str, str]],
+    taken: Sequence[str],
+    safe: Callable[[str], bool] = lambda key: True,
+) -> list[dict[str, str]]:
     """`found` with each key made unique, among them and against `taken` (the recorded keys):
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
-    then never stands for two findings, and a new finding never merges into a recorded one."""
+    then never stands for two findings, and a new finding never merges into a recorded one.
+    A suffixed key that is not `safe` (it holds a secret, `_keys_made_unique`) is passed over."""
     seen = set(taken)
     # The highest suffix each stem's candidates reached: every "<stem>-k" up to it is taken.
     # Redaction can make many keys one ("redacted"), and distinct keys can share a stem once
@@ -1108,7 +1134,7 @@ def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str,
     last: dict[str, int] = {}
     for finding in found:
         said, key, n = finding["key"], finding["key"], 1
-        while key in seen:
+        while key in seen or (n > 1 and not safe(key)):
             n += 1
             stem = said[: 80 - len(str(n)) - 1]
             if n <= last.get(stem, 1):

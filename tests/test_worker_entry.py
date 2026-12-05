@@ -2564,6 +2564,22 @@ def test_finding_keys_are_made_unique_so_one_answer_never_stands_for_two() -> No
     assert result["new"] == [{**leak, "key": "k1-2"}] and result["outcome"] == "findings"
 
 
+def test_a_suffix_that_makes_a_finding_key_unique_never_makes_it_a_secret() -> None:
+    """Keys that redaction made one are made unique where the secrets are known: a suffix
+    that would spell a secret the answer never said ("redacted-2") is passed over, and the
+    worker, which knows no secret, adds none of its own."""
+    hidden = ["hunter2-SECRET-a", "hunter2-SECRET-b", "redacted-2", "k1-2"]
+    findings = [{"key": "hunter2-SECRET-a", "text": "a"}, {"key": "hunter2-SECRET-b", "text": "b"}]
+    said = json.dumps({"verdict": "findings", "findings": findings})
+    result = entry._verdict(entry.redact_answer(said, hidden), "a" * 40, None, True)
+    keys = [f["key"] for f in result["findings"]]
+    assert keys == ["redacted", "redacted-3"]
+    new = [{"key": "k1", "text": "a token is logged", "kind": "security"}]
+    answer = entry.redact_answer(verify_answer({"k1": True}, new), hidden, ["k1"])
+    result = entry._verdict(answer, "a" * 40, ["k1"], True)
+    assert [f["key"] for f in result["new"]] == ["k1-3"]
+
+
 def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
     """Redaction can turn many distinct keys into one ("redacted"): each is made unique from
     where the last search for that key ended, so the keys take time linear in their number."""
