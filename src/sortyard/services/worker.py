@@ -101,6 +101,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import collections
 import contextlib
 import ctypes
 import fcntl
@@ -178,6 +179,9 @@ ANSWER_LIMIT, SENTINEL_LIMIT, REAP_SECONDS, POLL_SECONDS = 1 << 20, 8 << 20, 20.
 # How long `_Log.close` waits for a stream's reader to see its end: once every process that
 # held the stream is gone that end comes at once, so this bounds only a process left alive.
 DRAIN_SECONDS = 5.0
+# How long closing the log waits for what is ready of it to be written: a write that stalls
+# (what reads the container's log is slow, or gone) never holds up sealing the answer longer.
+LOG_WRITE_SECONDS = 5.0
 PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER, PR_SET_NO_NEW_PRIVS = 4, 36, 38  # <linux/prctl.h>
 # Capabilities with which the agent command could read the entry point's memory (the key),
 # write as another process, or open a file of the state volume by its handle (open_by_handle_at
@@ -1892,11 +1896,16 @@ class _Log:
         # outside the basic plane.
         self._longest = ESCAPED_WIDEST * max((len(form) for form in self._forms), default=0)
         self._lock, self._streams = threading.Lock(), dict[_Stream, None]()
+        # What is redacted and ready, in order, written under its own lock (`_flush`), never
+        # under `_lock`: a write that stalls holds up only the writes after it, never `close`,
+        # so the answer is sealed even when the log cannot take more.
+        self._ready, self._writing = collections.deque[str](), threading.Lock()
         self._whole = _Stream(self)  # the log as written: every stream's pieces in order
         self.readers = list[threading.Thread]()
         self._closed = False  # set by `close`: nothing a reader still running reads is written
         if not complete:
             self._emit("the agent command's output is withheld: not every secret was read\n")
+            self._flush()
 
     def stream(self) -> _Stream:
         """One stream of the command's (its output, its errors): what it holds back is its own,
@@ -1917,11 +1926,31 @@ class _Log:
             self._streams.pop(stream, None)
 
     def _emit(self, text: str) -> None:
+        """`text` is ready to be written, after what is ready already (`_flush` writes it).
+        Called under `_lock`, so it is ready in the order it was redacted."""
         if text:
-            self._out.write(text)
-            self._out.flush()
+            self._ready.append(text)
+
+    def _flush(self) -> None:
+        """Write what is ready, in order, outside `_lock`: a write under way in another thread
+        writes what is made ready meanwhile, as this one waits for it (`close` waits for
+        this only until its deadline)."""
+        while self._ready:
+            with self._writing:
+                while True:
+                    with self._lock:
+                        if not self._ready:
+                            break
+                        text = self._ready.popleft()
+                    self._out.write(text)
+                    self._out.flush()
 
     def _put(self, stream: _Stream, data: bytes, final: bool = False) -> None:
+        self._ready_from(stream, data, final)
+        self._flush()
+
+    def _ready_from(self, stream: _Stream, data: bytes, final: bool) -> None:
+        """`data`, come on `stream`, redacted and made ready to be written (`_emit`)."""
         if not self._complete:
             return
         with self._lock:
@@ -2045,14 +2074,20 @@ class _Log:
             reader.join(max(until - time.monotonic(), 0))
         if any(reader.is_alive() for reader in self.readers):
             self._cut_short()
-            return
-        with self._lock:
-            streams = list(self._streams)
-        for stream in streams:
-            self._put(stream, b"", final=True)
-        if self._complete:
+        else:
             with self._lock:
-                self._emit(self._redacted(self._whole, "", True))
+                streams = list(self._streams)
+            for stream in streams:
+                self._ready_from(stream, b"", final=True)
+            if self._complete:
+                with self._lock:
+                    self._emit(self._redacted(self._whole, "", True))
+        # A write of the log that stalls (what reads the log is slow, or gone) does not hold
+        # the seal up past the wait, neither a reader's under way nor this one: what is ready
+        # is written once it can, by whichever write gets through.
+        writer = threading.Thread(target=self._flush, daemon=True)
+        writer.start()
+        writer.join(LOG_WRITE_SECONDS)
 
     def _cut_short(self) -> None:
         """`close` with a reader still running past its wait: what any stream holds back could

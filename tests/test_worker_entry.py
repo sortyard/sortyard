@@ -1176,6 +1176,46 @@ def test_a_reader_still_running_at_close_has_no_held_back_start_of_a_secret_writ
     assert "withheld" in printed.text and "0123" not in printed.text, printed.text
 
 
+def test_a_log_write_that_stalls_in_a_reader_does_not_hold_up_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader whose write to the log stalls (what reads the container's log takes no more)
+    holds no lock `close` needs: `close` gives up on it within its waits, so the answer is
+    sealed, and what is ready is written once the write gets through
+    (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr(entry, "LOG_WRITE_SECONDS", 0.05)
+    stalled, release = threading.Event(), threading.Event()
+
+    class Stalling(_Printed):
+        def write(self, text: str) -> None:
+            if threading.current_thread() is reader:
+                stalled.set()
+                release.wait()
+            super().write(text)
+
+    printed = Stalling()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    stream = log.stream()
+    reader = threading.Thread(target=stream.write, args=(b"line\nSECRET-VAL",), daemon=True)
+    log.readers.append(reader)
+    reader.start()
+    try:
+        assert stalled.wait(5)
+        closer = threading.Thread(target=log.close, daemon=True)
+        closer.start()
+        closer.join(5)
+        assert not closer.is_alive()
+    finally:
+        release.set()
+        reader.join(5)
+    deadline = time.monotonic() + 5
+    while "withheld" not in printed.text and time.monotonic() < deadline:
+        printed.changed.wait(0.1)
+    assert printed.text.startswith("line\n") and "withheld" in printed.text, printed.text
+    assert "SECRET" not in printed.text, printed.text
+
+
 def test_a_writer_a_running_reader_adds_while_close_cuts_short_does_not_break_close(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
