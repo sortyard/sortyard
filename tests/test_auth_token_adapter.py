@@ -1544,14 +1544,13 @@ def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
 
     assert provider.complete(token()).principal.subject == "user-1"
     entra = {"tid": "11111111-2222-3333-4444-555555555555"}
-    google = {"azp": "123-abc.apps.googleusercontent.com"}
+    google = {"aud": ["app", "123-abc.apps.googleusercontent.com"], "azp": "app"}
     for changes in (
         {**entra, "amr": ["mfa"]},
         {**entra, "amr": ["pwd"]},
         entra,
         google,
         {**google, "amr": ["pwd"]},
-        {"aud": ["app", "123-abc.apps.googleusercontent.com"], "azp": "app"},
     ):
         assert refused(provider, token(**changes)) == "no_second_factor"
     # The provider's rule and the deployer's both hold: then accepted.
@@ -1885,6 +1884,19 @@ def test_a_token_for_several_audiences_must_be_authorized_for_ours(
     assert provider.complete(token(aud=["app"])).principal.subject == "user-1"
     assert provider.complete(token(aud=["other", "app"], azp="app")).principal.subject == "user-1"
     for changes in ({"aud": ["other", "app"]}, {"aud": ["other", "app"], "azp": "other"}):
+        clock.now += 31
+        assert refused(provider, token(**changes)) == "wrong_audience"
+    # A token whose sole audience is ours but issued to another party (`azp`) is that
+    # party's, never ours.
+    assert provider.complete(token(azp="app")).principal.subject == "user-1"
+    sole: tuple[dict[str, Any], ...] = (
+        {"azp": "other"},
+        {"aud": ["app"], "azp": "other"},
+        {"aud": ["app", "app"], "azp": "other"},
+        {"azp": ["app"]},
+        {"azp": ""},
+    )
+    for changes in sole:
         clock.now += 31
         assert refused(provider, token(**changes)) == "wrong_audience"
 

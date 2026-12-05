@@ -2,7 +2,8 @@
 signed tokens only. A bearer JWT is verified against the issuer's JWKS: signature by a key the
 issuer publishes (looked up by `kid`, the set fetched again when an unknown `kid` appears, so a
 rotation is followed), the configured issuer and audience (a token naming several audiences
-authorized for ours by `azp`, each of the others one the deployer trusts), an algorithm from
+authorized for ours by `azp`, each of the others one the deployer trusts; an `azp`
+naming another party refused whatever the audiences), an algorithm from
 the allow-list (`none` and HMAC are never on it), expiry and not-before. Then the second factor: the
 deployer's claim mapping names one claim and the values that are evidence of a second factor
 used for this sign-in; there is no default mapping and no value that is accepted unnamed.
@@ -1236,11 +1237,14 @@ class TokenVerifyingProvider:
             )
         # A token for several audiences was issued to the party named in `azp` (OpenID Connect
         # Core 1.0, 3.1.3.7): one issued to another client that merely lists ours is that
-        # client's, never ours. Required then, and ours whenever present beside several.
+        # client's, never ours. Required then; and whenever present, whatever the audiences,
+        # it must name ours: a token issued to another party is never ours.
         if len(set(audiences)) > 1 and claims.get("azp") != config.audience:
             raise AuthRefused(
                 "wrong_audience", "the token names several audiences and is not authorized for us"
             )
+        if "azp" in claims and claims.get("azp") != config.audience:
+            raise AuthRefused("wrong_audience", "the token was issued to another party (azp)")
         now, leeway = self._clock(), config.leeway_seconds
         expires = _number(claims, "exp")
         if expires is None:
