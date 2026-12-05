@@ -3249,3 +3249,21 @@ def test_a_crlf_credentials_file_is_redacted_with_its_line_ends_as_the_file_hold
     assert "abc\r\ndef\r\nghi" in hidden and "abc\ndef\nghi" in hidden
     for said in ("abc\r\ndef\r\nghi", "abc\ndef\nghi"):
         assert "def" not in entry.redact(f"saw {said} here", hidden)
+
+
+def test_evidence_entries_stripped_or_cut_by_the_result_do_not_join_a_secret() -> None:
+    """An approve's or a verify's evidence is redacted as the result keeps it, stripped and cut
+    to `TEXT_LIMIT`: entries whose blanks, or whose ends past the cut, kept a multiline secret's
+    lines apart while they were searched never stand next to each other as that secret."""
+    secret = "ab1\ncd2"
+    hidden = sorted(entry._pieces(secret), key=len, reverse=True)
+    long = "x" * (entry.TEXT_LIMIT - 3) + "ab1" + "y" * 10
+    for evidence in (["ab1  ", "  cd2"], [long, "cd2"], ["\tab1", "cd2 \n"]):
+        said = {"verdict": "approve", "checked": ["the diff"], "evidence": evidence}
+        answer = entry.redact_answer(json.dumps(said), hidden)
+        result = entry._verdict(answer, "abc", None, True)
+        assert result["outcome"] == "approved", result
+        assert secret not in "\n".join(result["evidence"]), result
+        assert all("cd2" not in kept and not kept.endswith("ab1") for kept in result["evidence"]), (
+            result
+        )

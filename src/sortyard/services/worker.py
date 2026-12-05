@@ -515,14 +515,37 @@ class UnsafeText(Exception):
     marked redacted, as with `UnsafeKeys` (fail closed)."""
 
 
-def _redact_list(items: list[Any], values: Sequence[str]) -> list[Any]:
+def _as_kept(text: str) -> str:
+    """An entry of an approve's or a verify's evidence as its result keeps it (`_approval`,
+    `_verify_evidence`): stripped and cut to `TEXT_LIMIT` characters, with no blank at its end
+    once cut, so that keeping it so changes it no more (`_redact_list`). A blank entry stays a
+    space (`_redact_said`): it is no evidence (`_evidenced`), so no result ever keeps it."""
+    return text.strip()[:TEXT_LIMIT].rstrip() or (" " if text else text)
+
+
+def _redact_list(
+    items: list[Any], values: Sequence[str], kept: Callable[[str], str] | None = None
+) -> list[Any]:
     """`items` (each string already redacted alone) with no secret in any of them nor across
     adjacent ones (`_redact_adjacent`): a mark put in where a secret crossed entries can spell
     another with what is left of its entry, so each string is redacted alone again, and the two
-    are repeated until nothing changes. If they do not settle, `UnsafeText`."""
+    are repeated until nothing changes. If they do not settle, `UnsafeText`. With `kept`, each
+    string is also made what the result keeps of it (`_as_kept`) before it is searched again:
+    entries stripped or cut after their redaction could stand next to each other as a secret
+    their blanks or cut-off ends kept apart while they were searched."""
+
+    def again_alone(item: str) -> str:
+        for _ in range(LIST_PASSES):
+            done = _hidden(item, values)
+            done = kept(done) if kept else done
+            if done == item:
+                return item
+            item = done
+        raise UnsafeText("masking a string kept spelling a secret")
+
     for _ in range(LIST_PASSES):
         again = [
-            _hidden(item, values) if isinstance(item, str) else item
+            again_alone(item) if isinstance(item, str) else item
             for item in _redact_adjacent(items, values)
         ]
         if again == items:
@@ -902,7 +925,9 @@ def _redact_said(
         return kept
     if isinstance(node, list):
         items = [_redact_said(item, values, field, known, (*path, "")) for item in node]
-        return _redact_list(items, values)
+        # The evidence the worker keeps of the answer is redacted as it keeps it (`_as_kept`).
+        evidence = len(path) == 1 and field in APPROVAL_EVIDENCE
+        return _redact_list(items, values, _as_kept if evidence else None)
     if isinstance(node, str):
         if node in _protocol(path):
             return node
