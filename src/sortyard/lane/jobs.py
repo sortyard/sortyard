@@ -106,7 +106,8 @@ class Jobs(Protocol):
         """Replace the token of the per-job secret, if the secret exists."""
 
 
-def _phase(job: Mapping[str, Any]) -> tuple[str, str]:
+def job_phase(job: Mapping[str, Any]) -> tuple[str, str]:
+    """The phase of a Job manifest and the reason the cluster gave, from its conditions."""
     for condition in (job.get("status") or {}).get("conditions") or ():
         if condition.get("status") == "True" and condition.get("type") in ("Complete", "Failed"):
             phase = SUCCEEDED if condition["type"] == "Complete" else FAILED
@@ -200,7 +201,7 @@ class KubeJobs:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
         current = created or self.get(name)
-        if current is None or _phase(current)[0] != RUNNING:
+        if current is None or job_phase(current)[0] != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
@@ -227,7 +228,7 @@ class KubeJobs:
         job = self.get(name)
         if job is None:
             return None
-        phase, reason = _phase(job)
+        phase, reason = job_phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):

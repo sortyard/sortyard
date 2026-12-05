@@ -401,8 +401,6 @@ class Server(ThreadingHTTPServer):
 
 # A W3C trace context header: version 00, the trace id and the parent span id, both non-zero.
 _TRACEPARENT = re.compile(r"00-((?!0{32})[0-9a-f]{32})-((?!0{16})[0-9a-f]{16})-[0-9a-f]{2}")
-# Answers refused before the caller was let through: they name no project in the metrics.
-_UNLABELLED = (HTTPStatus.UNAUTHORIZED, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
 _PROJECTS_KEPT = 10_000
 _KNOWN_PROJECT = (
     "SELECT %s::text WHERE EXISTS (SELECT 1 FROM sortyard.project"
@@ -420,6 +418,8 @@ class _Answer:
     body: object
     content_type: str
     raw: bytes
+    # The caller was let through into its own workspace (routing.Answer.authorized).
+    authorized: bool = False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -544,16 +544,15 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             # Counted before the answer is written: a caller that has its answer finds the
             # request in the metrics and the spans it reads next.
-            status, raw = (
-                (answer.status, answer.raw) if answer else (HTTPStatus.INTERNAL_SERVER_ERROR, b"")
-            )
+            status = answer.status if answer else HTTPStatus.INTERNAL_SERVER_ERROR
             seconds = time.monotonic() - started
-            # The project label is only ever a project the database holds, read after the
-            # caller was let through: a request refused at authentication, or one naming a
-            # project no one has, makes no series of its own (the label stays empty).
+            # The project label is only ever a project the database holds, read only when the
+            # caller was let through into the path's workspace: a request refused at
+            # authentication or authorization (another workspace's token included), or one
+            # naming a project no one has, never looks a project up (the label stays empty).
             project = ""
-            if routed is not None and status not in _UNLABELLED:
-                project = self.server.project_label(routed[1], raw)
+            if routed is not None and answer is not None and answer.authorized:
+                project = self.server.project_label(routed[1], answer.raw)
             labels = {"operation": operation, "project": project}
             self.server.requests.inc(1, **labels, status=str(int(status)))
             self.server.request_seconds.observe(seconds, **labels)
@@ -593,7 +592,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         if answer is None:
             return _Answer(HTTPStatus.NOT_FOUND, {"error": "not_found"}, "application/json", raw)
-        return _Answer(HTTPStatus(answer.status), answer.body, answer.content_type, raw)
+        return _Answer(
+            HTTPStatus(answer.status), answer.body, answer.content_type, raw, answer.authorized
+        )
 
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"

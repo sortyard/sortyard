@@ -46,7 +46,7 @@ from typing import Any
 from sortyard.kernel.item import Owner, Payload, Record
 from sortyard.kernel.observer import Look
 from sortyard.kernel.store import Conn
-from sortyard.lane.jobs import RUNNING, JobStatus
+from sortyard.lane.jobs import RUNNING, JobStatus, job_phase
 from sortyard.lane.jobs import Jobs as JobsPort
 from sortyard.lane.runtime import Runtime
 from sortyard.lane.worker import item_label
@@ -332,12 +332,24 @@ class _CountedJobs:
         self._inner.delete_secret(name)
 
     def _read_before_delete(self, names: list[str]) -> None:
-        """A Job that ended unobserved (its stay timed out first) is counted before it goes."""
+        """A Job that ended unobserved (its stay timed out first) is counted before it goes.
+
+        Its full status reads its pods too; when that read fails, the Job's own conditions
+        still say how it ended and why, so the delete that follows loses no outcome."""
         for name in names:
             try:
                 self.status(name)
+                continue
             except Exception:  # telemetry never fails the delete it watches
                 log.debug("status of %s before its delete", name, exc_info=True)
+            try:
+                job = self._inner.get(name)
+                if job is not None:
+                    phase, reason = job_phase(job)
+                    if phase != RUNNING:
+                        self._telemetry.ended(name, JobStatus(phase, reason=reason))
+            except Exception:
+                log.debug("conditions of %s before its delete", name, exc_info=True)
 
     def delete(self, name: str) -> None:
         self._read_before_delete([name])

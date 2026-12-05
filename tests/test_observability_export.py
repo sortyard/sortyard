@@ -23,12 +23,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
+from psycopg.types.json import Jsonb
 
+from sortyard.api import auth
 from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, JobsError, JobStatus
 from sortyard.lane.worker import item_label
 from sortyard.services.kernel_telemetry import KernelTelemetry
 from sortyard.telemetry import Registry, Tracer, serve_metrics
-from tests.api_harness import ITEM, WS, running_api
+from tests.api_harness import ITEM, OTHER_WS, WS, role_binding, running_api
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -244,6 +246,15 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert api.ws("GET", f"/items/{ITEM}", "viewer").status == 200
         refused = api.ws("POST", "/items", "operator", {"id": "X-1", "project_id": "proj-a"})
         assert 400 <= refused.status < 500 and refused.status != 401
+        # Another workspace's token is refused before any project is looked up for it: the
+        # denied item's project is in no series and no span.
+        theirs = role_binding("rb-theirs", "operator", "op-theirs", "admin")
+        theirs["workspace_id"] = OTHER_WS
+        with api.db() as conn:
+            conn.execute("INSERT INTO sortyard.role_binding (doc) VALUES (%s)", [Jsonb(theirs)])
+            foreign = auth.issue_operator_token(conn, "rb-theirs").token
+        denied = api.call("GET", f"/v1/workspaces/{WS}/items/{ITEM}", token=foreign)
+        assert denied.status == 403
         request = urllib.request.Request(
             api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
             headers={"Authorization": f"Bearer {api.tokens['viewer']}", "traceparent": caller},
@@ -259,13 +270,21 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert f"sortyard_api_request_duration_seconds_count{{{series}}} 2" in text
         assert "made-up" not in text and "invented" not in text
         assert 'operation="getItem",project="proj-a",status="200"} 1' in text
+        assert 'operation="getItem",project="",status="403"} 1' in text
+        assert 'project="proj-a",status="403"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
 
         # One span per request; the caller's trace context is carried.
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
         assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 9
-        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 2
+        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 3
+        (refusal,) = [
+            s
+            for s in spans
+            if {"key": "http.response.status_code", "value": {"intValue": "403"}} in s["attributes"]
+        ]
+        assert all(a["key"] != "sortyard.project" for a in refusal["attributes"])
         (joined,) = [s for s in spans if s.get("parentSpanId") == "2" * 16]
         assert joined["traceId"] == "1" * 32 and joined["name"] == "getProjectQueue"
         assert joined["kind"] == 2
@@ -421,6 +440,69 @@ def test_a_job_that_failed_unobserved_is_counted_when_the_kernel_deletes_it() ->
         counted.delete_earlier(label, 2**31)
 
     telemetry._record(record, connect)(_transition(5, start))
+    assert not jobs.jobs
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_job_that_failed_unobserved_is_counted_when_the_next_dispatch_deletes_it() -> None:
+    telemetry, ledger, jobs = KernelTelemetry(), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    label = item_label("ws-a", "ITEM-9")
+    ledger.stages[3] = "building"
+    first = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    second = {**first, "state": "fixing", "dispatch": 4}
+
+    def launcher(stay: Any) -> None:  # the worker's launch: earlier Jobs go, then its own
+        counted.delete_earlier(label, stay["dispatch"])
+        job = {"metadata": {"name": f"sy-{label}-{stay['dispatch']}"}}
+        counted.launch(job, brief="{}", token=lambda: "t", stamp="0")
+
+    owner = telemetry._owner("worker-launcher", launcher, connect)
+    owner(first)
+    # The stay's limit passed, then the cluster failed the Job: no look saw it end.
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    owner(second)
+    assert list(jobs.jobs) == [f"sy-{label}-4"]
+    assert telemetry.dispatches.value(**WHERE, stage="fixing") == 1
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
+        )
+        == 1
+    )
+    assert telemetry.job_outcomes.value(stage="fixing") == 0
+
+
+def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is_unread() -> None:
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    failed = {"type": "Failed", "status": "True", "reason": "DeadlineExceeded"}
+
+    class PodsAway(FakeJobs):
+        """The Job reads, its pods (where the full status is) do not."""
+
+        def status(self, name: str) -> JobStatus | None:
+            raise JobsError("GET pods answered 503")
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            if name not in self.jobs:
+                return None
+            return {"metadata": {"name": name}, "status": {"conditions": [failed]}}
+
+    jobs = PodsAway()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)(stay)
     assert not jobs.jobs
     assert (
         telemetry.job_outcomes.value(
