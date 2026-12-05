@@ -270,7 +270,9 @@ def _http_json(
             # Only a registered error code is repeated: the field is the issuer's text, and an
             # issuer that echoes a submitted credential there must not put it in the refusal.
             code = payload.get("error") if isinstance(payload, dict) else None
-            if code in _TOKEN_ERROR_CODES:
+            # A string first: an array or object is unhashable, and the membership test would
+            # raise a TypeError carrying the HTTPError (its URL and headers) as context.
+            if isinstance(code, str) and code in _TOKEN_ERROR_CODES:
                 detail = f" ({code})"
         except (ValueError, OSError, http.client.HTTPException):
             pass
@@ -283,7 +285,11 @@ def _http_json(
             "issuer_error", f"{url} answered malformed HTTP ({type(error).__name__})"
         ) from None
     except (urllib.error.URLError, OSError) as error:
-        raise AuthRefused("issuer_unreachable", f"{url} could not be reached: {error}") from None
+        # Only the failure's kind is repeated: its text can be the network's own (a proxy's
+        # refused CONNECT carries the proxy's raw reason phrase, which may echo a credential).
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        kind = type(cause).__name__ if isinstance(cause, BaseException) else type(error).__name__
+        raise AuthRefused("issuer_unreachable", f"{url} could not be reached ({kind})") from None
     if len(raw) > MAX_BODY:
         raise AuthRefused("issuer_error", f"{url} answered more than {MAX_BODY} bytes")
     try:

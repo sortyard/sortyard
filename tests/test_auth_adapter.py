@@ -532,6 +532,54 @@ def test_oidc_refusal_never_repeats_an_unregistered_token_error(issuer: Issuer) 
     assert "(invalid_grant)" in refused(provider, issuer, {"amr": ["mfa"]}).reason
 
 
+@pytest.mark.parametrize("value", [["x"], {"a": 1}, 7, None])
+def test_oidc_refusal_for_a_non_string_token_error_is_plain(issuer: Issuer, value: Any) -> None:
+    # An array or object `error` is unhashable: it is refused as an ordinary issuer_error, the
+    # HTTP error (its URL and headers) never attached as cause or context.
+    provider = adapter(issuer, MFA)
+    issuer.token_answer = (400, {"error": value})
+    error = refused(provider, issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and error.reason.endswith("answered 400")
+    assert error.__cause__ is None and error.__suppress_context__
+
+
+def test_oidc_refusal_never_repeats_a_proxy_connect_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An https proxy that refuses the CONNECT with a reason phrase echoing a credential: the
+    # refusal names the failure's kind, never the phrase.
+    import socket
+
+    secret = "s3cret-proxy-echo"
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def answer() -> None:
+        connection, _ = server.accept()
+        with connection:
+            connection.recv(65536)
+            connection.sendall(f"HTTP/1.1 407 {secret}\r\nContent-Length: 0\r\n\r\n".encode())
+
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    proxy = f"http://127.0.0.1:{server.getsockname()[1]}"
+    for name in ("HTTPS_PROXY", "https_proxy"):
+        monkeypatch.setenv(name, proxy)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        with pytest.raises(AuthRefused) as caught:
+            oidc._http_json("https://issuer.example/token", {"code": secret})
+    finally:
+        thread.join(5)
+        server.close()
+    error = caught.value
+    assert error.code == "issuer_unreachable"
+    assert secret not in error.reason and secret not in str(error)
+    assert error.__cause__ is None and error.__suppress_context__
+
+
 def test_oidc_refusal_never_repeats_a_malformed_http_response(issuer: Issuer) -> None:
     secret = "s3cret-client-secret"
     provider = adapter(issuer, MFA, client_secret=secret)
