@@ -437,8 +437,14 @@ needs something outside the item (a spec change, a person, room in a line budget
 nothing and ends its answer with `{"outcome":"stuck","reason":"<why>"}` as the last line its own
 process writes. The worker pushes nothing and reports `stuck`; the item goes to a decision with
 that reason in the question, which the table never answers itself, so a person is asked. A
-round that changes nothing (`no-change`) is not a stop: the next round sees it. Time limits on
-hung work stay: checking's, fixing's by risk tier, and an escalation nobody answers.
+round that changes nothing (`no-change`) is not a stop on version 7: the next round sees it.
+From state table version 8 (SY-DEC-034, amended 2026-12-05) a round that changed nothing stops
+the item: checking still runs after a `no-change` (so a head behind its base is brought up to
+date), but an outcome that would send the item to a fix on a head a fix left unchanged, or to
+fixing or reviewing on a head (and finding) it already went there with since its last decision,
+goes to a decision with the cause `no-progress` and the reason instead, and a person is asked
+whatever the policy says. No round is counted. Time limits on hung work stay: checking's,
+fixing's by risk tier, and an escalation nobody answers.
 
 What an agent command may rely on, and what it must not:
 
