@@ -227,6 +227,10 @@ is a stage step and converges, one into `in_review`, `merging` or `done` is refu
 - `converges`: the request sets an outcome rather than stepping towards one. A replay is
   accepted (`status`) and recorded as a request of its own (an `event` or `audit_log` row;
   `updated_at` moves), and leaves every stored row's other fields as the first request left
-  them; `tests/test_api_contract.py` holds the store to that, not only the answer.
+  them; `tests/test_api_contract.py` holds the store to that, not only the answer: the replay
+  adds as many `event`/`audit_log` rows as the first request did and nothing else, and moves
+  `updated_at` only on rows the first request wrote.
 - `repeats`: no key (`key: null`). Every request is a new effect (a token, a request to an
   item's workflow, a landing instruction, a run); a client retries only what it is willing to have twice.
+  The contract test holds a replay to adding as many rows to each table as the first request
+  did (and, for `requestItemChange`, to signalling the item's workflow once more).

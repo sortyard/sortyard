@@ -354,6 +354,8 @@ class Api:
     cluster: FakeCluster | None = None
     #: The Codex issuer's fake the service's sign-in calls.
     codex: FakeCodex | None = None
+    #: The workflow engine's signal fake, when the service runs on the default one.
+    signals: FakeSignals | None = None
 
     def call(
         self,
@@ -525,7 +527,12 @@ def running_api(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         ).start()
         handle = Api(
-            f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
+            f"http://127.0.0.1:{server.server_address[1]}",
+            conninfo,
+            tokens,
+            cluster,
+            codex,
+            signals if isinstance(signals, FakeSignals) else None,
         )
         try:
             for role, scope in AGENT_SCOPE.items():
