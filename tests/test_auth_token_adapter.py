@@ -1366,6 +1366,55 @@ def test_a_workos_issuer_on_an_authkit_domain_is_refused(issuer: Issuer, clock: 
             amr_adapter(issuer, clock, iss, jwks_url=jwks_url)
 
 
+WORKOS_CLIENT = "client_01HXYZ0ABCDEFGHJKMNPQRSTVW"
+
+
+def test_a_workos_issuer_on_a_custom_authkit_domain_is_refused(
+    issuer: Issuer, clock: Clock
+) -> None:
+    # A custom AuthKit domain is any hostname: WorkOS is known by its paths and client id.
+    custom = "https://auth.example.test"
+    for overrides in (
+        {"jwks_url": f"{custom}/sso/jwks/{WORKOS_CLIENT}"},
+        {"jwks_url": f"{custom}/SSO/JWKS"},
+        {"audience": WORKOS_CLIENT, "jwks_url": f"{custom}/oauth2/jwks"},
+    ):
+        with pytest.raises(ConfigError, match=r"WorkOS.*refused"):
+            amr_adapter(issuer, clock, custom, **overrides)
+    with pytest.raises(ConfigError, match=r"WorkOS.*refused"):
+        amr_adapter(issuer, clock, f"{custom}/user_management/{WORKOS_CLIENT}")
+
+    # Configured as a generic issuer nonetheless: its tokens carry WorkOS's ids, and are
+    # refused by them, however their factor claim reads.
+    provider = amr_adapter(
+        issuer,
+        clock,
+        custom,  # its keys from the local issuer's set, as the other generic tests'
+        second_factor_claim="mfa_method",
+        second_factor_values=("totp",),
+    )
+
+    def token(**changes: Any) -> str:
+        base: dict[str, Any] = {"iss": custom, "aud": "app", "firebase": None}
+        return issuer.sign(claims(mfa_method="totp", **{**base, **changes}))
+
+    assert provider.complete(token()).principal.subject == "user-1"
+    for changes in (
+        {"aud": ["app", WORKOS_CLIENT]},
+        {"azp": WORKOS_CLIENT},
+        {"client_id": WORKOS_CLIENT.lower()},
+        {"sid": "session_01HXYZ0ABCDEFGHJKMNPQRSTVW"},
+        {"org_id": "org_01HXYZ0ABCDEFGHJKMNPQRSTVW"},
+        {"sub": "user_01HXYZ0ABCDEFGHJKMNPQRSTVW"},
+    ):
+        # A token refused for its claims spends the unknown kids' budget: one per interval.
+        clock.now += 31
+        assert refused(provider, token(**changes)) == "refused_issuer"
+    clock.now += 31
+    # Ids of another shape, or of another kind in that claim, are not WorkOS's.
+    assert provider.complete(token(sub="user_1", sid="client_x")).principal.subject == "user_1"
+
+
 def test_waiting_on_a_fetch_spends_no_unknown_kid_budget(issuer: Issuer, clock: Clock) -> None:
     gate = GatedFetch(issuer, "max-age=600")
     gate.gated = False

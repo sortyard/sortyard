@@ -30,7 +30,9 @@ alone, `auth_time` as the factor's time; and its tokens must carry the audience 
 Likewise every configuration upholds the named providers' refusals (SY-DEC-028 (1).4-(1).5):
 a Microsoft Entra or Google issuer's factor is the `amr` claim, a list holding `mfa` (Entra's
 beside a first-factor method of its own: `mfa` alone, the Temporary Access Pass shape, is
-refused), never another claim or value; a WorkOS or GitHub Actions issuer is refused.
+refused), never another claim or value; a WorkOS or GitHub Actions issuer is refused. WorkOS
+on a custom AuthKit domain is known by its paths and client id in the configuration, and by
+its object ids in a token.
 """
 
 from __future__ import annotations
@@ -107,6 +109,48 @@ def _unreportable(host: str) -> str | None:
     for suffix, reason in UNREPORTABLE_HOST_SUFFIXES.items():
         if host.endswith(suffix) or host == suffix[1:]:
             return reason
+    return None
+
+
+# A WorkOS custom AuthKit domain is any hostname the deployer owns, so WorkOS is also known by
+# what it puts on every domain: its object ids (a type prefix and a ULID: `client_01H...`), the
+# User Management issuer path `/user_management/client_...` and the key-set path
+# `/sso/jwks/...`, and in its tokens the client (`aud`, `azp`, `client_id`), session (`sid`),
+# organization (`org_id`) and user (`sub`) ids.
+_ULID = r"[0-9A-HJKMNP-TV-Z]{26}"
+_WORKOS_ID = re.compile(rf"(?:client|session|org|user)_{_ULID}", re.IGNORECASE)
+_WORKOS_CLIENT = re.compile(rf"client_{_ULID}", re.IGNORECASE)
+_WORKOS_PATHS = (
+    re.compile(r"/user_management/client_", re.IGNORECASE),
+    re.compile(r"/sso/jwks(?:/|$)", re.IGNORECASE),
+)
+_WORKOS_CLAIMS = {
+    "aud": ("client",),
+    "azp": ("client",),
+    "client_id": ("client",),
+    "sid": ("session",),
+    "org_id": ("org",),
+    "sub": ("user",),
+}
+
+
+def _workos_url(url: str) -> bool:
+    """Whether a URL's path is one WorkOS serves on any domain, its own or a custom one."""
+    path = urllib.parse.urlsplit(url if "://" in url else f"//{url}").path
+    return any(pattern.search(path) for pattern in _WORKOS_PATHS)
+
+
+def _workos_claim(claims: Mapping[str, Any]) -> str | None:
+    """The claim that names a WorkOS object id, if any: such a token is WorkOS's, whatever its
+    issuer's hostname."""
+    for name, kinds in _WORKOS_CLAIMS.items():
+        value = claims.get(name)
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            if not isinstance(item, str) or _WORKOS_ID.fullmatch(item) is None:
+                continue
+            if item.split("_", 1)[0].lower() in kinds:
+                return name
     return None
 
 
@@ -215,6 +259,12 @@ class TokenConfig:
             reason = _unreportable(host)
             if reason is not None:
                 raise ConfigError(f"{name}: {reason}; refused, never trusted")
+        # On a custom AuthKit domain the host names nothing: WorkOS's paths and client ids do.
+        for name in ("issuer", "jwks_url"):
+            if _workos_url(getattr(self, name)):
+                raise ConfigError(f"{name}: {WORKOS}; refused, never trusted")
+        if _WORKOS_CLIENT.fullmatch(self.audience):
+            raise ConfigError(f"audience: a WorkOS client id; {WORKOS}; refused, never trusted")
         provider = self.amr_provider
         if provider is None:
             return
@@ -904,6 +954,10 @@ class TokenVerifyingProvider:
         config = self.config
         if issuer != config.issuer:
             raise AuthRefused("wrong_issuer", f"issuer {issuer!r}")
+        # A WorkOS token on a custom domain: refused by the ids WorkOS writes into it.
+        workos = _workos_claim(claims)
+        if workos is not None:
+            raise AuthRefused("refused_issuer", f"{workos} is a WorkOS id: {WORKOS}")
         audience = claims.get("aud")
         firebase_token = config.firebase_project is not None
         # A Firebase ID token's audience is the project id, a string; elsewhere a list may hold it.
