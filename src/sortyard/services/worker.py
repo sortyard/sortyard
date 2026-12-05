@@ -393,9 +393,18 @@ def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
     (SY-REVIEW-VERDICT-RECORDED), which must never show a lane secret or a model credential
     the reviewer was given. A secret given in escapes JSON need not use (`\\u0053ECRET`) is
     found too (`_unescaped`), and redacted where it is: a line of the answer before its last,
-    or an answer that ends with no JSON object, is text a reader could still decode."""
+    or an answer that ends with no JSON object, is text a reader could still decode.
+
+    A mark shorter than any secret that is redacted (`SECRET_SHORTEST`) is put in again and
+    again until none is left: the mark and the text around it can spell a secret the text did
+    not hold whole (`AAAA` and `BBBB` redacted from `AAAAxBBBB` leave `***x***`, which may be
+    one too). Each pass that finds one makes the text shorter, so the passes end. A longer
+    mark (a finding's key's `redacted`) is put in once: its caller redacts again (`_safe_key`)."""
     spans = _secret_spans(text, values)
-    return _masked(text, spans, mark) if spans else text
+    while spans:
+        text = _masked(text, spans, mark)
+        spans = _secret_spans(text, values) if len(mark) < SECRET_SHORTEST else []
+    return text
 
 
 def _secret_spans(text: str, values: Sequence[str]) -> list[tuple[int, int]]:
@@ -447,6 +456,33 @@ def _redact_adjacent(items: list[Any], values: Sequence[str], mark: str = "***")
                 kept[n] = _masked(joined, spans[first:last], mark, at, end) or mark
         at = end + 1
     return kept
+
+
+# How many times a list's strings are redacted across their entries and each alone again while
+# that still changes them (`_redact_list`), before the answer is given up as unsafe.
+LIST_PASSES = 8
+
+
+class UnsafeText(Exception):
+    """A list of the answer's strings could not be redacted to one that holds no secret: masking
+    one entry kept spelling another (`_redact_list`). The answer is then sealed as one not
+    marked redacted, as with `UnsafeKeys` (fail closed)."""
+
+
+def _redact_list(items: list[Any], values: Sequence[str]) -> list[Any]:
+    """`items` (each string already redacted alone) with no secret in any of them nor across
+    adjacent ones (`_redact_adjacent`): a mark put in where a secret crossed entries can spell
+    another with what is left of its entry, so each string is redacted alone again, and the two
+    are repeated until nothing changes. If they do not settle, `UnsafeText`."""
+    for _ in range(LIST_PASSES):
+        again = [
+            redact(item, values) if isinstance(item, str) else item
+            for item in _redact_adjacent(items, values)
+        ]
+        if again == items:
+            return items
+        items = again
+    raise UnsafeText("masking a list's entries kept spelling a secret")
 
 
 def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
@@ -701,7 +737,7 @@ def _redact_said(
         return kept
     if isinstance(node, list):
         items = [_redact_said(item, values, field, known, (*path, "")) for item in node]
-        return _redact_adjacent(items, values)
+        return _redact_list(items, values)
     if isinstance(node, str):
         if node in _protocol(path):
             return node
@@ -1860,8 +1896,9 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             answer = _after_cut(answer, hidden)
         try:
             answer = redact_answer(answer, hidden, brief.get("recorded"))
-        except UnsafeKeys:
-            # Findings whose keys cannot be made unique without spelling a secret are not
+        except (UnsafeKeys, UnsafeText):
+            # A list whose entries cannot be masked without spelling a secret, or findings
+            # whose keys cannot be made unique without spelling one, are not
             # given up one by one: the answer is sealed as one not marked redacted, so they
             # are withheld, counted dropped, and the item's next review is a full one.
             redacted = False

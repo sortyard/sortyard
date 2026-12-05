@@ -1665,6 +1665,34 @@ def test_a_secret_spanning_adjacent_evidence_entries_is_redacted_whole() -> None
         assert result["outcome"] == "approved", result
 
 
+def test_a_mask_that_spells_a_secret_with_the_text_around_it_is_redacted_too() -> None:
+    """Two secrets masked in one string leave the mark and the text between them, which can be
+    a third secret: it is redacted as well, in evidence and in every other string of the
+    answer, never left where the masking made it."""
+    hidden = sorted(["AAAA1111", "BBBB2222", "***x***"], key=len, reverse=True)
+    assert entry.redact("AAAA1111xBBBB2222", hidden) == "***"
+    assert entry.redact("say AAAA1111xBBBB2222 end", hidden) == "say *** end"
+    said = {
+        "verdict": "approve",
+        "checked": ["AAAA1111xBBBB2222"],
+        "evidence": ["ran AAAA1111xBBBB2222"],
+    }
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    assert "***x***" not in answer, answer
+    kept = entry._last_said(answer)
+    assert kept["checked"] == ["***"] and kept["evidence"] == ["ran ***"], kept
+
+
+def test_a_mask_across_evidence_entries_that_spells_a_secret_in_its_entry_is_redacted() -> None:
+    """A secret spanning adjacent entries is masked in each; the mark with what is left of an
+    entry can spell another secret, which is redacted in its turn."""
+    hidden = sorted([*entry._pieces("ab1\ncd2"), "x***"], key=len, reverse=True)
+    said = {"verdict": "approve", "checked": ["c"], "evidence": ["xab1", "cd2", "done"]}
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    assert "x***" not in answer, answer
+    assert entry._last_said(answer)["evidence"] == ["***", "***", "done"], answer
+
+
 def test_a_blank_evidence_entry_a_secret_spans_stays_blank_and_is_no_approval() -> None:
     """A multiline secret with a blank line, given one line an entry of an approve's evidence,
     is redacted from those entries, but the blank entry stays blank, not the mark: it is still
