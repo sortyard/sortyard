@@ -17,7 +17,9 @@ may contain `#`, so a tenant-qualified issuer is never another configuration's p
 Settings (`from_settings`): `SORTYARD_AUTH_TOKEN_PRESET=firebase` with
 `SORTYARD_AUTH_FIREBASE_PROJECT`; or, for any issuer, `SORTYARD_AUTH_TOKEN_ISSUER`,
 `_AUDIENCE`, `_JWKS_URL`, `_ALGORITHMS` (comma-separated), `_SECOND_FACTOR_CLAIM` (a dotted
-path) and `_SECOND_FACTOR_VALUES` (comma-separated); with either, `_TENANT_CLAIM` and
+path), `_SECOND_FACTOR_VALUES` (comma-separated) and, required when the claim is `acr`,
+`_SECOND_FACTOR_DOCUMENTATION` (the https URL where the issuer documents those values as a
+second factor); with either, `_TENANT_CLAIM` and
 `_TRUSTED_TENANTS` (a JSON array of tenant ids, `""` for the project-level pool).
 
 A configuration whose issuer is Firebase's is held to Firebase's rules however it was made
@@ -35,6 +37,8 @@ on a custom AuthKit domain is known by its paths and client id in the configurat
 its object ids and key names in a token. Entra or Google on a domain of its own is known by its
 key set (host, or Entra's `/discovery/keys` path), and in a token by Entra's `tid` or a Google
 OAuth client in `azp`/`aud`: such a token is held to the `amr` rule beside the deployer's.
+Any other `amr` mapping needs `mfa` or methods of two factor kinds (known, held, inherent):
+two methods of one kind, as `hwk` and `swk`, are one factor.
 """
 
 from __future__ import annotations
@@ -193,6 +197,20 @@ def _workos_claim(claims: Mapping[str, Any]) -> str | None:
 
 AMR_CLAIM, AMR_MFA = "amr", "mfa"
 
+# RFC 8176's methods by the factor each proves (NIST SP 800-63B: something known, held, or
+# that the user is). Two factors are two kinds: two methods of one kind (`hwk` and `swk`, two
+# keys held) are one factor; a method of no kind here (`mca`, `rba`, `geo`, `user`, `wia`, or
+# one of the issuer's own naming) proves none.
+AMR_FACTOR_KINDS: Mapping[str, str] = {
+    **dict.fromkeys(("pwd", "pin", "kba"), "knowledge"),
+    **dict.fromkeys(("hwk", "swk", "otp", "sms", "tel", "sc", "pop"), "possession"),
+    **dict.fromkeys(("fpt", "face", "iris", "retina", "vbm"), "inherence"),
+}
+
+# `acr` names an assurance level whose meaning is the issuer's own: a generic rule taking it as
+# a second factor records where the issuer documents that value as one.
+ACR_CLAIM = "acr"
+
 
 def _host_provider(host: str) -> str | None:
     if host in ENTRA_HOSTS or host.endswith(ENTRA_HOST_SUFFIXES):
@@ -250,6 +268,9 @@ class TokenConfig:
     second_factor_values: tuple[str, ...]
     # When the sign-in happened (epoch seconds), reported as the factor's `at`.
     second_factor_at_claim: str | None = "auth_time"
+    # Where the issuer documents the mapped value as a second factor (an https URL): required
+    # when the claim is `acr`, whose values mean what the issuer says they do.
+    second_factor_documentation: str | None = None
     # Tenants: the claim that names one, and those trusted (`""` is the claim's absence, the
     # issuer's own pool). Unset claim: the issuer has one pool.
     tenant_claim: str | None = None
@@ -288,6 +309,17 @@ class TokenConfig:
         if self.trusted_tenants and not self.tenant_claim:
             raise ConfigError("trusted_tenants: set tenant_claim too")
         self._check_firebase()
+        self._check_documentation()
+
+    def _check_documentation(self) -> None:
+        documentation = self.second_factor_documentation
+        if documentation is not None and not documentation.startswith("https://"):
+            raise ConfigError("second_factor_documentation: the issuer's documentation's https URL")
+        if self.second_factor_claim == ACR_CLAIM and not documentation:
+            raise ConfigError(
+                f"second_factor_documentation: an {ACR_CLAIM} value is a second factor only as "
+                "the issuer documents it; name that documentation (an https URL)"
+            )
 
     @property
     def firebase_project(self) -> str | None:
@@ -1027,14 +1059,19 @@ class TokenVerifyingProvider:
 
     def _generic_amr_factor(self, claims: Mapping[str, Any]) -> str:
         """A generic mapping's `amr` factor: a list of methods naming an accepted value, and
-        two factors (`mfa`, or two methods at least), else refused."""
+        two factors (`mfa`, or methods of two kinds at least: `AMR_FACTOR_KINDS`), else
+        refused."""
         amr = claims.get(AMR_CLAIM)
         if amr is None:
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
         if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
-        if AMR_MFA not in amr and len(set(amr)) < 2:
-            raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} reports one factor")
+        kinds = {AMR_FACTOR_KINDS[m] for m in amr if m in AMR_FACTOR_KINDS}
+        if AMR_MFA not in amr and len(kinds) < 2:
+            raise AuthRefused(
+                "no_second_factor",
+                f"{AMR_CLAIM} {amr!r} reports factors of {len(kinds)} kind(s), not two",
+            )
         for method in self.config.second_factor_values:
             if method in amr:
                 return method
@@ -1177,6 +1214,7 @@ def config_from_settings(environ: Mapping[str, str] = os.environ) -> TokenConfig
         algorithms=_list(get("ALGORITHMS")),
         second_factor_claim=get("SECOND_FACTOR_CLAIM") or "",
         second_factor_values=_list(get("SECOND_FACTOR_VALUES")),
+        second_factor_documentation=get("SECOND_FACTOR_DOCUMENTATION"),
         tenant_claim=get("TENANT_CLAIM"),
         trusted_tenants=tenants,
     )

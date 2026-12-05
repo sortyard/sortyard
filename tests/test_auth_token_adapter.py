@@ -1588,6 +1588,54 @@ def test_a_generic_amr_mapping_needs_a_list_of_two_factors(issuer: Issuer, clock
         assert refused(provider, token(amr)) == "no_second_factor"
 
 
+def test_a_generic_amr_mapping_counts_factor_kinds_not_methods(
+    issuer: Issuer, clock: Clock
+) -> None:
+    custom = "https://auth.example.test"
+    provider = amr_adapter(issuer, clock, custom, second_factor_values=("hwk", "swk", "otp"))
+
+    def token(amr: Any) -> str:
+        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
+
+    assert provider.complete(token(["pwd", "hwk"])).second_factor.method == "hwk"
+    assert provider.complete(token(["fpt", "swk"])).second_factor.method == "swk"
+    # Two keys held, a key and a code sent to a phone held, or methods of no factor kind:
+    # one factor, or none, however many methods.
+    for amr in (["hwk", "swk"], ["swk", "otp"], ["sms", "otp"], ["otp", "mca"], ["hwk", "geo"]):
+        clock.now += 31
+        assert refused(provider, token(amr)) == "no_second_factor"
+
+
+def test_a_generic_acr_mapping_records_the_issuer_s_documentation(
+    issuer: Issuer, clock: Clock
+) -> None:
+    custom = "https://auth.example.test"
+    acr = {"second_factor_claim": "acr", "second_factor_values": ("urn:example:mfa",)}
+    for documentation in (None, "", "http://auth.example.test/docs/acr"):
+        with pytest.raises(ConfigError, match="second_factor_documentation"):
+            amr_adapter(issuer, clock, custom, second_factor_documentation=documentation, **acr)
+    docs = "https://auth.example.test/docs/acr"
+    provider = amr_adapter(issuer, clock, custom, second_factor_documentation=docs, **acr)
+    assert provider.config.second_factor_documentation == docs
+    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, acr="urn:example:mfa"))
+    assert provider.complete(signed).second_factor.method == "urn:example:mfa"
+    # From the settings too.
+    generic = {
+        "SORTYARD_AUTH_TOKEN_ISSUER": custom,
+        "SORTYARD_AUTH_TOKEN_AUDIENCE": "app",
+        "SORTYARD_AUTH_TOKEN_JWKS_URL": "https://auth.example.test/jwks",
+        "SORTYARD_AUTH_TOKEN_ALGORITHMS": "RS256",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_CLAIM": "acr",
+        "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_VALUES": "urn:example:mfa",
+    }
+    with pytest.raises(ConfigError, match="second_factor_documentation"):
+        config_from_settings(generic)
+    config = config_from_settings(
+        {**generic, "SORTYARD_AUTH_TOKEN_SECOND_FACTOR_DOCUMENTATION": docs}
+    )
+    assert config.second_factor_documentation == docs
+
+
 def test_a_header_given_twice_under_differing_case_is_unreadable() -> None:
     date = "Wed, 01 Jan 2031 00:00:00 GMT"
     at = email.utils.parsedate_to_datetime(date).timestamp()
