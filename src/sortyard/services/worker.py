@@ -407,19 +407,24 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
     another, so that a form replaced first never breaks up another it overlaps and leaves part
     of that one plain."""
     found = []
-    for form in dict.fromkeys(forms):
-        width, period = len(form), _period(form)
-        at = text.find(form)
-        while at >= 0:
-            found.append((at, at + width))
-            # No occurrence starts nearer than the form's shortest period after this one, and
-            # one starts there when the period's characters past this one's end follow: a run
-            # of overlapping occurrences is read once, not again from each character of it.
-            following = at + width
-            if period < width and text.startswith(form[width - period :], following):
-                at += period
-            else:
-                at = text.find(form, at + 1)
+    # A percent escape's hex digits may be either case (`%2f` decodes as `%2F` does), and the
+    # percent-encoded form is written with uppercase ones: the text is searched again with every
+    # escape's digits uppercase, which keeps each character where it was.
+    upper = _percent_upper(text)
+    for searched in dict.fromkeys((text, upper)):
+        for form in dict.fromkeys(forms):
+            width, period = len(form), _period(form)
+            at = searched.find(form)
+            while at >= 0:
+                found.append((at, at + width))
+                # No occurrence starts nearer than the form's shortest period after this one,
+                # and one starts there when the period's characters past this one's end follow:
+                # a run of overlapping occurrences is read once, not again from each character.
+                following = at + width
+                if period < width and searched.startswith(form[width - period :], following):
+                    at += period
+                else:
+                    at = searched.find(form, at + 1)
     spans: list[tuple[int, int]] = []
     for start, end in sorted(found):
         if spans and start < spans[-1][1]:
@@ -427,6 +432,17 @@ def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
         else:
             spans.append((start, end))
     return spans
+
+
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
+
+
+def _percent_upper(text: str) -> str:
+    """`text` with the hex digits of every percent escape in it uppercase: the same length,
+    each character where it was, so a span found in it is the same span of `text`."""
+    if "%" not in text:
+        return text
+    return _PERCENT_ESCAPE.sub(lambda escape: escape.group().upper(), text)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1492,14 +1508,17 @@ class _Log:
         characters through the form's prefix automaton (`_borders`) once, in time linear in the
         form's length, never by comparing a new end at each position."""
         cut = len(text)
-        for form, borders in zip(self._forms, self._borders, strict=True):
-            matched = 0
-            for char in text[max(len(text) - len(form) + 1, 0) :]:
-                while matched and form[matched] != char:
-                    matched = borders[matched - 1]
-                if form[matched] == char:
-                    matched += 1
-            cut = min(cut, len(text) - matched)
+        # An end in percent escapes of either case could start a secret's percent-encoded form
+        # (`_spans`): it is read with their digits uppercase too.
+        for searched in dict.fromkeys((text, _percent_upper(text))):
+            for form, borders in zip(self._forms, self._borders, strict=True):
+                matched = 0
+                for char in searched[max(len(searched) - len(form) + 1, 0) :]:
+                    while matched and form[matched] != char:
+                        matched = borders[matched - 1]
+                    if form[matched] == char:
+                        matched += 1
+                cut = min(cut, len(searched) - matched)
         return cut
 
     @staticmethod

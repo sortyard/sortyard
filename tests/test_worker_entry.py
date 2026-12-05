@@ -1760,6 +1760,27 @@ def test_redact_removes_a_secret_inside_encoded_text() -> None:
         assert entry.redact(shown, [secret]) != shown, shown
 
 
+def test_a_secret_percent_encoded_with_lowercase_or_mixed_case_escapes_is_redacted() -> None:
+    """A percent escape's hex digits may be lowercase (`%2f`): such a form decodes to the same
+    secret, so it is redacted from an answer and from the log, written whole or a byte a time."""
+    secret = "pass/word/key SECRET"
+    upper = urllib.parse.quote(secret, safe="")
+    lower = upper.replace("%2F", "%2f")
+    mixed = upper.replace("%2F", "%2f", 1)
+    for shown in (lower, mixed, f"x {lower} y"):
+        assert lower != upper and entry.redact(shown, [secret]).count("***") == 1, shown
+    assert entry.redact("100%ab", [secret]) == "100%ab"
+    for step in (1, len(lower) + 4):
+        printed = _Printed()
+        log = entry._Log([secret], True, printed)
+        stream = log.stream()
+        data = f"x {lower} y\n".encode()
+        for at in range(0, len(data), step):
+            stream.write(data[at : at + step])
+        log.close()
+        assert printed.text == "x *** y\n", printed.text
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:
