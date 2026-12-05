@@ -70,11 +70,18 @@ kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 oidc = "sortyard.auth.oidc:from_environ"
 token = "sortyard.auth.token:from_settings"
 
+# Usage parsers (sortyard.usage, SY-DEC-029 (6)): selected by the agent's name in the lane's
+# configuration (the provider of its command template); a deployer adds its own under the same
+# group. The strict fake of the tests is deliberately not here.
+[project.entry-points."sortyard.usage_parsers"]
+claude = "sortyard.usage.parsers.claude_code:ClaudeCodeParser"
+codex = "sortyard.usage.parsers.codex:CodexParser"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "usage/prices.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,113 @@
+"""The price table (SY-DEC-029 (1).3): `prices.toml`, a data file, loaded and checked.
+
+A model is matched by its name exactly, or by a name that extends an entry's by a dated suffix
+(`claude-sonnet-4-5-20250929` is priced as `claude-sonnet-4-5`). Prices are per million tokens
+and computed in `Decimal`.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import tomllib
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+PRICES = pathlib.Path(__file__).with_name("prices.toml")
+RATES = ("input", "output", "cache_read", "cache_write")
+MILLION = Decimal(1_000_000)
+_DATED = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$")
+
+
+class PriceTableError(ValueError):
+    """The price file is not a table this loader accepts."""
+
+
+@dataclass(frozen=True)
+class Price:
+    provider: str
+    model: str
+    input: Decimal
+    output: Decimal
+    cache_read: Decimal
+    cache_write: Decimal
+    currency: str
+    as_of: str
+    source: str
+
+    def cost(self, input: int, output: int, cache_read: int, cache_write: int) -> Decimal:
+        """The tokens at this price."""
+        total = (
+            input * self.input
+            + output * self.output
+            + cache_read * self.cache_read
+            + cache_write * self.cache_write
+        )
+        return total / MILLION
+
+
+@dataclass(frozen=True)
+class PriceTable:
+    version: str
+    prices: tuple[Price, ...]
+
+    def price(self, provider: str, model: str | None) -> Price | None:
+        """The entry for (provider, model), or None when the table has no price for it."""
+        if not model:
+            return None
+        names = [model, _DATED.sub("", model)]
+        for name in names:
+            for entry in self.prices:
+                if entry.provider == provider and entry.model == name:
+                    return entry
+        return None
+
+
+def _rate(entry: dict[str, Any], name: str) -> Decimal:
+    try:
+        rate = Decimal(str(entry[name]))
+    except (KeyError, InvalidOperation) as error:
+        raise PriceTableError(f"price entry {entry.get('model')!r}: {name} is no rate") from error
+    if not rate.is_finite() or rate < 0:
+        raise PriceTableError(f"price entry {entry.get('model')!r}: {name} is negative")
+    return rate
+
+
+def parse_table(text: str) -> PriceTable:
+    """The table in `text`; `PriceTableError` when it is not one."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise PriceTableError(str(error)) from error
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise PriceTableError("the price file has no version")
+    prices: list[Price] = []
+    for entry in data.get("price", []):
+        for name in ("provider", "model", "currency", "as_of", "source"):
+            value = entry.get(name)
+            if not isinstance(value, str) or not value.strip():
+                raise PriceTableError(f"price entry {entry.get('model')!r} has no {name}")
+        prices.append(
+            Price(
+                provider=entry["provider"],
+                model=entry["model"],
+                input=_rate(entry, "input"),
+                output=_rate(entry, "output"),
+                cache_read=_rate(entry, "cache_read"),
+                cache_write=_rate(entry, "cache_write"),
+                currency=entry["currency"],
+                as_of=entry["as_of"],
+                source=entry["source"],
+            )
+        )
+    keys = [(price.provider, price.model) for price in prices]
+    if len(set(keys)) != len(keys):
+        raise PriceTableError("the price file has two entries for one (provider, model)")
+    return PriceTable(version=version, prices=tuple(prices))
+
+
+def load(path: pathlib.Path = PRICES) -> PriceTable:
+    """The price table at `path` (the shipped `prices.toml` by default)."""
+    return parse_table(path.read_text())

@@ -1,0 +1,66 @@
+# The price table of SY-DEC-029 (1).3: list prices per million tokens, per (provider, model).
+#
+# `version` names this file's content: a priced usage record keeps it (`price_version`) and the
+# entry's `as_of`, so a later change here never rewrites what an earlier record meant. Change
+# it with every change to an entry. A model with several price tiers (long context) is a
+# separate entry; a model with no entry is priced `unknown` (its tokens are kept).
+#
+# Update procedure: change or add the entries, each with the date the price was read (`as_of`)
+# and the page it was read from (`source`), and set a new `version` (the date, and a letter when
+# it changes twice in a day). Never edit an entry in place without a new version.
+version = "2026-12-05"
+
+[[price]]
+provider = "anthropic"
+model = "claude-opus-4-5"
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = "6.25"
+currency = "USD"
+as_of = "2026-12-05"
+source = "https://www.anthropic.com/pricing#api"
+
+[[price]]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+input = "3"
+output = "15"
+cache_read = "0.30"
+cache_write = "3.75"
+currency = "USD"
+as_of = "2026-12-05"
+source = "https://www.anthropic.com/pricing#api"
+
+[[price]]
+provider = "anthropic"
+model = "claude-haiku-4-5"
+input = "1"
+output = "5"
+cache_read = "0.10"
+cache_write = "1.25"
+currency = "USD"
+as_of = "2026-12-05"
+source = "https://www.anthropic.com/pricing#api"
+
+[[price]]
+provider = "openai"
+model = "gpt-5"
+input = "1.25"
+output = "10"
+cache_read = "0.125"
+cache_write = "0"
+currency = "USD"
+as_of = "2026-12-05"
+source = "https://openai.com/api/pricing/"
+
+[[price]]
+provider = "openai"
+model = "gpt-5-codex"
+input = "1.25"
+output = "10"
+cache_read = "0.125"
+cache_write = "0"
+currency = "USD"
+as_of = "2026-12-05"
+source = "https://openai.com/api/pricing/"

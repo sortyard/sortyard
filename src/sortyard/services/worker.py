@@ -74,6 +74,12 @@ out (reads, deletes) before the command starts and gives them after the brief te
 answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and reports
 `stuck` with that reason: the fixer ends the loop.
 
+A result other than a capacity wait or a failed one carries `usage`, the stay's usage record
+(SY-DEC-029, `sortyard.usage`), when the agent's answer gives one: `push` reads it from the
+sealed answer and exit status (the attested input, under the digest) with the usage parser of
+the brief's `provider`, prices it from `prices.toml`, and leaves it out when the answer has no
+usage, cannot be read, or would not fit. It never fails a result.
+
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
 
@@ -128,6 +134,9 @@ TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# The most bytes of a result with the stay's usage (SY-DEC-029): under the termination
+# message's 4096. A result that would outgrow it is reported without usage.
+USAGE_FITS = 4000
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
 # and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
@@ -725,10 +734,51 @@ def _stuck(answer: str) -> str:
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report: push its commits, or read its review."""
-    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
+    """Wait for the agent to end, then report: push its commits, or read its review; with the
+    stay's usage (SY-DEC-029), read from the sealed answer, when it gives one."""
     record = json.loads((state / RECORD).read_text())
     status, answer = _sealed(work, str(record["key"]))
+    result = _report(brief, work, state, record, status, answer)
+    if result["outcome"] != "capacity":  # a capacity wait records none (SY-DEC-029 (3))
+        return _with_usage(result, brief, status, answer)
+    return result
+
+
+def _with_usage(
+    result: dict[str, Any], brief: Mapping[str, Any], status: str, answer: str
+) -> dict[str, Any]:
+    """`result` with `usage`, the stay's usage record, when the agent's sealed answer gives one
+    and the result still fits the termination message with it; else `result` as it is. Usage is
+    evidence, not the outcome: nothing here fails the result."""
+    from sortyard.usage.capture import capture
+
+    model = brief.get("model")
+    usage = capture(
+        str(brief.get("provider") or ""),
+        answer,
+        int(status) if status.lstrip("-").isdigit() else -1,
+        model=str(model) if isinstance(model, str) else None,
+    )
+    if usage is None:
+        return result
+    made = {**result, "usage": usage}
+    if len(json.dumps(made, separators=(",", ":")).encode()) > USAGE_FITS:
+        print("usage: not recorded: the result would not fit with it", file=sys.stderr)
+        return result
+    return made
+
+
+def _report(
+    brief: Mapping[str, Any],
+    work: pathlib.Path,
+    state: pathlib.Path,
+    record: Mapping[str, Any],
+    status: str,
+    answer: str,
+) -> dict[str, Any]:
+    """The result of the agent's sealed exit status and answer: its commits pushed, or its
+    review read."""
+    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)

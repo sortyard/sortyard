@@ -443,7 +443,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             return {**who, "state": state.name, "transitions": sequence}
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
-        here = {"from_state": state.name, "from_kind": state.kind}
+        here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
 
         if state.decision:
             question = {
@@ -621,6 +621,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1])
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
+            if isinstance(usage := outcome[1].get("usage"), Mapping):  # SY-DEC-029 (3): the
+                # stay's usage goes on its own run's detail as it closes, not on to the next
+                here["left_detail"] = {**(here.get("left_detail") or {}), "usage": dict(usage)}
+                outcome = (outcome[0], {k: v for k, v in outcome[1].items() if k != "usage"})
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

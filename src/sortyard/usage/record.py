@@ -1,0 +1,126 @@
+"""The usage record of one stay (SY-DEC-029 (1), (2)) and what totals read from records.
+
+`record` makes the record from what a parser read and the price table, once, when the stay
+ends: a total read later never reprices it (`price_version` and `price_as_of` say which prices
+it was computed with).
+
+`cost` is what the stay cost as money, for display; `cost.basis` is one of:
+
+- `reported`: the agent reported a cost and billing is established as `api`: kept as given;
+- `unclassified`: a cost was reported but billing is unknown: kept as data, never billed money;
+- `list_equivalent`: a subscription stay: its tokens at the table's list price, not billed;
+- `computed`: an API (or unknown-billing) stay with no reported cost, priced from the table;
+- `unknown`: there is nothing to show as money (no reported cost and no price): amount null.
+
+`list_equivalent` is the tokens at list price, for every stay whose model has a price (null
+otherwise): the only amount a budget is charged, whatever `cost` says. A reported cost on a
+subscription is kept in `reported_cost` and is not billed money.
+
+Classification (point (2)): a stay is `api` only when billing is established. Before
+SY-DEC-028's run binding exists that is the parser's `billing`; a binding's credential kind will
+win over it (`byok`: api, `byos`: subscription), the parser's value then kept in
+`parser_billing`. The billed-basis total (`totals`) takes only `cost` of stays classified `api`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from decimal import Decimal
+from typing import Any
+
+from sortyard.usage.ports import TOKEN_FIELDS, Billing, ParsedUsage
+from sortyard.usage.prices import PriceTable
+
+BASES = ("reported", "computed", "list_equivalent", "unclassified", "unknown")
+# The bounds of a name in the record: the record rides in a termination message of 4096 bytes.
+NAME_LIMIT = 80
+PLACES = Decimal("0.000001")
+
+
+def amount(value: Decimal) -> float:
+    """An amount as the record keeps it: a JSON number to the millionth."""
+    return float(value.quantize(PLACES))
+
+
+def _money(value: Decimal | None, currency: str | None) -> dict[str, Any] | None:
+    return None if value is None else {"amount": amount(value), "currency": currency}
+
+
+def record(
+    parsed: ParsedUsage,
+    table: PriceTable,
+    *,
+    model: str | None = None,
+    wall_seconds: float | None = None,
+    bound: Billing | None = None,
+) -> dict[str, Any]:
+    """The usage record of a stay. `model` is the model when the output named none (the one
+    the launcher chose); `wall_seconds` the worker's own measure when the parser has none;
+    `bound` the billing a run binding establishes (SY-DEC-028 (3)), which wins over the parser."""
+    name = (parsed.model or model or "")[:NAME_LIMIT] or None
+    billing: Billing = bound or parsed.billing
+    tokens = {field: getattr(parsed, field) for field in TOKEN_FIELDS}
+    price = table.price(parsed.provider, name)
+    listed = price.cost(*tokens.values()) if price else None
+    currency = price.currency if price else None
+    reported = parsed.reported_cost
+    if billing == "subscription":
+        basis = "list_equivalent" if listed is not None else "unknown"
+        cost = _money(listed, currency)
+    elif reported is not None:
+        basis = "reported" if billing == "api" else "unclassified"
+        cost = _money(reported.amount, reported.currency[:NAME_LIMIT])
+    elif listed is not None:
+        basis, cost = "computed", _money(listed, currency)
+    else:
+        basis, cost = "unknown", None
+    made: dict[str, Any] = {
+        "provider": parsed.provider[:NAME_LIMIT],
+        "model": name,
+        **tokens,
+        "wall_seconds": parsed.wall_seconds if parsed.wall_seconds is not None else wall_seconds,
+        "billing": billing,
+        "cost": {
+            "amount": cost["amount"] if cost else None,
+            "currency": cost["currency"] if cost else None,
+            "basis": basis,
+        },
+        "list_equivalent": _money(listed, currency),
+        "source": "reported" if basis in ("reported", "unclassified") else "computed",
+    }
+    if bound is not None and bound != parsed.billing:
+        made["parser_billing"] = parsed.billing
+    if reported is not None and basis not in ("reported", "unclassified"):
+        made["reported_cost"] = _money(reported.amount, reported.currency[:NAME_LIMIT])
+    if price is not None:
+        made["price_version"] = table.version[:NAME_LIMIT]
+        made["price_as_of"] = price.as_of[:NAME_LIMIT]
+    return made
+
+
+def _add(into: dict[str, Decimal], money: Any) -> None:
+    if isinstance(money, Mapping) and isinstance(money.get("amount"), int | float):
+        currency = str(money.get("currency"))
+        into[currency] = into.get(currency, Decimal(0)) + Decimal(str(money["amount"]))
+
+
+def totals(records: Iterable[Mapping[str, Any] | None]) -> dict[str, dict[str, Decimal]]:
+    """The money lines of a set of stays' records, by currency, never merged (SY-DEC-029 (2)):
+
+    - `billed`: the `cost` of stays classified `api` (basis `reported` or `computed`);
+    - `list_equivalent`: every priced stay's `list_equivalent` (what a budget is charged);
+    - `unclassified`: reported costs whose billing is unknown, in neither line above.
+
+    A stay with no record (None) adds nothing: it is not a stay of zero cost."""
+    lines: dict[str, dict[str, Decimal]] = {"billed": {}, "list_equivalent": {}, "unclassified": {}}
+    for usage in records:
+        if not usage:
+            continue
+        cost = usage.get("cost") or {}
+        basis = cost.get("basis") if isinstance(cost, Mapping) else None
+        if usage.get("billing") == "api" and basis in ("reported", "computed"):
+            _add(lines["billed"], cost)
+        elif basis == "unclassified":
+            _add(lines["unclassified"], cost)
+        _add(lines["list_equivalent"], usage.get("list_equivalent"))
+    return lines

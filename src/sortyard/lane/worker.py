@@ -86,6 +86,8 @@ BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
+# The most bytes of a result's usage record that are taken into the stay's detail (SY-DEC-029).
+USAGE_LIMIT = 1500
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
@@ -490,6 +492,9 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
+    usage = result.get("usage")  # the stay's usage (SY-DEC-029), for its run's detail
+    if isinstance(usage, Mapping) and len(json.dumps(usage)) <= USAGE_LIMIT:
+        detail["usage"] = dict(usage)
     return {"outcome": result["outcome"], "detail": detail}
 
 
@@ -637,7 +642,11 @@ class Launcher:
 
         # The brief carries the argv of the Job that is there, whichever call made it.
         def text(held: Mapping[str, Any]) -> str:
-            return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
+            kept = _kept(held) or chosen
+            # The provider names the usage parser, the model is the one when the output names
+            # none (SY-DEC-029): the choice of the Job that is there, like its argv.
+            named = {key: kept[key] for key in ("provider", "model") if kept.get(key)}
+            return json.dumps({**made, **named, "agent": kept.get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
 
