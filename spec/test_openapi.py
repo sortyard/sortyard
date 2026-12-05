@@ -10,21 +10,27 @@ import json
 import os
 import pathlib
 import re
+import importlib.util
 import shutil
 import subprocess
+import sys
 import unittest
 
 SPEC = pathlib.Path(__file__).resolve().parent
 API = SPEC / "openapi.json"
 MATRIX = SPEC / "PERMISSIONS.md"
 NOTES = SPEC / "NOTES.md"
+# The runtime permission matrix: the operations the API service routes (SY-DEC-036 item 11).
+RUNTIME_MATRIX = SPEC.parent / "src" / "sortyard" / "api" / "permissions.py"
+DESIGN = "design"
 
 HUMAN_ROLES = ["admin", "operator", "viewer", "filer"]          # RoleBinding roles of operators (§3.9)
 AGENT_ROLES = ["conductor", "build-worker", "sensor", "grooming-agent"]  # §7 service accounts
 ROLES = HUMAN_ROLES + AGENT_ROLES
 SCHEME_FOR = {**{r: "operatorSession" for r in HUMAN_ROLES},
               **{r: "serviceAccountToken" for r in AGENT_ROLES}}
-METHODS = {"get", "put", "post", "patch", "delete"}
+# Every operation method of an OpenAPI 3.1 Path Item Object.
+METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 # The MCP tools §7 names, each of which must be an operation.
 MCP_TOOLS_NAMED_IN_DESIGN = {
     "create_task", "claim_context_packet", "submit_stage_result", "file_finding", "run_eval",
@@ -41,6 +47,19 @@ def operations(api):
         for method, op in item.items():
             if method in METHODS:
                 yield path, method, op
+
+
+def implemented_operations():
+    """The operationIds of the runtime permission matrix, loaded from its file alone (it needs
+    only the standard library), so this test runs without the package installed."""
+    module_spec = importlib.util.spec_from_file_location("_sortyard_permissions", RUNTIME_MATRIX)
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = module
+    try:
+        module_spec.loader.exec_module(module)
+    finally:
+        del sys.modules[module_spec.name]
+    return set(module.OPERATIONS)
 
 
 def walk(node, key):
@@ -93,6 +112,26 @@ class SpecStructureTest(unittest.TestCase):
                     # getSession: every role may, nothing to forbid. renewSession: filer only,
                     # and every other role is 403 by the matrix.
                     self.assertIn("403", op["responses"])
+
+    def test_every_operation_is_implemented_or_marked_design(self):
+        # SY-DEC-036 item 11: the spec declares no operation silently. Each is routed by the
+        # runtime permission matrix or carries x-sortyard-status: design, never both.
+        implemented = implemented_operations()
+        declared = {op["operationId"]: op.get("x-sortyard-status") for _, _, op in self.ops}
+        for op_id, status in declared.items():
+            with self.subTest(op=op_id):
+                self.assertIn(status, (None, DESIGN), "x-sortyard-status is design or absent")
+        neither = sorted(i for i, s in declared.items() if s is None and i not in implemented)
+        both = sorted(i for i, s in declared.items() if s == DESIGN and i in implemented)
+        undeclared = sorted(implemented - set(declared))
+        # Each offending operation is named in full, however many there are (no truncated diff).
+        problems = [f"{label}: {', '.join(ids)}" for label, ids in (
+            ("declared, not implemented, and not marked design", neither),
+            ("marked design, but the permission matrix implements it", both),
+            ("implemented, but not an operation of the spec", undeclared),
+        ) if ids]
+        if problems:
+            self.fail("\n".join(problems))
 
     def test_every_domain_schema_is_served(self):
         # Resource shapes are the frozen §3 schemas, referenced, never re-declared. Embedded
@@ -295,9 +334,11 @@ class PermissionMatrixTest(unittest.TestCase):
                 header = cells
             elif header and line.startswith("| `") and len(cells) == len(header):
                 op_id = cells[0].strip("`")
-                rows[op_id] = {header[i] for i, c in enumerate(cells) if c == "✓"}
+                status = cells[header.index("Status")]
+                rows[op_id] = (status, {header[i] for i, c in enumerate(cells) if c == "✓"})
         self.assertEqual(header[-len(ROLES):], ROLES)
-        expected = {op["operationId"]: set(op["x-sortyard-roles"])
+        expected = {op["operationId"]: (op.get("x-sortyard-status", "implemented"),
+                                        set(op["x-sortyard-roles"]))
                     for _, _, op in operations(self.api)}
         self.assertEqual(rows, expected)
 
