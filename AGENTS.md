@@ -300,10 +300,15 @@ Worked example (a first change): make `/v1/info` report something new.
 Read these before you trust a green run.
 
 - `/readyz` checks that a Postgres answers, not that the API can log in (goldfish GF1-07).
-- Operator tokens are an interim credential (`sortyard-api --issue-operator-token`) until
-  OIDC sessions land (the adapter boundary, `src/sortyard/auth/`, exists; no API route uses it
-  yet, and the chart sets no `SORTYARD_AUTH_*`), and so is the way a deployment gets its first operator
-  (`sortyard-api --bootstrap`). The bootstrap creates and never changes or removes: an object
+- People sign in to the console through the auth adapter (`src/sortyard/api/signin.py`,
+  chart `kernel.auth`; README "Signing in to the console"), and the API takes their session
+  cookie, but human operator tokens are still accepted everywhere until the session cutover
+  (SY-DEC-028 build entry 8), and operator tokens carry no `--on-behalf-of` attribution yet.
+  The way a deployment gets its first operator (`sortyard-api --bootstrap`) is interim too.
+- The replica runs with browser sign-in off: it has no fake identity provider (the OIDC
+  adapter needs an https issuer, which a fake in the replica would have to serve with its own
+  certificate). The full flow is tested in process against a real-HTTP local issuer
+  (`tests/test_browser_sign_in.py`), not on a deployed origin. The bootstrap creates and never changes or removes: an object
   that differs from the file is refused, and is changed through the API.
 - The chart deploys the API, the engine server, the kernel service and the red-main observer.
   The four other services are stubs with no Deployment.

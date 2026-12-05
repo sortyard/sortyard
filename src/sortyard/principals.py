@@ -694,6 +694,218 @@ def _unexpired(conn: Conn, invite_id: str) -> None:
         raise store.forbidden("the invite has expired", "invite_expired")
 
 
+# --- the first owner (SY-DEC-028 (4).3, build entry 6's claim) -----------------------------
+
+CLAIM_PREFIX = "syc_"
+CLAIM_TTL = dt.timedelta(hours=24)
+CLAIM_TTL_MAX = dt.timedelta(days=7)
+#: Presentations by a sign-in that does not match the declaration, before the claim is spent.
+CLAIM_ATTEMPTS = 5
+#: Who declares a first owner: the operator running ``sortyard-api --declare-owner`` in the
+#: installation (with the database's own credentials), recorded as the system.
+DECLARER = {"kind": "system", "id": "sortyard-api-declare-owner"}
+
+
+@dataclass(frozen=True)
+class OwnerClaim:
+    id: str
+    workspace_id: str
+    expires_at: dt.datetime
+    #: Given once, to the operator, for the declared human; only its SHA-256 is stored.
+    code: str = field(default="", repr=False)
+
+
+@_atomic
+def declare_owner(
+    conn: Conn,
+    workspace_id: str,
+    issuer: str,
+    *,
+    email: str | None = None,
+    subject: str | None = None,
+    ttl: dt.timedelta = CLAIM_TTL,
+) -> OwnerClaim:
+    """Declare the first owner of a workspace that has none: an issuer and a verified email or
+    an expected subject, and a single-use claim code for that human. The declared human holds
+    nothing until they sign in and present the code (`redeem_owner_claim`). A new declaration
+    replaces an earlier unredeemed one of the same workspace."""
+    issuer, email, subject = issuer.strip(), (email or "").strip(), (subject or "").strip()
+    if not issuer:
+        raise store.unprocessable("a first owner is declared with the issuer they sign in at")
+    if not email and not subject:
+        raise store.unprocessable("a first owner is declared by a verified email or a subject")
+    if not dt.timedelta(0) < ttl <= CLAIM_TTL_MAX:
+        raise store.unprocessable(f"a claim lives more than 0 and at most {CLAIM_TTL_MAX}")
+    found = conn.execute(
+        "SELECT 1 FROM sortyard.workspace WHERE id = %s", [workspace_id]
+    ).fetchone()
+    if found is None:
+        raise store.not_found("workspace", workspace_id)
+    if _owners(conn, workspace_id):
+        raise store.conflict(
+            f"workspace {workspace_id!r} already has an owner: invite further people instead",
+            "owner_exists",
+        )
+    conn.execute(
+        "DELETE FROM sortyard.owner_claim WHERE workspace_id = %s AND redeemed_at IS NULL",
+        [workspace_id],
+    )
+    code = CLAIM_PREFIX + secrets.token_urlsafe(32)
+    claim_id = f"owner-claim-{uuid.uuid4().hex}"
+    row = conn.execute(
+        "INSERT INTO sortyard.owner_claim"
+        " (id, workspace_id, issuer, email, subject, code_sha256, expires_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, now() + %s) RETURNING expires_at",
+        [claim_id, workspace_id, issuer, email.lower() or None, subject or None,
+         _sha256(code), ttl],
+    ).fetchone()  # fmt: skip
+    assert row is not None
+    store.record(
+        conn,
+        workspace_id,
+        DECLARER,
+        "owner_claim",
+        claim_id,
+        action="create",
+        transition="owner.declared",
+        before=None,
+        after={
+            "id": claim_id,
+            "issuer": issuer,
+            "email": email.lower() or None,
+            "subject": subject or None,
+            "expires_at": _iso(row[0]),
+        },
+        channel="system",
+    )
+    return OwnerClaim(claim_id, workspace_id, row[0], code)
+
+
+def _first_owner_lock(conn: Conn, workspace_id: str) -> None:
+    """A transaction-scoped lock on the workspace's first-owner bootstrap (re-entrant)."""
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        ["sortyard.first_owner:" + workspace_id],
+    )
+
+
+def _owners(conn: Conn, workspace_id: str) -> list[str]:
+    """The workspace's owners, their rows locked until the transaction ends. A workspace-level
+    lock is taken first and held as long: with no owner there is no row to lock, so two first-
+    owner declarations or claims of one workspace would otherwise both see none."""
+    _first_owner_lock(conn, workspace_id)
+    rows = conn.execute(
+        "SELECT principal_id FROM sortyard.workspace_member"
+        " WHERE workspace_id = %s AND role = 'owner' FOR UPDATE",
+        [workspace_id],
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _matches(claim: Any, assertion: Assertion) -> bool:
+    """The sign-in is the declared human's: the declared issuer, and the declared subject if
+    one was declared, else the declared email asserted as verified. Display name and an
+    unverified email are hints only, never matched."""
+    issuer, email, subject = claim
+    who = assertion.principal
+    if who.issuer != issuer:
+        return False
+    if subject is not None:
+        return bool(who.subject == subject)
+    return bool(
+        who.email_verified is True
+        and isinstance(who.email, str)
+        and who.email.strip().lower() == email
+    )
+
+
+class _Undo(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
+def redeem_owner_claim(
+    conn: Conn,
+    workspace_id: str,
+    code: str,
+    assertion: Assertion,
+    now: dt.datetime | None = None,
+) -> Member | str:
+    """`redeem_owner_claim_by_hash` with the code itself."""
+    return redeem_owner_claim_by_hash(conn, workspace_id, _sha256(code), assertion, now)
+
+
+def redeem_owner_claim_by_hash(
+    conn: Conn,
+    workspace_id: str,
+    code_sha256: str,
+    assertion: Assertion,
+    now: dt.datetime | None = None,
+) -> Member | str:
+    """Make the signed-in human of ``assertion`` (second factor asserted, or refused by core)
+    the first owner of ``workspace_id``, if they hold its claim code (given by its SHA-256: the
+    browser sign-in keeps only that between its start and its callback) and match its declaration.
+    Answers the new owner, or the reason it was refused: ``claim_invalid`` (no such claim
+    here), ``claim_used``, ``claim_expired``, ``claim_spent`` (too many mismatched
+    presentations), ``claim_mismatch`` (another account or issuer; counted as an attempt) or
+    ``owner_exists``. A refusal grants nothing; a mismatch's attempt is written in the caller's
+    transaction, which it is expected to commit (so the reason is answered, not raised)."""
+    _accepted(assertion, now)
+    # The workspace's first-owner lock before the claim's row, in the order a declaration
+    # takes them (`_owners`, then the earlier claims it deletes): no deadlock between the two.
+    _first_owner_lock(conn, workspace_id)
+    row = conn.execute(
+        "SELECT id, issuer, email, subject, attempts, redeemed_at,"
+        " expires_at <= clock_timestamp() FROM sortyard.owner_claim"
+        " WHERE code_sha256 = %s AND workspace_id = %s FOR UPDATE",
+        [code_sha256, workspace_id],
+    ).fetchone()
+    if row is None:
+        return "claim_invalid"
+    claim_id, issuer, email, subject, attempts, redeemed_at, expired = row
+    if redeemed_at is not None:
+        return "claim_used"
+    if expired:
+        return "claim_expired"
+    if attempts >= CLAIM_ATTEMPTS:
+        return "claim_spent"
+    if not _matches((issuer, email, subject), assertion):
+        conn.execute(
+            "UPDATE sortyard.owner_claim SET attempts = attempts + 1 WHERE id = %s", [claim_id]
+        )
+        return "claim_mismatch"
+    try:
+        with conn.transaction():
+            if _owners(conn, workspace_id):
+                raise _Undo("owner_exists")
+            who = assertion.principal
+            principal_id = ensure_principal(
+                conn, who.issuer, who.subject, who.display_name, who.email
+            )
+            made = add_member(conn, workspace_id, principal_id, OWNER, actor=_actor(principal_id))
+            used = conn.execute(
+                "UPDATE sortyard.owner_claim SET redeemed_at = clock_timestamp(),"
+                " redeemed_by = %s WHERE id = %s AND expires_at > clock_timestamp() RETURNING 1",
+                [principal_id, claim_id],
+            ).fetchone()
+            if used is None:
+                raise _Undo("claim_expired")
+            store.record(
+                conn,
+                workspace_id,
+                _actor(principal_id),
+                "owner_claim",
+                claim_id,
+                action="update",
+                transition="owner.claimed",
+                before={"id": claim_id, "redeemed": False},
+                after={"id": claim_id, "redeemed": True, "principal_id": principal_id},
+            )
+            return made
+    except _Undo as undo:
+        return undo.reason
+
+
 # --- acting identities --------------------------------------------------------------------
 
 
@@ -867,6 +1079,13 @@ def start_session(
 
 @_atomic
 def authenticate_session(conn: Conn, token: str) -> Member | None:
+    """The member a session token stands for now, or None (`live_session`)."""
+    found = live_session(conn, token)
+    return None if found is None else found.member
+
+
+@_atomic
+def live_session(conn: Conn, token: str) -> Session | None:
     """The member a session token stands for now, or None: unknown, expired, revoked, or its
     principal no longer a member. The role is read at each check, never cached in the token.
     The session and membership rows are read locked, so as stored now, not as a snapshot: under
@@ -876,7 +1095,7 @@ def authenticate_session(conn: Conn, token: str) -> Member | None:
     transaction's start (now()) nor by a clock read before waiting on a lock: a check begun
     before the deadline that waits past it finds the session expired."""
     row = conn.execute(
-        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at"
+        "SELECT m.principal_id, m.workspace_id, m.role, m.project_scope, s.expires_at, s.id"
         " FROM sortyard.principal_session s JOIN sortyard.workspace_member m"
         " ON m.workspace_id = s.workspace_id AND m.principal_id = s.principal_id"
         " WHERE s.token_sha256 = %s AND s.revoked_at IS NULL"
@@ -887,7 +1106,9 @@ def authenticate_session(conn: Conn, token: str) -> Member | None:
         return None
     live = conn.execute("SELECT %s > clock_timestamp()", [row[4]]).fetchone()
     assert live is not None
-    return Member(row[0], row[1], row[2], row[3]) if live[0] else None
+    if not live[0]:
+        return None
+    return Session(row[5], Member(row[0], row[1], row[2], row[3]), row[4])
 
 
 def revoke_session(conn: Conn, token: str) -> bool:

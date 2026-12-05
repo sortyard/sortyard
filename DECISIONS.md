@@ -1492,6 +1492,20 @@ open points; this record does not settle it.
    per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
    to principals and project scopes.
 
+**Applied ahead of entries 6 and 8 (2026-12-05, owner intent I107: console sign-in through the
+identity provider).** `sy-console-oidc-signin` builds the browser half: `/v1/auth/start`,
+`/v1/auth/callback` and `/v1/auth/sign-out` (`src/sortyard/api/signin.py`), the session held
+as an HttpOnly SameSite=Strict cookie and accepted by the API beside bearer tokens, and the
+console's "Sign in with <provider>" with the token field behind a break-glass link. From entry
+6 it builds the first-owner claim (`sortyard-api --declare-owner`, migration 0018), settling
+these open points for now: a claim declares an issuer and a subject or a verified email; a
+declared subject must match exactly, else the email must be asserted verified and equal (case
+folded); five mismatched presentations spend the code; a code lives 24 hours by default, at
+most 7 days. From entry 8 it settles, for now, how a session acts on the §7 matrix: owner and
+admin as `admin`, `role=member` as `operator`, viewer as `viewer`, the member's project scope
+as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator tokens, the
+`break_glass` flag and `sortyard auth whoami` (6); refusing ordinary human operator tokens (8).
+
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
 - **Context:** SORTYARD item `sy-spend-design-33` (design; origin: owner intent I99, Sortyard's
