@@ -314,6 +314,19 @@ def test_a_long_review_is_cut_to_fit_the_termination_message() -> None:
     assert all(len(finding["text"]) <= entry.TEXT_LIMIT for finding in result["findings"])
 
 
+def test_a_full_reviews_finding_keeps_an_explicit_kind_of_other() -> None:
+    """A finding the reviewer marks `other` keeps that kind in the result, as a blocking one keeps
+    its own, so the reviewing stay's verdict says it; a kind the protocol has not is dropped."""
+    findings = [
+        {"key": "style", "text": "naming", "kind": "other"},
+        {"key": "leak", "text": "a token is logged", "kind": "security"},
+        {"key": "odd", "text": "an odd kind", "kind": "cosmetic"},
+    ]
+    answer = "prose\n" + json.dumps({"verdict": "findings", "findings": findings})
+    result = entry._verdict(answer, "a" * 40, None, True)
+    assert [f.get("kind") for f in result["findings"]] == ["other", "security", None]
+
+
 def test_a_failing_agent_is_a_failed_result_and_nothing_is_pushed(tmp_path: pathlib.Path) -> None:
     """An agent command that exits non-zero, or cannot be started, gives a failed result and
     pushes nothing."""
@@ -2864,7 +2877,8 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
         "new": [
             {"key": "leak", "text": "a token is logged", "kind": "security"},
             {"key": "edge-case", "text": "an edge"},
-            {"key": "style", "text": "naming"},
+            # An explicit kind of other is kept, so the verdict the stay keeps says it too.
+            {"key": "style", "text": "naming", "kind": "other"},
         ],
         # Redacted, its evidence goes with it, so the verify stay keeps its verdict.
         "evidence": ["pytest: 3 passed"],

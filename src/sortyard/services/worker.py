@@ -155,6 +155,8 @@ TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # finding that block a verify round (SY-DEC-024).
 FIXED_LIMIT, NEW_SHARE, VERIFY_FRAME = 1000, 300, 200
 BLOCKING = ("security", "data-loss")
+# The kinds a finding of the answer may say: a blocking one, or `other` (it blocks nothing).
+KINDS = (*BLOCKING, "other")
 FAILED = "failed"
 # The exit status of an agent command whose model account is out of capacity (EX_TEMPFAIL).
 CAPACITY_STATUS = "75"
@@ -1362,14 +1364,15 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 
 def _finding(finding: Any, limit: int) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
-    `limit` characters, and its kind when that is one that blocks a verify round."""
+    `limit` characters, and its kind when it says one the protocol has: one that blocks a verify
+    round, or `other` (an ordinary finding the reviewer marked so, which the verdict keeps)."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
     slug = _key_slug(key) if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": _no_surrogates(masked(text).strip()[:limit])}
-    if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
+    if isinstance(finding, Mapping) and finding.get("kind") in KINDS:
         kept["kind"] = finding["kind"]
     return kept
 
@@ -1393,7 +1396,7 @@ def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str
     still findings: they are not lost to a failed Job."""
     if redacted:
         return found
-    blocking = [f for f in found if "kind" in f]
+    blocking = [f for f in found if f.get("kind") in BLOCKING]
     ordinary = len(found) - len(blocking)
     summary = [
         *(
@@ -1479,12 +1482,12 @@ def _verified(
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
     said = [_finding(f, TEXT_LIMIT) for f in new]
-    hidden = 0 if redacted else sum("kind" in f for f in said)  # blocking ones withheld
-    found = sorted(_withheld(said, redacted), key=lambda f: "kind" not in f)
+    hidden = 0 if redacted else sum(f.get("kind") in BLOCKING for f in said)  # withheld
+    found = sorted(_withheld(said, redacted), key=lambda f: f.get("kind") not in BLOCKING)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
-    blocking = sum("kind" in finding for finding in found)
+    blocking = sum(finding.get("kind") in BLOCKING for finding in found)
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": found[:slots]}
     if blocking > slots:
         result["dropped"] = blocking - slots + 1
@@ -1492,7 +1495,7 @@ def _verified(
         result["new"][-1] = {"key": "more-blocking-findings", "text": more, "kind": "security"}
     if hidden:  # withheld blocking findings are not the record: the next review is a full one
         result["dropped"] = max(result.get("dropped", 0), hidden)
-    ordinary = sum("kind" not in finding for finding in result["new"])
+    ordinary = sum(finding.get("kind") not in BLOCKING for finding in result["new"])
     result["noticed_dropped"] = len(found) - blocking - ordinary
     every = len(bits) == len(recorded) and "0" not in bits
     outcome = {"outcome": "approved" if every and not blocking else "findings", **result}
