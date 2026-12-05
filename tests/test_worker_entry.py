@@ -23,6 +23,7 @@ import io
 import json
 import os
 import pathlib
+import socket
 import string
 import subprocess
 import sys
@@ -1132,10 +1133,13 @@ def test_the_log_keeps_no_stream_of_a_process_that_has_ended(tmp_path: pathlib.P
 
     log._put = _put  # type: ignore[method-assign]
     command = (
-        "import subprocess, sys\n"
+        "import subprocess, sys, time\n"
         "for n in range(12):\n"
         "    subprocess.run([sys.executable, '-c', "
         "f'import sys; sys.stderr.write(\"step {n} SECRET-VALUE-\")'])\n"
+        # The reader keeps up: a process is ended once all that is queued is read, so one
+        # seen gone while every later piece is still queued ends only with them.
+        "    time.sleep(0.1)\n"
         "sys.stderr.write('done\\n')\n"
     )
     code, *_ = entry._run([sys.executable, "-c", command], "", tmp_path, dict(os.environ), log)
@@ -1146,6 +1150,40 @@ def test_the_log_keeps_no_stream_of_a_process_that_has_ended(tmp_path: pathlib.P
     before = printed.text.partition("done\n")[0]
     assert all(f"step {n} " in before for n in range(12)), printed.text
     assert before.count("SECRET-VALUE-") >= 11 and printed.text.count("SECRET-VALUE-") == 12
+
+
+def test_an_ended_writer_s_stream_ends_only_once_what_it_left_queued_is_read() -> None:
+    """A piece already read when a new writer is seen counts before what is still queued: an
+    exited process's stream is not ended (its held back end written plain) while what it wrote
+    last is still on the socket (SY-REVIEW-VERDICT-RECORDED)."""
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    events: list[tuple[str, bytes]] = []
+
+    class _Recorded:
+        def __init__(self) -> None:
+            self.name = f"s{len(streams)}"
+            streams.append(self)
+
+        def write(self, data: bytes) -> None:
+            events.append((self.name, data))
+
+        def flush(self) -> None:
+            pass
+
+        def end(self) -> None:
+            events.append((self.name, b"<end>"))
+
+    streams: list[_Recorded] = []
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with ours, theirs:
+        writers = entry._Writers(_Recorded, ours)
+        writers.write((gone.pid,), b"first SECRET-")
+        theirs.sendall(b"VALUE")  # still queued: the ended writer's last piece
+        writers.write((1,), b"a new writer, longer than it")  # read before it, from the socket
+        assert (streams[0].name, b"<end>") not in events, events
+        writers.write((gone.pid,), ours.recv(64))
+    assert events[-2:] == [("s0", b"VALUE"), ("s0", b"<end>")], events
 
 
 def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_read() -> None:

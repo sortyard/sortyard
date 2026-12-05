@@ -1951,11 +1951,14 @@ class _Writers:
         self._read = 0
 
     def write(self, writer: tuple[int, ...], data: bytes) -> None:
+        # Counted first: this piece is already off the socket, so what is queued, read when a
+        # writer is seen gone, holds none of it; marked without it, an ended writer's stream
+        # would be ended this many bytes before the rest of what it wrote is read.
+        self._read += len(data)
         if writer not in self.streams:
             self._look()  # a new writer: the ones before may have ended
             self.streams[writer] = self._make()
         self.streams[writer].write(data)
-        self._read += len(data)
         for ended, mark in list(self._ending.items()):
             if self._read >= mark:
                 del self._ending[ended]
