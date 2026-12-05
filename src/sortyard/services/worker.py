@@ -1965,14 +1965,23 @@ class _Log:
         view, starts, _ = _percent_plain(text)
         if view == text or "\\" not in view:
             return len(text)
-        plain, plain_starts, _ = _unescaped(view)
-        begun = _escape_begun(view, plain_starts)
-        before = plain_starts.index(begun)
-        return min(
-            starts[begun],
-            starts[plain_starts[self._started(plain)]],
-            starts[plain_starts[self._started(plain[:before])]],
-        )
+        cut = len(text)
+        # A percent escape begun at the end (`%5C%`, `%5Cu00%3`) is still to be decoded: the
+        # view is read again without it, so a JSON escape it may complete (`\%2F` read as `\/`)
+        # holds back what before it could start a secret, as one wholly come does.
+        percent = _percent_begun(view)
+        for read in dict.fromkeys((len(view), len(view) if percent is None else percent)):
+            plain, plain_starts, _ = _unescaped(view[:read])
+            begun = _escape_begun(view[:read], plain_starts)
+            before = plain_starts.index(begun)
+            cut = min(
+                cut,
+                starts[read],
+                starts[begun],
+                starts[plain_starts[self._started(plain)]],
+                starts[plain_starts[self._started(plain[:before])]],
+            )
+        return cut
 
     def _started(self, text: str) -> int:
         """Where the end of `text` that could be the start of a secret begins: for each form,

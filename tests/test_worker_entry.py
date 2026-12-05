@@ -2239,6 +2239,8 @@ def test_a_secret_json_escaped_and_then_percent_encoded_is_redacted() -> None:
         "pass/word %5Cu0053ECRET",
         "%5Cu0070ass%5C/word%20%5cu0053ECRET",
         "pass%2Fword%20%5Cu0053%5Cu0045CRET",
+        "%5Cu0070ass%5C%2Fword%20%5Cu0053%5Cu0045CRET",
+        "pass/word %5Cu00%35%33ECRET",
     ):
         assert entry.redact(f"x {shown} y", [secret]) == "x *** y", shown
         for step in (1, 2, 5, len(shown) + 4):
@@ -2250,6 +2252,17 @@ def test_a_secret_json_escaped_and_then_percent_encoded_is_redacted() -> None:
                 stream.write(data[at : at + step])
             log.close()
             assert printed.text == "x *** y\n", (shown, step, printed.text)
+        # Split in two at each place: a percent escape begun at a piece's end inside a JSON
+        # escape (`%5C%` of `%5C%2F`, `\/`) never lets what before it starts the secret out.
+        data = f"x {shown} y\n".encode()
+        for at in range(len(data) + 1):
+            printed = _Printed()
+            log = entry._Log([secret], True, printed)
+            stream = log.stream()
+            stream.write(data[:at])
+            stream.write(data[at:])
+            log.close()
+            assert printed.text == "x *** y\n", (shown, at, printed.text)
 
 
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
