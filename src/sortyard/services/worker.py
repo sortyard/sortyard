@@ -424,9 +424,19 @@ def redact(text: str, values: Sequence[str], mark: str = "***") -> str:
     return text
 
 
+@functools.lru_cache(maxsize=16)
+def _forms_of(values: tuple[str, ...]) -> tuple[str, ...]:
+    """Every one of `values`' `_encodings`, each once: made once for a set of secrets, not again
+    for each string of the answer, entry of a list or pass of `redact` that searches for them
+    (an answer of many short strings would otherwise spend its time encoding the same secrets).
+    The few sets an answer is redacted with (its secrets, and those with other line ends,
+    `_redact_adjacent`) are kept; the secrets are in the worker's memory while it runs anyway."""
+    return tuple(dict.fromkeys(form for value in values for form in _encodings(value)))
+
+
 def _secret_spans(text: str, values: Sequence[str]) -> list[tuple[int, int]]:
     """Where in `text` one of `values` is, in any of its `_encodings` (`redact`)."""
-    forms = [form for value in values for form in _encodings(value)]
+    forms = _forms_of(tuple(values))
     if not forms:
         return []
     spans = _spans(text, forms)
@@ -1124,7 +1134,7 @@ def _after_cut(answer: str, values: Sequence[str]) -> str:
     for a character the cut split. It is kept from the first line that starts after them: the
     line the cut (or that trim) began inside is no line the agent wrote, and the end of a line
     read as a whole one could parse as an answer the agent never gave."""
-    forms = [form for value in values for form in _encodings(value)]
+    forms = _forms_of(tuple(values))
     start = ESCAPED_WIDEST * max((len(form) for form in forms), default=0) + 1
     end = answer.find("\n", start - 1)
     return "" if end < 0 else answer[end + 1 :]

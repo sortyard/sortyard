@@ -1796,6 +1796,36 @@ def test_a_secret_spanning_adjacent_evidence_entries_is_redacted_whole() -> None
         assert result["outcome"] == "approved", result
 
 
+def test_redacting_an_answer_encodes_each_secret_once_not_per_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An approve of many evidence entries is redacted with each secret's encodings made once
+    for the answer, not again for every string, list pass and mask pass: otherwise an answer
+    of many short entries spends its time encoding the same secrets over and over."""
+    calls: list[str] = []
+    encodings = entry._encodings
+
+    def counted(value: str) -> list[str]:
+        calls.append(value)
+        return encodings(value)
+
+    monkeypatch.setattr(entry, "_encodings", counted)
+    entry._forms_of.cache_clear()
+    hidden = [f"secret-value-{n:02d}" for n in range(20)]
+    said = {
+        "verdict": "approve",
+        "checked": [f"file {n}" for n in range(50)],
+        "evidence": [f"ran check {n} secret-value-03" for n in range(50)],
+    }
+    answer = entry.redact_answer(json.dumps(said), hidden)
+    kept = entry._last_said(answer)
+    assert kept["evidence"][0] == "ran check 0 ***", kept
+    assert all("secret-value" not in item for item in kept["evidence"] + kept["checked"])
+    # Once for the secrets as given, once more for those with other line ends.
+    assert len(calls) <= 2 * len(hidden), len(calls)
+    entry._forms_of.cache_clear()
+
+
 def test_a_mask_that_spells_a_secret_with_the_text_around_it_is_redacted_too() -> None:
     """Two secrets masked in one string leave the mark and the text between them, which can be
     a third secret: it is redacted as well, in evidence and in every other string of the
