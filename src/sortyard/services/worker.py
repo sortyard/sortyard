@@ -234,7 +234,7 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
 def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> dict[str, Any]:
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
     keys of the recorded findings (a verify round's brief names them) it is a verify result."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         verdict = json.loads(lines[-1]) if lines else None
     except ValueError:
@@ -350,7 +350,7 @@ def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) ->
 def _capacity(answer: str, head: str) -> dict[str, Any]:
     """The capacity result in the answer of an agent that exited `CAPACITY_STATUS`, or
     `WorkerError` when its last line is not the capacity line."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
     except ValueError:
@@ -725,7 +725,7 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
 def _stuck(answer: str) -> str:
     """The reason of a fix whose answer ends with `{"outcome":"stuck","reason":"..."}`, else
     "" (SY-DEC-034)."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
     except ValueError:
@@ -796,13 +796,20 @@ def _answered(answer: str) -> str:
         return said if isinstance(said, str) else answer
     if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
         return answer
-    for line in reversed(lines):  # Codex exec --json: its last agent message
+    # Codex exec --json: the last agent message of its final turn. An earlier turn's message
+    # is never the answer: a final turn with none has answered nothing ("").
+    for index in range(len(lines) - 1, -1, -1):
         try:
-            event = json.loads(line)
+            event = json.loads(lines[index])
         except (ValueError, RecursionError):
             continue
         if not isinstance(event, Mapping):
             continue
+        kind = event.get("type")
+        if kind in ("turn.started", "thread.started") or (
+            kind in ("turn.completed", "turn.failed") and index < len(lines) - 1
+        ):
+            return ""  # the final turn's start, or an earlier turn's end: no answer in it
         item = event.get("item")
         if (
             event.get("type") == "item.completed"
@@ -811,7 +818,7 @@ def _answered(answer: str) -> str:
             and isinstance(item.get("text"), str)
         ):
             return str(item["text"])
-    return answer
+    return ""
 
 
 def _with_usage(
@@ -825,10 +832,14 @@ def _with_usage(
     and the result still fits the termination message with it; else `result` as it is. Usage is
     evidence, not the outcome: nothing here fails the result."""
     from sortyard.usage.capture import capture
+    from sortyard.usage.discovery import named_by
 
+    # A lane's `agents` command has no provider: the CLI it runs, when a parser reads it.
+    agents = brief.get("agent")
+    named = named_by([str(part) for part in agents]) if isinstance(agents, list) else None
     model = brief.get("model")
     usage = capture(
-        str(brief.get("provider") or ""),
+        str(brief.get("provider") or named or ""),
         answer,
         int(status) if status.lstrip("-").isdigit() else -1,
         model=str(model) if isinstance(model, str) else None,

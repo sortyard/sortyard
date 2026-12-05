@@ -469,3 +469,41 @@ def test_a_review_whose_verdict_cannot_be_read_fails_keeping_its_usage(
     assert result["outcome"] == worker.FAILED
     assert result["reason"].startswith("WorkerError: ")
     assert result["usage"]["output_tokens"] == 20
+
+
+def test_a_codex_final_turn_with_no_agent_message_answers_nothing_not_an_earlier_turns() -> None:
+    """The verdict is the final turn's: an earlier turn's approval is never read as it."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    message = {"type": "item.completed", "item": {"type": "agent_message", "text": approve}}
+    done = {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}
+    lines = [{"type": "turn.started"}, message, done, {"type": "turn.started"}, done]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    with pytest.raises(worker.WorkerError):
+        worker._verdict(worker._answered(output), HEAD)
+    # With no turn.started between them, an earlier turn's end bounds the final turn too.
+    output = "\n".join(json.dumps(line) for line in [message, done, done])
+    assert worker._answered(output) == ""
+    # The final turn's own message is the answer.
+    output = "\n".join(json.dumps(line) for line in [{"type": "turn.started"}, message, done])
+    assert worker._verdict(worker._answered(output), HEAD)["outcome"] == "approved"
+
+
+def test_a_verdict_or_stuck_line_holding_a_unicode_line_separator_is_read_whole() -> None:
+    verdict = {"verdict": "approve", "checked": ["a\u2028b"], "evidence": ["pytest:\u2029ok"]}
+    said = "reviewed\n" + json.dumps(verdict, ensure_ascii=False)
+    assert worker._verdict(said, HEAD) == {"outcome": "approved", "head": HEAD}
+    stuck = json.dumps({"outcome": "stuck", "reason": "why\u2028not"}, ensure_ascii=False)
+    assert worker._stuck("done\n" + stuck) == "why\u2028not"
+
+
+def test_an_agents_command_running_a_cli_a_parser_reads_has_its_usage() -> None:
+    """A lane's `agents` command carries no provider in its brief: the program it runs names
+    the parser when one is named so, and its stay's usage is read."""
+    output = fixture("claude/api-key-2.1.331.jsonl")
+    built = {"outcome": "built", "head": HEAD}
+    brief = {"agent": ["/usr/local/bin/claude", "-p", "--output-format", "stream-json"]}
+    assert worker._with_usage(built, brief, "0", output)["usage"]["provider"] == "anthropic"
+    codex = fixture("codex/exec-0.172.0.jsonl")
+    assert "usage" in worker._with_usage(built, {"agent": ["codex", "exec"]}, "0", codex)
+    assert "usage" not in worker._with_usage(built, {"agent": ["agent", "--build"]}, "0", output)
