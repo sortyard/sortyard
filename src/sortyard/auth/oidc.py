@@ -434,6 +434,11 @@ class OidcProvider:
                 "there is no default rule (SY-DEC-028 (1).4)"
             )
         _check_url(self.issuer, "issuer")
+        # A tenant-qualified principal's issuer is `<issuer>#<tenant>` (the token adapter's):
+        # an issuer holding a `#` would give its principals another issuer's tenant (OpenID
+        # Discovery 1.0, 3: an issuer has no fragment).
+        if "#" in self.issuer:
+            raise AuthConfigError("issuer: an issuer identifier may not contain '#'")
         profile = issuer_profile(self.issuer)
         if profile is not None and self.evidence.provider != profile:
             raise AuthConfigError(

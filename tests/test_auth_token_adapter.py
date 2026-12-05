@@ -1546,7 +1546,7 @@ def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
         entra,
         google,
         {**google, "amr": ["pwd"]},
-        {"aud": ["app", "123-abc.apps.googleusercontent.com"]},
+        {"aud": ["app", "123-abc.apps.googleusercontent.com"], "azp": "app"},
     ):
         assert refused(provider, token(**changes)) == "no_second_factor"
     # The provider's rule and the deployer's both hold: then accepted.
@@ -1855,3 +1855,39 @@ def test_a_tenant_path_through_a_non_object_is_not_the_project_pool(
     for org in containers:
         clock.now += 31
         assert refused(provider, issuer.sign({**base, "org": org})) == "untrusted_tenant"
+
+
+def test_a_token_for_several_audiences_must_be_authorized_for_ours(
+    issuer: Issuer, clock: Clock
+) -> None:
+    # OpenID Connect Core 1.0, 3.1.3.7: a token naming several audiences was issued to the
+    # party its `azp` names; one issued to another client that lists ours too is refused.
+    iss = "https://login.example.test"
+    provider = amr_adapter(
+        issuer, clock, iss, second_factor_claim="mfa_method", second_factor_values=("totp",)
+    )
+
+    def token(**changes: Any) -> str:
+        base: dict[str, Any] = {"iss": iss, "aud": "app", "firebase": None}
+        return issuer.sign(claims(mfa_method="totp", **{**base, **changes}))
+
+    assert provider.complete(token()).principal.subject == "user-1"
+    assert provider.complete(token(aud=["app"])).principal.subject == "user-1"
+    assert provider.complete(token(aud=["other", "app"], azp="app")).principal.subject == "user-1"
+    for changes in ({"aud": ["other", "app"]}, {"aud": ["other", "app"], "azp": "other"}):
+        clock.now += 31
+        assert refused(provider, token(**changes)) == "wrong_audience"
+
+
+def test_an_oidc_issuer_cannot_name_another_issuer_s_tenant() -> None:
+    # The token adapter's tenant principals are `<issuer>#<tenant>`: the OIDC adapter's issuer
+    # may hold no `#` either, or its principals could be another issuer's tenant's.
+    from sortyard.auth.evidence import EvidenceRule
+    from sortyard.auth.oidc import OidcProvider
+    from sortyard.auth.ports import AuthConfigError
+
+    rule, iss = EvidenceRule.parse({"rule": "amr_factor_kinds"}), "https://login.example.test"
+    for named in (f"{iss}#tenant-a", f"{iss}/#", f"{iss}/t#"):
+        with pytest.raises(AuthConfigError, match="#"):
+            OidcProvider(issuer=named, client_id="client", evidence=rule)
+    assert OidcProvider(issuer=iss, client_id="client", evidence=rule).issuer == iss
