@@ -17432,7 +17432,7 @@
                             ]
                           },
                           "cause": {
-                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out) or rounds (its round limit was reached).",
+                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out), rounds (its round limit was reached) or no-progress (the item came back to the same work on the same head).",
                             "type": "string"
                           },
                           "entered_at": {

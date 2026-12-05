@@ -262,7 +262,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 7
+    assert table.version == 8
     assert [state.kind for state in table.states.values()] == [
         *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
@@ -276,7 +276,7 @@ def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_
     reads back with none."""
     fixing = '{ by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }'
     for version in (6, 7):
-        old = shipped_text().replace("version = 7", f"version = {version}")
+        old = shipped_text().replace("version = 8", f"version = {version}")
         with pytest.raises(StateTableError, match=r"state .fixing.: .*no limit counts rounds"):
             load(replaced(old, "fixing", "limit", fixing))
     v6 = (pathlib.Path(__file__).parent / "item_states_v6.toml").read_text()

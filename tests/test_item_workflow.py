@@ -2154,3 +2154,127 @@ def test_a_workflow_on_the_version_6_table_replays_without_change_and_a_new_one_
     assert decided(fakes, "NEW") == []
     new_fixes = [c for c in fakes.calls_for("fixing") if c["item"] == "NEW"]
     assert [len(c["history"]) for c in new_fixes] == [1, 2]
+
+
+# A round that changed nothing (version 8, SY-DEC-034's 2026-12-05 amendment), from two traces
+# on pegasus. The heads stand for the real ones: D is d3168705 and E the head after a fix.
+D, E, STALE, NEW = "d" * 40, "e" * 40, "3" * 40, "f" * 40
+V7_TABLE = load((pathlib.Path(__file__).parent / "item_states_v7.toml").read_text())
+
+
+def green(head: str) -> dict[str, Any]:
+    return {"outcome": "green", "detail": {"head": head}}
+
+
+def on(head: str, reply: dict[str, Any]) -> dict[str, Any]:
+    return {**reply, "detail": {**reply["detail"], "head": head}}
+
+
+def stopped_or_merged(fakes: Fakes, table: StateTable | None = None) -> str:
+    """Run ITEM-1 until it is escalated or merged, and say which."""
+
+    async def scenario() -> str:
+        async with kernel(fakes, table) as k:
+            await (k.start(table=table) if table else k.start())
+            seen = await until(
+                lambda: asyncio.sleep(0, fakes.states()),
+                lambda states: states[-1:] in (["escalated"], ["merged"]),
+                "escalated or merged",
+            )
+            return seen[-1]
+
+    return asyncio.run(scenario())
+
+
+def tracker_trace() -> Fakes:
+    """sy-tracker-model-rule (#178): the verify round reports one recorded finding not fixed,
+    one the fixer cannot fix; each fix pushes nothing, checking finds the same head green and
+    the verify round reports the same finding again."""
+    recorded = (first("integrator-legacy-dependency"), first("missing-predecessor-decision"))
+    return Fakes(
+        script={
+            "checking": [green(D), green(E), *[green(E)] * 3],
+            "reviewing": [on(D, review(*recorded)), *[on(E, verify("10"))] * 4],
+            "fixing": [
+                {"outcome": "fixed", "detail": {"head": E}},
+                *[{"outcome": "no-change", "detail": {"head": E}}] * 3,
+            ],
+        }
+    )
+
+
+def review_trace() -> Fakes:
+    """sy-review-verdict-recorded-36 (#170): the pull request keeps an old head while the
+    branch moved, so each review answers moved and checking gives the same head back."""
+    return Fakes(
+        script={
+            "checking": [green(D), *[green(STALE)] * 4],
+            "reviewing": [on(D, review(first("k1"))), *[on(STALE, MOVED)] * 4],
+            "fixing": [{"outcome": "fixed", "detail": {"head": NEW}}],
+        }
+    )
+
+
+MOVED: dict[str, Any] = {"outcome": "moved", "detail": {}}
+
+
+def test_a_fix_round_that_pushes_nothing_against_the_same_finding_stops_and_asks_a_person() -> None:
+    """The fix pushed nothing, so the next review would read the head it already read: it is
+    not dispatched. The item goes to the decision with the cause no-progress and the reason,
+    and the table never answers that itself: escalated, a person asked."""
+    fakes = tracker_trace()
+    assert stopped_or_merged(fakes) == "escalated"
+    assert [c["detail"].get("head") for c in fakes.calls_for("reviewing")] == [D, E]
+    assert [c["detail"]["finding"] for c in fakes.calls_for("fixing")] == [
+        "integrator-legacy-dependency",
+        "missing-predecessor-decision",
+    ]
+    assert decided(fakes) == [("reviewing", "no-progress", "escalate", "escalation")]
+    (asked,) = fakes.questions
+    assert asked["detail"]["head"] == E
+    assert asked["detail"]["reason"].startswith(f"no progress: reviewing again on head {E}")
+    escalation = fakes.events[-1]
+    assert escalation["detail"]["question"]["cause"] == "no-progress"  # what a person reads
+
+
+def test_a_red_check_the_fixer_cannot_change_stops_on_the_same_finding_on_the_same_head() -> None:
+    """A red check, a fix that pushes nothing, and the same check red on the same head: the
+    second fix is not dispatched (checking itself still runs, where a head behind its base is
+    brought up to date)."""
+    red = {"outcome": "red", "detail": {"head": D, "finding": "checks failed: test"}}
+    fakes = Fakes(
+        script={
+            "checking": [red, red],
+            "fixing": [{"outcome": "no-change", "detail": {"head": D}}, *[HAPPY["fixing"]] * 3],
+        }
+    )
+    assert stopped_or_merged(fakes) == "escalated"
+    assert len(fakes.calls_for("fixing")) == 1 and len(fakes.calls_for("checking")) == 2
+    assert decided(fakes) == [("fixing", "no-progress", "escalate", "escalation")]
+    assert "with the finding checks failed: test" in fakes.questions[0]["detail"]["reason"]
+
+
+def test_a_review_answered_moved_that_checking_gives_the_same_head_back_stops() -> None:
+    fakes = review_trace()
+    assert stopped_or_merged(fakes) == "escalated"
+    assert [c["detail"].get("head") for c in fakes.calls_for("reviewing")] == [D, STALE]
+    assert decided(fakes) == [("reviewing", "no-progress", "escalate", "escalation")]
+    assert fakes.questions[0]["detail"]["head"] == STALE
+
+
+def test_rounds_that_move_the_head_go_on_and_a_version_7_item_keeps_its_rules() -> None:
+    """Progress is not stopped: a review that moved, then a new head from checking, is reviewed;
+    and an item started on version 7 runs the traces as before (no decision)."""
+    fakes = Fakes(
+        script={
+            "checking": [green(D), green(E), green(NEW)],
+            "reviewing": [on(D, review(first("k1"))), on(E, MOVED), on(NEW, verify("1"))],
+            "fixing": [{"outcome": "fixed", "detail": {"head": E}}],
+        }
+    )
+    assert stopped_or_merged(fakes) == "merged" and decided(fakes) == []
+    assert V7_TABLE.version == 7
+    for old in (tracker_trace(), review_trace()):
+        old.script["reviewing"].append(on(STALE, verify("11", outcome="approved")))
+        old.script["reviewing"].append(on(E, verify("11", outcome="approved")))
+        assert stopped_or_merged(old, V7_TABLE) == "merged" and decided(old) == []
