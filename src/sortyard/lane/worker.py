@@ -507,15 +507,18 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        if isinstance(detail["new"], list):  # a blocking one joins the record its verdicts name
+            detail["new"] = _marked(detail["new"], result)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
             found = found if isinstance(found, list) else []
-            keys = [f.get("key") if isinstance(f, Mapping) else f for f in found]
+            keys = [_named(f) for f in found]
             detail["verdict"] = review_verdict(result, keys)
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
+        findings = _marked(findings, result)
         detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
         if result.get(REDACTED) is True:
             detail["verdict"] = review_verdict(result)
@@ -527,6 +530,27 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
     return {"outcome": result["outcome"], "detail": detail}
+
+
+# The key a verify verdict names a recorded finding by when that finding's worker did not mark
+# its result redacted (a pinned older image's): its key is the agent's text, unredacted.
+KEY_WITHHELD = "withheld (its worker redacted nothing)"
+
+
+def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
+    """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
+    gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
+    which names the recorded findings, names only those a redacting worker gave."""
+    said = result.get(REDACTED) is True
+    return [{**f, REDACTED: said} if isinstance(f, Mapping) else f for f in findings]
+
+
+def _named(found: Any) -> Any:
+    """The key a verify verdict shows for the recorded finding `found`: its own only when the
+    worker that gave it redacted it (`_marked`), else `KEY_WITHHELD`."""
+    if isinstance(found, Mapping) and found.get(REDACTED) is True:
+        return found.get("key")
+    return KEY_WITHHELD
 
 
 def _bounded(entries: Any) -> list[Any]:

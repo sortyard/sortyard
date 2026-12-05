@@ -561,7 +561,8 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             "detail": {
                 "head": HEAD,
                 "finding": "missing-fix-txt",
-                "findings": findings,
+                # each marked as its worker redacted it, so a verify verdict may name its key
+                "findings": [{**found, "redacted": True} for found in findings],
                 "dropped": 0,
                 "verdict": {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT},
             },
@@ -642,7 +643,10 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     marked = result(
         "findings", fixed="10", new=[], noticed_dropped=2, evidence=["ran"], redacted=True
     )
-    recorded = {"head": HEAD, "recorded": [{"key": "k1"}, {"key": "k2"}]}
+    recorded = {
+        "head": HEAD,
+        "recorded": [{"key": "k1", "redacted": True}, {"key": "k2", "redacted": True}],
+    }
     kept = outcome_of("reviewing", marked, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
     assert kept["fixed"] == "10" and kept["noticed_dropped"] == 2
     # Each decision names the recorded finding it answers, in their order, so the verdict says
@@ -651,6 +655,25 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     short = result("findings", fixed="1", new=[], evidence=["ran"], redacted=True)
     kept = outcome_of("reviewing", short, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
     assert kept["decisions"] == [{"key": "k1", "fixed": "1"}, {"key": "k2", "fixed": "0"}]
+    # A recorded finding an older image gave (its result not marked redacted) holds the agent's
+    # unredacted key: the verdict answers it without naming it.
+    older = {"head": HEAD, "recorded": [{"key": "k1", "redacted": True}, {"key": "sk-leak"}]}
+    kept = outcome_of("reviewing", marked, 0.0, older)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["decisions"] == [
+        {"key": "k1", "fixed": "1"},
+        {"key": "withheld (its worker redacted nothing)", "fixed": "0"},
+    ]
+    # The mark is the worker's, set on each finding as its result was marked: one an agent wrote
+    # into an unmarked result is not kept, and a marked result's findings carry it.
+    forged = [{"key": "k", "kind": "security", "text": "t", "redacted": True}]
+    unmarked = result("findings", finding="k", findings=forged)
+    found = outcome_of("reviewing", unmarked, 0.0)["detail"]["findings"]  # type: ignore[index]
+    assert found == [{**forged[0], "redacted": False}]
+    told = result("findings", fixed="", new=forged, evidence=["ran"])
+    fresh = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]["new"]  # type: ignore[index]
+    assert fresh == [{**forged[0], "redacted": False}]
+    sealed = result("findings", finding="k", findings=forged[:1], redacted=True)
+    assert outcome_of("reviewing", sealed, 0.0)["detail"]["findings"][0]["redacted"] is True  # type: ignore[index]
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
@@ -1204,7 +1227,13 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     full = {"head": HEAD, "recorded": None}
     assert outcome_of("reviewing", report, 0.0, verifying) == {
         "outcome": "approved",
-        "detail": {"head": HEAD, "fixed": "10", "new": new, "dropped": None, "noticed_dropped": 1},
+        "detail": {
+            "head": HEAD,
+            "fixed": "10",
+            "new": [{**found, "redacted": False} for found in new],  # its result was not marked
+            "dropped": None,
+            "noticed_dropped": 1,
+        },
     }
     legacy = result("approved")
     assert outcome_of("reviewing", legacy, 0.0, verifying) is None
