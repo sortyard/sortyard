@@ -57,7 +57,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -518,8 +518,11 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
+        dropped = result.get("dropped", 0)
+        if result.get(REDACTED) is not True:  # an older image's: the agent's text, unredacted
+            key, findings, dropped = _withheld(findings, dropped)
         findings = _marked(findings, result)
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail.update(finding=key, findings=findings, dropped=dropped)
         if result.get(REDACTED) is True:
             detail["verdict"] = review_verdict(result)
     elif result["outcome"] == "approved" and result.get(REDACTED) is True:
@@ -535,6 +538,36 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 # The key a verify verdict names a recorded finding by when that finding's worker did not mark
 # its result redacted (a pinned older image's): its key is the agent's text, unredacted.
 KEY_WITHHELD = "withheld (its worker redacted nothing)"
+
+
+# What a full review's findings say when its worker did not mark its result redacted (`_withheld`),
+# as the worker itself says them (sortyard.services.worker.WITHHELD_TEXT).
+FINDINGS_WITHHELD = "withheld"
+FINDINGS_WITHHELD_TEXT = (
+    "{n} finding(s) withheld: a secret may not have been redacted from the answer, so they are "
+    "not reported or recorded, and the next review is a full one"
+)
+
+
+def _withheld(findings: list[Any], dropped: Any) -> tuple[str, list[Any], int]:
+    """A full review's `findings` from a worker that did not mark its result redacted (a lane
+    pinned to an image from before redaction), as the stay keeps them: each key and text is what
+    the agent wrote, unredacted, and would reach the fix brief, the item's history and the
+    record a verify round is briefed with, so they are withheld as a redacting worker withholds
+    them: one finding saying how many blocking ones there were (with the first one's kind), one
+    for the others. All are counted `dropped`, so the item keeps none as its record and its next
+    review is a full one. The outcome, findings, stands."""
+    blocking = [f for f in findings if isinstance(f, Mapping) and f.get("kind") in BLOCKING]
+    ordinary = len(findings) - len(blocking)
+    summary: list[Any] = []
+    if blocking:
+        text = FINDINGS_WITHHELD_TEXT.format(n=len(blocking))
+        summary.append({"key": FINDINGS_WITHHELD, "text": text, "kind": blocking[0]["kind"]})
+    if ordinary or not findings:
+        text = FINDINGS_WITHHELD_TEXT.format(n=ordinary)
+        summary.append({"key": FINDINGS_WITHHELD, "text": text})
+    counted = dropped if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
+    return FINDINGS_WITHHELD, summary, max(counted, 0) + len(findings)
 
 
 def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:

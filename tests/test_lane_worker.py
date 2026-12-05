@@ -634,6 +634,20 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     ):
         observed = outcome_of("reviewing", legacy, 0.0)
         assert observed is not None and "verdict" not in observed["detail"]
+    # An unmarked full review's findings are the agent's text, unredacted: the stay keeps that
+    # there were findings (the blocking ones apart, by kind) but no key or text, and records none,
+    # so neither a fix brief, the item's history nor a verify round's brief can carry them.
+    leaky = [
+        {"key": "sk-leak-key", "kind": "security", "text": "sk-leak-text"},
+        {"key": "sk-other", "kind": "data-loss", "text": "more"},
+        {"key": "nit", "text": "sk-nit"},
+    ]
+    older = outcome_of("reviewing", result("findings", finding="sk-leak-key", findings=leaky), 0.0)
+    assert older is not None and older["outcome"] == "findings"
+    kept = older["detail"]
+    assert "sk-" not in json.dumps(kept) and kept["finding"] == "withheld"
+    assert [f.get("kind") for f in kept["findings"]] == ["security", None]
+    assert kept["dropped"] == 3 and "2 finding(s)" in kept["findings"][0]["text"]
     # A verify round's report carries no verdict of its own: its findings are judged there.
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
@@ -668,7 +682,7 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     forged = [{"key": "k", "kind": "security", "text": "t", "redacted": True}]
     unmarked = result("findings", finding="k", findings=forged)
     found = outcome_of("reviewing", unmarked, 0.0)["detail"]["findings"]  # type: ignore[index]
-    assert found == [{**forged[0], "redacted": False}]
+    assert [f["redacted"] for f in found] == [False]
     told = result("findings", fixed="", new=forged, evidence=["ran"])
     fresh = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]["new"]  # type: ignore[index]
     assert fresh == [{**forged[0], "redacted": False}]
@@ -1251,7 +1265,8 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     }
     capacity = outcome_of("reviewing", result("capacity", reset=None), 0.0, verifying)
     assert capacity is not None and capacity["outcome"] == "capacity"
-    dropped = result("findings", finding="k", findings=[{"key": "k", "text": "t"}], dropped=4)
+    one = [{"key": "k", "text": "t"}]
+    dropped = result("findings", finding="k", findings=one, dropped=4, redacted=True)
     assert outcome_of("reviewing", dropped, 0.0, full)["detail"]["dropped"] == 4  # type: ignore[index]
     # A redacted verify report's evidence and new findings are its verdict, kept on the stay
     # (bounded and masked as a full review's); one not marked redacted carries none.
