@@ -1,36 +1,49 @@
-"""The auth provider port (SY-DEC-028 (1).2): all a core caller sees of an adapter.
+"""The auth provider port: what core sees of an identity provider (SY-DEC-028 (1)).
 
-An adapter verifies what it is given (signature, issuer, audience, expiry, and for a browser
-flow nonce and state) and answers only a verified `Assertion`, or raises `AuthRefused` with a
-reason. A second factor is required whatever the adapter: an assertion whose
-`second_factor.asserted` is not true opens no session.
+An adapter verifies everything itself (signature, issuer, audience, expiry, nonce and state)
+and answers only a verified `Assertion`, or raises `AuthRefused` with a reason naming what it
+saw. Core never handles an unverified token. Adapters are found by entry point
+(`sortyard.auth.discovery`); core imports no provider SDK (`tests/test_auth_boundary.py`).
+
+A second factor is required whatever the adapter: `sortyard.auth.session` refuses an assertion
+whose `second_factor.asserted` is not true, and refuses an adapter whose `capabilities` say it
+cannot assert one. The assertion must be about this sign-in, never an account flag.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Literal, Protocol
+import datetime as dt
+from dataclasses import dataclass, field
+from typing import Literal, Protocol, runtime_checkable
 
 
-class AuthRefused(Exception):
-    """A sign-in or token was refused. `reason` is a short fixed code (as `wrong_issuer`);
-    `detail` says what was seen, never a token or a secret."""
+class AuthError(Exception):
+    """Base of the auth errors. Its text never carries a token or a secret."""
 
-    def __init__(self, reason: str, detail: str = "") -> None:
-        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+class AuthRefused(AuthError):
+    """A sign-in or token was refused. `code` is a short fixed word a caller may branch on;
+    `reason` is the human text naming what was seen (never a token)."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(f"{code}: {reason}")
+        self.code = code
         self.reason = reason
-        self.detail = detail
 
 
-class NotInteractive(Exception):
+class AuthConfigError(AuthError):
+    """The configured adapter cannot be used: unknown, misconfigured, or unable to assert a
+    second factor. The service refuses to start on it."""
+
+
+class NotInteractive(AuthError):
     """`begin` of an adapter with no browser flow (the token-verifying adapter)."""
 
 
 @dataclass(frozen=True)
 class Principal:
-    """The principal's external identity: (issuer, subject) is the key. The other fields are
-    hints only, never keys."""
+    """The external identity: `issuer` and `subject` are the key. The rest are hints only,
+    never used to match one principal to another."""
 
     issuer: str
     subject: str
@@ -45,41 +58,68 @@ class Principal:
 
 @dataclass(frozen=True)
 class SecondFactor:
-    """Whether a second factor was used for *this* sign-in, and what reported it."""
+    """Whether a second factor was used for this sign-in, and the evidence: `method` names
+    what the provider reported (e.g. `pwd+otp`, `mfa`, an `acr` value), `at` when, `source`
+    whether it came from a token claim or a provider API result."""
 
     asserted: bool
-    method: str | None = None
-    at: datetime | None = None
-    source: Literal["claim", "api"] = "claim"
+    method: str | None
+    at: dt.datetime | None
+    source: Literal["claim", "api"]
 
 
 @dataclass(frozen=True)
 class Assertion:
     principal: Principal
     second_factor: SecondFactor
-    issued_at: datetime
-    expires_at: datetime
-
-
-@dataclass(frozen=True)
-class AuthRequest:
-    """Where to send the browser to sign in, for an adapter with a browser flow."""
-
-    url: str
-    state: str
+    issued_at: dt.datetime
+    expires_at: dt.datetime
 
 
 @dataclass(frozen=True)
 class Capabilities:
-    interactive: bool
+    """What an adapter can do. `second_factor` false means the adapter cannot assert one, and
+    core refuses to start with it."""
+
     second_factor: bool
+    interactive: bool
 
 
+@dataclass(frozen=True)
+class AuthRequest:
+    """One browser sign-in begun: `url` is where the browser goes. The caller keeps the whole
+    request server side (never in the browser) and hands it back in the `Callback`: it holds
+    the PKCE verifier and the nonce, so the adapter itself keeps no state between the two."""
+
+    url: str
+    redirect_uri: str
+    state: str
+    nonce: str
+    code_verifier: str
+    created_at: dt.datetime
+
+
+@dataclass(frozen=True)
+class Callback:
+    """What came back to `redirect_uri`: the `code` and `state` query parameters (or `error`),
+    with the `AuthRequest` the caller kept for this sign-in."""
+
+    request: AuthRequest
+    state: str
+    code: str | None = None
+    error: str | None = None
+    error_description: str | None = field(default=None, repr=False)
+
+
+@runtime_checkable
 class AuthProvider(Protocol):
-    capabilities: Capabilities
+    """The port. `begin` starts a browser sign-in (adapters with none raise `NotInteractive`);
+    `complete` takes the callback of one, or a bearer token, and answers a verified
+    `Assertion` or raises `AuthRefused`."""
 
-    def begin(self, redirect_uri: str, state: str) -> AuthRequest:
-        """Start a browser sign-in; raises `NotInteractive` for an adapter with none."""
+    @property
+    def capabilities(self) -> Capabilities: ...
 
-    def complete(self, presented: str) -> Assertion:
-        """A callback (browser flow) or a bearer token, verified; raises `AuthRefused`."""
+    def begin(self, redirect_uri: str, state: str) -> AuthRequest: ...
+
+    def complete(self, response: Callback | str) -> Assertion: ...

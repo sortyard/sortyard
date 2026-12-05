@@ -62,7 +62,7 @@ from datetime import UTC, datetime
 from http.client import HTTPMessage
 from typing import IO, Any
 
-from sortyard.auth import jws
+from sortyard.auth import signature
 from sortyard.auth.ports import (
     Assertion,
     AuthRefused,
@@ -333,11 +333,11 @@ class TokenConfig:
             raise ConfigError("issuer: an issuer identifier may not contain '#'")
         if not self.algorithms:
             raise ConfigError("algorithms: the allow-list is empty")
-        unsupported = sorted(set(self.algorithms) - jws.SUPPORTED)
+        unsupported = sorted(set(self.algorithms) - signature.SUPPORTED)
         if unsupported:
             raise ConfigError(
                 f"algorithms: {', '.join(unsupported)} not allowed "
-                f"(allowed: {', '.join(sorted(jws.SUPPORTED))})"
+                f"(allowed: {', '.join(sorted(signature.SUPPORTED))})"
             )
         if not self.second_factor_values or not all(self.second_factor_values):
             raise ConfigError("second_factor_values: name the values that are evidence")
@@ -1089,7 +1089,7 @@ class TokenVerifyingProvider:
 
     def complete(self, presented: str) -> Assertion:
         config = self.config
-        token = jws.parse(presented.removeprefix("Bearer ").strip())
+        token = signature.parse(presented.removeprefix("Bearer ").strip())
         alg = token.header.get("alg")
         if not isinstance(alg, str) or alg not in config.algorithms:
             raise AuthRefused("algorithm_not_allowed", f"alg {alg!r} is not in the allow-list")
@@ -1108,7 +1108,7 @@ class TokenVerifyingProvider:
             # Signed by that key *and* acceptable by its claims: an expired, wrong-audience or
             # otherwise refused token, however well signed, is no reason to fetch freely.
             try:
-                jws.verify(token, alg, candidate)
+                signature.verify(token, alg, candidate)
                 self._assertion(token.claims, issuer)
             except AuthRefused:
                 return False
@@ -1117,7 +1117,7 @@ class TokenVerifyingProvider:
         key = self._keys.get(kid, accepted) if isinstance(kid, str) else None
         if key is None:
             raise AuthRefused("unknown_kid", f"kid {kid!r} is not in the issuer's key set")
-        jws.verify(token, alg, key)
+        signature.verify(token, alg, key)
         return self._assertion(token.claims, issuer)
 
     def _amr_factor(self, claims: Mapping[str, Any], provider: str) -> str:

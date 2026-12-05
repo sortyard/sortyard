@@ -154,7 +154,7 @@ def adapter(
 def refused(provider: TokenVerifyingProvider, token: str) -> str:
     with pytest.raises(AuthRefused) as caught:
         provider.complete(token)
-    return caught.value.reason
+    return caught.value.code
 
 
 def test_valid_token_with_a_second_factor_is_accepted(issuer: Issuer, clock: Clock) -> None:
@@ -195,13 +195,13 @@ def test_a_missing_or_unlisted_second_factor_is_refused(issuer: Issuer, clock: C
     plain = claims(firebase={"sign_in_provider": "password"})
     with pytest.raises(AuthRefused) as caught:
         provider.complete(issuer.sign(plain))
-    assert caught.value.reason == "no_second_factor"
-    assert "firebase.sign_in_second_factor is absent" in caught.value.detail
+    assert caught.value.code == "no_second_factor"
+    assert "firebase.sign_in_second_factor is absent" in caught.value.reason
     other = claims(firebase={"sign_in_second_factor": "email"})
     with pytest.raises(AuthRefused) as caught:
         provider.complete(issuer.sign(other))
-    assert caught.value.reason == "no_second_factor"
-    assert "'email'" in caught.value.detail
+    assert caught.value.code == "no_second_factor"
+    assert "'email'" in caught.value.reason
 
 
 def test_the_algorithm_must_be_on_the_allow_list(issuer: Issuer, clock: Clock) -> None:
@@ -524,8 +524,8 @@ def test_an_rsa_key_under_2048_bits_verifies_nothing(issuer: Issuer, clock: Cloc
     issuer.published.append("small")
     with pytest.raises(AuthRefused) as caught:
         adapter(issuer, clock).complete(issuer.sign(claims(), kid="small"))
-    assert caught.value.reason == "bad_signature"
-    assert "2048" in caught.value.detail
+    assert caught.value.code == "bad_signature"
+    assert "2048" in caught.value.reason
 
 
 def test_keys_are_not_trusted_past_their_age_when_refresh_fails(
@@ -969,7 +969,7 @@ def test_unverified_lookups_share_one_fetch_at_a_time_never_holding_the_cache(
             provider.complete(presented)
             results["accepted"].append(presented)
         except AuthRefused as refusal:
-            results["refused"].append(refusal.reason)
+            results["refused"].append(refusal.code)
 
     first = threading.Thread(target=verify, args=(token,))
     first.start()
@@ -1244,7 +1244,7 @@ def test_lookups_waiting_on_a_failed_fetch_keep_its_cooldown(issuer: Issuer, clo
         try:
             provider.complete(token)
         except AuthRefused as refusal:
-            reasons.append(refusal.reason)
+            reasons.append(refusal.code)
 
     threads = [threading.Thread(target=verify) for _ in range(10)]
     threads[0].start()
