@@ -1,4 +1,4 @@
-"""Acceptance (owner intent I107): people sign in to the console through the auth adapter,
+"""Acceptance (owner intent I111): people sign in to the console through the auth adapter,
 with the authorization-code flow and PKCE, ending in a session; and a workspace's first owner
 is claimed with a single-use code (SY-DEC-028 (4).3, build entry 6's claim).
 

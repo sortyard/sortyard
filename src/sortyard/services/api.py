@@ -17,7 +17,7 @@ Admission (`POST .../items`) checks an item against the lane capability files in
 SORTYARD_LANES_DIR (`*.toml`, the files the kernel service reads) and starts its workflow on
 that engine. Without both settings admission is answered 503.
 
-Browser sign-in (owner intent I107): ``/v1/auth``, ``/v1/auth/start``, ``/v1/auth/callback`` and
+Browser sign-in (owner intent I111): ``/v1/auth``, ``/v1/auth/start``, ``/v1/auth/callback`` and
 ``/v1/auth/sign-out`` sign people in through the configured auth adapter and keep the session as a
 cookie (sortyard.api.signin, on with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api --declare-owner
 <workspace> --issuer URL --email ADDRESS`` (or ``--subject``) prints the single-use code a
