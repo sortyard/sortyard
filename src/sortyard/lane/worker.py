@@ -508,6 +508,13 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
         if isinstance(detail["new"], list):  # a blocking one joins the record its verdicts name
+            if result.get(REDACTED) is not True and not _summarized(detail["new"]):
+                # An older image's: the agent's keys and text, unredacted, would join the record
+                # (a blocking one) or be noticed on the stay; withheld as the worker withholds.
+                hidden = sum(_blocking(f) for f in detail["new"])
+                _, detail["new"], _ = _withheld(detail["new"], 0)
+                if hidden:  # withheld blocking findings are not the record: the next is full
+                    detail["dropped"] = max(_count(detail["dropped"]), hidden)
             detail["new"] = _marked(detail["new"], result)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
@@ -519,7 +526,8 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         dropped = result.get("dropped", 0)
-        if result.get(REDACTED) is not True:  # an older image's: the agent's text, unredacted
+        unmarked = result.get(REDACTED) is not True  # an older image's: the text, unredacted
+        if unmarked and not _summarized(findings):  # one the worker withheld is counted already
             key, findings, dropped = _withheld(findings, dropped)
         findings = _marked(findings, result)
         detail.update(finding=key, findings=findings, dropped=dropped)
@@ -557,7 +565,7 @@ def _withheld(findings: list[Any], dropped: Any) -> tuple[str, list[Any], int]:
     them: one finding saying how many blocking ones there were (with the first one's kind), one
     for the others. All are counted `dropped`, so the item keeps none as its record and its next
     review is a full one. The outcome, findings, stands."""
-    blocking = [f for f in findings if isinstance(f, Mapping) and f.get("kind") in BLOCKING]
+    blocking = [f for f in findings if _blocking(f)]
     ordinary = len(findings) - len(blocking)
     summary: list[Any] = []
     if blocking:
@@ -566,8 +574,43 @@ def _withheld(findings: list[Any], dropped: Any) -> tuple[str, list[Any], int]:
     if ordinary or not findings:
         text = FINDINGS_WITHHELD_TEXT.format(n=ordinary)
         summary.append({"key": FINDINGS_WITHHELD, "text": text})
-    counted = dropped if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
-    return FINDINGS_WITHHELD, summary, max(counted, 0) + len(findings)
+    return FINDINGS_WITHHELD, summary, _count(dropped) + len(findings)
+
+
+def _blocking(finding: Any) -> bool:
+    return isinstance(finding, Mapping) and finding.get("kind") in BLOCKING
+
+
+def _count(dropped: Any) -> int:
+    """`dropped` as a count: a non-negative int, else none."""
+    return max(dropped, 0) if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
+
+
+_SUMMARY_TEXT = re.compile(re.escape(FINDINGS_WITHHELD_TEXT).replace(r"\{n\}", "[0-9]+"))
+_SUMMARY_KEYS = {FINDINGS_WITHHELD, "more-blocking-findings"}
+
+
+def _summarized(findings: list[Any]) -> bool:
+    """Whether `findings` are already what a worker that withholds them reports in their place
+    (`_withheld`, done by the worker when the inventory was not whole): each one a summary that
+    says only how many there were, which shows no secret and was counted `dropped` by that worker,
+    so it is kept as it is and not counted again. Findings that only look so say nothing either."""
+
+    def summary(f: Any) -> bool:
+        if not isinstance(f, Mapping) or set(f) - {"key", "text", "kind"}:
+            return False
+        if f.get("kind", BLOCKING[0]) not in BLOCKING:
+            return False
+        key, text = f.get("key"), f.get("text")
+        if key == "more-blocking-findings":
+            return isinstance(text, str) and bool(
+                re.fullmatch(r"[0-9]+ more security or data-loss findings did not fit", text)
+            )
+        return (
+            key in _SUMMARY_KEYS and isinstance(text, str) and bool(_SUMMARY_TEXT.fullmatch(text))
+        )
+
+    return bool(findings) and all(summary(f) for f in findings)
 
 
 def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:

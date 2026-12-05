@@ -44,6 +44,7 @@ from sortyard.lane.worker import (
     BRIEF_DIR,
     BRIEF_ENV,
     CHOSEN,
+    FINDINGS_WITHHELD_TEXT,
     LIMIT_ENV,
     SECRET_FILES_ENV,
     SECRET_NAMES_ENV,
@@ -685,7 +686,32 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     assert [f["redacted"] for f in found] == [False]
     told = result("findings", fixed="", new=forged, evidence=["ran"])
     fresh = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]["new"]  # type: ignore[index]
-    assert fresh == [{**forged[0], "redacted": False}]
+    assert [(f["key"], f["kind"], f["redacted"]) for f in fresh] == [
+        ("withheld", "security", False)
+    ]
+    # An older verify worker's new findings are the agent's keys and text, unredacted: neither
+    # the record a blocking one joins nor what the stay notices keeps them, only how many there
+    # were, and a withheld blocking one is counted dropped, so the next review is a full one.
+    told = result("findings", fixed="", new=leaky, evidence=["ran"], noticed_dropped=0)
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
+    assert "sk-" not in json.dumps(seen) and seen["dropped"] == 2
+    assert [(f["key"], f.get("kind")) for f in seen["new"]] == [
+        ("withheld", "security"),
+        ("withheld", None),
+    ]
+    # Findings the worker already withheld (its inventory not whole) are counted once, as it did.
+    said = [
+        {"key": "withheld", "text": FINDINGS_WITHHELD_TEXT.format(n=2), "kind": "security"},
+        {"key": "withheld", "text": FINDINGS_WITHHELD_TEXT.format(n=1)},
+    ]
+    once = result("findings", finding="withheld", findings=said, dropped=3)
+    kept = outcome_of("reviewing", once, 0.0)["detail"]  # type: ignore[index]
+    assert kept["dropped"] == 3 and [f["text"] for f in kept["findings"]] == [
+        f["text"] for f in said
+    ]
+    told = result("findings", fixed="", new=said, dropped=2, evidence=["ran"], noticed_dropped=0)
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
+    assert seen["dropped"] == 2 and [f["text"] for f in seen["new"]] == [f["text"] for f in said]
     sealed = result("findings", finding="k", findings=forged[:1], redacted=True)
     assert outcome_of("reviewing", sealed, 0.0)["detail"]["findings"][0]["redacted"] is True  # type: ignore[index]
 
@@ -1244,7 +1270,9 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
         "detail": {
             "head": HEAD,
             "fixed": "10",
-            "new": [{**found, "redacted": False} for found in new],  # its result was not marked
+            "new": [  # its result was not marked: what it says is withheld, its count kept
+                {"key": "withheld", "text": FINDINGS_WITHHELD_TEXT.format(n=1), "redacted": False}
+            ],
             "dropped": None,
             "noticed_dropped": 1,
         },
