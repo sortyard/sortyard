@@ -1807,8 +1807,12 @@ class _Log:
 
     def stream(self) -> _Stream:
         """One stream of the command's (its output, its errors): what it holds back is its own,
-        so a piece of another stream written between never makes it whole or ends it."""
-        self._streams[stream := _Stream(self)] = None
+        so a piece of another stream written between never makes it whole or ends it. Added under
+        the lock: a reader still running when `close` gives up on it may add one while `close`
+        goes over them."""
+        stream = _Stream(self)
+        with self._lock:
+            self._streams[stream] = None
         return stream
 
     def _end(self, stream: _Stream) -> None:
@@ -1922,7 +1926,9 @@ class _Log:
         if any(reader.is_alive() for reader in self.readers):
             self._cut_short()
             return
-        for stream in list(self._streams):
+        with self._lock:
+            streams = list(self._streams)
+        for stream in streams:
             self._put(stream, b"", final=True)
         if self._complete:
             with self._lock:

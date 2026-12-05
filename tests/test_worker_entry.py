@@ -1121,6 +1121,44 @@ def test_a_reader_still_running_at_close_has_no_held_back_start_of_a_secret_writ
     assert "withheld" in printed.text and "0123" not in printed.text, printed.text
 
 
+def test_a_writer_a_running_reader_adds_while_close_cuts_short_does_not_break_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader still running when `close` gives up on it may see a new writer and add its
+    stream while `close` goes over the streams: it waits for `close`, never changing what
+    `close` goes over under it (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "DRAIN_SECONDS", 0.05)
+    printed = _Printed()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    log.stream().write(b"line\n")
+    added = threading.Event()
+
+    def add() -> None:
+        log.stream()
+        added.set()
+
+    class Racing(dict):  # type: ignore[type-arg]
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            for key in super().__iter__():
+                yield key
+                adder = threading.Thread(target=add, daemon=True)
+                adder.start()
+                added.wait(0.2)
+
+    log._streams = Racing(log._streams)
+    release = threading.Event()
+    reader = threading.Thread(target=release.wait, daemon=True)
+    reader.start()
+    log.readers.append(reader)
+    try:
+        log.close()
+    finally:
+        release.set()
+        reader.join(5)
+    assert added.wait(5)
+    assert printed.text.startswith("line\n") and "withheld" in printed.text, printed.text
+
+
 def test_overlapping_secrets_are_redacted_whole_not_one_after_another() -> None:
     """Two secrets that overlap are redacted as one run: replacing one first never breaks up
     the other and leaves the rest of it plain (SY-REVIEW-VERDICT-RECORDED)."""
