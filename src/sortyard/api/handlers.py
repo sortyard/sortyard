@@ -1302,9 +1302,33 @@ def _event_shown(event: Any) -> Any:
 def _verdict_shown(verdict: Any) -> Any:
     """A review verdict (sortyard.lane.worker.review_verdict) as getItem and getItemTimeline
     return it: the reviewer wrote it after running the branch's code, and its worker redacts only
-    the secrets it was named, so it gets what a stay's detail gets (`_ITEM_RUNS`): its findings
-    as their blocking kind only, and credential-shaped text in what is left masked."""
-    return None if verdict is None else _masked(_named(_shown(verdict)))
+    the secrets it was named, so credential-shaped text in it is masked. It is what the chain view
+    shows of a review (SY-REVIEW-VERDICT-RECORDED), so unlike a stay's detail (`_ITEM_RUNS`) its
+    findings keep their `key`, `kind` and `text`, as its approve keeps its evidence; anything
+    else the reviewer wrote into a finding is left out."""
+    if verdict is None:
+        return None
+    if not isinstance(verdict, dict):
+        return _masked(_named(_shown(verdict)))
+    shown = _shown({key: inner for key, inner in verdict.items() if key != "findings"})
+    if "findings" in verdict:
+        shown["findings"] = _verdict_findings(verdict["findings"])
+    return _masked(_named(shown))
+
+
+def _verdict_findings(value: Any) -> list[dict[str, str]]:
+    """A verdict's findings as `_verdict_shown` returns them: each one's `key`, `kind` and `text`
+    where they are strings (the item keeps them so, `sortyard.lane.worker.review_verdict`)."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {part: found[part] for part in VERDICT_FINDING if isinstance(found.get(part), str)}
+        for found in value
+        if isinstance(found, dict)
+    ]
+
+
+VERDICT_FINDING = ("key", "kind", "text")  # what a verdict's finding shows
 
 
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the

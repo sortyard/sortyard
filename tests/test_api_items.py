@@ -74,9 +74,13 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
         {"key": "leak", "kind": "security", "text": "it logs the value of TOKEN"},
     ]
     found = {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT}
-    # What the API returns of it: as a stay's detail is shown, the findings as their blocking
-    # kind only, since the reviewer ran the branch's code and its text can hold any secret.
-    found_shown = {**found, "findings": [{}, {"kind": "security"}]}
+    # What the API returns of it: each finding's key, kind and text, as the chain view shows
+    # them, with credential-shaped text masked.
+    findings.append({"key": "token", "text": "password=hunter2secret", "note": "extra"})
+    found_shown = {
+        **found,
+        "findings": [*findings[:2], {"key": "token", "text": "password=***"}],
+    }
     approve = {
         "verdict": "approve",
         "checked": ["no injection in the new query"],
