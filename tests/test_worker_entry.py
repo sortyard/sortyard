@@ -1466,6 +1466,43 @@ def test_nothing_the_agent_command_prints_reaches_the_log_when_a_secret_was_not_
     assert printed.text == "the agent command's output is withheld: not every secret was read\n"
 
 
+def test_a_log_that_takes_no_more_does_not_hold_up_the_withheld_notice_or_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unless every secret was read, the log says its output is withheld; that note is
+    written by the log's own writer, so a log that takes no more never keeps the log from
+    being made, and the agent command from starting, nor `close` past its wait
+    (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "LOG_WRITE_SECONDS", 0.05)
+    release = threading.Event()
+
+    class Stalling(_Printed):
+        def write(self, text: str) -> None:
+            release.wait()
+            super().write(text)
+
+    printed = Stalling()
+    made: list[entry._Log] = []
+    maker = threading.Thread(
+        target=lambda: made.append(entry._Log(["SECRET-VALUE-0123456789"], False, printed)),
+        daemon=True,
+    )
+    maker.start()
+    maker.join(5)
+    try:
+        assert not maker.is_alive() and made
+        closer = threading.Thread(target=made[0].close, daemon=True)
+        closer.start()
+        closer.join(5)
+        assert not closer.is_alive()
+    finally:
+        release.set()
+    deadline = time.monotonic() + 5
+    while "withheld" not in printed.text and time.monotonic() < deadline:
+        printed.changed.wait(0.1)
+    assert printed.text == "the agent command's output is withheld: not every secret was read\n"
+
+
 @pytest.mark.parametrize("missing", ["names", "files", "both"])
 def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     tmp_path: pathlib.Path, missing: str

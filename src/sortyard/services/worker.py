@@ -1917,8 +1917,11 @@ class _Log:
         self.readers = list[threading.Thread]()
         self._closed = False  # set by `close`: nothing a reader still running reads is written
         if not complete:
-            self._emit("the agent command's output is withheld: not every secret was read\n")
-            self._flush()
+            # Written by the log's own writer (`_wake_writer`), never here: a log that takes no
+            # more keeps neither the log's making nor the agent command's start waiting.
+            with self._lock:
+                self._emit("the agent command's output is withheld: not every secret was read\n")
+            self._wake_writer()
 
     def stream(self) -> _Stream:
         """One stream of the command's (its output, its errors): what it holds back is its own,
@@ -1992,6 +1995,10 @@ class _Log:
         thread (`_write_on`), so a write that stalls holds up neither this reader nor, through
         it, the collection of the answer on the command's standard output."""
         self._ready_from(stream, data, final)
+        self._wake_writer()
+
+    def _wake_writer(self) -> None:
+        """Have the log's own writer thread (`_write_on`) write what is ready, started once."""
         with self._lock:
             if not self._writer.is_alive() and self._writer.ident is None:
                 self._writer.start()
