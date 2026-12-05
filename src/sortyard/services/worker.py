@@ -351,7 +351,8 @@ def _line_ends(value: str) -> tuple[str, str, str]:
 
 def _short_member(value: str) -> bool:
     """Whether `value` is JSON (a credentials file) holding, at any depth, a nonblank string or a
-    number shorter than the shortest redacted piece: a member `_pieces` does not redact. A short
+    number shorter than the shortest redacted piece, or a typed `true`, `false` or `null`: a
+    member `_pieces` does not redact. A short
     member name is not counted: it is a field's label ("id", "key") in nearly every such file, and
     a credential that short is not told from one anywhere it is printed."""
     try:
@@ -365,7 +366,13 @@ def _short_member(value: str) -> bool:
         if isinstance(node, str):
             if 0 < len(node.strip()) < SECRET_SHORTEST:
                 return True
-        elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        elif node is None or isinstance(node, bool):
+            # A typed `true`, `false` or `null` member is in every sentinel and in every answer
+            # that says one, where it cannot be masked (`_redact_said`), as a secret spelling one
+            # is not (`JSON_WORDS`): which of a file's members are secret is not known, so it is
+            # counted as one `_pieces` does not redact.
+            return True
+        elif isinstance(node, (int, float)):
             if len(str(node)) < SECRET_SHORTEST:
                 return True
         elif isinstance(node, Mapping):

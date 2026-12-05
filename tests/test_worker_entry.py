@@ -1804,7 +1804,8 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
 ) -> None:
     """A whole inventoried secret shorter than the shortest redacted piece is never redacted,
     so the inventory is not complete and the answer is not marked redacted, as a short string
-    or number inside a credentials file, at any depth, does too; longer ones leave it complete."""
+    or number inside a credentials file, at any depth, does too, as a typed true, false or null
+    there does; longer ones leave it complete."""
     monkeypatch.setenv("SHORT_PIN", " ab1 ")
     monkeypatch.setenv("LONG_KEY", "long-SECRET")
     monkeypatch.setenv(entry.SECRET_NAMES_ENV, "SHORT_PIN,LONG_KEY")
@@ -1821,7 +1822,11 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     for short in ({"type": "x"}, {"auth": {"pin": "ab1"}}, {"keys": [" 7z "]}, {"pin": 123}):
         credential.write_text(json.dumps({**short, "token": "tok-SECRET"}))
         assert not entry._secrets()[1]
-    credential.write_text(json.dumps({"type": "user", "port": 4430, "on": True, "token": ""}))
+    for literal in ({"on": True}, {"off": False}, {"auth": {"pin": None}}, {"keys": [True]}):
+        # A typed literal member cannot be masked where an answer says it: not complete.
+        credential.write_text(json.dumps({**literal, "token": "tok-SECRET"}))
+        assert not entry._secrets()[1]
+    credential.write_text(json.dumps({"type": "user", "port": 4430, "token": ""}))
     assert entry._secrets()[1]
 
 
