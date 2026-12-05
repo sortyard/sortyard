@@ -1091,15 +1091,21 @@ def _unique(found: list[dict[str, str]], taken: Sequence[str]) -> list[dict[str,
     a key met before gets "-2", "-3"..., cut so that it stays within 80 characters. One answer
     then never stands for two findings, and a new finding never merges into a recorded one."""
     seen = set(taken)
-    last: dict[str, int] = {}  # the suffix each key's search last reached
+    # The highest suffix each stem's candidates reached: every "<stem>-k" up to it is taken.
+    # Redaction can make many keys one ("redacted"), and distinct keys can share a stem once
+    # cut to fit their suffix; each search goes on from where that stem's last one ended, not
+    # from "-2" again, so n findings take time linear in n.
+    last: dict[str, int] = {}
     for finding in found:
-        # Redaction can make many keys one ("redacted"): each search goes on from where that
-        # key's last one ended, not from "-2" again, so n findings take time linear in n.
-        key, n = finding["key"], last.get(finding["key"], 1)
+        said, key, n = finding["key"], finding["key"], 1
         while key in seen:
             n += 1
-            key = f"{finding['key'][: 80 - len(str(n)) - 1]}-{n}"
-        last[finding["key"]] = n
+            stem = said[: 80 - len(str(n)) - 1]
+            if n <= last.get(stem, 1):
+                n = last[stem]  # its candidates up to there are taken: go on past them
+                continue
+            key = f"{stem}-{n}"
+            last[stem] = n
         seen.add(key)
         finding["key"] = key
     return found

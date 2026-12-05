@@ -23,6 +23,7 @@ import io
 import json
 import os
 import pathlib
+import string
 import subprocess
 import sys
 import threading
@@ -2573,6 +2574,21 @@ def test_many_findings_with_one_key_are_made_unique_in_linear_time() -> None:
     assert time.monotonic() - started < 2
     assert keys[:3] == ["redacted", "redacted-3", "redacted-4"]
     assert len(set(keys)) == many and "redacted-2" not in keys
+
+
+def test_distinct_keys_cut_to_one_stem_are_made_unique_in_linear_time() -> None:
+    """Distinct keys that share a stem once cut to fit their suffix (80-character keys alike
+    in their first 78) take the same "-2", "-3"... candidates: each search goes on from where
+    that stem's last one ended, so the keys stay distinct and take time linear in their
+    number."""
+    ends = string.ascii_letters + string.digits
+    said = ["k" * 78 + a + b for a in ends for b in ends]  # 3 844 keys, one stem
+    found = [{"key": k, "text": "t"} for k in said for _ in range(2)]
+    started = time.monotonic()
+    keys = [f["key"] for f in entry._unique(found, [])]
+    assert time.monotonic() - started < 1
+    assert len(set(keys)) == len(found) and all(len(k) <= 80 for k in keys)
+    assert keys[:4] == [said[0], "k" * 78 + "-2", said[1], "k" * 78 + "-3"]
 
 
 def test_a_fix_on_a_brief_without_the_rounds_reads_a_stuck_answer_as_before(
