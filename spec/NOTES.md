@@ -206,13 +206,12 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   (`sortyard.workspace_member`, migration 0017); they are not the RoleBinding's operator roles,
   which stay for tokens, so the field is not RoleBinding's `role`.
 - `ttl_seconds` (`createInvite`): how long an invite lives, at most 30 days; 7 days when absent.
-- `code` (`createInvite`'s answer): the single-use code, given once. Only its SHA-256 is stored
-  (`sortyard.workspace_invite`). Redeeming it has no operation here yet: the invitee is a
-  first-time human with no RoleBinding, whose credentials are a verified second-factor
-  assertion and the code, and neither security scheme of this spec names such a caller (each
-  role listed is a RoleBinding or agent role). `sortyard.principals.accept_invite(conn,
-  workspace_id, code, assertion)` does it, bound to the workspace named; its operation comes
-  with the session scheme of the API cutover (SY-DEC-028 build entry 8).
+- `code` (`createInvite`'s answer, `acceptInvite`): the single-use code, given once. Only its
+  SHA-256 is stored (`sortyard.workspace_invite`). The invitee redeeming it holds no RoleBinding
+  yet, so `acceptInvite` uses its own security scheme, `inviteeAssertion`, with the one role
+  `invitee`. That is a sign-in assertion from the auth adapter, carrying a verified second
+  factor, and the code is the invitee's other credential. `sortyard.principals.accept_invite(conn,
+  workspace_id, code, assertion)` does the redemption, bound to the workspace named.
 - `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
   `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
   subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are
