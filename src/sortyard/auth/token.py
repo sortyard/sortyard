@@ -37,8 +37,9 @@ on a custom AuthKit domain is known by its paths and client id in the configurat
 its object ids and key names in a token. Entra or Google on a domain of its own is known by its
 key set (host, or Entra's `/discovery/keys` path), and in a token by Entra's `tid` or a Google
 OAuth client in `azp`/`aud`: such a token is held to the `amr` rule beside the deployer's.
-Any other `amr` mapping needs `mfa` or methods of two factor kinds (known, held, inherent):
-two methods of one kind, as `hwk` and `swk`, are one factor.
+Any other `amr` mapping needs methods of two factor kinds (known, held, inherent), or `mfa`
+when the configuration names the issuer's documentation of it: two methods of one kind, as
+`hwk` and `swk`, are one factor. A documentation reference is an https URL naming a host.
 """
 
 from __future__ import annotations
@@ -239,6 +240,26 @@ def _issuer_host(issuer: str) -> str:
     return (found or "").lower()
 
 
+_HOST_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+
+
+def _documentation_url(value: str) -> bool:
+    """Whether `value` is an https URL naming a host (a DNS name of two labels or more, no
+    user info, a readable port): `https://`, `https:///docs` or `https://x y/` name none."""
+    if not value.isprintable() or any(c.isspace() for c in value):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port  # noqa: B018 -- raises on an unreadable port
+    except ValueError:
+        return False
+    if parts.scheme != "https" or "@" in parts.netloc:
+        return False
+    host = (parts.hostname or "").removesuffix(".")
+    labels = host.split(".")
+    return len(labels) >= 2 and all(_HOST_LABEL.fullmatch(label) for label in labels)
+
+
 @dataclass(frozen=True)
 class Fetched:
     """A key-set response: its body and the HTTP headers that say how long it may be cached."""
@@ -268,8 +289,10 @@ class TokenConfig:
     second_factor_values: tuple[str, ...]
     # When the sign-in happened (epoch seconds), reported as the factor's `at`.
     second_factor_at_claim: str | None = "auth_time"
-    # Where the issuer documents the mapped value as a second factor (an https URL): required
-    # when the claim is `acr`, whose values mean what the issuer says they do.
+    # Where the issuer documents the mapped value as a second factor (an https URL naming a
+    # host): required when the claim is `acr`, whose values mean what the issuer says they do,
+    # and when a generic `amr` mapping accepts `mfa`, which is two factors only as the issuer
+    # documents it.
     second_factor_documentation: str | None = None
     # Tenants: the claim that names one, and those trusted (`""` is the claim's absence, the
     # issuer's own pool). Unset claim: the issuer has one pool.
@@ -313,12 +336,25 @@ class TokenConfig:
 
     def _check_documentation(self) -> None:
         documentation = self.second_factor_documentation
-        if documentation is not None and not documentation.startswith("https://"):
-            raise ConfigError("second_factor_documentation: the issuer's documentation's https URL")
+        if documentation is not None and not _documentation_url(documentation):
+            raise ConfigError(
+                "second_factor_documentation: the issuer's documentation's https URL, naming "
+                "its host"
+            )
         if self.second_factor_claim == ACR_CLAIM and not documentation:
             raise ConfigError(
                 f"second_factor_documentation: an {ACR_CLAIM} value is a second factor only as "
                 "the issuer documents it; name that documentation (an https URL)"
+            )
+        if (
+            self.second_factor_claim == AMR_CLAIM
+            and AMR_MFA in self.second_factor_values
+            and self.amr_provider is None
+            and not documentation
+        ):
+            raise ConfigError(
+                f"second_factor_documentation: a generic issuer's {AMR_MFA!r} is two factors "
+                "only as the issuer documents it; name that documentation (an https URL)"
             )
 
     @property
@@ -1059,15 +1095,17 @@ class TokenVerifyingProvider:
 
     def _generic_amr_factor(self, claims: Mapping[str, Any]) -> str:
         """A generic mapping's `amr` factor: a list of methods naming an accepted value, and
-        two factors (`mfa`, or methods of two kinds at least: `AMR_FACTOR_KINDS`), else
-        refused."""
+        two factors (`mfa` when the issuer's documentation is named, or methods of two kinds at
+        least: `AMR_FACTOR_KINDS`), else refused."""
         amr = claims.get(AMR_CLAIM)
         if amr is None:
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} is absent")
         if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
         kinds = {AMR_FACTOR_KINDS[m] for m in amr if m in AMR_FACTOR_KINDS}
-        if AMR_MFA not in amr and len(kinds) < 2:
+        # `mfa` stands for two factors only when the issuer documents it so.
+        documented_mfa = AMR_MFA in amr and bool(self.config.second_factor_documentation)
+        if not documented_mfa and len(kinds) < 2:
             raise AuthRefused(
                 "no_second_factor",
                 f"{AMR_CLAIM} {amr!r} reports factors of {len(kinds)} kind(s), not two",

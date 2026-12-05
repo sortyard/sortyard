@@ -1513,7 +1513,8 @@ def test_entra_and_google_on_a_domain_of_their_own_are_held_to_amr(
     assert refused(provider, token(**entra, amr=["pwd", "mfa"], acrs="c2")) == "no_second_factor"
 
     # A generic `amr` rule on a domain of Entra's own: its tokens held to Entra's `amr` rule.
-    amr = amr_adapter(issuer, clock, custom)
+    docs = "https://login.example.test/docs/amr"
+    amr = amr_adapter(issuer, clock, custom, second_factor_documentation=docs)
     assert amr.complete(token(**entra, amr=["pwd", "mfa"])).second_factor.method == "mfa"
     assert refused(amr, token(**entra, amr=["mfa"])) == "no_second_factor"
 
@@ -1575,7 +1576,10 @@ def test_a_github_enterprise_actions_issuer_is_refused(issuer: Issuer, clock: Cl
 
 def test_a_generic_amr_mapping_needs_a_list_of_two_factors(issuer: Issuer, clock: Clock) -> None:
     custom = "https://auth.example.test"
-    provider = amr_adapter(issuer, clock, custom, second_factor_values=("otp", "mfa"))
+    docs = "https://auth.example.test/docs/amr"
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_values=("otp", "mfa"), second_factor_documentation=docs
+    )
 
     def token(amr: Any) -> str:
         return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
@@ -1584,6 +1588,32 @@ def test_a_generic_amr_mapping_needs_a_list_of_two_factors(issuer: Issuer, clock
     assert provider.complete(token(["mfa"])).second_factor.method == "mfa"
     # A scalar, a lone method other than mfa, no accepted value, or no amr: refused.
     for amr in ("otp", "mfa", ["otp"], ["otp", "otp"], ["pwd", "hwk"], [1, "otp"], None):
+        clock.now += 31
+        assert refused(provider, token(amr)) == "no_second_factor"
+
+
+def test_a_generic_amr_mfa_counts_only_as_the_issuer_documents_it(
+    issuer: Issuer, clock: Clock
+) -> None:
+    custom = "https://auth.example.test"
+    # Accepting mfa needs the issuer's documentation that it means two factors.
+    for documentation in (None, ""):
+        with pytest.raises(ConfigError, match="second_factor_documentation"):
+            amr_adapter(
+                issuer,
+                clock,
+                custom,
+                second_factor_values=("otp", "mfa"),
+                second_factor_documentation=documentation,
+            )
+    # Without it, mfa beside one method is that method's factor alone.
+    provider = amr_adapter(issuer, clock, custom, second_factor_values=("otp",))
+
+    def token(amr: Any) -> str:
+        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
+
+    assert provider.complete(token(["pwd", "otp"])).second_factor.method == "otp"
+    for amr in (["mfa", "otp"], ["mfa", "hwk", "otp"]):
         clock.now += 31
         assert refused(provider, token(amr)) == "no_second_factor"
 
@@ -1611,7 +1641,19 @@ def test_a_generic_acr_mapping_records_the_issuer_s_documentation(
 ) -> None:
     custom = "https://auth.example.test"
     acr = {"second_factor_claim": "acr", "second_factor_values": ("urn:example:mfa",)}
-    for documentation in (None, "", "http://auth.example.test/docs/acr"):
+    for documentation in (
+        None,
+        "",
+        "http://auth.example.test/docs/acr",
+        "https://",
+        "https:///docs/acr",
+        "https://localhost/docs",
+        "https://x y.example/docs",
+        "https://user@auth.example.test/docs",
+        "https://auth.example.test:port/docs",
+        "https://-bad-.example/docs",
+        "https:auth.example.test/docs",
+    ):
         with pytest.raises(ConfigError, match="second_factor_documentation"):
             amr_adapter(issuer, clock, custom, second_factor_documentation=documentation, **acr)
     docs = "https://auth.example.test/docs/acr"
