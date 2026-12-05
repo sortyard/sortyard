@@ -1250,6 +1250,39 @@ def test_a_log_write_that_stalls_in_a_reader_does_not_hold_up_close(
     assert "SECRET" not in printed.text, printed.text
 
 
+def test_close_waits_for_the_last_piece_a_write_under_way_took(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A write under way of the last piece ready (taken off before it is written) is waited
+    for by `close`, within its wait: `close` never returns, and the container never exits,
+    with that piece still unwritten because nothing was left ready (SY-REVIEW-VERDICT-RECORDED)."""
+    monkeypatch.setattr(entry, "LOG_WRITE_SECONDS", 5)
+    writing, release = threading.Event(), threading.Event()
+
+    class Slow(_Printed):
+        def write(self, text: str) -> None:
+            if "last" in text:
+                writing.set()
+                release.wait()
+            super().write(text)
+
+    printed = Slow()
+    log = entry._Log(["SECRET-VALUE-0123456789"], True, printed)
+    stream = log.stream()
+    stream.write(b"last\n")
+    assert writing.wait(5)
+    with log._lock:
+        assert not log._ready
+    closer = threading.Thread(target=log.close, daemon=True)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive(), "close returned while the last piece was still being written"
+    release.set()
+    closer.join(5)
+    assert not closer.is_alive()
+    assert printed.text == "last\n", printed.text
+
+
 def test_a_log_that_takes_no_more_does_not_stop_the_answer_being_collected(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

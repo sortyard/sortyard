@@ -1970,21 +1970,22 @@ class _Log:
     def _flush(self) -> None:
         """Write what is ready, in order, outside `_lock`: a write under way in another thread
         writes what is made ready meanwhile, as this one waits for it (`close` waits for
-        this only until its deadline)."""
-        while self._ready:
-            with self._writing:
-                while True:
-                    with self._lock:
-                        if not self._ready:
-                            break
-                        item = self._ready.popleft()
-                        if isinstance(item, list):
-                            text = self._dropped_note(item[0])
-                        else:
-                            text = item
-                            self._held -= len(item)
-                    self._out.write(text)
-                    self._out.flush()
+        this only until its deadline). It waits for a write under way even when nothing is
+        left ready: that write took the last piece off before writing it, so `close` returns
+        only once that piece is written and flushed, never while it is still being written."""
+        with self._writing:
+            while True:
+                with self._lock:
+                    if not self._ready:
+                        return
+                    item = self._ready.popleft()
+                    if isinstance(item, list):
+                        text = self._dropped_note(item[0])
+                    else:
+                        text = item
+                        self._held -= len(item)
+                self._out.write(text)
+                self._out.flush()
 
     def _put(self, stream: _Stream, data: bytes, final: bool = False) -> None:
         self._ready_from(stream, data, final)
