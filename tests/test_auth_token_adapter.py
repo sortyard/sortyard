@@ -1825,6 +1825,17 @@ def test_a_claim_every_token_carries_is_no_second_factor(issuer: Issuer, clock: 
         )
 
 
+def test_a_sender_constrained_token_is_not_taken_as_a_bearer_token(
+    issuer: Issuer, clock: Clock
+) -> None:
+    provider = adapter(issuer, clock)
+    # DPoP-bound (`jkt`), certificate-bound (`x5t#S256`), or any confirmation at all: the
+    # adapter checks no proof of possession, so a copied token is refused.
+    for cnf in ({"jkt": "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"}, {"x5t#S256": "bwcK0"}, {}):
+        assert refused(provider, issuer.sign(claims(cnf=cnf))) == "sender_constrained"
+    assert provider.complete(issuer.sign(claims())).second_factor.asserted is True
+
+
 def test_a_tenant_present_as_null_is_not_the_project_pool(issuer: Issuer, clock: Clock) -> None:
     provider = adapter(issuer, clock, tenants=("",))
     absent = claims(firebase={"sign_in_second_factor": "phone"})

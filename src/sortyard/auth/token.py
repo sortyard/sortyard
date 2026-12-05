@@ -1219,6 +1219,13 @@ class TokenVerifyingProvider:
         github = _github_claim(claims)
         if github is not None:
             raise AuthRefused("refused_issuer", f"the token holds a GitHub Actions claim: {GITHUB}")
+        # A token bound to a key its holder must prove (RFC 7800 `cnf`: DPoP, RFC 9449, or a
+        # client certificate, RFC 8705) is no bearer token: this adapter checks no proof of
+        # possession, so a copy of one is refused, never taken as its holder's.
+        if "cnf" in claims:
+            raise AuthRefused(
+                "sender_constrained", "the token is bound to a key (cnf) never proved held"
+            )
         audience = claims.get("aud")
         firebase_token = config.firebase_project is not None
         # A Firebase ID token's audience is the project id, a string; elsewhere a list may hold it.
