@@ -590,12 +590,13 @@ def test_a_session_expires_by_the_wall_clock_not_the_transaction_s_start(
 ) -> None:
     owner = owner_of(conn)
     member = join(conn, owner, "mia", "member")
-    session = p.start_session(conn, WS, assertion("mia"), ttl=dt.timedelta(seconds=1))
+    # Room for a slow runner: both checks before the deadline must land inside the ttl.
+    session = p.start_session(conn, WS, assertion("mia"), ttl=dt.timedelta(seconds=3))
     assert p.authenticate_session(conn, session.token) == member
     with second_connection(conn) as late:
         # Its transaction started before the deadline (second_connection began it).
         assert p.authenticate_session(late, session.token) == member
-        time.sleep(1.5)
+        time.sleep(max(0.0, (session.expires_at - dt.datetime.now(dt.UTC)).total_seconds()) + 0.5)
         assert p.authenticate_session(late, session.token) is None
 
 
@@ -635,8 +636,13 @@ def test_an_assertion_that_expires_while_its_redemption_waits_is_refused(
             "SELECT 1 FROM sortyard.workspace_member WHERE principal_id = %s FOR UPDATE",
             [owner.principal_id],
         )
+        # Core's own check at the start is judged at the sign-in's moment (``now``), so a slow
+        # runner between here and the call cannot refuse it before it waits; the check after
+        # the wait reads the wall clock, at least 1.5s on, past the 1s deadline.
         redeemed = blocked_while(
-            hold, lambda: p.accept_invite(conn, WS, invite.code, short), wait=1.5
+            hold,
+            lambda: p.accept_invite(conn, WS, invite.code, short, now=short.issued_at),
+            wait=1.5,
         )
         refusal = redeemed()
         assert isinstance(refusal, ApiError) and refusal.reason_code == "expired"
