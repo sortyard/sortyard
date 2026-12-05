@@ -936,7 +936,9 @@ def test_a_review_answer_carries_no_secret_of_the_agent_container(tmp_path: path
     script.write_text(LEAKING_REVIEWER)
     credential = tmp_path / "a:b" / "credentials.json"  # a path holding the old separator
     credential.parent.mkdir()
-    stored = {"claudeAiOauth": {"accessToken": "sk-oauth-SECRET-access", "expiresAt": 1}}
+    stored = {
+        "claudeAiOauth": {"accessToken": "sk-oauth-SECRET-access", "expiresAt": 1767225600000}
+    }
     credential.write_text(json.dumps(stored))
     secrets = {"MODEL_API_KEY": "sk-model-SECRET-0123", "LANE_DB_PASSWORD": "hunter2-SECRET"}
     agent_env = {
@@ -1529,8 +1531,8 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A whole inventoried secret shorter than the shortest redacted piece is never redacted,
-    so the inventory is not complete and the answer is not marked redacted; a longer one, and
-    a short string inside a credentials file beside its secrets, leave it complete."""
+    so the inventory is not complete and the answer is not marked redacted, as a short string
+    or number inside a credentials file, at any depth, does too; longer ones leave it complete."""
     monkeypatch.setenv("SHORT_PIN", " ab1 ")
     monkeypatch.setenv("LONG_KEY", "long-SECRET")
     monkeypatch.setenv(entry.SECRET_NAMES_ENV, "SHORT_PIN,LONG_KEY")
@@ -1543,8 +1545,11 @@ def test_a_secret_too_short_to_redact_leaves_the_answer_not_marked_redacted(
     monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(quoted)]))
     assert not entry._secrets()[1]
     credential = tmp_path / "credentials.json"
-    credential.write_text(json.dumps({"type": "x", "token": "tok-SECRET"}))
     monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(credential)]))
+    for short in ({"type": "x"}, {"auth": {"pin": "ab1"}}, {"keys": [" 7z "]}, {"pin": 123}):
+        credential.write_text(json.dumps({**short, "token": "tok-SECRET"}))
+        assert not entry._secrets()[1]
+    credential.write_text(json.dumps({"type": "user", "port": 4430, "on": True, "token": ""}))
     assert entry._secrets()[1]
 
 

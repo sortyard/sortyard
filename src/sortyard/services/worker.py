@@ -294,11 +294,34 @@ def _secrets() -> tuple[list[str], bool]:
             # text, by `_pieces`), and the answer is not marked redacted (fail closed).
             complete = False
         found |= _pieces(value)
-        if 0 < len(_whole(value)) < SECRET_SHORTEST:
-            # A whole secret too short to tell from ordinary words is not redacted
-            # (`_pieces`), so an answer that may hold it is not marked redacted (fail closed).
+        if 0 < len(_whole(value)) < SECRET_SHORTEST or _short_member(value):
+            # A whole secret, or a member of a credentials file, too short to tell from
+            # ordinary words is not redacted (`_pieces`), so an answer that may hold it is not
+            # marked redacted (fail closed): which of a file's members are secret is not known.
             complete = False
     return sorted(found, key=len, reverse=True), complete
+
+
+def _short_member(value: str) -> bool:
+    """Whether `value` is JSON (a credentials file) holding, at any depth, a nonblank string or
+    a number shorter than the shortest redacted piece: a member `_pieces` does not redact."""
+    try:
+        stack: list[Any] = [_credential_json(value)]
+    except (ValueError, RecursionError):
+        return False
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if 0 < len(node.strip()) < SECRET_SHORTEST:
+                return True
+        elif isinstance(node, (int, float)) and not isinstance(node, bool):
+            if len(str(node)) < SECRET_SHORTEST:
+                return True
+        elif isinstance(node, Mapping):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
 
 
 def _whole(value: str) -> str:
