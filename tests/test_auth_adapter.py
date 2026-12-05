@@ -599,6 +599,38 @@ def test_oidc_refusal_never_repeats_a_malformed_http_response(issuer: Issuer) ->
         assert error.__cause__ is None and error.__suppress_context__
 
 
+def test_oidc_refuses_deeply_nested_json_plainly(issuer: Issuer) -> None:
+    # Nesting deep enough to exhaust the decoder, inside the error body's 4096 bytes and in a
+    # successful answer: each an issuer_error, the RecursionError and HTTP error never attached.
+    provider = adapter(issuer, MFA)
+    nested = b"[" * 4000
+    for status in ("400 Bad", "200 OK"):
+        issuer.token_raw = (
+            f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(nested)}\r\n\r\n"
+        ).encode() + nested
+        error = refused(provider, issuer, {"amr": ["mfa"]})
+        assert error.code == "issuer_error"
+        assert error.__cause__ is None and error.__suppress_context__
+
+
+@pytest.mark.parametrize("target", ["https://[s3cret-client-secret/", "//[s3cret-client-secret"])
+def test_oidc_refuses_a_malformed_redirect_target_plainly(issuer: Issuer, target: str) -> None:
+    # urllib's parse of a malformed authority raises a ValueError; the refusal names neither the
+    # target nor carries the response, for the token request and for a followed GET alike.
+    secret = "s3cret-client-secret"
+    issuer.client_secret = secret
+    issuer.token_redirect = target
+    error = refused(adapter(issuer, MFA, client_secret=secret), issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and "redirected a token request" in error.reason
+    assert secret not in str(error) and error.__context__ is None
+    issuer.token_redirect, issuer.client_secret = None, None
+    issuer.jwks_redirect = target
+    error = refused(adapter(issuer, MFA), issuer, {"amr": ["mfa"]})
+    assert error.code == "issuer_error" and "malformed URL" in error.reason
+    assert secret not in str(error) and error.__context__ is None
+
+
 def test_oidc_refuses_alg_none_and_hmac(issuer: Issuer) -> None:
     provider = adapter(issuer, MFA)
     now = int(time.time())

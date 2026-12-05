@@ -178,6 +178,31 @@ class _SecureRedirects(urllib.request.HTTPRedirectHandler):
     would carry its Authorization header to whatever host the redirect names. A followed
     redirect never carries a proxy's credentials."""
 
+    def http_error_302(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: Any
+    ) -> Any:
+        # Before urllib reads the Location at all: a token request is refused whatever its
+        # target, and a target urllib cannot parse is refused by its kind. urllib's ValueError
+        # would carry the target's own text (and the response as context), which a token
+        # endpoint may fill with an echoed credential.
+        if req.data is not None or req.has_header("Authorization"):
+            raise AuthRefused(
+                "issuer_error", f"{req.full_url} redirected a token request; it is not followed"
+            )
+        target = headers.get("location", headers.get("uri")) if headers is not None else None
+        if target is not None:
+            try:
+                parsed = urllib.parse.urlunparse(urllib.parse.urlparse(target))
+                urllib.parse.urljoin(req.full_url, parsed)
+                malformed = False
+            except ValueError:
+                malformed = True
+            if malformed:  # raised outside the handler: the ValueError is not even its context
+                raise AuthRefused("issuer_error", f"{req.full_url} redirected to a malformed URL")
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -274,7 +299,8 @@ def _http_json(
             # raise a TypeError carrying the HTTPError (its URL and headers) as context.
             if isinstance(code, str) and code in _TOKEN_ERROR_CODES:
                 detail = f" ({code})"
-        except (ValueError, OSError, http.client.HTTPException):
+        except (ValueError, RecursionError, OSError, http.client.HTTPException):
+            # RecursionError: deeply nested JSON exhausts the decoder within the 4096 bytes.
             pass
         raise AuthRefused("issuer_error", f"{url} answered {error.code}{detail}") from None
     except http.client.HTTPException as error:
@@ -294,7 +320,7 @@ def _http_json(
         raise AuthRefused("issuer_error", f"{url} answered more than {MAX_BODY} bytes")
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise AuthRefused("issuer_error", f"{url} did not answer JSON") from None
 
 
