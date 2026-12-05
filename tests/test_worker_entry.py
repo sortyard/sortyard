@@ -1994,6 +1994,32 @@ def test_a_secret_percent_encoded_with_its_unreserved_characters_escaped_is_reda
         assert printed.text == "x *** y\n", printed.text
 
 
+def test_a_secret_with_some_non_ascii_characters_percent_encoded_and_others_plain_is_redacted() -> (
+    None
+):
+    """A secret whose non-ASCII characters are some percent-encoded and some plain
+    (`clé%2Fsecr%C3%A8te`) decodes to the same secret, so it is redacted from an answer and
+    from the log, written whole or a byte a time, as its plain and encoded forms are."""
+    secret = "clé/secrète"
+    for shown in (
+        "clé%2Fsecr%C3%A8te",
+        "cl%c3%a9/secrète",
+        "%63l%C3%A9/secrète",
+    ):
+        assert entry.redact(f"x {shown} y", [secret]) == "x *** y", shown
+        for step in (1, 2, 5, len(shown) + 4):
+            printed = _Printed()
+            log = entry._Log([secret], True, printed)
+            stream = log.stream()
+            data = f"x {shown} y\n".encode()
+            for at in range(0, len(data), step):
+                stream.write(data[at : at + step])
+            log.close()
+            assert printed.text == "x *** y\n", (shown, step, printed.text)
+    # Escapes that spell no whole character are read as they were, never decoded.
+    assert entry.redact("x %C3 %A9 y", [secret]) == "x %C3 %A9 y"
+
+
 def test_the_agent_command_cannot_read_the_key_the_sentinel_is_sealed_with(
     tmp_path: pathlib.Path,
 ) -> None:

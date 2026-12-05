@@ -557,9 +557,11 @@ _PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 def _percent_plain(text: str) -> tuple[str, list[int], list[int]]:
     """`text` with every percent escape of an ASCII byte decoded (`%73` read as `s`, `%2f` as
-    `/`) and every other escape's hex digits uppercase, with where in `text` each character of
-    it starts and ends (and, last in the starts, the end of `text`): a secret percent-encoded
-    with any of its characters escaped, unreserved ones too, is found there in a form it is
+    `/`), every run of escapes that spells a whole UTF-8 character decoded to it (`%C3%A9` read
+    as `é`), and every other escape's hex digits uppercase, with where in `text` each character
+    of it starts and ends (and, last in the starts, the end of `text`): a secret percent-encoded
+    with any of its characters escaped, unreserved ones too, and with some of its non-ASCII
+    characters escaped and others plain (`clé%2Fsecr%C3%A8te`), is found there in a form it is
     redacted in (`_encodings`), and redacted in `text` where it is."""
     if "%" not in text:
         return text, [*range(len(text) + 1)], [*range(1, len(text) + 1)]
@@ -567,27 +569,97 @@ def _percent_plain(text: str) -> tuple[str, list[int], list[int]]:
     starts: list[int] = []
     ends: list[int] = []
     at = 0
-    for escape in _PERCENT_ESCAPE.finditer(text):
-        for index in range(at, escape.start()):
-            plain.append(text[index])
-            starts.append(index)
-            ends.append(index + 1)
+    escapes = list(_PERCENT_ESCAPE.finditer(text))
+    index = 0
+    while index < len(escapes):
+        escape = escapes[index]
+        if escape.start() < at:
+            index += 1
+            continue
+        for position in range(at, escape.start()):
+            plain.append(text[position])
+            starts.append(position)
+            ends.append(position + 1)
         byte = int(escape.group()[1:], 16)
+        at = escape.end()
+        index += 1
         if byte < 0x80:
             plain.append(chr(byte))
             starts.append(escape.start())
             ends.append(escape.end())
-        else:
-            plain.append(escape.group().upper())
-            starts += range(escape.start(), escape.end())
-            ends += range(escape.start() + 1, escape.end() + 1)
-        at = escape.end()
-    for index in range(at, len(text)):
-        plain.append(text[index])
-        starts.append(index)
-        ends.append(index + 1)
+            continue
+        run = _utf8_run(text, escapes, index - 1)
+        if run:
+            char, last = run
+            plain.append(char)
+            starts.append(escape.start())
+            ends.append(escapes[last].end())
+            at = escapes[last].end()
+            index = last + 1
+            continue
+        plain.append(escape.group().upper())
+        starts += range(escape.start(), escape.end())
+        ends += range(escape.start() + 1, escape.end() + 1)
+    for position in range(at, len(text)):
+        plain.append(text[position])
+        starts.append(position)
+        ends.append(position + 1)
     starts.append(len(text))
     return "".join(plain), starts, ends
+
+
+def _utf8_length(byte: int) -> int:
+    """How many bytes the UTF-8 character `byte` leads has (0 when it leads none)."""
+    if 0xC2 <= byte <= 0xDF:
+        return 2
+    if 0xE0 <= byte <= 0xEF:
+        return 3
+    if 0xF0 <= byte <= 0xF4:
+        return 4
+    return 0
+
+
+def _utf8_run(text: str, escapes: Sequence[re.Match[str]], first: int) -> tuple[str, int] | None:
+    """The character the escapes from `escapes[first]` on, each right after the one before,
+    spell in UTF-8, and the index of the last of them; None when they spell none."""
+    length = _utf8_length(int(escapes[first].group()[1:], 16))
+    last = first + length - 1
+    if not length or last >= len(escapes):
+        return None
+    for index in range(first + 1, last + 1):
+        if escapes[index].start() != escapes[index - 1].end():
+            return None
+    data = bytes(int(escapes[index].group()[1:], 16) for index in range(first, last + 1))
+    try:
+        return data.decode("utf-8"), last
+    except UnicodeDecodeError:
+        return None
+
+
+def _percent_begun(text: str) -> int | None:
+    """Where an escape at the end of `text` begins that more text could make part of a
+    character (`_percent_plain`): an escape begun (`%`, `%C`), or escapes of a UTF-8
+    character's first bytes that more could complete (`%C3`, `%E2%82`, `%E2%82%`); else None."""
+    begun = _PERCENT_BEGUN.search(text)
+    end = begun.start() if begun else len(text)
+    escapes = list(_PERCENT_ESCAPE.finditer(text, max(0, end - 9), end))
+    run: list[re.Match[str]] = []
+    for escape in reversed(escapes):
+        if (run and escape.end() != run[0].start()) or (not run and escape.end() != end):
+            break
+        run.insert(0, escape)
+        if len(run) > 3:
+            break
+    for at, escape in enumerate(run):
+        length = _utf8_length(int(escape.group()[1:], 16))
+        rest = run[at + 1 :]
+        if (
+            length
+            and len(rest) < length - 1
+            and all(0x80 <= int(more.group()[1:], 16) <= 0xBF for more in rest)
+        ):
+            return escape.start()
+    return begun.start() if begun else None
 
 
 _PERCENT_BEGUN = re.compile(r"%[0-9a-fA-F]?\Z")
@@ -1797,12 +1869,13 @@ class _Log:
         characters through the form's prefix automaton (`_borders`) once, in time linear in the
         form's length, never by comparing a new end at each position."""
         cut = self._begins(text)
-        # An escape begun at the end (`%`, `%7`) could become a character of a secret's
-        # percent-encoded form (`_spans`): it is kept back, and so is what before it could
-        # start a secret together with the character it will be.
-        begun = _PERCENT_BEGUN.search(text)
-        if begun:
-            cut = min(cut, begun.start(), self._begins(text[: begun.start()]))
+        # An escape begun at the end (`%`, `%7`, or `%C3` of a character whose next byte has
+        # not come) could become a character of a secret's percent-encoded form (`_spans`): it
+        # is kept back, and so is what before it could start a secret together with the
+        # character it will be.
+        begun = _percent_begun(text)
+        if begun is not None:
+            cut = min(cut, begun, self._begins(text[:begun]))
         return cut
 
     def _begins(self, text: str) -> int:
