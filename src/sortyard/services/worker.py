@@ -298,9 +298,17 @@ def _secrets() -> tuple[list[str], bool]:
         complete, paths = False, []
     for path in paths:
         try:
-            values.append(pathlib.Path(path).read_text())
+            # Read as the file holds it (`newline=""`): universal newlines would turn a CRLF
+            # credential whose lines are each too short to redact into its LF form alone, and
+            # the CRLF form the agent can print as read would not be redacted.
+            with open(path, newline="") as file:
+                values.append(file.read())
         except (OSError, UnicodeDecodeError, ValueError):
             complete = False
+    # Each value as held and with its line ends made LF, as a reader that translates them (a
+    # text-mode read) shows it; and with them made CRLF, as one that writes them for a
+    # terminal or a network protocol does: a multiline secret is redacted in every such form.
+    values = list(dict.fromkeys(form for value in values for form in _line_ends(value)))
     found: set[str] = set()
     for value in values:
         try:
@@ -321,6 +329,12 @@ def _secrets() -> tuple[list[str], bool]:
             # marked redacted (fail closed): which of a file's members are secret is not known.
             complete = False
     return sorted(found, key=len, reverse=True), complete
+
+
+def _line_ends(value: str) -> tuple[str, str, str]:
+    """`value` as held, with its line ends made LF, and with them made CRLF (`_secrets`)."""
+    lf = value.replace("\r\n", "\n").replace("\r", "\n")
+    return value, lf, lf.replace("\n", "\r\n")
 
 
 def _short_member(value: str) -> bool:

@@ -2927,3 +2927,20 @@ def test_a_credential_that_is_a_member_name_is_inventoried(
     monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(short)]))
     found, complete = entry._secrets()
     assert complete and "ab" not in found and "long-enough-value" in found
+
+
+def test_a_crlf_credentials_file_is_redacted_with_its_line_ends_as_the_file_holds_them(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A credentials file with CRLF line ends whose lines are each too short to redact is
+    inventoried as the file holds it, not only with its line ends made LF: the CRLF form an
+    agent prints as it read it is redacted, and so is the LF form."""
+    credential = tmp_path / "credentials"
+    credential.write_bytes(b"abc\r\ndef\r\nghi")
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, json.dumps([str(credential)]))
+    hidden, complete = entry._secrets()
+    assert complete
+    assert "abc\r\ndef\r\nghi" in hidden and "abc\ndef\nghi" in hidden
+    for said in ("abc\r\ndef\r\nghi", "abc\ndef\nghi"):
+        assert "def" not in entry.redact(f"saw {said} here", hidden)
