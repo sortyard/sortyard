@@ -1215,6 +1215,11 @@ def test_oidc_refusal_never_repeats_discovery_metadata(monkeypatch: pytest.Monke
         {**good, "token_endpoint": f"http://{secret}.example/token"},
         {**good, "jwks_uri": f"ftp://{secret}/jwks"},
         {**good, "authorization_endpoint": f"http://127.0.0.1/{secret}"},
+        # Authorities urllib cannot parse: its ValueError would repeat the URL's text.
+        {**good, "jwks_uri": f"https://[{secret}]/jwks"},
+        {**good, "token_endpoint": f"https://[{secret}]/token"},
+        {**good, "userinfo_endpoint": f"https://[{secret}]/userinfo"},
+        {**good, "end_session_endpoint": f"https://idp\uff03{secret}.example/"},
     ]
     for document in documents:
         monkeypatch.setattr(oidc, "_http_json", lambda url, *a, d=document, **k: d)
@@ -1236,6 +1241,19 @@ def test_oidc_refusal_never_repeats_discovery_metadata(monkeypatch: pytest.Monke
     with pytest.raises(AuthRefused) as caught:
         provider.complete(Callback(request=request, state=STATE, code="c"))
     assert caught.value.code == "issuer_error" and secret not in str(caught.value)
+    # An issuer URL (or a redirect target) urllib cannot parse is refused without its text.
+    monkeypatch.undo()
+    for url in (f"https://[{secret}]/jwks", f"https://idp\uff03{secret}.example/"):
+        with pytest.raises(AuthRefused) as caught:
+            oidc._http_json(url)
+        assert secret not in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        with pytest.raises(AuthRefused) as caught:
+            oidc._SecureRedirects().redirect_request(
+                urllib.request.Request(f"{https_issuer}/jwks"), io.BytesIO(), 302, "Found", {}, url
+            )
+        assert secret not in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
 def test_oidc_refusal_never_repeats_a_discovered_endpoint_url(issuer: Issuer) -> None:

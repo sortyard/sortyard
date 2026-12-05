@@ -86,9 +86,19 @@ def _is_loopback(host: str | None) -> bool:
 
 
 def _check_url(url: str, what: str) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    secure = parsed.scheme == "https" or (parsed.scheme == "http" and _is_loopback(parsed.hostname))
-    if secure and parsed.hostname:
+    # urllib's ValueError for a malformed authority (a bracketed host that is no IP address,
+    # a netloc NFKC changes) carries the URL's own text; it is refused here as an AuthConfigError,
+    # raised outside the handler, which callers on issuer text refuse without repeating.
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        malformed = False
+    except ValueError:
+        parsed, host, malformed = None, None, True
+    if malformed or parsed is None:
+        raise AuthConfigError(f"{what} {url!r} is a malformed URL")
+    secure = parsed.scheme == "https" or (parsed.scheme == "http" and _is_loopback(host))
+    if secure and host:
         return url
     raise AuthConfigError(f"{what} {url!r} must be an https URL (http only on a loopback host)")
 
@@ -164,7 +174,15 @@ def document_profiles(document: Mapping[str, Any]) -> set[str]:
     for name in _ENDPOINT_MEMBERS:
         value = document.get(name)
         if isinstance(value, str):
-            profile = issuer_profile(value)
+            try:
+                profile = issuer_profile(value)
+                malformed = False
+            except ValueError:
+                profile, malformed = None, True
+            if malformed:  # outside the handler: urllib's error repeats the URL's text
+                raise AuthRefused(
+                    "issuer_error", f"the discovery document's {name} is a malformed URL"
+                )
             if profile is not None:
                 profiles.add(profile)
     if any(name in document for name in _ENTRA_DOCUMENT_MEMBERS):
