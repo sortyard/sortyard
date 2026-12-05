@@ -1558,6 +1558,23 @@ def test_an_environment_secret_nested_too_deep_to_parse_leaves_the_answer_not_ma
     assert entry._secrets()[1]
 
 
+def test_a_named_environment_secret_that_is_not_set_leaves_the_answer_not_marked_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A secret the launcher names but the container was not given is not known, so the
+    inventory is not complete, never read as an empty value; a set but empty one is complete."""
+    monkeypatch.delenv("ABSENT_KEY", raising=False)
+    monkeypatch.setenv("LONG_KEY", "long-SECRET")
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "LONG_KEY,ABSENT_KEY")
+    monkeypatch.setenv(entry.SECRET_FILES_ENV, "[]")
+    hidden, complete = entry._secrets()
+    assert not complete and "long-SECRET" in hidden
+    monkeypatch.setenv("ABSENT_KEY", "")
+    assert entry._secrets()[1]
+    monkeypatch.setenv(entry.SECRET_NAMES_ENV, "")
+    assert entry._secrets()[1]
+
+
 def test_a_credentials_file_with_an_integer_past_the_digit_limit_is_read_as_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

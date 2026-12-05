@@ -280,10 +280,15 @@ def _secrets() -> tuple[list[str], bool]:
     first, so that a secret containing another is redacted whole; and whether all of them were
     read. They were not when the launcher named none (one from before redaction), named its
     files other than as a JSON list of strings (a blank value included: the launcher always
-    writes the list, `[]` when there are none), or named a file that cannot be read as text:
-    what such a file holds is not redacted, so the answer is not marked redacted (fail closed)."""
+    writes the list, `[]` when there are none), named a variable that is not set, or named a
+    file that cannot be read as text: what such a secret holds is not redacted, so the answer is
+    not marked redacted (fail closed)."""
     complete = all(name in os.environ for name in (SECRET_NAMES_ENV, SECRET_FILES_ENV))
-    values = [os.environ.get(name, "") for name in os.environ.get(SECRET_NAMES_ENV, "").split(",")]
+    names = [name for name in os.environ.get(SECRET_NAMES_ENV, "").split(",") if name]
+    # A named variable that is not set holds a secret this container was not given as the
+    # launcher said, so what it holds is not known (fail closed); a set but empty one holds none.
+    complete = complete and all(name in os.environ for name in names)
+    values = [os.environ.get(name, "") for name in names]
     try:
         paths = json.loads(os.environ.get(SECRET_FILES_ENV, "[]"))
     except (ValueError, RecursionError):
