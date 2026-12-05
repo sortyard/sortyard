@@ -38,6 +38,7 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 #: Seconds: the time-in-state buckets run from a minute to a day, the request buckets from 5 ms.
 STATE_BUCKETS = (1.0, 10.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0, 21600.0, 86400.0)
 REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+SPAN_KIND_INTERNAL, SPAN_KIND_SERVER = 1, 2
 OUTBOX = 5000  # spans waiting for the collector, at most
 BATCH = 256
 
@@ -273,12 +274,13 @@ class Tracer:
         attributes: Mapping[str, Any],
         parent: str | None = None,
         error: bool = False,
+        kind: int = SPAN_KIND_INTERNAL,
     ) -> None:
         record = {
             "traceId": trace,
             "spanId": span,
             "name": name,
-            "kind": 1,  # SPAN_KIND_INTERNAL
+            "kind": kind,
             "startTimeUnixNano": _nanos(start),
             "endTimeUnixNano": _nanos(max(start, end)),
             "attributes": [_attribute(k, v) for k, v in attributes.items() if v is not None],

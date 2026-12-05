@@ -286,3 +286,19 @@ so only the same entry twice overlaps).
         path: {{ $key | toString | quote }}
 {{- end }}
 {{- end -}}
+
+{{/* The environment of the observability export (values observability.*), for the API and the
+kernel containers. */}}
+{{- define "sortyard.observability.env" -}}
+{{- with .Values.observability.otlpEndpoint }}
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: {{ . | quote }}
+{{- end }}
+{{- with .Values.observability.metricsToken.existingSecret }}
+- name: SORTYARD_METRICS_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ . | quote }}
+      key: {{ $.Values.observability.metricsToken.key | default "token" | quote }}
+{{- end }}
+{{- end }}

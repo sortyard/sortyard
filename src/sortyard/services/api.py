@@ -6,7 +6,11 @@ Endpoints:
   GET /v1/info   name, version and the services of this package.
   GET /metrics   the service's metrics in the Prometheus text format (sortyard.telemetry):
                  requests and their durations by operation, project and status. A scrape
-                 carries the bearer token SORTYARD_METRICS_TOKEN when one is set.
+                 carries the bearer token SORTYARD_METRICS_TOKEN when one is set. The project
+                 label is the path's, the admission body's or the stored item's project, and
+                 only one the database holds, read once the caller was let through (empty on a
+                 401). Each request is also one span sent to the OTLP collector named by
+                 OTEL_EXPORTER_OTLP_ENDPOINT, in the caller's trace when it sent `traceparent`.
   /v1/workspaces/{workspace_id}/...   the Phase 1 REST surface of spec/openapi.json — tasks,
                  lanes, policy read paths, the DecisionLog, decisions, a build worker's stage-run
                  calls, findings, the Integrator instruction, role bindings and service-account
@@ -41,8 +45,10 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -66,6 +72,7 @@ from sortyard.services.claude_signin import ApiChannel
 from sortyard.services.codex_auth import HttpCodexIssuer
 
 log = logging.getLogger("sortyard.api")
+SERVICE = "sortyard-api"
 
 # The Postgres SSLRequest message: length 8, code 80877103. Any Postgres server answers it with
 # a single byte, 'S' or 'N', before authentication, so readiness proves "a Postgres is there"
@@ -276,6 +283,11 @@ class Server(ThreadingHTTPServer):
             ("operation", "project"),
             telemetry.REQUEST_BUCKETS,
         )
+        # One span per API request, sent to the OTLP collector the environment names.
+        self.tracer = telemetry.Tracer.from_env(SERVICE, self.metrics, os.environ)
+        # Projects seen to exist, by workspace (the label's values, bounded by what is stored).
+        self._projects: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._projects_lock = threading.Lock()
         self.signal_item = signal_item
         self.kernel = kernel
         self._engine: BlockingEngine | None = None
@@ -316,6 +328,88 @@ class Server(ThreadingHTTPServer):
         super().server_close()
         if self._engine is not None:
             self._engine.close()
+
+    def project_label(self, params: Mapping[str, str], raw: bytes) -> str:
+        """The project a request was about, when the database holds it; else empty.
+
+        The project is the path's, else the body's `project_id` (an admission), else the stored
+        item's of the path's item. Telemetry never fails the request it watches."""
+        workspace = params.get("workspace_id")
+        if not workspace:
+            return ""
+        try:
+            named = params.get("project_id")
+            if named is None and raw:
+                body = json.loads(raw)
+                if isinstance(body, dict) and isinstance(body.get("project_id"), str):
+                    named = body["project_id"]
+            if named is not None:
+                key = (workspace, named)
+                with self._projects_lock:
+                    if key in self._projects:
+                        self._projects.move_to_end(key)
+                        return named
+            with self.connect() as conn:
+                if named is not None:
+                    row = conn.execute(_KNOWN_PROJECT, [named, workspace, named, workspace, named])
+                elif params.get("item_id"):
+                    row = conn.execute(_ITEM_PROJECT, [workspace, params["item_id"]])
+                else:
+                    return ""
+                found = row.fetchone()
+        except Exception:
+            log.debug("no project label", exc_info=True)
+            return ""
+        if not found or found[0] is None:
+            return ""
+        project = str(found[0])
+        with self._projects_lock:
+            self._projects[(workspace, project)] = None
+            while len(self._projects) > _PROJECTS_KEPT:
+                self._projects.popitem(last=False)
+        return project
+
+    def request_span(
+        self,
+        traceparent: str | None,
+        operation: str,
+        method: str,
+        project: str,
+        status: int,
+        start: datetime,
+        end: datetime,
+    ) -> None:
+        """The request's span: in the caller's trace when it sent a W3C `traceparent`."""
+        parent = _TRACEPARENT.fullmatch((traceparent or "").strip().lower())
+        self.tracer.span(
+            operation,
+            trace=parent.group(1) if parent else os.urandom(16).hex(),
+            span=os.urandom(8).hex(),
+            parent=parent.group(2) if parent else None,
+            start=start,
+            end=end,
+            kind=telemetry.SPAN_KIND_SERVER,
+            attributes={
+                "http.request.method": method,
+                "http.response.status_code": status,
+                "sortyard.operation": operation,
+                "sortyard.project": project or None,
+            },
+            error=status >= 500,
+        )
+
+
+# A W3C trace context header: version 00, the trace id and the parent span id, both non-zero.
+_TRACEPARENT = re.compile(r"00-((?!0{32})[0-9a-f]{32})-((?!0{16})[0-9a-f]{16})-[0-9a-f]{2}")
+# Answers refused before the caller was let through: they name no project in the metrics.
+_UNLABELLED = (HTTPStatus.UNAUTHORIZED, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+_PROJECTS_KEPT = 10_000
+_KNOWN_PROJECT = (
+    "SELECT %s::text WHERE EXISTS (SELECT 1 FROM sortyard.project"
+    "   WHERE workspace_id = %s AND id = %s)"
+    " OR EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND project_id = %s)"
+)
+_ITEM_PROJECT = "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -431,19 +525,35 @@ class Handler(BaseHTTPRequestHandler):
         self._operation("DELETE")
 
     def _operation(self, method: str) -> None:
-        started = time.monotonic()
+        started, wall = time.monotonic(), datetime.now(UTC)
         routed = routing.match(method, self.path.split("?", 1)[0])
         operation = routed[0].operation_id if routed else "unrouted"
-        project = routed[1].get("project_id", "") if routed else ""
-        status = HTTPStatus.INTERNAL_SERVER_ERROR
+        status, raw = HTTPStatus.INTERNAL_SERVER_ERROR, b""
         try:
-            status = self._answer(method)
+            status, raw = self._answer(method)
         finally:
+            seconds = time.monotonic() - started
+            # The project label is only ever a project the database holds, read after the
+            # caller was let through: a request refused at authentication, or one naming a
+            # project no one has, makes no series of its own (the label stays empty).
+            project = ""
+            if routed is not None and status not in _UNLABELLED:
+                project = self.server.project_label(routed[1], raw)
             labels = {"operation": operation, "project": project}
             self.server.requests.inc(1, **labels, status=str(int(status)))
-            self.server.request_seconds.observe(time.monotonic() - started, **labels)
+            self.server.request_seconds.observe(seconds, **labels)
+            self.server.request_span(
+                self.headers.get("traceparent"),
+                operation,
+                method,
+                project,
+                int(status),
+                wall,
+                wall + timedelta(seconds=seconds),
+            )
 
-    def _answer(self, method: str) -> HTTPStatus:
+    def _answer(self, method: str) -> tuple[HTTPStatus, bytes]:
+        """Answer the request; the status and the body it read."""
         length = int(self.headers.get("Content-Length") or 0)
         limit = routing.body_limit(method, self.path)
         if limit is not None and length > limit:
@@ -453,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
                 ApiError(413, "Content Too Large", f"the body may be at most {limit} bytes", "size")
             )
             self._json(HTTPStatus(problem.status), problem.body, problem.content_type)
-            return HTTPStatus(problem.status)
+            return HTTPStatus(problem.status), b""
         raw = self.rfile.read(length) if length > 0 else b""
         answer = routing.dispatch(
             method,
@@ -468,9 +578,9 @@ class Handler(BaseHTTPRequestHandler):
         )
         if answer is None:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-            return HTTPStatus.NOT_FOUND
+            return HTTPStatus.NOT_FOUND, raw
         self._json(HTTPStatus(answer.status), answer.body, answer.content_type)
-        return HTTPStatus(answer.status)
+        return HTTPStatus(answer.status), raw
 
     def _json(
         self, status: HTTPStatus, body: object, content_type: str = "application/json"

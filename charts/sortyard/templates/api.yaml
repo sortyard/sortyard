@@ -114,6 +114,7 @@ spec:
             - name: SORTYARD_CLAUDE_SIGN_IN
               value: "true"
             {{- end }}
+            {{- include "sortyard.observability.env" . | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /readyz

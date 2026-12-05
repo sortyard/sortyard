@@ -7,18 +7,24 @@ records anyway.
 Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by project and lane:
 
   sortyard_item_transitions_total{project,lane,from_state,state,cause}
-      every recorded transition, counted once: a record step the engine retries after it
-      landed counts nothing (the item row's sequence says it landed);
+      every recorded transition, counted once: counted when the ledger holds it (its run row),
+      whether or not the record step then failed (a withdrawal's Job cleanup), and claimed by
+      (workspace, item, sequence) first, so a retried or overlapping step counts nothing more;
   sortyard_item_state_seconds{project,lane,state}
       time in state: how long the item stayed in the state it left, observed at the transition;
   sortyard_owner_calls_total{project,lane,state,owner,result}
       the operations: each owner call (`answered` with an outcome, `open` without one, or
       `error`); looks of the observer are the same calls and count as owner `look:<owner>`;
   sortyard_dispatches_total{project,lane,stage}
-      worker Jobs created (stage: the state the item was dispatched in);
+      worker Jobs launched (stage: the state the item was dispatched in), once per Job: a
+      launch that created the Job and then failed counts when its retry completes it;
   sortyard_job_outcomes_total{project,lane,stage,outcome,reason}
       each worker Job seen to end, once: `succeeded` or `failed`, with the reason the cluster
-      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...).
+      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read before the kernel
+      deletes it, so one that ended unobserved (its stay timed out first) is counted too.
+
+These counts are the process's own (as every Prometheus counter is): a step another process
+ran before this one started is counted by that one.
 
 Spans (OTLP, when a collector is configured): one per stay, from entering a state to leaving
 it, all of an item's stays in one trace whose id is fixed by the tenant and the item.
@@ -29,6 +35,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -42,13 +49,26 @@ from sortyard.kernel.store import Conn
 from sortyard.lane.jobs import RUNNING, JobStatus
 from sortyard.lane.jobs import Jobs as JobsPort
 from sortyard.lane.runtime import Runtime
+from sortyard.lane.worker import item_label
 from sortyard.telemetry import STATE_BUCKETS, Registry, Tracer, span_id, trace_id
 
 log = logging.getLogger(__name__)
 
 UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
-_REMEMBERED = 10_000  # job names whose end was counted, kept to count each once
+_REMEMBERED = 10_000  # transitions, dispatches and job ends counted, kept to count each once
+# A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
+_JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
+_LANDED = (
+    "SELECT r.sequence, p.entered_at FROM sortyard.item_run AS r"
+    " LEFT JOIN sortyard.item_run AS p ON (p.workspace_id, p.item_id, p.sequence)"
+    "   = (r.workspace_id, r.item_id, r.sequence - 1)"
+    " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
+)
+_STAGE = (
+    "SELECT state FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+    " AND dispatch = %s ORDER BY sequence LIMIT 1"
+)
 
 # The stay an owner or a look is answering, for the jobs port it calls.
 _STAY: contextvars.ContextVar[Payload | None] = contextvars.ContextVar("stay", default=None)
@@ -93,7 +113,20 @@ class KernelTelemetry:
         )
         self._where: dict[tuple[str, str], Where] = {}
         self._ended: OrderedDict[str, None] = OrderedDict()
+        self._launched: OrderedDict[str, None] = OrderedDict()
+        self._recorded: OrderedDict[tuple[str, str, int], None] = OrderedDict()
+        self._stages: OrderedDict[str, str] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
+        """True the first time `key` is claimed (of the last `_REMEMBERED`)."""
+        with self._lock:
+            if key in seen:
+                return False
+            seen[key] = value
+            while len(seen) > _REMEMBERED:
+                seen.popitem(last=False)
+            return True
 
     # Labels.
 
@@ -160,25 +193,28 @@ class KernelTelemetry:
     def _record(self, record: Record, connect: Callable[[], Conn]) -> Record:
         @functools.wraps(record)
         def wrapped(transition: Payload) -> None:
-            tenant, item = str(transition["tenant"]), str(transition["item"])
+            # The cleanup of an item that ends deletes its Jobs: read them as of this item.
+            token = _STAY.set({**transition, "_connect": connect})
             try:
-                with connect() as conn:
-                    before = conn.execute(
-                        "SELECT sequence, entered_at FROM sortyard.item"
-                        " WHERE workspace_id = %s AND id = %s",
-                        (tenant, item),
-                    ).fetchone()
-            except Exception:  # the record step says what is wrong with the database
-                before = None
-            record(transition)
-            if before is None or before[0] != int(transition["sequence"]) - 1:
-                return  # recorded before this call (a retried step): counted then
-            try:
-                self._transition(transition, before[1], self.where(connect, tenant, item))
-            except Exception:  # telemetry never fails the step it watches
-                log.exception("telemetry of %s %s", tenant, item)
+                record(transition)
+            finally:
+                _STAY.reset(token)
+                self._recorded_once(transition, connect)
 
         return wrapped
+
+    def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> None:
+        """Count the transition when the ledger holds it, the first time it is seen there."""
+        tenant, item = str(transition["tenant"]), str(transition["item"])
+        sequence = int(transition["sequence"])
+        try:
+            with connect() as conn:
+                landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
+            if landed is None or not self._claim(self._recorded, (tenant, item, sequence)):
+                return  # not recorded (the step failed first), or counted already
+            self._transition(transition, landed[1], self.where(connect, tenant, item))
+        except Exception:  # telemetry never fails the step it watches
+            log.exception("telemetry of %s %s", tenant, item)
 
     def _transition(self, transition: Payload, since: datetime | None, where: Where) -> None:
         left, cause = transition.get("from_state"), str(transition["cause"])
@@ -218,30 +254,47 @@ class KernelTelemetry:
     def jobs(self, jobs: JobsPort) -> JobsPort:
         return _CountedJobs(jobs, self)
 
-    def _stay_labels(self) -> tuple[Where, str] | None:
+    def _job_labels(self, name: str) -> tuple[Where, str]:
+        """The project, lane and stage of the Job `name`: of the item whose stay or record step
+        is running, and the state of the stay that dispatched it."""
         stay = _STAY.get()
         if stay is None:
-            return None
-        connect = stay["_connect"]
+            return Where(UNKNOWN, UNKNOWN), UNKNOWN
+        connect, tenant, item = stay["_connect"], str(stay["tenant"]), str(stay["item"])
         try:
-            where = self.where(connect, str(stay["tenant"]), str(stay["item"]))
+            where = self.where(connect, tenant, item)
         except Exception:
             where = Where(UNKNOWN, UNKNOWN)
-        return where, str(stay.get("state"))
+        with self._lock:
+            stage = self._stages.get(name)
+        if stage is not None:
+            return where, stage
+        named = _JOB_NAME.fullmatch(name)
+        if named is not None and named.group(1) == item_label(tenant, item):
+            try:
+                with connect() as conn:
+                    row = conn.execute(_STAGE, (tenant, item, int(named.group(2)))).fetchone()
+                if row is not None:
+                    return where, str(row[0])
+            except Exception:
+                log.debug("no stage for %s", name, exc_info=True)
+        return where, str(stay.get("state") or UNKNOWN)
 
-    def launched(self) -> None:
-        if (labels := self._stay_labels()) is not None:
-            where, stage = labels
-            self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
+    def launched(self, name: str) -> None:
+        if not self._claim(self._launched, name):
+            return
+        stay = _STAY.get()
+        if stay is None:
+            return
+        stage = str(stay.get("state"))
+        self._claim(self._stages, name, stage)
+        where, _ = self._job_labels(name)
+        self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
 
     def ended(self, name: str, status: JobStatus) -> None:
-        with self._lock:
-            if name in self._ended:
-                return
-            self._ended[name] = None
-            while len(self._ended) > _REMEMBERED:
-                self._ended.popitem(last=False)
-        where, stage = self._stay_labels() or (Where(UNKNOWN, UNKNOWN), UNKNOWN)
+        if not self._claim(self._ended, name):
+            return
+        where, stage = self._job_labels(name)
         self.job_outcomes.inc(
             project=where.project,
             lane=where.lane,
@@ -261,8 +314,9 @@ class _CountedJobs:
         self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
     ) -> bool:
         created = self._inner.launch(job, brief=brief, token=token, stamp=stamp)
-        if created:
-            self._telemetry.launched()
+        # Created by this call or by an earlier one that failed after creating it: counted
+        # once by name, now that it is launched whole.
+        self._telemetry.launched(str(job["metadata"]["name"]))
         return created
 
     def get(self, name: str) -> Mapping[str, Any] | None:
@@ -277,11 +331,28 @@ class _CountedJobs:
     def delete_secret(self, name: str) -> None:
         self._inner.delete_secret(name)
 
+    def _read_before_delete(self, names: list[str]) -> None:
+        """A Job that ended unobserved (its stay timed out first) is counted before it goes."""
+        for name in names:
+            try:
+                self.status(name)
+            except Exception:  # telemetry never fails the delete it watches
+                log.debug("status of %s before its delete", name, exc_info=True)
+
     def delete(self, name: str) -> None:
+        self._read_before_delete([name])
         self._inner.delete(name)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
+        try:
+            names = self._inner.earlier(item, dispatch)
+        except Exception:
+            names = []
+        self._read_before_delete(names)
         self._inner.delete_earlier(item, dispatch)
+
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        return self._inner.earlier(item, dispatch)
 
     def secret_minted(self, name: str) -> str | None:
         return self._inner.secret_minted(name)

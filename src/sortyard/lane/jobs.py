@@ -95,6 +95,9 @@ class Jobs(Protocol):
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
 
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        """The names of the Jobs `delete_earlier` deletes."""
+
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
         nothing when no Secret has the name."""
@@ -248,10 +251,16 @@ class KubeJobs:
         self._delete(f"{self._core}/configmaps/{name}")
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
+        for name in self.earlier(item, dispatch):
+            self.delete(name)
+
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        names = []
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                self.delete(job["metadata"]["name"])
+                names.append(str(job["metadata"]["name"]))
+        return names
 
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)

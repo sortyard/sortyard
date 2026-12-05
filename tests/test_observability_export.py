@@ -22,10 +22,13 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from sortyard.lane.jobs import BRIEF_KEY
+import pytest
+
+from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, JobsError, JobStatus
+from sortyard.lane.worker import item_label
 from sortyard.services.kernel_telemetry import KernelTelemetry
 from sortyard.telemetry import Registry, Tracer, serve_metrics
-from tests.api_harness import running_api
+from tests.api_harness import ITEM, WS, running_api
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
@@ -80,6 +83,10 @@ def test_item_lifecycle_and_a_failed_job_are_exported(tmp_path: pathlib.Path) ->
             finally:
                 await service.kill()
             assert w.path("ITEM-1") == HAPPY
+            # The admissions, by the project their body names (no path parameter has it).
+            with urllib.request.urlopen(w.api.base + "/metrics", timeout=5) as reply:
+                api_text = reply.read().decode()
+            assert 'operation="admitItem",project="proj-a",status="201"} 2' in api_text
             one, two = transitions(w, "ITEM-1"), transitions(w, "ITEM-2")
 
         # Every recorded transition is counted once, with the item's project and lane.
@@ -214,14 +221,210 @@ def test_spans_go_to_the_collector_and_a_refusal_is_counted() -> None:
 
 
 @requires_postgres
-def test_the_api_counts_requests_by_operation_and_project_and_serves_them() -> None:
+def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made: list[Tracer] = []
+    from_env = Tracer.from_env
+
+    def keep(service: str, registry: Registry, env: Any) -> Tracer:
+        made.append(tracer := from_env(service, registry, env))
+        return tracer
+
+    monkeypatch.setattr(Tracer, "from_env", keep)
+    caller = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
     for api in running_api():
         assert api.ws("GET", "/projects/proj-a/queue", "viewer").status == 200
         assert api.ws("GET", "/projects/proj-a/queue").status == 401
+        # Names no one has, refused at the door or answered: no series of their own.
+        for n in range(3):
+            assert api.ws("GET", f"/projects/made-up-{n}/queue").status == 401
+            api.ws("GET", f"/projects/invented-{n}/queue", "viewer")
+        # The stored item's project, and the admission body's.
+        assert api.ws("GET", f"/items/{ITEM}", "viewer").status == 200
+        refused = api.ws("POST", "/items", "operator", {"id": "X-1", "project_id": "proj-a"})
+        assert 400 <= refused.status < 500 and refused.status != 401
+        request = urllib.request.Request(
+            api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
+            headers={"Authorization": f"Bearer {api.tokens['viewer']}", "traceparent": caller},
+        )
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            assert reply.status == 200
         with urllib.request.urlopen(api.base + "/metrics", timeout=5) as reply:
             assert reply.headers["Content-Type"].startswith("text/plain; version=0.0.4")
             text = reply.read().decode()
         series = 'operation="getProjectQueue",project="proj-a"'
-        assert f'sortyard_api_requests_total{{{series},status="200"}} 1' in text
-        assert f'sortyard_api_requests_total{{{series},status="401"}} 1' in text
+        assert f'sortyard_api_requests_total{{{series},status="200"}} 2' in text
+        assert 'operation="getProjectQueue",project="",status="401"} 4' in text
         assert f"sortyard_api_request_duration_seconds_count{{{series}}} 2" in text
+        assert "made-up" not in text and "invented" not in text
+        assert 'operation="getItem",project="proj-a",status="200"} 1' in text
+        assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
+
+        # One span per request; the caller's trace context is carried.
+        (tracer,) = [t for t in made if t.service == "sortyard-api"]
+        spans = tracer.spans()
+        assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 9
+        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 2
+        (joined,) = [s for s in spans if s.get("parentSpanId") == "2" * 16]
+        assert joined["traceId"] == "1" * 32 and joined["name"] == "getProjectQueue"
+        assert joined["kind"] == 2
+        attributes = {a["key"]: a["value"] for a in joined["attributes"]}
+        assert attributes["http.response.status_code"] == {"intValue": "200"}
+        assert attributes["sortyard.project"] == {"stringValue": "proj-a"}
+
+
+# The kernel's accounting against a ledger and a cluster it is handed, one fault at a time.
+
+
+class FakeLedger:
+    """What the telemetry reads: run rows by (item, sequence), the item's project and lane,
+    and the state each dispatch was made in."""
+
+    def __init__(self) -> None:
+        self.runs: dict[tuple[str, int], datetime] = {}
+        self.stages: dict[int, str] = {}
+
+    def __call__(self) -> FakeLedger:
+        return self
+
+    def __enter__(self) -> FakeLedger:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def execute(self, sql: str, params: Any = ()) -> FakeLedger:
+        self._row: tuple[Any, ...] | None = None
+        if "item_spec" in sql:
+            self._row = ("proj-a", "walwarden")
+        elif "r.sequence - 1" in sql:
+            _, item, sequence = params
+            if (item, sequence) in self.runs:
+                self._row = (sequence, self.runs.get((item, sequence - 1)))
+        elif "dispatch = %s" in sql:
+            stage = self.stages.get(params[2])
+            self._row = None if stage is None else (stage,)
+        return self
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._row
+
+
+class FakeJobs:
+    def __init__(self) -> None:
+        self.jobs: dict[str, JobStatus] = {}
+        self.refuse_secret = False
+
+    def launch(self, job: Any, *, brief: Any, token: Any, stamp: str) -> bool:
+        name = job["metadata"]["name"]
+        created = name not in self.jobs
+        self.jobs.setdefault(name, JobStatus(RUNNING))
+        if self.refuse_secret:
+            raise JobsError("POST secrets answered 422")
+        return created
+
+    def status(self, name: str) -> JobStatus | None:
+        return self.jobs.get(name)
+
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        mine = [n for n in self.jobs if n.startswith(f"sy-{item}-")]
+        return [n for n in mine if int(n.split("-")[2]) < dispatch]
+
+    def delete_earlier(self, item: str, dispatch: int) -> None:
+        for name in self.earlier(item, dispatch):
+            del self.jobs[name]
+
+
+def _transition(sequence: int, at: datetime, **more: Any) -> dict[str, Any]:
+    return {
+        "tenant": "ws-a",
+        "item": "ITEM-9",
+        "sequence": sequence,
+        "state": "withdrawn",
+        "from_state": "building",
+        "cause": "decision",
+        "entered_at": at.isoformat(),
+        **more,
+    }
+
+
+def test_a_transition_is_counted_once_when_its_record_step_fails_after_it_landed() -> None:
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 4)] = start
+    attempts: list[int] = []
+
+    def record(transition: Any) -> None:
+        attempts.append(1)
+        ledger.runs[("ITEM-9", 5)] = start + timedelta(seconds=90)  # committed, every time
+        if len(attempts) == 1:
+            raise JobsError("DELETE jobs answered 503")  # then the Job cleanup fails
+
+    wrapped = telemetry._record(record, connect)
+    moved = _transition(5, start + timedelta(seconds=90))
+    with pytest.raises(JobsError):
+        wrapped(moved)
+    wrapped(moved)  # the engine's retry
+    threads = [threading.Thread(target=wrapped, args=(moved,)) for _ in range(4)]
+    for thread in threads:  # overlapping attempts
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert telemetry.transitions.value(**WHERE, from_state="building", state="withdrawn") == 1
+    assert telemetry.time_in_state.count(**WHERE, state="building") == 1
+    assert telemetry.time_in_state.sum(**WHERE) == 90
+    assert len(telemetry.tracer.spans()) == 1
+
+    # A step that failed before it landed counts nothing, and its retry counts it.
+    def refused(transition: Any) -> None:
+        raise RuntimeError("database away")
+
+    with pytest.raises(RuntimeError):
+        telemetry._record(refused, connect)(_transition(6, start, state="merged"))
+    assert telemetry.transitions.value(state="merged") == 0
+
+
+def test_a_dispatch_whose_first_launch_failed_after_creating_the_job_is_counted_on_retry() -> None:
+    telemetry, ledger, jobs = KernelTelemetry(), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    job = {"metadata": {"name": f"sy-{item_label('ws-a', 'ITEM-9')}-3"}}
+
+    def dispatch(stay: Any) -> None:
+        counted.launch(job, brief="{}", token=lambda: "t", stamp="0")
+
+    owner = telemetry._owner("worker-launcher", dispatch, connect)
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    jobs.refuse_secret = True
+    with pytest.raises(JobsError):
+        owner(stay)  # the Job was made, its Secret refused
+    jobs.refuse_secret = False
+    owner(stay)  # the retry completes it: launch answers False, the Job was there
+    owner(stay)  # and a retry after that counts nothing more
+    assert telemetry.dispatches.value(**WHERE, stage="building") == 1
+
+
+def test_a_job_that_failed_unobserved_is_counted_when_the_kernel_deletes_it() -> None:
+    telemetry, ledger, jobs = KernelTelemetry(), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    label = item_label("ws-a", "ITEM-9")
+    ledger.stages[3] = "building"
+    # The stay's limit passed before any look saw the cluster fail its Job.
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 5)] = start
+
+    def record(transition: Any) -> None:  # the withdrawal's cleanup
+        counted.delete_earlier(label, 2**31)
+
+    telemetry._record(record, connect)(_transition(5, start))
+    assert not jobs.jobs
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
