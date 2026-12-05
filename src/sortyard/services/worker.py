@@ -108,6 +108,7 @@ import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import re
@@ -216,13 +217,18 @@ def _member_values(pairs: list[tuple[str, Any]]) -> list[Any]:
     return [value for _, value in pairs]
 
 
+class _Fraction(str):
+    """A fractional number in a credentials file, as the file spells it."""
+
+
 def _credential_json(text: str) -> Any:
     """`text` read as JSON the way a credentials file is: every member's value, a duplicate
     name's earlier ones too (a reader of the file may take any of them, so none is dropped as a
-    dict would drop it), and each integer as the text that writes it, so that an integer too
-    long for Python to convert (more digits than its limit, a ValueError that is not a decode
-    error) is still read and redacted, never taken for text that is not JSON."""
-    return json.loads(text, object_pairs_hook=_member_values, parse_int=str)
+    dict would drop it), each integer as the text that writes it, so that an integer too long
+    for Python to convert (more digits than its limit, a ValueError that is not a decode error)
+    is still read and redacted, never taken for text that is not JSON, and each fractional
+    number as its spelling in the file (`_Fraction`), which a binary float would round away."""
+    return json.loads(text, object_pairs_hook=_member_values, parse_int=str, parse_float=_Fraction)
 
 
 def _pieces(value: str) -> set[str]:
@@ -245,6 +251,10 @@ def _pieces(value: str) -> set[str]:
             runs = re.split("[\ud800-\udfff]", node) if _no_surrogates(node) != node else []
             for part in (node, *runs):
                 found |= {part.strip(), *(line.strip() for line in part.splitlines())}
+            if isinstance(node, _Fraction) and math.isfinite(rounded := float(node)):
+                # A fractional credential as the file spells it (above) and as a reader that
+                # takes it for a float writes it again.
+                found |= {json.dumps(rounded), str(rounded)}
         elif isinstance(node, (int, float)) and not isinstance(node, bool):
             # A numeric credential, as JSON writes it and as text shows it.
             found |= {json.dumps(node), str(node)}

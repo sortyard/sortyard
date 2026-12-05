@@ -2682,3 +2682,14 @@ def test_a_secret_split_across_many_adjacent_entries_is_redacted_in_time_proport
     assert time.monotonic() - started < 5
     assert kept == ["***"] * len(items)
     assert entry._redact_adjacent(["x ab", "cd y", "ab"], ["ab\ncd"]) == ["x ***", "*** y", "ab"]
+
+
+def test_a_fractional_credential_is_inventoried_as_the_file_spells_it() -> None:
+    """A fractional number a binary float would round is redacted as written in the file, and
+    as a float renders it, so neither spelling reaches the answer."""
+    spelled = "0.12345678901234567890123"
+    pieces = entry._pieces('{"key": ' + spelled + ', "trailing": 12.50000}')
+    assert {spelled, str(float(spelled)), "12.50000", "12.5"} <= pieces
+    assert spelled not in entry.redact_answer(
+        json.dumps({"verdict": "approve", "evidence": [spelled]}), sorted(pieces, key=len)[::-1]
+    )
