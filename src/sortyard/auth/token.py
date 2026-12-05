@@ -335,6 +335,14 @@ class TokenConfig:
         self._check_documentation()
 
     def _check_documentation(self) -> None:
+        # `amr` and `acr` are read whole, by their own rules: a path into either (`amr.method`,
+        # `acr.level`) would assert a factor past those rules, so none is a claim to map.
+        head = self.second_factor_claim.split(".", 1)[0]
+        if head in (AMR_CLAIM, ACR_CLAIM) and self.second_factor_claim != head:
+            raise ConfigError(
+                f"second_factor_claim: {self.second_factor_claim!r} is a path into {head}; "
+                f"map {head} itself"
+            )
         documentation = self.second_factor_documentation
         if documentation is not None and not _documentation_url(documentation):
             raise ConfigError(
@@ -1103,8 +1111,14 @@ class TokenVerifyingProvider:
         if not isinstance(amr, list) or not all(isinstance(m, str) for m in amr):
             raise AuthRefused("no_second_factor", f"{AMR_CLAIM} {amr!r} is not a list of methods")
         kinds = {AMR_FACTOR_KINDS[m] for m in amr if m in AMR_FACTOR_KINDS}
-        # `mfa` stands for two factors only when the issuer documents it so.
-        documented_mfa = AMR_MFA in amr and bool(self.config.second_factor_documentation)
+        # `mfa` stands for two factors only when the mapping accepts it and the issuer
+        # documents it so: documentation of another value says nothing of `mfa`.
+        config = self.config
+        documented_mfa = (
+            AMR_MFA in amr
+            and AMR_MFA in config.second_factor_values
+            and bool(config.second_factor_documentation)
+        )
         if not documented_mfa and len(kinds) < 2:
             raise AuthRefused(
                 "no_second_factor",

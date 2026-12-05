@@ -1618,6 +1618,49 @@ def test_a_generic_amr_mfa_counts_only_as_the_issuer_documents_it(
         assert refused(provider, token(amr)) == "no_second_factor"
 
 
+def test_documentation_vouches_for_mfa_only_when_mfa_is_accepted(
+    issuer: Issuer, clock: Clock
+) -> None:
+    custom = "https://auth.example.test"
+    # An otp-only mapping whose documentation is of otp: mfa beside otp is still one factor.
+    provider = amr_adapter(
+        issuer,
+        clock,
+        custom,
+        second_factor_values=("otp",),
+        second_factor_documentation="https://auth.example.test/docs/otp",
+    )
+
+    def token(amr: Any) -> str:
+        return issuer.sign(claims(iss=custom, aud="app", firebase=None, amr=amr))
+
+    assert provider.complete(token(["pwd", "otp"])).second_factor.method == "otp"
+    for amr in (["mfa", "otp"], ["otp", "mfa"]):
+        clock.now += 31
+        assert refused(provider, token(amr)) == "no_second_factor"
+
+
+def test_a_path_into_amr_or_acr_is_no_claim_to_map(issuer: Issuer, clock: Clock) -> None:
+    custom = "https://auth.example.test"
+    docs = "https://auth.example.test/docs"
+    for path in ("amr.method", "acr.level", "amr.0", "acr.x.y"):
+        with pytest.raises(ConfigError, match="second_factor_claim"):
+            amr_adapter(
+                issuer,
+                clock,
+                custom,
+                second_factor_claim=path,
+                second_factor_values=("otp",),
+                second_factor_documentation=docs,
+            )
+    # A claim merely named like them is the deployer's own.
+    provider = amr_adapter(
+        issuer, clock, custom, second_factor_claim="amr_level", second_factor_values=("otp",)
+    )
+    signed = issuer.sign(claims(iss=custom, aud="app", firebase=None, amr_level="otp"))
+    assert provider.complete(signed).second_factor.method == "otp"
+
+
 def test_a_generic_amr_mapping_counts_factor_kinds_not_methods(
     issuer: Issuer, clock: Clock
 ) -> None:
