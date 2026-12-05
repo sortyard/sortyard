@@ -114,6 +114,60 @@ spec:
             - name: SORTYARD_CLAUDE_SIGN_IN
               value: "true"
             {{- end }}
+            {{- with .Values.kernel.auth }}
+            {{- if .publicUrl }}
+            # Browser sign-in through the identity provider (src/sortyard/api/signin.py).
+            - name: SORTYARD_AUTH_PUBLIC_URL
+              value: {{ .publicUrl | quote }}
+            - name: SORTYARD_AUTH_WORKSPACE
+              value: {{ required "kernel.auth.workspace is required with kernel.auth.publicUrl" .workspace | quote }}
+            {{- with .provider }}
+            - name: SORTYARD_AUTH_PROVIDER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .label }}
+            - name: SORTYARD_AUTH_LABEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .oidc }}
+            {{- with .issuer }}
+            - name: SORTYARD_AUTH_OIDC_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .clientId }}
+            - name: SORTYARD_AUTH_OIDC_CLIENT_ID
+              value: {{ .clientId | quote }}
+            {{- else if .existingSecret }}
+            - name: SORTYARD_AUTH_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret | quote }}
+                  key: client-id
+                  optional: true
+            {{- end }}
+            {{- with .existingSecret }}
+            - name: SORTYARD_AUTH_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: client-secret
+                  optional: true
+            {{- end }}
+            {{- with .evidence }}
+            - name: SORTYARD_AUTH_OIDC_EVIDENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .claims }}
+            - name: SORTYARD_AUTH_OIDC_CLAIMS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .scopes }}
+            - name: SORTYARD_AUTH_OIDC_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz

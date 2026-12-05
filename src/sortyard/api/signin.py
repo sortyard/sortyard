@@ -1,0 +1,402 @@
+"""People sign in to the console through the configured auth adapter (owner intent I107;
+SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session.
+
+Routes, outside the bearer-token surface (they are how a person gets a session, so they take
+none):
+
+- ``GET /v1/auth``: whether browser sign-in is on, and the provider's label for the button
+  (``{"enabled": true, "label": "Google"}``). Nothing else, so it is safe to answer anyone.
+- ``POST /v1/auth/start`` (a form post from the console; optional field ``claim``, a
+  first-owner claim code): begins a sign-in through the adapter and redirects the browser to
+  the issuer. The adapter's request (PKCE verifier, nonce) is kept server side
+  (``sortyard.browser_sign_in``, migration 0018), found again by the SHA-256 of ``state``.
+  The browser that began it gets a random value in an HttpOnly cookie
+  (``sortyard_sign_in``, scoped to the callback path); only that browser can finish it.
+- ``GET /v1/auth/callback``: where the issuer sends the browser back. The begun sign-in is
+  used once (deleted), the browser cookie must match, the adapter completes the flow and core
+  accepts it only with a second factor asserted (`sortyard.auth.session.sign_in`). With a
+  claim code, the first-owner claim is redeemed (`sortyard.principals.redeem_owner_claim`).
+  A session is then started for the member (`sortyard.principals.start_session`) and its
+  token set as the ``sortyard_session`` cookie: HttpOnly, Secure, SameSite=Strict. The browser
+  goes to ``/console/``; on any refusal, to ``/console/?sign_in_error=<reason>``, where the
+  reason is a short fixed word (never a token, never the issuer's own text).
+- ``POST /v1/auth/sign-out``: ends the session (cookie or ``sys_`` bearer) and clears the
+  cookie.
+
+The API authenticates the session cookie as it does a bearer token (`session_token`; the
+person's workspace role maps to a §7 role, `sortyard.api.auth.SESSION_ROLES`). A request that
+authenticates by the cookie and is not a GET must carry the ``X-Sortyard-Console`` header: a
+cross-site form cannot set it, and a cross-site script cannot send it without a CORS preflight
+the API never grants (the cookie's SameSite=Strict is the first line; this is the second).
+
+Configuration: ``SORTYARD_AUTH_PUBLIC_URL`` (the origin the browser reaches the API at, e.g.
+``https://sortyard-api.tail0c4aa.ts.net``; the redirect URI registered at the issuer is this
+plus ``/v1/auth/callback``) turns browser sign-in on, with ``SORTYARD_AUTH_WORKSPACE`` (the
+workspace a session is in) and the adapter's own settings (`sortyard.auth.discovery`).
+``SORTYARD_AUTH_LABEL`` names the provider on the button (default: from the issuer). An adapter
+whose required settings are absent altogether (`AuthNotConfigured`) leaves sign-in off; any
+other configuration error, an adapter that cannot assert a second factor included, stops the
+service (`open_sign_in`). Operator tokens stay for machines and break-glass.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import urllib.parse
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
+from typing import Any
+
+import psycopg
+
+from sortyard import principals
+from sortyard.api.store import ApiError, Conn
+from sortyard.auth import discovery
+from sortyard.auth.ports import (
+    AuthConfigError,
+    AuthError,
+    AuthNotConfigured,
+    AuthProvider,
+    AuthRefused,
+    AuthRequest,
+    Callback,
+)
+from sortyard.auth.session import sign_in
+
+log = logging.getLogger("sortyard.api.signin")
+
+INFO_PATH = "/v1/auth"
+START_PATH = "/v1/auth/start"
+CALLBACK_PATH = "/v1/auth/callback"
+SIGN_OUT_PATH = "/v1/auth/sign-out"
+PATHS = frozenset({INFO_PATH, START_PATH, CALLBACK_PATH, SIGN_OUT_PATH})
+CONSOLE_PATH = "/console/"
+
+SESSION_COOKIE = "sortyard_session"
+BROWSER_COOKIE = "sortyard_sign_in"
+CSRF_HEADER = "X-Sortyard-Console"
+#: How long a begun sign-in waits for its callback (the OIDC adapter's own limit).
+REQUEST_TTL = dt.timedelta(minutes=10)
+MAX_FORM = 4096
+_REASON = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+_LABELS = {"accounts.google.com": "Google", "login.microsoftonline.com": "Microsoft"}
+
+
+@dataclass(frozen=True)
+class SignInConfig:
+    public_url: str
+    workspace_id: str
+    label: str
+
+    @property
+    def redirect_uri(self) -> str:
+        return self.public_url + CALLBACK_PATH
+
+    @property
+    def secure(self) -> bool:
+        return self.public_url.startswith("https://")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> SignInConfig | None:
+        """The configuration, or None when ``SORTYARD_AUTH_PUBLIC_URL`` is unset (sign-in off)."""
+        url = env.get("SORTYARD_AUTH_PUBLIC_URL", "").strip().rstrip("/")
+        if not url:
+            return None
+        parts = urllib.parse.urlsplit(url)
+        loopback = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if not (parts.scheme == "https" or (parts.scheme == "http" and loopback)):
+            raise AuthConfigError(
+                "SORTYARD_AUTH_PUBLIC_URL must be an https origin (http only on a loopback host)"
+            )
+        if not parts.hostname or parts.path or parts.query or parts.fragment:
+            raise AuthConfigError(
+                "SORTYARD_AUTH_PUBLIC_URL is an origin only (scheme, host and port; no path)"
+            )
+        workspace = env.get("SORTYARD_AUTH_WORKSPACE", "").strip()
+        if not workspace:
+            raise AuthConfigError("SORTYARD_AUTH_WORKSPACE is not set (the sessions' workspace)")
+        label = env.get("SORTYARD_AUTH_LABEL", "").strip()
+        if not label:
+            issuer = env.get("SORTYARD_AUTH_OIDC_ISSUER", "").strip()
+            host = urllib.parse.urlsplit(issuer).hostname or ""
+            label = _LABELS.get(host, host or "your identity provider")
+        return cls(url, workspace, label)
+
+
+@dataclass
+class SignIn:
+    """Browser sign-in, on: its configuration and the opened adapter."""
+
+    config: SignInConfig
+    provider: AuthProvider
+    clock: Callable[[], dt.datetime] = field(default=lambda: dt.datetime.now(dt.UTC))
+
+
+def open_sign_in(env: Mapping[str, str]) -> SignIn | None:
+    """Browser sign-in as configured: None when it is off (no public URL, or the adapter's
+    required settings absent altogether). A configuration that is present but wrong raises
+    `AuthConfigError`, and the service refuses to start on it: an adapter that cannot assert a
+    second factor is never used (SY-DEC-028 (1).3)."""
+    config = SignInConfig.from_env(env)
+    if config is None:
+        return None
+    try:
+        provider = discovery.open_provider(env)
+    except AuthNotConfigured as missing:
+        log.warning("browser sign-in is off: %s", missing)
+        return None
+    if not provider.capabilities.interactive:
+        raise AuthConfigError(
+            f"auth provider {type(provider).__name__} has no browser flow; browser sign-in "
+            "needs one (unset SORTYARD_AUTH_PUBLIC_URL to run without browser sign-in)"
+        )
+    return SignIn(config, provider)
+
+
+# --- the answers --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    headers: tuple[tuple[str, str], ...] = ()
+    body: bytes = b""
+
+
+def _json(status: int, body: Any) -> Reply:
+    return Reply(status, (("Content-Type", "application/json"),), json.dumps(body).encode())
+
+
+def _problem(error: ApiError) -> Reply:
+    return Reply(
+        error.status,
+        (("Content-Type", "application/problem+json"),),
+        json.dumps(error.problem()).encode(),
+    )
+
+
+def _cookie(name: str, value: str, *, path: str, max_age: int, same_site: str, secure: bool) -> str:
+    parts = [f"{name}={value}", f"Path={path}", f"Max-Age={max_age}", "HttpOnly"]
+    if secure:
+        parts.append("Secure")
+    parts.append(f"SameSite={same_site}")
+    return "; ".join(parts)
+
+
+def _to_console(reason: str | None, *cookies: str) -> Reply:
+    location = CONSOLE_PATH
+    if reason is not None:
+        safe = reason if _REASON.match(reason) else "refused"
+        location += "?" + urllib.parse.urlencode({"sign_in_error": safe})
+    headers = [("Location", location), ("Cache-Control", "no-store")]
+    headers += [("Set-Cookie", c) for c in cookies]
+    return Reply(303, tuple(headers))
+
+
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def cookies(headers: Mapping[str, str]) -> dict[str, str]:
+    raw = headers.get("Cookie") or headers.get("cookie") or ""
+    jar: SimpleCookie = SimpleCookie()
+    try:
+        jar.load(raw)
+    except CookieError:
+        return {}
+    return {k: v.value for k, v in jar.items()}
+
+
+def session_token(headers: Mapping[str, str]) -> str | None:
+    """The session token of the ``sortyard_session`` cookie, if it holds one."""
+    value = cookies(headers).get(SESSION_COOKIE, "")
+    return value if value.startswith(principals.SESSION_PREFIX) else None
+
+
+def console_header(headers: Mapping[str, str]) -> bool:
+    return bool(headers.get(CSRF_HEADER) or headers.get(CSRF_HEADER.lower()))
+
+
+def info(signin: SignIn | None) -> Reply:
+    if signin is None:
+        return _json(200, {"enabled": False, "label": None})
+    return _json(200, {"enabled": True, "label": signin.config.label})
+
+
+def start(
+    signin: SignIn | None,
+    connect: Callable[[], Conn],
+    headers: Mapping[str, str],
+    raw: bytes,
+) -> Reply:
+    """Begin a sign-in and send the browser to the issuer."""
+    if signin is None:
+        return _to_console("sign_in_off")
+    media = (headers.get("Content-Type") or headers.get("content-type") or "").split(";")[0]
+    if raw and media.strip().lower() != "application/x-www-form-urlencoded":
+        return _problem(ApiError(400, "Bad Request", "a form post is expected", "malformed"))
+    try:
+        form = dict(urllib.parse.parse_qsl(raw.decode("ascii"), max_num_fields=4))
+    except (UnicodeDecodeError, ValueError):
+        return _problem(ApiError(400, "Bad Request", "the form is malformed", "malformed"))
+    claim = form.get("claim", "").strip() or None
+    if claim is not None and not claim.startswith(principals.CLAIM_PREFIX):
+        return _to_console("claim_invalid")
+    state = secrets.token_urlsafe(32)
+    browser = secrets.token_urlsafe(32)
+    try:
+        request = signin.provider.begin(signin.config.redirect_uri, state)
+    except AuthError as error:
+        log.warning("sign-in could not begin: %s", error)
+        return _to_console("issuer_unavailable")
+    created = request.created_at
+    try:
+        with connect() as conn:
+            conn.execute("DELETE FROM sortyard.browser_sign_in WHERE expires_at <= now()")
+            conn.execute(
+                "INSERT INTO sortyard.browser_sign_in (state_sha256, browser_sha256,"
+                " workspace_id, redirect_uri, nonce, code_verifier, claim_sha256, created_at,"
+                " expires_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                [
+                    _sha256(state),
+                    _sha256(browser),
+                    signin.config.workspace_id,
+                    request.redirect_uri,
+                    request.nonce,
+                    request.code_verifier,
+                    _sha256(claim) if claim else None,
+                    created,
+                    created + REQUEST_TTL,
+                ],
+            )
+    except psycopg.Error as error:
+        log.warning("sign-in could not be kept: %s", type(error).__name__)
+        return _to_console("unavailable")
+    bound = _cookie(
+        BROWSER_COOKIE,
+        browser,
+        path=CALLBACK_PATH,
+        max_age=int(REQUEST_TTL.total_seconds()),
+        same_site="Lax",  # sent on the issuer's top-level redirect back to the callback
+        secure=signin.config.secure,
+    )
+    return Reply(
+        303, (("Location", request.url), ("Cache-Control", "no-store"), ("Set-Cookie", bound))
+    )
+
+
+def callback(
+    signin: SignIn | None,
+    connect: Callable[[], Conn],
+    headers: Mapping[str, str],
+    query: str,
+) -> Reply:
+    """Finish a sign-in: verify it, redeem a claim if one came with it, start the session."""
+    if signin is None:
+        return _to_console("sign_in_off")
+    secure = signin.config.secure
+    unbind = _cookie(
+        BROWSER_COOKIE, "", path=CALLBACK_PATH, max_age=0, same_site="Lax", secure=secure
+    )
+    params = dict(urllib.parse.parse_qsl(query, max_num_fields=8))
+    state = params.get("state", "")
+    if not state:
+        return _to_console("invalid_callback", unbind)
+    browser = cookies(headers).get(BROWSER_COOKIE, "")
+    try:
+        with connect() as conn:
+            # Used once, whatever follows: deleted and committed before anything is checked.
+            row = conn.execute(
+                "DELETE FROM sortyard.browser_sign_in WHERE state_sha256 = %s RETURNING"
+                " browser_sha256, workspace_id, redirect_uri, nonce, code_verifier,"
+                " claim_sha256, created_at, expires_at > clock_timestamp()",
+                [_sha256(state)],
+            ).fetchone()
+    except psycopg.Error as error:
+        log.warning("sign-in could not be read: %s", type(error).__name__)
+        return _to_console("unavailable", unbind)
+    if row is None:
+        return _to_console("unknown_sign_in", unbind)
+    kept, workspace_id, redirect_uri, nonce, verifier, claim_sha, created, live = row
+    if not browser or not hmac.compare_digest(_sha256(browser), kept):
+        return _to_console("other_browser", unbind)
+    if not live:
+        return _to_console("expired", unbind)
+    request = AuthRequest(
+        url="",
+        redirect_uri=redirect_uri,
+        state=state,
+        nonce=nonce,
+        code_verifier=verifier,
+        created_at=created,
+    )
+    try:
+        assertion = sign_in(
+            signin.provider,
+            Callback(
+                request=request,
+                state=state,
+                code=params.get("code") or None,
+                error=params.get("error") or None,
+            ),
+            signin.clock(),
+        )
+    except AuthRefused as refused:
+        log.info("sign-in refused: %s", refused)
+        return _to_console(refused.code, unbind)
+    except AuthError as error:
+        log.warning("sign-in failed: %s", error)
+        return _to_console("issuer_unavailable", unbind)
+    try:
+        with connect() as conn:
+            if claim_sha is not None:
+                outcome = principals.redeem_owner_claim_by_hash(
+                    conn, workspace_id, claim_sha, assertion, signin.clock()
+                )
+                if isinstance(outcome, str):
+                    conn.commit()  # a mismatch's attempt is kept
+                    return _to_console(outcome, unbind)
+            session = principals.start_session(conn, workspace_id, assertion, now=signin.clock())
+    except ApiError as error:
+        return _to_console(error.reason_code or "refused", unbind)
+    except psycopg.Error as error:
+        log.warning("session could not be started: %s", type(error).__name__)
+        return _to_console("unavailable", unbind)
+    seconds = max(1, int((session.expires_at - signin.clock()).total_seconds()))
+    held = _cookie(
+        SESSION_COOKIE, session.token, path="/", max_age=seconds, same_site="Strict", secure=secure
+    )
+    return _to_console(None, unbind, held)
+
+
+def sign_out(
+    signin: SignIn | None, connect: Callable[[], Conn], headers: Mapping[str, str]
+) -> Reply:
+    """End the session of the cookie (or of a ``sys_`` bearer) and clear the cookie."""
+    token = session_token(headers)
+    if token is not None and not console_header(headers):
+        return _problem(ApiError(403, "Forbidden", f"the {CSRF_HEADER} header is required", "csrf"))
+    if token is None:
+        value = headers.get("Authorization") or headers.get("authorization") or ""
+        scheme, _, bearer = value.partition(" ")
+        if scheme.lower() == "bearer" and bearer.strip().startswith(principals.SESSION_PREFIX):
+            token = bearer.strip()
+    if token is not None:
+        try:
+            with connect() as conn:
+                principals.revoke_session(conn, token)
+        except psycopg.Error as error:
+            log.warning("sign-out could not be written: %s", type(error).__name__)
+            return _problem(
+                ApiError(503, "Service Unavailable", "database unavailable", "database")
+            )
+    secure = signin.config.secure if signin is not None else True
+    cleared = _cookie(SESSION_COOKIE, "", path="/", max_age=0, same_site="Strict", secure=secure)
+    return Reply(204, (("Set-Cookie", cleared), ("Cache-Control", "no-store")))

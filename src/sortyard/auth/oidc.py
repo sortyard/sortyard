@@ -54,6 +54,7 @@ from sortyard.auth.evidence import EvidenceRule, timestamp
 from sortyard.auth.ports import (
     Assertion,
     AuthConfigError,
+    AuthNotConfigured,
     AuthRefused,
     AuthRequest,
     Callback,
@@ -734,7 +735,9 @@ def from_environ(environ: Mapping[str, str] = os.environ) -> OidcProvider:
         if not isinstance(claims, dict):
             raise AuthConfigError(f"{ENV_PREFIX}CLAIMS must be a JSON object")
     if not get("ISSUER"):
-        raise AuthConfigError(f"{ENV_PREFIX}ISSUER is not set")
+        raise AuthNotConfigured(f"{ENV_PREFIX}ISSUER is not set")
+    if not get("CLIENT_ID"):
+        raise AuthNotConfigured(f"{ENV_PREFIX}CLIENT_ID is not set")
     return OidcProvider(
         issuer=get("ISSUER"),
         client_id=get("CLIENT_ID"),

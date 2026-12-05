@@ -222,6 +222,49 @@ What the command does:
 
 [`replica/bootstrap.toml`](replica/bootstrap.toml) is the file the local replica uses.
 
+### Signing in to the console
+
+People sign in through the installation's identity provider (`src/sortyard/api/signin.py`,
+SY-DEC-028 (1)): the console's "Sign in with <provider>" posts to `/v1/auth/start`, the API
+runs the authorization-code flow with PKCE through the configured auth adapter, requires a
+second factor asserted for that sign-in, and keeps the session as an HttpOnly, SameSite=Strict
+cookie. The person must be a member of the workspace (`sortyard.principals`); an owner or admin
+acts as `admin`, `role=member` as `operator`, a viewer as `viewer`. Pasting an operator token
+stays, behind the console's break-glass link, for machines and break-glass.
+
+Turn it on with the chart's `kernel.auth` values (the API's `SORTYARD_AUTH_*` settings):
+
+```yaml
+kernel:
+  auth:
+    publicUrl: https://sortyard.example.com   # the redirect URI is this + /v1/auth/callback
+    workspace: ws-acme
+    oidc:
+      issuer: https://accounts.google.com
+      existingSecret: sortyard-auth-oidc      # keys client-id and client-secret
+      evidence: '{"rule": "amr_mfa", "provider": "google", "source": "https://developers.google.com/identity/siwg/security-bundle"}'
+      claims: '{"id_token": {"amr": {"essential": true}}}'
+```
+
+There is no default evidence rule, and none that accepts a sign-in without a second factor.
+Google sends `amr` only when "Authentication strength claims" is enabled for the client (Google
+Auth Platform, Settings, Advanced; the app must be in production and verified) and requested
+(`claims` above); `amr` must contain `mfa`. While the Secret is missing the API runs with
+browser sign-in off; a configuration that is present but wrong stops the API.
+
+The first owner of a workspace (it has none yet) is declared by the operator and claims it by
+signing in:
+
+```sh
+kubectl exec deployment/sortyard-api -- sortyard-api --declare-owner ws-acme \
+  --issuer https://accounts.google.com --email owner@example.com   # or --subject
+```
+
+It prints a single-use claim code (24 hours by default, `--claim-ttl`, at most 7 days). The
+owner chooses "I have an owner claim code" on the sign-in screen, enters it and signs in; the
+sign-in must be from that issuer and carry that email as verified (or be that subject). Five
+presentations by another account spend the code. Further people join by invite.
+
 ### Backlog
 
 Work is written down, ranked and admitted in Sortyard itself (SY-DEC-021), through
