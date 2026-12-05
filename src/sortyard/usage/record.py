@@ -38,6 +38,27 @@ NAME_LIMIT = 80
 PLACES = Decimal("0.000001")
 
 
+def writable(value: Any) -> bool:
+    """Whether `value` is JSON PostgreSQL's jsonb takes: no number that is not finite, and no
+    string (key or value) holding NUL or a lone surrogate, which jsonb refuses (escaped or not),
+    so a record holding one would block the transition its stay's detail is written with."""
+    if isinstance(value, str):
+        if "\x00" in value:
+            return False
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, Mapping):
+        return all(writable(key) and writable(item) for key, item in value.items())
+    if isinstance(value, list | tuple):
+        return all(writable(item) for item in value)
+    return value is None or isinstance(value, bool | int)
+
+
 def amount(value: Decimal) -> float:
     """A computed amount as the record keeps it: a JSON number to the millionth."""
     return float(value.quantize(PLACES))

@@ -17,7 +17,7 @@ from typing import Any
 from sortyard.usage.discovery import parser_for
 from sortyard.usage.ports import UsageParser, UsageUnreadable
 from sortyard.usage.prices import PriceTable, load
-from sortyard.usage.record import record
+from sortyard.usage.record import record, writable
 
 
 def capture(
@@ -32,8 +32,9 @@ def capture(
 ) -> dict[str, Any] | None:
     """The usage record of a stay whose agent `agent` printed `stdout` and exited `exit_code`,
     or None when it gives none. `wall_seconds` is the worker's own measure of the stay, kept
-    when the output gives none. A record that is not plain JSON (a number that is not finite)
-    is none: it would be refused where the stay's detail is written."""
+    when the output gives none. A record that is not plain JSON (a number that is not finite,
+    a string holding NUL or a lone surrogate) is none: it would be refused where the stay's
+    detail is written."""
     if not agent:
         return None
     try:
@@ -45,6 +46,8 @@ def capture(
             return None
         made = record(parsed, table(), model=model, wall_seconds=wall_seconds)
         json.dumps(made, allow_nan=False)  # ValueError on a number JSON cannot hold
+        if not writable(made):  # a NUL or a lone surrogate, which jsonb refuses
+            raise UsageUnreadable("the record holds a string jsonb cannot hold")
         return made
     except UsageUnreadable as error:
         print(f"usage: {agent} output not read: {error.reason}"[:500], file=sys.stderr)

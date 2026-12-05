@@ -11,8 +11,10 @@ from sortyard.usage.ports import UsageUnreadable
 
 
 def objects(stdout: str) -> Iterator[dict[str, Any]]:
-    """Each line of `stdout` that is one JSON object, in order; other lines are skipped."""
-    for line in stdout.splitlines():
+    """Each line of `stdout` that is one JSON object, in order; other lines are skipped. Lines
+    end at a newline only (JSON lines): a JSON string may hold any other line separator
+    (U+2028, U+0085, a form feed) as it is, which `str.splitlines` would split it at."""
+    for line in stdout.split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue

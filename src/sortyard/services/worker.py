@@ -762,8 +762,9 @@ def _answered(answer: str) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
-    usage is read from the whole output; the verdict or stuck line from the answer."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    usage is read from the whole output; the verdict or stuck line from the answer. JSON lines
+    end at a newline only: a JSON string may hold U+2028 or another line separator as it is."""
+    lines = [line for line in answer.split("\n") if line.strip()]
     try:
         last = json.loads(lines[-1]) if lines else None
     except ValueError:

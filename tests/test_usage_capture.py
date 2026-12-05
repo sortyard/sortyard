@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from sortyard.lane.worker import outcome_of
+from sortyard.lane.worker import failed_usage, outcome_of
 from sortyard.services import worker
 from sortyard.usage import discovery, prices
 from sortyard.usage.capture import capture
@@ -27,7 +27,7 @@ from sortyard.usage.parsers.claude_code import ClaudeCodeParser
 from sortyard.usage.parsers.codex import CodexParser
 from sortyard.usage.ports import ModelTokens, Money, ParsedUsage, UsageUnreadable
 from sortyard.usage.prices import PriceTable, PriceTableError, load, parse_table
-from sortyard.usage.record import record, totals
+from sortyard.usage.record import record, totals, writable
 from tests.test_item_workflow import Fakes, kernel
 from tests.usage_parser_fake import StrictUsageParser
 
@@ -375,3 +375,52 @@ def test_a_failed_command_keeps_its_usage_and_the_worker_measures_wall_time(
     # Codex gives no duration: the worker's own measure is the stay's wall time.
     seconds = result["usage"]["wall_seconds"]
     assert isinstance(seconds, float) and 0 <= seconds < 60
+
+
+def test_a_string_jsonb_refuses_gives_no_usage_and_the_launcher_leaves_it_out() -> None:
+    """jsonb refuses NUL and a lone surrogate even escaped: such a record would block the
+    transition its stay's detail is written with, so the stay has no usage instead."""
+    for model in ("claude\\u0000x", "claude\\ud800x"):
+        output = (
+            '{"type":"result","modelUsage":{"' + model + '":{"inputTokens":1,'
+            '"outputTokens":2}},"usage":{"input_tokens":1,"output_tokens":2}}'
+        )
+        assert ClaudeCodeParser().parse("claude", output, 0) is not None  # read, not written
+        assert capture("claude", output, 0) is None
+        usage = {**record(parsed(), TABLE), "model": json.loads('"' + model + '"')}
+        assert not writable(usage)
+        result = {"outcome": "built", "head": HEAD, "usage": usage}
+        reply = outcome_of("building", json.dumps(result), 0.0)
+        assert reply is not None and "usage" not in reply["detail"]
+    assert writable(record(parsed(), TABLE))
+
+
+def test_json_lines_end_at_a_newline_only_not_at_a_unicode_line_separator() -> None:
+    said = "line\u2028sep\x85next\x0cfeed"  # literal separators, valid inside a JSON string
+    result = {"type": "result", "result": f"done {said}", "usage": {"input_tokens": 3}}
+    output = json.dumps({"type": "system"}) + "\n" + json.dumps(result, ensure_ascii=False)
+    output = output.replace('"input_tokens": 3', '"input_tokens": 3, "output_tokens": 4')
+    found = ClaudeCodeParser().parse("claude", output, 0)
+    assert found is not None and (found.input_tokens, found.output_tokens) == (3, 4)
+    assert worker._answered(output) == f"done {said}"
+
+
+def test_a_failed_job_with_usage_ends_the_stay_as_an_owner_that_failed_keeping_it() -> None:
+    usage = record(parsed(), TABLE)
+    failed = {"outcome": "failed", "reason": "WorkerError: the agent command exited 1"}
+    reply = failed_usage(json.dumps({**failed, "usage": usage}))
+    assert reply == {"outcome": "failed", "detail": {"usage": usage}}
+    assert failed_usage(json.dumps(failed)) is None  # no usage: the limit and default apply
+    assert failed_usage("not json") is None
+    assert failed_usage(json.dumps({"outcome": "built", "head": HEAD, "usage": usage})) is None
+
+    fakes = Fakes(script={"building": [reply]})
+
+    async def scenario() -> Any:
+        async with kernel(fakes) as k:
+            return await k.result(await k.start())
+
+    asyncio.run(scenario())
+    left = [event for event in fakes.events if event.get("from_state") == "building"]
+    assert left[0]["cause"] == "owner-failed" and left[0]["outcome"] is None
+    assert left[0]["left_detail"] == {"usage": usage}  # kept on the failed building run

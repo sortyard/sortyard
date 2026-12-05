@@ -54,7 +54,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import FAILED, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -460,11 +460,40 @@ def manifest(
 
 def _plain(usage: Mapping[str, Any]) -> str:
     """`usage` as JSON PostgreSQL takes, or a text over any limit when it is not that (a number
-    that is not finite): usage that cannot be written is left out, never blocking the stay."""
+    that is not finite, a string holding NUL or a lone surrogate, which jsonb refuses even
+    escaped): usage that cannot be written is left out, never blocking the stay."""
     try:
-        return json.dumps(usage, allow_nan=False)
+        text = json.dumps(usage, allow_nan=False, ensure_ascii=False)
+        text.encode()  # UnicodeEncodeError (a ValueError) on a lone surrogate
     except ValueError:
         return " " * (USAGE_LIMIT + 1)
+    # NUL is the one escape left in the text (others are kept as they are): past escaped
+    # backslashes, a `\u0000` is a NUL in a string.
+    return " " * (USAGE_LIMIT + 1) if "\\u0000" in text.replace("\\\\", "") else text
+
+
+def _usage_of(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The stay's usage record in the worker's result (SY-DEC-029), when it is one the stay's
+    detail can take; else None."""
+    usage = result.get("usage")
+    if isinstance(usage, Mapping) and len(_plain(usage)) <= USAGE_LIMIT:
+        return dict(usage)
+    return None
+
+
+def failed_usage(message: str) -> Payload | None:
+    """The reply for a Job that failed: the worker's failed result (its agent command exited
+    with an error) with the usage its answer gave (SY-DEC-029 (3)): the outcome `failed`,
+    which no state has, so the stay ends as an owner that failed, its usage kept on its run.
+    None when the message is not such a result: the state's limit and default apply."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or result.get("outcome") != FAILED:
+        return None
+    usage = _usage_of(result)
+    return None if usage is None else {"outcome": FAILED, "detail": {"usage": usage}}
 
 
 def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
@@ -501,9 +530,8 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
-    usage = result.get("usage")  # the stay's usage (SY-DEC-029), for its run's detail
-    if isinstance(usage, Mapping) and len(_plain(usage)) <= USAGE_LIMIT:
-        detail["usage"] = dict(usage)
+    if (usage := _usage_of(result)) is not None:  # the stay's usage (SY-DEC-029), for its run
+        detail["usage"] = usage
     return {"outcome": result["outcome"], "detail": detail}
 
 
@@ -664,9 +692,11 @@ class Launcher:
 
         While the Job runs there is no outcome; its token is replaced when it is older than
         the configured age, so a long Job pushes with a live one. When the Job has ended or
-        is gone its per-job secret is deleted, every time this is called, and a Job that
-        failed, vanished or reported something the state cannot use gives nothing: the
-        state's limit and default apply.
+        is gone its per-job secret is deleted, every time this is called. A Job that failed
+        with the worker's failed result and the usage its agent's answer gave is the outcome
+        `failed` with that usage (the stay ends as an owner that failed, its usage kept: see
+        `failed_usage`); one that failed otherwise, vanished or reported something the state
+        cannot use gives nothing: the state's limit and default apply.
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
@@ -681,7 +711,9 @@ class Launcher:
                 self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         self._jobs.delete_secret(name)
-        if status is None or status.phase != SUCCEEDED:
+        if status is not None and status.phase != SUCCEEDED:  # failed: its usage, if any
+            return failed_usage(status.message)
+        if status is None:
             return None
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
         if reply is not None and reply["outcome"] == CAPACITY:
