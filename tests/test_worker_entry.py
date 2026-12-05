@@ -1714,6 +1714,29 @@ def test_a_mask_that_spells_a_secret_with_the_text_around_it_is_redacted_too() -
     assert kept["checked"] == ["***"] and kept["evidence"] == ["ran ***"], kept
 
 
+def test_a_pattern_mask_that_spells_a_secret_is_redacted_where_secrets_are_known() -> None:
+    """Text shaped like a credential is masked when the result is made, where the secrets are
+    no longer known: masked first in the redacted answer, a mask that spells a secret with the
+    text around it is redacted there, so the result never holds it, in approval or verify
+    evidence nor in a finding's text."""
+    token = "ghp_" + "a" * 30
+    hidden = ["run ***!"]
+    for part in ("checked", "evidence"):
+        said: dict[str, Any] = {"verdict": "approve", "checked": ["c"], "evidence": ["e"]}
+        said[part] = [f"run {token}!"]
+        answer = entry.redact_answer(json.dumps(said), hidden)
+        result = entry._verdict(answer, "abc", None, True)
+        assert "run ***!" not in json.dumps(result), result
+        assert result[part] == ["***"], result
+    found = {"verdict": "findings", "findings": [{"key": "k", "text": f"run {token}!"}]}
+    result = entry._verdict(entry.redact_answer(json.dumps(found), hidden), "abc", None, True)
+    assert "run ***!" not in json.dumps(result), result
+    verify = {"verdict": "verify", "fixed": {"k": True}, "new": [], "evidence": [f"run {token}!"]}
+    answer = entry.redact_answer(json.dumps(verify), hidden, ["k"])
+    result = entry._verdict(answer, "abc", ["k"], True)
+    assert "run ***!" not in json.dumps(result), result
+
+
 def test_a_mask_across_evidence_entries_that_spells_a_secret_in_its_entry_is_redacted() -> None:
     """A secret spanning adjacent entries is masked in each; the mark with what is left of an
     entry can spell another secret, which is redacted in its turn."""

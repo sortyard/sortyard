@@ -493,13 +493,27 @@ def _redact_list(items: list[Any], values: Sequence[str]) -> list[Any]:
     are repeated until nothing changes. If they do not settle, `UnsafeText`."""
     for _ in range(LIST_PASSES):
         again = [
-            redact(item, values) if isinstance(item, str) else item
+            _hidden(item, values) if isinstance(item, str) else item
             for item in _redact_adjacent(items, values)
         ]
         if again == items:
             return items
         items = again
     raise UnsafeText("masking a list's entries kept spelling a secret")
+
+
+def _hidden(text: str, values: Sequence[str]) -> str:
+    """`text` with no secret of `values` in it (`redact`) and nothing shaped like a credential
+    (`masked`), as the worker reads it when the result is made: there the secrets are no longer
+    known, and its mask put in with the text around it could spell one the answer did not hold
+    whole. Both are put in again until neither changes the text; if they do not settle,
+    `UnsafeText` (the answer is sealed as one not marked redacted)."""
+    for _ in range(LIST_PASSES):
+        again = redact(str(masked(text)), values)
+        if again == text:
+            return text
+        text = again
+    raise UnsafeText("masking a string kept spelling a secret")
 
 
 def _spans(text: str, forms: Sequence[str]) -> list[tuple[int, int]]:
@@ -815,7 +829,8 @@ def _redact_said(
             hidden = sorted({*values, *slugs}, key=len, reverse=True)
             slugged = _key_slug(redact(node, values, "redacted"), None)
             return _key_slug(redact(slugged, hidden, "redacted"), None)
-        node = redact(node, values)
+        # Masked here too, where the secrets are known (`_hidden`): the result masks it again.
+        node = _hidden(node, values)
         return WITHHELD if node in PROTOCOL.get(field, ()) else node
     if isinstance(node, (int, float)) and not isinstance(node, bool):
         # A number is written as JSON writes it: a secret of digits shows in that text as it
@@ -996,7 +1011,9 @@ def _keys_made_unique(said: Any, values: Sequence[str], recorded: Any) -> None:
     keyed = [f for f in found if isinstance(f, dict) and isinstance(f.get("key"), str)]
     keyed = [f for f in keyed if _key_slug(f["key"])]
     # Checked with a mark no key can hold, so that a secret that is the mark itself is found.
-    safe = lambda key: redact(key, hidden) == key  # noqa: E731
+    # A key is safe only as the worker keeps it (`_finding` slugs it again, masking what is
+    # shaped like a credential): a key that changes there could spell a secret again.
+    safe = lambda key: redact(key, hidden) == key and _key_slug(key) == key  # noqa: E731
     keys = [{"key": _safe_key(_key_slug(f["key"]), hidden, safe)} for f in keyed]
     for finding, made in zip(keyed, _unique(keys, taken, safe), strict=True):
         finding["key"] = made["key"]
