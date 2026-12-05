@@ -290,6 +290,10 @@ class Fetched:
 Fetch = Callable[[str], "bytes | Fetched"]
 
 
+# TokenConfig's lists of names: each a tuple of strings, matched whole.
+_NAME_LISTS = ("algorithms", "second_factor_values", "trusted_tenants", "trusted_audiences")
+
+
 class ConfigError(ValueError):
     """The adapter's configuration is incomplete or unsafe; it does not start."""
 
@@ -327,6 +331,19 @@ class TokenConfig:
     jwks_min_refetch_seconds: int = 30
 
     def __post_init__(self) -> None:
+        # Each list is a list of names, each matched whole: a bare string would be matched by
+        # substring (`"" in "tenant-a"`, `"a" in "tenant-a"`), trusting what it never named.
+        for name in _NAME_LISTS:
+            value = getattr(self, name)
+            if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+                raise ConfigError(f"{name}: a list of names, not {type(value).__name__}")
+            if not all(isinstance(entry, str) for entry in value):
+                raise ConfigError(f"{name}: each entry is a name (a string)")
+            object.__setattr__(self, name, tuple(value))
+        if not isinstance(self.refused_issuers, Mapping) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in self.refused_issuers.items()
+        ):
+            raise ConfigError("refused_issuers: a mapping of issuer to reason")
         for name in ("issuer", "audience", "jwks_url", "second_factor_claim"):
             if not getattr(self, name):
                 raise ConfigError(f"{name} is required")

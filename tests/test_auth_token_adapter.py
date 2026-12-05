@@ -755,6 +755,43 @@ def test_an_issuer_cannot_name_another_issuer_s_tenant() -> None:
         firebase(f"{PROJECT}#tenant-a")
 
 
+def test_a_trust_list_given_as_one_string_is_refused() -> None:
+    # A bare string would be matched by substring: `"" in "tenant-a"` would trust the project
+    # pool, `"a" in "tenant-a"` a tenant never named. Each list is names, matched whole.
+    base: dict[str, Any] = {
+        "issuer": "https://issuer.example",
+        "audience": "sortyard",
+        "jwks_url": "https://issuer.example/jwks",
+        "algorithms": ("RS256",),
+        "second_factor_claim": "mfa_method",
+        "second_factor_values": ("otp",),
+    }
+    for name, value in (
+        ("trusted_tenants", "tenant-a"),
+        ("trusted_audiences", "partner-app"),
+        ("algorithms", "RS256"),
+        ("second_factor_values", "otp,hwk"),
+        ("trusted_tenants", b"tenant-a"),
+        ("trusted_tenants", {"tenant-a": 1}),
+        ("trusted_audiences", ("partner-app", 1)),
+    ):
+        extra = {"tenant_claim": "tid"} if name == "trusted_tenants" else {}
+        with pytest.raises(ConfigError, match=name):
+            TokenConfig(**{**base, **extra, name: value})
+    with pytest.raises(ConfigError, match="refused_issuers"):
+        TokenConfig(**base, refused_issuers="https://issuer.example")  # type: ignore[arg-type]
+    # A list is taken, and kept as a tuple of its names.
+    config = TokenConfig(**{**base, "tenant_claim": "tid", "trusted_tenants": ["tenant-a"]})
+    assert config.trusted_tenants == ("tenant-a",)
+
+
+def test_a_tenant_named_by_part_of_a_trusted_one_is_refused(issuer: Issuer, clock: Clock) -> None:
+    provider = adapter(issuer, clock, tenants=("tenant-a",))
+    for tenant in ("tenant", "a", "-"):
+        token = issuer.sign(claims(firebase={"sign_in_second_factor": "phone", "tenant": tenant}))
+        assert refused(provider, token) == "untrusted_tenant"
+
+
 def test_the_key_set_response_s_cache_lifetime_is_honoured(issuer: Issuer, clock: Clock) -> None:
     headers: dict[str, str] = {"Cache-Control": "public, max-age=600, must-revalidate"}
 
