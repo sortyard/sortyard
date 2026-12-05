@@ -847,11 +847,11 @@ def _masked(
 
 # The words of an answer's last line that are its protocol, by the field that holds them: a
 # secret that happens to be one of them is never redacted there, or redaction would change
-# what the answer says (a blocking finding's kind, the verdict itself). They show nothing of a
-# secret: they are the same words in every answer.
+# what the answer says (a finding's kind, blocking or `other`, the verdict itself). They show
+# nothing of a secret: they are the same words in every answer.
 PROTOCOL = {
     "verdict": {"approve", "findings", "verify"},
-    "kind": set(BLOCKING),
+    "kind": set(KINDS),
     "outcome": {"stuck"},
 }
 # Where in the last line the worker reads each of them (a list's item is ""): a field of the

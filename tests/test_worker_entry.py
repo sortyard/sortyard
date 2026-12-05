@@ -2020,6 +2020,15 @@ def test_a_secret_that_is_a_protocol_word_does_not_change_what_the_answer_says()
     assert result["findings"] == [{"key": "leak-redacted", "text": "***: ***", "kind": "security"}]
 
 
+def test_a_secret_that_is_other_keeps_an_ordinary_findings_kind() -> None:
+    """A secret whose value is `other` is not redacted where a finding's kind gives it: the
+    ordinary finding keeps its explicit kind, as a blocking one keeps its own."""
+    said = {"verdict": "findings", "findings": [{"key": "style", "text": "x", "kind": "other"}]}
+    answer = entry.redact_answer(json.dumps(said), ["other"])
+    result = entry._verdict(answer, "abc", None, True)
+    assert result["findings"] == [{"key": "style", "text": "x", "kind": "other"}]
+
+
 def test_a_secret_that_is_a_protocol_word_is_redacted_where_the_worker_does_not_read_it() -> None:
     """A protocol word is kept only where the worker reads it (the verdict, the outcome, a
     finding's kind): under a field of that name inside an object the worker ignores, or a
