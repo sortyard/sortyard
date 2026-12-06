@@ -1428,8 +1428,10 @@ def _claude_unproven(answer: str, clipped: bool) -> bool:
     """Whether the command's output ends (as a fix's is read: `_events`) with a Claude result
     that is an error one (`is_error` not false, or a subtype other than `success`), or one not
     proven its invocation's final answer (`_own_session`; or the output was `clipped`, an
-    earlier copy of it or another session's events maybe lost): a fix's answer, a stuck one
-    maybe, is then not proven to be its `result`."""
+    earlier copy of it or another session's events maybe lost), or a success whose `result` is
+    blank (empty or whitespace-only: it says nothing, so a stuck answer before it, standalone,
+    is not superseded by it, as an earlier-shape Codex completion with no message supersedes
+    none, `_said`): a fix's answer, a stuck one maybe, is then not proven to be its `result`."""
     lines = _events(answer, verdict=False)
     try:
         last = json.loads(lines[-1]) if lines else None
@@ -1440,6 +1442,7 @@ def _claude_unproven(answer: str, clipped: bool) -> bool:
     return (
         last.get("is_error") is not False
         or last.get("subtype") != "success"
+        or not _said(last.get("result"))
         or clipped
         or not _own_session(lines)
     )

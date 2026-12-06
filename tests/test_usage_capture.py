@@ -3271,6 +3271,24 @@ def test_a_fix_ending_in_a_claude_error_result_is_not_pushed(
         assert reason.startswith("WorkerError:") and "git reached" not in reason
 
 
+def test_a_fix_ending_in_a_blank_claude_result_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero-exit fix whose Claude success result is blank (empty or whitespace-only) never
+    reaches git: it says nothing, so a standalone stuck answer before it is not superseded."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    for index, said in enumerate(["", "  \n\t "]):
+        (tmp_path / str(index)).mkdir()
+        blank = json.dumps({**RESULT, "result": said})
+        reason = _fix_push(tmp_path / str(index), monkeypatch, stuck + "\n" + blank)
+        assert reason.startswith("WorkerError:") and "git reached" not in reason
+    (tmp_path / "done").mkdir()
+    done = json.dumps({**RESULT, "result": "done"})
+    assert _fix_push(tmp_path / "done", monkeypatch, stuck + "\n" + done) == (
+        "WorkerError: git reached"
+    )
+
+
 def test_a_codex_error_item_started_or_updated_hides_no_stuck_answer() -> None:
     """An error item on `item.started` or `item.updated` after the final turn completed carries
     no answer: the turn's stuck line is still the fix's."""
