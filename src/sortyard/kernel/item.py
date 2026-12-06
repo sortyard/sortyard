@@ -520,7 +520,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         # decisions read, so a workflow replays alike on a release that does not send them.
         sent = detail
         if state.name in rules.review and table.version > 8:
-            sent = {**detail, "blocking": list(rules.review[state.name])}
+            sent = {**detail, "blocking": list(dict.fromkeys(rules.review[state.name]))}
         await ctx.step(
             RECORD_STEP,
             {

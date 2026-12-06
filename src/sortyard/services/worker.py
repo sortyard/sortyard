@@ -1569,6 +1569,7 @@ def _verified(
     from the answer, or none was named), new findings are reported `_withheld`, as a full
     review's are: their keys and text are what the answer said, and could show a secret."""
     fixed, new = verdict.get("fixed"), verdict.get("new", [])
+    blocking_kinds = tuple(dict.fromkeys(blocking_kinds))  # each kind once (a stored table)
     if verdict.get("verdict") != "verify" or not isinstance(fixed, Mapping):
         raise WorkerError("the verify answer is not a verify verdict with what is fixed")
     if not isinstance(new, list):
@@ -1592,7 +1593,7 @@ def _verified(
         more = f"{result['dropped']} more {named} findings did not fit"
         result["new"][-1] = {
             "key": "more-blocking-findings",
-            "text": more,
+            "text": _clip(more, NEW_SHARE - 120),
             "kind": blocking_kinds[0],
         }
     if hidden:  # withheld blocking findings are not the record: the next review is a full one
@@ -2691,7 +2692,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             return {"outcome": "moved", "head": before}
     if mode == "review":
         kinds = brief.get("blocking")
-        blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
+        # Each kind once: a table stored before repeated kinds were refused could name one twice,
+        # and the overflow finding names every kind (`_verified`), so it would outgrow its slot.
+        blocking = tuple(dict.fromkeys(map(str, kinds))) if isinstance(kinds, list) else BLOCKING
         return _verdict(answer, before, brief.get("recorded"), redacted, blocking)
     if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
         # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of

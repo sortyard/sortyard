@@ -169,6 +169,11 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
                 f"state {name!r}: review.blocking names {odd}; a finding kind that blocks is one "
                 f"of {list(item_kinds())}"
             )
+        if isinstance(kinds, list) and len(set(map(str, kinds))) != len(kinds):
+            errors.append(
+                f"state {name!r}: review.blocking names a finding kind more than once; each "
+                f"kind is named once"
+            )
     # The slice limit (SY-DEC-040, section 5 and the I117 amendment): a table cannot drop or
     # re-own checking, reviewing or fixing, at any level. Level 8 also keys its rules on them.
     guarded = GUARDED

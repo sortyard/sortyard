@@ -3426,6 +3426,18 @@ def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() ->
     assert none["outcome"] == "approved" and "dropped" not in none
 
 
+def test_a_stored_table_repeating_a_blocking_kind_still_fits_its_verify_result() -> None:
+    """A table stored before repeated kinds were refused may name one many times: the overflow
+    finding names each kind once, and the result still fits the termination message."""
+    new = [{"key": f"s{n}", "text": "x" * 250, "kind": "security"} for n in range(60)]
+    kinds = ("security",) * 400
+    result = entry._verdict(verify_answer({}, new), "f" * 64, ["a"], True, kinds)
+    more = result["new"][-1]
+    assert more["key"] == "more-blocking-findings" and more["kind"] == "security"
+    assert "security or security" not in more["text"]
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+
+
 @pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
 @pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
 def test_a_verify_result_fits_the_termination_message_whatever_the_answer(

@@ -72,6 +72,16 @@ def test_a_review_blocks_only_on_kinds_every_worker_image_carries() -> None:
         assert d.check(d.STATE_TABLE, text)[0] == []
 
 
+def test_a_review_names_each_blocking_kind_once() -> None:
+    """A repeated kind would be repeated in the verify round's overflow finding, which could
+    then outgrow its slot and the result its termination message."""
+    twice = edited(
+        TABLE, 'blocking = ["security", "data-loss"]', 'blocking = ["security", "security"]'
+    )
+    errors, record = d.check(d.STATE_TABLE, twice)
+    assert record is None and any("more than once" in e for e in errors), errors
+
+
 def test_a_setting_that_is_no_level_adopts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "nine")
     errors, _ = d.check(d.STATE_TABLE, V8)

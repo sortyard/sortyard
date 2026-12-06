@@ -378,7 +378,8 @@ def brief(
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
             made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
         blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
-        kinds = [str(k) for k in blocking] if isinstance(blocking, list) else list(BLOCKING)
+        listed = blocking if isinstance(blocking, list) else BLOCKING
+        kinds = list(dict.fromkeys(map(str, listed)))  # each once: a stored table may repeat one
         if isinstance(blocking, list):
             made["blocking"] = kinds
         named = " or ".join(f'"{k}"' for k in kinds)
