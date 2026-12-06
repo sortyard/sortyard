@@ -3281,7 +3281,10 @@ build lead places them in MILESTONES.md when applying them.
     `receive(request: InboundRequest) -> Answer` and
     `edit(ref: DeliveryRef, update: NotificationUpdate) -> None`, plus a static
     `capabilities: ChannelCapabilities(buttons: bool, inbound: bool, edit: bool)`, (1).2;
-    `receive` is called only on an adapter with `inbound`, `edit` only with `edit`. `Answer`
+    `receive` is called only on an adapter with `inbound`, `edit` only with `edit`. The
+    `Address` given to `send` carries the binding's delivery `material` (for Web Push the
+    subscription's `p256dh` and `auth`, (1).1), handed to the dispatcher only with the
+    delivery row it has claimed ((5).2, (5).4). `Answer`
     carries `(notification_id, answer, address, interaction)`: the item's three fields plus
     the vendor's identifier of the press, so a vendor retry is told from a new tap ((4).4).
   - **Strict fakes:** one contract-verified fake per vendor API, under
@@ -3292,12 +3295,17 @@ build lead places them in MILESTONES.md when applying them.
 
   **(1) The channel port.**
   1. Types (all a core caller sees; defined in `sortyard.notify.ports`):
-     - `Address(channel: str, value: str)`: what the adapter sends to and what it reads back
-       from a verified inbound request. Per built-in adapter: email, the mailbox
-       (lower-cased, as verified); Slack, `"<team_id>/<user_id>"`; Telegram, the user's
-       numeric id (`from.id`, never the `@username`, which can change hands); Web Push, the
-       subscription's endpoint URL (its `p256dh` and `auth` keys are stored with the binding,
-       not in the value).
+     - `Address(channel: str, value: str, material: Mapping[str, str])`: what the adapter
+       sends to and what it reads back from a verified inbound request. `value` is the
+       identity of the address (what a binding is unique on, (3).1); `material` is the
+       per-address delivery material the adapter needs to send to it and that is not the
+       identity, stored with the binding and empty for a channel that needs none. Per
+       built-in adapter: email, the mailbox (lower-cased, as verified); Slack,
+       `"<team_id>/<user_id>"`; Telegram, the user's numeric id (`from.id`, never the
+       `@username`, which can change hands); Web Push, the subscription's endpoint URL, with
+       `material` the subscription's `p256dh` public key and `auth` secret (RFC 8291 §2.1:
+       the sender cannot encrypt without both). An `Address` that `receive` builds carries
+       an empty `material`; the API compares addresses on `(channel, value)` only.
      - `Notification(id, item, question, answers[], link, expires)`: `id` an opaque random
        128-bit value, unique per (notification, address) so that an answer names exactly one
        recipient; `item` (workspace, project, item id, title, state, reason); `question` (the
@@ -3405,8 +3413,19 @@ build lead places them in MILESTONES.md when applying them.
 
   **(2) What is sent.**
   1. Two event kinds, each read from the ledger ((5)):
-     - `escalation`: an item enters `escalated` (the escalation Event of SY-DEC-015), with its
-       question and need.
+     - `escalation`: an item enters `escalated`, with its question and need. **The trigger
+       is the state-entry Event, not SY-DEC-015's escalation Event.** On main a person-owned
+       stay records two Events in two transactions: the transition Event, written with the
+       item row by `Ledger.record` (`record_item_transition`), and then, for a stay that is
+       not resumed, the escalation Event `Ledger.escalate` appends after it
+       (`src/sortyard/lane/runtime.py`, `src/sortyard/kernel/ledger.py`), whose id is the
+       transition Event's id with `-escalation` appended and whose facts are the
+       transition's detail plus `person_must_answer`. The transition Event exists whenever
+       the stay does (a crash between the two transactions leaves no escalation Event), it
+       is the one written with the item row the API reads, and it carries the question and
+       need in its detail; so the canonical stay key is **the transition Event's `seq`**
+       ((2).3), and the escalation Event is only a second announcement of the same stay
+       that resolves to it.
      - `decision`: an item enters any state whose table `owner` is `person` other than
        `escalated` (none in the shipped table today; it covers a future person-owned state,
        such as a manual-approval gate, without a dispatcher change). The `decision` state
@@ -3458,7 +3477,18 @@ build lead places them in MILESTONES.md when applying them.
      those options, each mapped to one of these answers ("answer a question"). The
      notification also carries the console link, always.
   3. **Dedup per item and state:** one notification per (item, state, stay) per recipient
-     address, the stay named by the ledger `seq` of the Event that entered the state.
+     address, the stay named by the ledger `seq` of the transition Event that entered the
+     state ((2).1), never by the escalation Event's. **Every discovery path resolves to that
+     key:** the SSE stream and `listEvents` deliver both Events, and the dispatcher passes
+     either `seq` to `prepareNotifications`; the API resolves an escalation Event to its
+     transition Event (same item, the id without its `-escalation` suffix) and prepares for
+     that `seq`, so whichever of the two arrives first prepares the group and the other is
+     answered 200 with the same group; an escalation Event whose transition Event is not the
+     open stay's entering Event prepares nothing, and a capacity escalation (an episode id,
+     no person-owned state) never resolves to a stay. Reconciliation (`listUnpreparedStays`,
+     (5).2) returns the open stay's entering transition `seq` from the item record, and the
+     outbox row of (5).6 is written in the transition Event's transaction and names that
+     `seq`; no path keys on the escalation Event.
      **A stay is logical:** it begins with the Event that enters the person-owned state from
      another state and ends when the item is in another state with no return to the
      interrupted stay pending, or when a new entering Event begins a new stay. A request
@@ -3563,7 +3593,7 @@ build lead places them in MILESTONES.md when applying them.
      API starts and on a timer); the row is marked sent when the engine accepts the signal. So
      a rolled-back transaction sends nothing, a committed one is delivered at least once, and
      the workflow's existing once-per-request-id rule (`_Inputs` in the item workflow) makes
-     a repeated signal a no-op. The request carries two fields an operator's request does
+     a repeated signal a no-op. The request carries three fields an operator's request does
      not, and the item workflow honours them (a small change to the counted `kernel`
      package, made by `sy-notify-answer-api`):
      - **`stay`:** the stay it answers. The workflow puts the request to a decision only
@@ -3578,11 +3608,36 @@ build lead places them in MILESTONES.md when applying them.
        request as not granted (`outside_bound`, with the answer the decision would have
        taken). A tap therefore cannot end in `withdraw` or any console-only answer, whatever
        the policy file or defaults say.
+     - **`authorization`:** the id of the tap's **authorization record**, written by the API
+       in the submitting transaction beside the outbox row, `valid`, with the tap's
+       `expires`, principal, binding and acting identity. The checks at submission hold only
+       for that moment; what governs is the moment the workflow applies the answer. **A tap
+       accepted but not yet applied is cancelled by any of these, committed before it is
+       applied:** the binding revoked, `failing` or removed, or its acting identity revoked;
+       the principal removed from the workspace, or their role or project scope narrowed so
+       that `answer_one_tap` (or, for `rebuild`, `start_stages`) or the item's scope is lost
+       ((4).1); the tap's channel removed from `notify.channels` or its `one_tap` turned off
+       ((4).6); the notification's `expires` passing. Each API operation that makes one of
+       the first three changes cancels, **in its own transaction**, every `valid`
+       authorization of that binding, identity or principal (`valid` → `cancelled`, with the
+       reason); a channel setting takes effect when the API records the setting it reads
+       (at start and on reload, (4).6), and that transaction cancels the channel's `valid`
+       authorizations. Expiry needs no writer: it is checked against the database clock.
+       Before applying a tapped answer the workflow's decision step consumes the record in
+       one statement (`valid` and unexpired → `applied`); if it is not consumed the
+       workflow applies no answer, the interrupted stay resumes, and the timeline records the
+       request as not granted (`cancelled`, with the stored reason or `expired`). So exactly
+       one of the change and the answer wins, in commit order, and a queued hold can never
+       apply after the change that should have stopped it. The API stops resending the
+       outbox row of a cancelled authorization; a signal already sent is refused by the
+       consume step. A console request carries no `authorization` (its session is checked
+       when it is made, and a step-up's outcome by `bound`).
      **The group is used only by an answer that ends the stay.** When the workflow records
      the request's outcome on the timeline, the API reads it back: granted, the stay ends and
      the group ends with it ((2).4); not granted (`outside_bound`, a policy that grants
      nothing), the logical stay goes on (through the decision pass and back, (2).3) and the
-     group **returns to open**, so a later press by any
+     group **returns to open** (as it does for a tap recorded `cancelled` while its
+     notifications are unexpired), so a later press by any
      recipient (a retry after a refused carry-on) is still taken until `expires`. A request
      never leaves a group used while the item waits in the same stay.
      The decision policy sees it as a request from the principal's role, exactly as from the
@@ -3663,8 +3718,11 @@ build lead places them in MILESTONES.md when applying them.
      is false, or which is no longer in `notify.channels`, with `console_only` (the channel
      is answered with the console link), whatever modes the notification was prepared or
      sent with; the claim of (5).2 renders a not-yet-sent notification's buttons with the
-     current setting. Turning it off therefore stops forged or genuine taps at once, without
-     waiting for sent messages to expire. There is no setting to widen the one-tap class
+     current setting. The API records the channel settings it reads (at start and on
+     reload) in the database, and that transaction cancels the `valid` authorizations of a
+     channel removed or turned off, so a tap accepted before the change and not yet applied
+     is not applied either ((4).2, `authorization`). Turning it off therefore stops forged
+     or genuine taps at once, without waiting for sent messages to expire. There is no setting to widen the one-tap class
      beyond the data file.
 
   **(5) The dispatcher is a service outside the kernel, reading the event stream through the
@@ -3708,17 +3766,33 @@ build lead places them in MILESTONES.md when applying them.
      `pending` deliveries (`claimDeliveries`, which gives each claimed row a lease, an
      attempt count and a lease id, so two dispatchers never hold the same row at once and a
      crashed one's rows return to `pending` when the lease lapses), calls `send`, and records
-     the outcome under the lease (`sent` with the `DeliveryRef`, or the failure).
+     the outcome under the lease (`sent` with the `DeliveryRef`, or the failure). A claimed
+     row is returned with its target `Address`, including the binding's delivery `material`
+     ((1).1), so the adapter can encrypt a Web Push message; the material is given only for
+     a row the caller holds the lease on, never listed otherwise.
+     **Every claim is an attempt with its own record.** The delivery row is the job (its
+     kind, target, current state and attempt count); each claim also appends a
+     `delivery_attempt` record (delivery, attempt number, lease id, claimed at, finished at,
+     outcome `sent` with the `DeliveryRef`, `retryable`, `permanent` or `lease_lapsed`, and
+     the error), written once and closed once: the outcome recorded under the lease closes
+     it, and a lease that lapses unrecorded has its attempt closed `lease_lapsed` by the
+     claim that takes the row next (or by the closing of the row). The row's attempt count
+     and last error are a summary of those records, never the only trace of an attempt.
      **Eligibility is checked again at every claim, not only at prepare:** `claimDeliveries`
      hands out a row only if, at that moment, it would still be prepared, and closes it
      `ineligible` with the reason otherwise, never returning it to the dispatcher. For an
      item `send` row: the recipient still a member who may see the item (role and project
      scope, SY-DEC-021), the binding live (not `pending`, `proven`, `failing` or revoked),
      the principal's preference still choosing that channel for the event kind, the channel
-     still enabled, the group open and its logical stay not ended, and the notification
-     unexpired; the notification's answers and each answer's mode are recomputed then
+     still enabled, the group not used and its logical stay not ended, and the
+     notification unexpired; the notification's answers and each answer's mode are recomputed then
      (current `answerable` and the channel's current `one_tap`, (4).6), so what is sent is
-     what the recipient may do now. For a `bind` row: the binding still `pending` and its
+     what the recipient may do now. **A group in flight is not a reason to close:** while a
+     tap is being applied ((4).2) the group may still reopen, so an item `send` row of an
+     in-flight group is neither handed out nor closed; it stays `pending` (its attempt count
+     unchanged) and is claimable again when the group returns to open, and is closed only
+     when the group is used or its stay ends (`ineligible`) or the notification expires
+     (`expired`). For a `bind` row: the binding still `pending` and its
      starter still a member. For an `edit` row: the recipient still a member and the binding
      not revoked (an edit would tell a removed member the outcome). A retry, after a failure
      or a lapsed lease, is a new claim and is checked again, so a row queued before a
@@ -3741,7 +3815,9 @@ build lead places them in MILESTONES.md when applying them.
      imports no adapter.
   4. It authenticates to the API with a service-account token of a new machine role
      `notifier` (SY-DEC-028 (1).6), granted: read events and items; read the delivery rows
-     and the bound address of each (not preferences or other principals' records); prepare
+     and the bound address of each (not preferences or other principals' records), and the
+     address's delivery `material` (the Web Push subscription keys, (1).1) only for a row
+     it has claimed and holds the lease on; prepare
      a group for an (item, seq) and list unprepared open stays ((5).2); claim deliveries (`send` and `edit`) and record
      their outcomes, a permanent failure marking a binding `failing` and nothing else
      ((3).1); submit a verified answer, whose `bind` branch only records possession evidence
@@ -3794,10 +3870,14 @@ build lead places them in MILESTONES.md when applying them.
        `sy-notify-outbox` is on main the API reconciles from its own item records as (5).2
        says, so the dispatcher's entries do not wait on it to be built, only to be enabled
        with the outbox's guarantee.
-     - **Delivery trail.** The delivery rows of (5).2 are the outbox's delivery records: each
-       claim is an attempt, recorded under its lease with the target (binding and address),
-       the attempt count, the last error and the time `sent`, and `edit` and `bind` rows are
-       records of the same table. "Nothing fails silently" holds per row: an undrained
+     - **Delivery trail.** The delivery rows and their `delivery_attempt` records of (5).2
+       are the outbox's delivery records: the row holds the target (binding and address),
+       the attempt count, the last error and the time `sent`, as MILESTONES.md Phase B
+       lists, and **every attempt keeps its own record** (attempt number, lease, times,
+       outcome and error, a lapsed lease closed `lease_lapsed`), appended and never
+       overwritten, so the trail per attempt that SY-DEC-036 asks for survives the row's
+       reuse across claims; `edit` and `bind` rows are rows of the same table with attempts
+       of the same kind. "Nothing fails silently" holds per row: an undrained
        outbox row, a delivery closed `expired`, `ineligible` or failed, and a binding marked
        `failing` are each visible through the API and in the console's in-app list.
      - **Alerts.** The alert lifecycle (list, acknowledge, resolve) that SY-DEC-036 puts with
@@ -3870,6 +3950,11 @@ build lead places them in MILESTONES.md when applying them.
   - *(1) An `Answer` with no interaction identifier:* the group reopens after a refused
     answer, so the API could not tell a vendor's retry of that press from a new tap; the
     port carries the vendor's identifier of the press, the adapter supplies it.
+  - *(1) Keeping the Web Push subscription keys out of the port, the adapter fetching them
+    itself:* the adapter would need a route to the API's binding records, outside the
+    boundary; `Address.material` carries them with the claimed row only.
+  - *(1) Putting the Web Push keys in `Address.value`:* the value is what a binding is unique
+    on and what the API compares; secret material does not belong in an identity.
   - *(1) Accepting a Telegram username or an email display name as the address:* both are
     mutable or spoofable; numeric ids and verified mailboxes are not.
   - *(2) Notifying every entry to the `decision` state:* the decision service answers it at
@@ -3883,6 +3968,11 @@ build lead places them in MILESTONES.md when applying them.
   - *(2) Closing a group whenever the item leaves the state:* a request that is not granted
     passes through a decision and resumes the same stay; the group would close with the item
     still waiting and no button left. The logical stay governs closure.
+  - *(2) Keying the stay by SY-DEC-015's escalation Event:* it is written in a second
+    transaction after the state-entry Event, may be missing after a crash and is not written
+    with the item row the API reconciles from; one key, the transition Event's `seq`, with
+    the escalation Event resolved to it, keeps SSE, reconciliation and the outbox on one
+    group.
   - *(2) Dedup per (item, state) alone:* silences a second escalation of the same item, a new
     question; the stay is part of the key.
   - *(2) Dedup in the dispatcher's memory or its own store:* lost on restart, or a second
@@ -3929,6 +4019,13 @@ build lead places them in MILESTONES.md when applying them.
   - *(4) `one_tap = false` applied only when buttons are rendered:* a notification prepared
     or sent before the change would still act; the API checks the current setting at the
     answer.
+  - *(4) Checking a tap's authorization only at submission:* the request can wait in the
+    outbox and the workflow after the check, so a revoked binding, a removed member, a
+    disabled channel or an expired notification would still act; the authorization record
+    is cancelled by those changes and consumed by the workflow, in commit order.
+  - *(4) Having the workflow recompute the principal's rights and channel settings itself:*
+    it would put membership, roles and configuration into the counted `kernel`; the API
+    cancels the record when they change and the workflow only consumes it.
   - *(4) Deduplicating vendor retries by the group's state:* a reopened group would take a
     retry of the refused press as a new tap; presses are recorded by their interaction.
   - *(5) A permanent delivery failure revoking the binding:* a compromised dispatcher could
@@ -3974,6 +4071,11 @@ build lead places them in MILESTONES.md when applying them.
     it:* `seq` is assigned at insert and may become visible out of order, and a slow
     transaction can outlast any window; reconciliation by open stay finds every stay still
     open, whatever order its Event became visible in.
+  - *(5) Closing a delivery whose group is in flight:* a tap that is then not granted
+    reopens the group with the question still waiting, and the other recipients' messages
+    would be lost; such rows wait `pending` until the group reopens or ends.
+  - *(5) One mutable delivery row as the only record of its attempts:* an attempt count and
+    a last error lose every earlier outcome; each claim appends its own attempt record.
   - *(5) Checking a delivery's eligibility only at prepare:* a queued or retried row would
     reach a removed member, a revoked binding or a channel no longer chosen; the claim
     checks again.
@@ -3994,7 +4096,8 @@ build lead places them in MILESTONES.md when applying them.
   `bound` checks of (4).2, made by `sy-notify-answer-api` and measured for the verdict as
   SY-DEC-026 says, not gated; this record adds none); SY-DEC-014 (an API client service; fixed
   ids for idempotence; answers read back from the timeline); SY-DEC-015 and SY-DEC-019 (the
-  escalation Event per stay is the trigger, a person answers by decision request, the
+  state-entry Event of a person-owned stay is the trigger and SY-DEC-015's escalation
+  Event that follows it resolves to the same stay, (2).1 and (2).3, a person answers by decision request, the
   unanswered escalation is still withdrawn at its limit by policy, and the notification
   expires with it); SY-DEC-021 (recipients and answers keep project scope); SY-DEC-028
   (channels are acting identities with rights intersected with the principal's at
@@ -4026,13 +4129,18 @@ build lead places them in MILESTONES.md when applying them.
 ### Build entries
 
 Applied to the backlog by the build lead after the merge. Project `sortyard`. Order: 1, then
-2 and 3 (either order), then 4, then 5 to 8 (any order), then 9. Every entry depends on
+2, then 3 and 4 (either order), then 5 to 8 (any order), then 9. **Entry 2 lands first among
+the API entries because it owns the first slice of the answer path its tests need:** the
+`notifier` machine role with its initial grants, `submitNotificationAnswer` with its `bind`
+branch only, and `claimDeliveries` and outcome recording (with the attempt records of (5).2)
+for `bind` rows. Entry 4 extends that role, that operation (the `item` branch) and those
+delivery operations (item `send` and `edit` rows); it adds no second role or route. Every entry depends on
 SY-DEC-028's `sy-principals-acting-identities` (acting identities of `kind = "channel"`) and
 `sy-two-party-audit` for the attribution of (4).2; the step-up rules of entries 2 and 4 also
 depend on
 `sy-auth-adapter-boundary` and `sy-session-cutover` (sessions carry `second_factor.at`).
 Entry 3 is built against the strict fake API and runs with no interim token ((5).4): its
-chart keeps `notify.enabled=false` until entry 4's operations, the `notifier` role and the
+chart keeps `notify.enabled=false` until entry 2's `notifier` role, entry 4's operations and the
 served `listEvents` and `streamEvents` routes ((5).2) are on main. Entries 3 and 4 use
 SY-DEC-036's `sy-notify-outbox` (MILESTONES.md Phase B) as (5).6 says: they are built
 without it (the API reconciles from its item records), and the dispatcher's chart is not
@@ -4056,8 +4164,14 @@ a build entry settles is listed as its open points; this record does not settle 
    bindings per (3).1 (one principal per address per installation; refused, not moved;
    states `pending`, `proven`, `live`, `failing`, revoked); binding started only from a
    session, writing a `pending` binding (no acting identity) with its `bind` notification
-   and a `pending` delivery row for the dispatcher ((1).3, (5).2); possession through the
-   `bind` branch of `submitNotificationAnswer` for Slack and Telegram (called by the
+   and a `pending` delivery row for the dispatcher ((1).3, (5).2), a Web Push binding
+   storing the subscription's `p256dh` and `auth` as the binding's delivery `material`
+   ((1).1); **the `notifier` machine role** (SY-DEC-028 (1).6) with its initial grants:
+   `claimDeliveries` and outcome recording under a lease for `bind` rows, each claim
+   appending a `delivery_attempt` record and returning the target `Address` with its
+   `material` only for the claimed row ((5).2, (5).4), and **`submitNotificationAnswer`
+   with its `bind` branch only** (an `item` notification refused until entry 4 adds that
+   branch); possession through that `bind` branch for Slack and Telegram (called by the
    `notifier` role with a verified `Answer(confirm)`; it requires a `pending` binding and
    the claimed address or, for Telegram, records the vendor-reported one, and only moves it
    to `proven`), or the session's redemption of the `bind` link for email and Web Push;
@@ -4075,7 +4189,10 @@ a build entry settles is listed as its open points; this record does not settle 
    channel, opt-in ((3).2); the `notifier` role reads only delivery rows and their
    addresses, never preferences, and writes nothing here but possession evidence and
    `failing`; removal and revocation only by the principal (and removal by owner and
-   admin); removal from a workspace removes its bindings. Any spec text that binds an
+   admin); removal from a workspace removes its bindings; **every operation that revokes,
+   removes or marks `failing` a binding or its identity, removes a member or narrows a role
+   or scope cancels, in its own transaction, the `valid` answer authorizations of that
+   binding, identity or principal** ((4).2), once entry 4 has made them. Any spec text that binds an
    address by entering it (no confirmation), keys a Telegram binding by username, confirms
    a binding through the item-answer checks, makes a binding live without the principal's
    session, accepts a channel binding without step-up, gives a channel identity a right its
@@ -4093,7 +4210,9 @@ a build entry settles is listed as its open points; this record does not settle 
    Slack binding with an old second factor refused `step_up_required` and accepted after
    re-authentication, while accepting an email binding needs only the session; a repeated
    `bind` press (same interaction) returns its stored result; the `notifier` role cannot
-   read preferences or make, revoke or remove bindings). Open points: binding expiry
+   read preferences or make, revoke or remove bindings; a claimed Web Push `bind` row
+   returns the subscription's `material` and an unclaimed row never does; a lapsed lease
+   leaves a `lease_lapsed` attempt record beside the next claim's). Open points: binding expiry
    values, the API shapes, re-verification after a long time, the re-acceptance flow when
    a principal's role grows.
 3. **`sy-notify-dispatcher`**: *The `sortyard-notify` service.* **Spec amendments:** the
@@ -4108,7 +4227,9 @@ a build entry settles is listed as its open points; this record does not settle 
    (person-owned states other than `escalated`; the `decision` state never) per (2).1; it
    asks the API to prepare a group by (item, seq) only and never chooses recipients,
    addresses or answers ((5).2); it sends from `pending` delivery rows claimed under a lease,
-   records each outcome under the lease, resends an ambiguous one after the lease lapses
+   records each outcome under the lease (each claim an attempt with its own record,
+   (5).2), passes the claimed row's `Address` with its `material` to `send`, resends an
+   ambiguous one after the lease lapses
    with the same notification id and vendor idempotency handle, bounds attempts and closes
    unsent rows at `expires` ((5).2); `bind` deliveries and `edit` rows go through the same
    rows ((1).3, (2).4), an `edit` row calling the adapter's `edit(ref, update)` only on an
@@ -4134,7 +4255,10 @@ a build entry settles is listed as its open points; this record does not settle 
    `streamEvents`; a `bind` delivery reaches a `pending` address and an item notification never
    does; nothing is sent for the `decision` state; an Event committed with a `seq` below
    one already prepared is prepared by the next reconciliation; a row the fake API closes
-   `ineligible` at claim is never sent). Open points: backoff values, lease
+   `ineligible` at claim is never sent; a row held back while its group is in flight is
+   sent after the group reopens; an escalation Event read before its transition Event
+   prepares the same one group; a Web Push send is given the subscription's keys). Open
+   points: backoff values, lease
    length and attempt limit, SSE reconnect, the reconcile interval, the `notifier` role's exact operation list in
    `spec/PERMISSIONS.md`.
 4. **`sy-notify-answer-api`**: *`answerable`, `submitNotificationAnswer` and step-up.* **Spec
@@ -4148,24 +4272,30 @@ a build entry settles is listed as its open points; this record does not settle 
    and `withdraw` to `owner` and `admin`; until SY-DEC-028's roles ship, a channel request
    maps the bound principal's kernel binding (`admin` as `admin`, a person's `operator`,
    SY-DEC-033, as `member` with its scope, `viewer` as `viewer`, `filer` none) while a
-   console session keeps its binding's role; the `notifier` role and its operations:
-   `prepareNotifications(item, seq)` (the API checks the item is in that logical stay of a
+   console session keeps its binding's role; the `notifier` role (made by entry 2) extended
+   with these operations:
+   `prepareNotifications(item, seq)` (the stay keyed by the state-entry transition Event's
+   `seq`, an escalation Event's `seq` resolved to its transition Event so either prepares
+   the same group, (2).1 and (2).3; the API checks the item is in that logical stay of a
    person-owned state and computes recipients, addresses and answers itself; idempotent,
    200 on repeat; an Event that records a decision pass or resumes an interrupted stay
    begins no stay, (2).3), **`listUnpreparedStays`** (every open logical stay of a
    person-owned state with no prepared group, from one snapshot, (5).2; once
    `sy-notify-outbox` is on main, read from its undrained rows, which
    `prepareNotifications` drains in the transaction that writes the group, (5).6),
-   delivery rows kept as `sy-notify-outbox`'s delivery records per attempt (target,
-   attempt count, last error, sent at) rather than a table of this record's own ((5).6),
-   `claimDeliveries` (**rechecking eligibility at every claim**: membership, item scope,
-   live binding, current preference, channel enabled, group open and stay not ended,
-   notification unexpired, answers and modes recomputed; a `bind` row only while
+   delivery rows kept as `sy-notify-outbox`'s delivery records (target, attempt count,
+   last error, sent at), **each claim appending its own `delivery_attempt` record** with
+   its outcome, a lapsed lease closed `lease_lapsed`, rather than a table of this record's
+   own ((5).2, (5).6),
+   `claimDeliveries` extended from entry 2's `bind` rows to item `send` and `edit` rows
+   (**rechecking eligibility at every claim**: membership, item scope,
+   live binding, current preference, channel enabled, group not used and stay not ended,
+   notification unexpired, answers and modes recomputed; **a row of a group in flight
+   neither handed out nor closed**, kept `pending` until the group reopens or ends; a `bind` row only while
    `pending` with its starter a member; an `edit` row only for a member's unrevoked
    binding; else the row closed `ineligible`, (5).2) and recording outcomes under a
    lease, and
-   `submitNotificationAnswer` (branching on the notification's kind, (1).3; the `bind`
-   branch only records possession); **the event routes `listEvents` and `streamEvents`**,
+   `submitNotificationAnswer`'s `item` branch beside entry 2's `bind` branch ((1).3); **the event routes `listEvents` and `streamEvents`**,
    declared in `spec/openapi.json` but not served on main, registered in the running API
    and read from the ledger in `seq` order (`streamEvents` as SSE with the `seq` as event id,
    resuming from `Last-Event-ID`; `listEvents` paging after a `seq`), authorized as
@@ -4182,10 +4312,17 @@ a build entry settles is listed as its open points; this record does not settle 
    stored result whatever the group's state** ((4).4), and the request
    written to an **outbox row** in that transaction, signalled to the workflow only after
    commit and resent from the row until the engine accepts it (on the call, on API start
-   and on a timer); the item workflow (counted `kernel` lines, SY-DEC-026) honours the
-   request's `stay` (decided only in that stay, else recorded `stale`) and `bound` (an
+   and on a timer); **an answer authorization record** written `valid` in the same
+   transaction, cancelled in their own transactions by a binding or identity revoked,
+   removed or `failing`, a member removed or a role or scope narrowed (entry 2's
+   operations), and the API's recording of a channel removed or turned `one_tap = false`
+   (at start and reload), and expiring at `expires` by the database clock ((4).2); the
+   item workflow (counted `kernel` lines, SY-DEC-026) honours the
+   request's `stay` (decided only in that stay, else recorded `stale`), `bound` (an
    answer from any source outside it is not applied, the stay resumes, recorded
-   `outside_bound`); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
+   `outside_bound`) and `authorization` (consumed `valid` → `applied` in one statement
+   before a tapped answer is applied; not consumed, no answer is applied, the stay
+   resumes, recorded `cancelled` with the reason, and the group reopens if unexpired); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
    deny, shipping `resume`, `rebuild`, `recheck`, `wait` ((4).3); audit `actor` = channel
    identity, `on_behalf_of` = principal, the service account as transport in the detail;
    **a tapped `rebuild` binds its new run to (channel identity, tapping principal)** per
@@ -4231,12 +4368,20 @@ a build entry settles is listed as its open points; this record does not settle 
    off after the notification was sent refused `console_only`; a delivery queued before
    the recipient's removal, or retried after it, closed `ineligible` and never sent; an
    open stay whose entering Event became visible below a prepared `seq` returned by
-   `listUnpreparedStays`; with `sy-notify-outbox` on main, an outbox row drained by
+   `listUnpreparedStays`; a tap accepted and then, before the workflow applies it, made
+   stale by its binding's revocation, the principal's removal or loss of the right, the
+   channel's `one_tap` turned off or the notification's expiry, recorded `cancelled` and
+   not applied, while one applied before the change stands; a claim while another
+   recipient's tap is in flight closes no row, and the rows are sent when a refusal
+   reopens the group; an escalation Event and its transition Event prepare one group,
+   whichever is read first; every claim of a row leaves its own attempt record; with
+   `sy-notify-outbox` on main, an outbox row drained by
    `prepareNotifications` and an outbox row of an ended stay drained with nothing prepared).
    Open points: whether the outbox rows are read through `listUnpreparedStays` or a
    separate drain operation, exact error codes, the reason
    text format, the outbox drain interval, the policy rule encoding for several roles,
-   step-up for API callers without a browser, the `notifier` column in
+   step-up for API callers without a browser, how a role or scope change finds the
+   authorizations it cancels, the `notifier` column in
    `spec/PERMISSIONS.md`, the SSE keep-alive and filter parameters, the `edit` attempt
    bound.
 5. **`sy-notify-email`**: *SMTP channel adapter.* **Spec amendments:** address = verified
@@ -4286,7 +4431,10 @@ a build entry settles is listed as its open points; this record does not settle 
    bot blocked detection, whether `callback_query.id` or `update_id` is the
    `interaction`.
 8. **`sy-notify-webpush`**: *Web Push channel adapter.* **Spec amendments:** address = the
-   subscription endpoint with its keys stored on the binding; subscription made in a
+   subscription endpoint, its `p256dh` and `auth` stored on the binding as the address's
+   delivery `material` and passed to `send` in the claimed row's `Address` ((1).1, (5).2),
+   the adapter encrypting each bind and item message with them (RFC 8291 §2.1); no other
+   route to the binding's keys; subscription made in a
    signed-in console session and confirmed by a `bind` push whose click opens the console,
    where the starting principal's session redeems and accepts it ((1).3); RFC 8291 payload
    encryption and RFC 8292 VAPID (keys in the credential store); **Web Push establishes no
@@ -4295,7 +4443,8 @@ a build entry settles is listed as its open points; this record does not settle 
    404 or 410 reported as a permanent failure, marking the binding `failing` ((3).1); the
    strict fake under `tests/contracts/webpush/` with the RFC test vectors. Remove any spec
    text that answers from the service worker without the console. Acceptance test:
-   `tests/test_notify_webpush.py` (encrypted payload decrypts in the fake; a bad VAPID JWT
+   `tests/test_notify_webpush.py` (encrypted payload, made from the `material` of the
+   `Address` given to `send`, decrypts in the fake; `send` with no `material` refused; a bad VAPID JWT
    refused by the fake; 410 marks `failing`; the payload carries no action token and every
    action is a console link; `receive` raises `NotInteractive`). Open points: payload size limits per push service, the
    service worker's action UI per browser, VAPID key rotation.
