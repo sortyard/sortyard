@@ -423,11 +423,14 @@ class _CountedJobs:
         telemetry, but the Job itself is kept. Each Job is handled on its own: no unread Job and
         no refused delete keeps another Job's secret or delete waiting. Then the cleanup fails
         as a delete the cluster refused does, and is retried, so no terminal Job goes uncounted."""
-        unread = {name for name in names if self.settle(name) == "unread"}
+        unread: set[str] = set()
         first: Exception | None = None
         for name in names:
+            # Each Job read and then acted on before the next is read: a slow or refused read
+            # of one keeps no other Job's per-job secret waiting.
             try:
-                if name in unread:
+                if self.settle(name) == "unread":
+                    unread.add(name)
                     self._inner.delete_secret(name)
                 else:
                     self._inner.delete(name)

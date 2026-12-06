@@ -724,3 +724,31 @@ def _launching(counted: Any, job: dict[str, Any]) -> Any:
         counted.launch(job, brief="{}", token=lambda: "t", stamp="0")
 
     return launch
+
+
+def test_an_unread_jobs_secret_goes_before_the_next_job_is_read() -> None:
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    first, second = (f"sy-{label}-{n}" for n in (1, 2))
+    calls: list[tuple[str, str]] = []
+
+    class Away(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            calls.append(("read", name))
+            if name == first:
+                raise JobsError("GET pods answered 503")
+            return super().status(name)
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            raise JobsError("GET job answered 503")
+
+        def delete_secret(self, name: str) -> None:
+            calls.append(("secret", name))
+            super().delete_secret(name)
+
+    jobs = Away()
+    for name in (first, second):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+    with pytest.raises(JobsError):
+        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert calls.index(("secret", first)) < calls.index(("read", second))
