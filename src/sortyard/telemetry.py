@@ -11,7 +11,8 @@ standard library alone:
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full URL), the OpenTelemetry Collector's own
   receiver, when one is set. Spans wait in a bounded outbox and are sent by one background
   thread; a span that finds the outbox full, or a batch the collector refuses, is dropped and
-  counted (`sortyard_telemetry_spans_dropped_total`). Nothing waits on the collector.
+  counted (`sortyard_telemetry_spans_dropped_total`). Nothing waits on the collector, and no
+  redirect is followed: the configured headers go to the endpoint and nowhere else.
 
 The ledger stays the record: these are projections of what the services already record, and
 nothing reads them back.
@@ -377,7 +378,7 @@ class Tracer:
                 headers={"Content-Type": "application/json", **self.headers},
             )
             try:
-                with urllib.request.urlopen(request, timeout=10) as reply:
+                with _OPENER.open(request, timeout=10) as reply:
                     reply.read()
                 self.exported.inc(len(batch), service=self.service)
             except OSError as error:
@@ -389,6 +390,19 @@ class Tracer:
         event = threading.Event()
         while not event.wait(interval):
             self.flush()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: a span batch carries the configured OTLP headers (credentials,
+    often), and a collector's redirect must not carry them anywhere else. A 3xx is an export
+    the collector refused."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# The OTLP sender: urllib's handlers with redirects refused.
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _version() -> str:

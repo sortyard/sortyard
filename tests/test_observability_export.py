@@ -242,6 +242,44 @@ def test_spans_go_to_the_collector_and_a_refusal_is_counted() -> None:
         collector.server_close()
 
 
+def test_a_collector_redirect_carries_no_otlp_header_elsewhere() -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/v1/traces":
+                self.send_response(307)
+                self.send_header("Location", "/stolen")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{collector.server_address[1]}"
+    try:
+        registry = Registry()
+        env = {"OTEL_EXPORTER_OTLP_ENDPOINT": base, "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=k"}
+        tracer = Tracer.from_env("sortyard-kernel", registry, env)
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        tracer.span("x", trace="a" * 32, span="b" * 16, start=start, end=start, attributes={})
+        tracer.flush()  # redirected: not followed, dropped and counted
+        assert seen == [("/v1/traces", "k")]
+        assert tracer.dropped.value(why="export_failed") == 1
+        assert tracer.exported.value() == 0
+    finally:
+        collector.shutdown()
+        collector.server_close()
+
+
 @requires_postgres
 def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
     monkeypatch: pytest.MonkeyPatch,
@@ -857,7 +895,13 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
         jobs.jobs[name] = JobStatus(SUCCEEDED)
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    assert list(jobs.jobs) == [second]  # the unread first and the third went all the same
+    # The unread third went all the same; the first, whose Secret could not be deleted, stays
+    # (as the refused second does), so the retry lists it and deletes its Secret then.
+    assert sorted(jobs.jobs) == [first, second]
+    assert jobs.secrets_deleted == [second, third]
+    with pytest.raises(JobsError):
+        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert first in jobs.earlier(label, 4)
 
 
 def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (

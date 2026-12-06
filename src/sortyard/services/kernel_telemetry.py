@@ -557,7 +557,8 @@ class _CountedJobs:
         Every per-job secret goes first, before any Job is read or labelled, so no token's
         revocation waits on telemetry; a Job whose secret went is then deleted without it (no
         secret is deleted twice), and one whose secret delete failed tries it once more before
-        its Job goes (the Job goes either way). Then
+        its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps it), so
+        the cleanup's retry, which lists Jobs, finds it and its secret again. Then
         the Jobs are read by at most `_READERS` threads of this cleanup (and `_READERS_ALL` of
         the process's cleanups at once), and each Job is deleted as soon as its own read is
         back, or when `READ_SECONDS` from the start have passed, whichever comes first: a
@@ -636,10 +637,11 @@ class _CountedJobs:
                 elif verdict == "unread":
                     log.warning("deleting the Job %s unread: its end goes uncounted", name)
                 if secrets and name not in revoked:
-                    try:  # its first delete failed: once more, as the Job goes
+                    try:  # its first delete failed: once more, before the Job goes
                         self._inner.delete_secret(name)
-                    except Exception as error:
+                    except Exception as error:  # the Job stays, so the retry lists it again
                         first = first or error
+                        continue
                 try:
                     self._inner.delete_job(name)
                 except Exception as error:
