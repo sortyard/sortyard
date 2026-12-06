@@ -555,22 +555,21 @@ class _CountedJobs:
         before its end was seen).
 
         Every per-job secret goes first, before any Job is read or labelled, so no token's
-        revocation waits on telemetry. One whose first delete failed is tried once more right
-        before its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps
-        it), so the cleanup's retry, which lists Jobs, finds it and its secret again. A
-        launch's retry recreates the secret only while its Job stands (it puts back what a
-        running Job lacks), so once the Jobs are gone each of their secrets is deleted once
-        more, by name and unread (gone already is no error): one recreated while its Job
-        stood, up to the moment it went, goes then, and no secret call (no read at all) holds
-        any Job's delete. Then
-        the Jobs are read by at most `_READERS` threads of this cleanup (and `_READERS_ALL` of
-        the process's cleanups at once), and each Job is deleted as soon as its own read is
-        back, or when `READ_SECONDS` from the start have passed, whichever comes first: a
-        stalled or failed read never keeps a Job (a cancelled worker) running, nor holds the
-        delete of another, and no reader that cannot start (none free, or the thread refused)
-        holds any: its Jobs go unread. A read back later still counts the Job; one that fails
-        leaves it uncounted, never undeleted. Then the cleanup fails as a delete the cluster
-        refused does, and is retried."""
+        revocation waits on telemetry. One whose first delete failed is tried once more right before
+        its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps it), so the
+        cleanup's retry, which lists Jobs, finds it and its secret again. A launch's retry recreates
+        the secret only while its Job stands (it puts back what a running Job lacks), so once the
+        Jobs are gone each of their secrets is deleted once more: each is read (its metadata only)
+        and deleted only when it is there again, so no Secret is deleted twice, and one recreated
+        while its Job stood, up to the moment it went, goes then. That read comes after every Job's
+        delete, so no secret call (no read at all) holds any Job's delete. Then the Jobs are read by
+        at most `_READERS` threads of this cleanup (and `_READERS_ALL` of the process's cleanups at
+        once), and each Job is deleted as soon as its own read is back, or when `READ_SECONDS` from
+        the start have passed, whichever comes first: a stalled or failed read never keeps a Job (a
+        cancelled worker) running, nor holds the delete of another, and no reader that cannot start
+        (none free, or the thread refused) holds any: its Jobs go unread. A read back later still
+        counts the Job; one that fails leaves it uncounted, never undeleted. Then the cleanup fails
+        as a delete the cluster refused does, and is retried."""
         names = list(dict.fromkeys(names))
         first: Exception | None = None
         revoked: set[str] = set()
@@ -655,6 +654,11 @@ class _CountedJobs:
         with back:
             cut = True
         for name in gone if secrets else ():
+            try:  # read now that no Job waits on it: only one a launch's retry put back goes
+                if self._inner.secret_minted(name) is None:
+                    continue  # still gone: its Secret is not deleted twice
+            except Exception:  # unread: deleted all the same, as gone already is no error
+                log.debug("secret of %s", name, exc_info=True)
             try:  # what a launch's retry put back while its Job stood: no Job puts it back now
                 self._inner.delete_secret(name)
             except Exception as error:  # owned by the deleted Job: its collector removes it too
