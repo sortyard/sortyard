@@ -290,7 +290,14 @@ def _verified(
     for each recorded finding, in their order, and no `new` finding is security or data loss;
     such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
     fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
-    blocking = [found for found in new if found.get("kind") in kinds]
+    # The worker's overflow slot (findings that block, left out for room) blocks whatever kind
+    # it is marked: a worker that packs by other kinds than the table's still marks one.
+    over = int(detail.get("dropped") or 0) > 0
+    blocking = [
+        found
+        for found in new
+        if found.get("kind") in kinds or (over and found.get("key") == OVERFLOW_KEY)
+    ]
     keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
     fresh = [found for found in blocking if found["key"] not in keys]
     unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
@@ -303,6 +310,7 @@ def _verified(
 
 
 CHECKING, REVIEWING = "checking", "reviewing"
+OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
@@ -507,8 +515,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
         if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
-            if table.version > 8:  # the kinds that block, which the worker packs a report by
-                detail = {**detail, "blocking": list(rules.review[state.name])}
+        # What the record and the owner are sent. From level 9 a review stay's also names the
+        # kinds that block, which the worker packs a report by; they stay out of `detail`, which
+        # decisions read, so a workflow replays alike on a release that does not send them.
+        sent = detail
+        if state.name in rules.review and table.version > 8:
+            sent = {**detail, "blocking": list(rules.review[state.name])}
         await ctx.step(
             RECORD_STEP,
             {
@@ -525,7 +537,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "dispatch": dispatch,
                 "attempt": attempt[state.name],
                 "resumed": resumed,
-                "detail": detail,
+                "detail": sent,
                 "entered_at": entered.isoformat(),
                 "table_version": table.version,
                 # From level 9 the table says which stays give the slot back (the record step
@@ -649,7 +661,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "attempt": attempt[state.name],
             "cause": move["cause"],
             "action": move.get("action"),
-            "detail": detail,
+            "detail": sent,
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
             **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.

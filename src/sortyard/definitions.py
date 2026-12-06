@@ -36,7 +36,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import policy, states
+from sortyard.kernel import item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -52,6 +52,12 @@ READ = (8, states.RULES_IN_TABLE)
 ADOPT_LEVEL_ENV = "SORTYARD_ADOPT_LEVEL"
 
 
+def item_kinds() -> tuple[str, ...]:
+    """The finding kinds a table's review may block on (SY-DEC-024's, which every worker
+    image carries on a finding)."""
+    return item.BLOCKING
+
+
 def adoptable() -> tuple[int, ...]:
     """The rules levels a table may be adopted at under this deployment's setting."""
     raw = os.environ.get(ADOPT_LEVEL_ENV, "").strip()
@@ -59,8 +65,8 @@ def adoptable() -> tuple[int, ...]:
         return READ
     try:
         top = int(raw)
-    except ValueError as error:
-        raise ValueError(f"{ADOPT_LEVEL_ENV} is a rules level, not {raw!r}") from error
+    except ValueError:  # a setting that is no level adopts nothing, and each refusal names it
+        return ()
     return tuple(level for level in READ if level <= top)
 
 
@@ -151,6 +157,18 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         )
     body = raw.get("states")
     body = body if isinstance(body, Mapping) else {}
+    # Which finding kinds block is the project's, among those every worker image carries: an
+    # image before level 9 keeps only these kinds on a finding, so another kind would reach the
+    # workflow without its kind and pass (a later level adds kinds with the image that carries
+    # them, SY-DEC-040).
+    for name, state in body.items():
+        review = state.get("review") if isinstance(state, Mapping) else None
+        kinds = review.get("blocking") if isinstance(review, Mapping) else None
+        if isinstance(kinds, list) and (odd := [k for k in kinds if k not in item_kinds()]):
+            errors.append(
+                f"state {name!r}: review.blocking names {odd}; a finding kind that blocks is one "
+                f"of {list(item_kinds())}"
+            )
     # The slice limit (SY-DEC-040, section 5 and the I117 amendment): a table cannot drop or
     # re-own checking, reviewing or fixing, at any level. Level 8 also keys its rules on them.
     guarded = GUARDED

@@ -4055,9 +4055,15 @@ which finding kinds block, the progress guard, the probe and the history. The le
 registry adopts is a deployment setting, `SORTYARD_ADOPT_LEVEL` (chart `definitions.adoptLevel`;
 empty adopts every level the image reads): a later level is read by one release and adopted by
 moving the setting once that release is the rollback floor, which is a pin change, not a second
-code release. A refusal under the setting names it. A level 9 review call carries the table's
-blocking kinds, and the worker packs a verify report by them: findings of other kinds are
-ordinary, and the overflow slot is marked with the item's first blocking kind, not `security`.
+code release. A refusal under the setting names it; a setting that is no level adopts nothing.
+A level 9 review call carries the table's blocking kinds (sent to the record and the owner,
+kept out of what decisions read, so the workflow replays alike on the release before), and the
+worker packs a verify report by them: findings of other kinds are ordinary, and the overflow
+slot is marked with the item's first blocking kind, not `security`. The workflow blocks on the
+overflow slot whatever kind it is marked. The blocking kinds a table may name are a subset of
+`security` and `data-loss`: a lane's worker image is pinned on its own, and one before this
+release keeps only those kinds on a finding, so another kind would reach the workflow bare and
+pass. A later level adds kinds together with the image that carries them.
 
 The loader refuses, at level 9, a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
 with no decision state; each decision state's `not-by-table` and `always-person` apply to that

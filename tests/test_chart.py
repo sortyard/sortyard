@@ -1798,6 +1798,14 @@ def test_the_adopted_rules_level_is_a_value_set_on_the_api() -> None:
     on = keyed(render("--set", "definitions.adoptLevel=8"))
     api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
     assert api_env["SORTYARD_ADOPT_LEVEL"]["value"] == "8"
+    zero = keyed(render("--set", "definitions.adoptLevel=0"))
+    assert (
+        env_of(container_of(zero[("Deployment", "sy-sortyard-api")], "api"))[
+            "SORTYARD_ADOPT_LEVEL"
+        ]["value"]
+        == "0"
+    )  # an explicit ceiling, kept: it adopts nothing
+    keyed(render("--set", "definitions=null"))  # an absent map renders
     off = keyed(render())
     assert "SORTYARD_ADOPT_LEVEL" not in env_of(
         container_of(off[("Deployment", "sy-sortyard-api")], "api")

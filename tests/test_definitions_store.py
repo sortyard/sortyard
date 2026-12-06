@@ -61,6 +61,23 @@ def test_the_adopted_level_is_the_deployments_setting(monkeypatch: pytest.Monkey
     assert d.check(d.STATE_TABLE, blocking, d.READ)[0] == []
 
 
+def test_a_review_blocks_only_on_kinds_every_worker_image_carries() -> None:
+    """A worker image before level 9 keeps only security and data-loss on a finding: another
+    blocking kind would reach the workflow bare and pass. A subset, or none, is the project's."""
+    odd = edited(TABLE, 'blocking = ["security", "data-loss"]', 'blocking = ["correctness"]')
+    errors, record = d.check(d.STATE_TABLE, odd)
+    assert record is None and any("review.blocking" in e and "correctness" in e for e in errors)
+    for kinds in ('["data-loss"]', "[]"):
+        text = edited(TABLE, 'blocking = ["security", "data-loss"]', f"blocking = {kinds}")
+        assert d.check(d.STATE_TABLE, text)[0] == []
+
+
+def test_a_setting_that_is_no_level_adopts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "nine")
+    errors, _ = d.check(d.STATE_TABLE, V8)
+    assert errors and d.ADOPT_LEVEL_ENV in errors[0], errors
+
+
 def test_a_level_8_table_with_a_history_section_still_passes() -> None:
     """The releases before level 9 ignored top-level keys they did not read: a level 8 table
     stored with a [history] section there is still admitted, and the section means nothing."""

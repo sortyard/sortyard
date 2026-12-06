@@ -276,7 +276,9 @@ def test_an_old_tables_round_budget_lives_on_in_its_record_and_the_loader_reads_
     reads back with none."""
     fixing = '{ by = "repeat-finding", rounds = 6, low = "30m", medium = "1h", high = "2h" }'
     for version in (6, 7):
-        old = shipped_text().replace("version = 8", f"version = {version}")
+        v8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
+        old = v8.replace("version = 8", f"version = {version}")
+        assert f"version = {version}" in old
         with pytest.raises(StateTableError, match=r"state .fixing.: .*no limit counts rounds"):
             load(replaced(old, "fixing", "limit", fixing))
     v6 = (pathlib.Path(__file__).parent / "item_states_v6.toml").read_text()

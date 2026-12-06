@@ -195,3 +195,20 @@ def test_a_level_9_table_cannot_strand_an_item() -> None:
     )
     with pytest.raises(StateTableError, match="leads only to a decision"):
         load(released_wait)
+
+
+def test_the_workers_overflow_slot_blocks_whatever_kind_it_is_marked() -> None:
+    """A worker that packs by other kinds than the table's (an image before level 9 marks the
+    slot `security`) still blocks a review whose table blocks on data-loss only."""
+    from sortyard.kernel.item import _verified
+
+    detail = {
+        "head": "a" * 40,
+        "fixed": "1",
+        "new": [{"key": "more-blocking-findings", "text": "3 more", "kind": "security"}],
+        "dropped": 3,
+    }
+    outcome, _ = _verified([{"key": "k1", "text": "t"}], detail, ("data-loss",))
+    assert outcome[0] == "findings"
+    outcome, _ = _verified([{"key": "k1", "text": "t"}], {**detail, "dropped": 0}, ("data-loss",))
+    assert outcome[0] == "approved"

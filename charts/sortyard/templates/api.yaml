@@ -80,10 +80,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "sortyard.postgres.secretName" . }}
                   key: password
-            {{- with .Values.definitions.adoptLevel }}
+            {{- $adopt := (.Values.definitions | default dict).adoptLevel }}
+            {{- if not (or (kindIs "invalid" $adopt) (eq (toString $adopt) "")) }}
             # The highest rules level the definition registry adopts (SY-DEC-040).
             - name: SORTYARD_ADOPT_LEVEL
-              value: {{ . | quote }}
+              value: {{ $adopt | toString | quote }}
             {{- end }}
             {{- if .Values.engine.enabled }}
             - name: SORTYARD_ENGINE_TARGET
