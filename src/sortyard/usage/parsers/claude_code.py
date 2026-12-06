@@ -222,15 +222,15 @@ def _with_partial(
     given_usage = _counts(usage)
     caches = _caches(usage)
     named = _complemented(named, given_usage, init)
-    if isinstance(usage, dict) and init is not None and init not in dict(named):
+    if init is not None and init not in dict(named):
         # The init event names the main model, which `usage` counts, and `modelUsage` lists it
         # not (a model whose counts happen to match `usage`'s is still a side model): those
-        # listed are side models, and the
-        # main model's own counts are partial in `usage`: its tokens are not all there, and
-        # the side models' sum is not the stay's.
+        # listed are side models, and the main model's own counts are partial in `usage`, or
+        # not there at all when `usage` is absent: its tokens are not all there, and the side
+        # models' sum is not the stay's.
         raise UsageUnreadable(
             f"model {init[:80]!r}, the init event's, is not in modelUsage and `usage` lacks a "
-            "count: its tokens are not there"
+            "count or is absent: its tokens are not there"
         )
     matching = [
         name

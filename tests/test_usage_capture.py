@@ -1559,6 +1559,24 @@ def test_a_codex_stream_rerouted_to_another_model_is_unreadable(notice: dict[str
     assert CodexParser().parse("codex", "\n".join([lines[0], json.dumps(said), *lines[1:]]), 0)
 
 
+@pytest.mark.parametrize(
+    "log",
+    [
+        {"level": "info", "message": "job routed to worker-3"},
+        {"level": "info", "message": "request rerouted to the backup queue"},
+        {"level": "error", "error": {"message": "job routed to worker-3"}},
+        {"level": "info", "item": {"type": "error", "message": "routed to worker-3"}},
+    ],
+)
+def test_a_log_saying_routed_is_no_codex_reroute(log: dict[str, Any]) -> None:
+    """A JSON log line that says a job was routed somewhere is not Codex moving the session to
+    another model: the stay's usage is still read."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    plain = CodexParser().parse("codex", "\n".join(lines), 0)
+    output = "\n".join([json.dumps(log), *lines])
+    assert CodexParser().parse("codex", output, 0) == plain is not None
+
+
 def test_claude_init_model_contradicting_usage_gives_no_other_model_its_cache_counts() -> None:
     """The init event names Sonnet, whose 3 cache reads contradict `usage`'s 11: Haiku, whose
     input and output match `usage`'s, does not take the 11 (14 recorded): unreadable."""
@@ -1991,6 +2009,24 @@ def test_claude_init_model_unlisted_with_a_partial_usage_is_unreadable() -> None
     result["usage"] = {"cache_read_input_tokens": 11}  # cache counts alone: no better
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+
+
+def test_claude_init_model_unlisted_without_a_usage_object_is_unreadable() -> None:
+    """The init event names Sonnet, which `modelUsage` lists not, and the result has no `usage`
+    at all: Sonnet's tokens are not there, and Haiku's subtotal is not the stay's."""
+    result = {
+        "type": "result",
+        "modelUsage": {"claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 90}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", output, 0)
+    assert capture("claude", output, 0) is None
+    # Haiku named by init: its counts are the stay's.
+    init["model"] = "claude-haiku-4-5"
+    parsed = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert parsed is not None and (parsed.input_tokens, parsed.output_tokens) == (50, 90)
 
 
 def test_claude_sole_model_contradicting_a_cache_only_usage_is_unreadable() -> None:

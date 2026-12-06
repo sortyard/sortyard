@@ -133,10 +133,17 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
         ]
         if any(isinstance(kind, str) and "reroute" in kind for kind in kinds):
             return True
-        said = [  # notices, never an agent's own message
-            event.get("message"),
-            item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
-            error.get("message") if isinstance(error, dict) else None,
+        # Codex's notices only, never an agent's own message nor a log line's (a log saying
+        # a job was "routed to" a worker is no reroute of the session's model).
+        kind = event.get("type")
+        notice = kind in (*NOTICES, "turn.failed")
+        error_item = isinstance(kind, str) and kind.startswith("item.")
+        said = [
+            event.get("message") if kind in NOTICES else None,
+            item.get("message")
+            if error_item and isinstance(item, dict) and item.get("type") == "error"
+            else None,
+            error.get("message") if notice and isinstance(error, dict) else None,
             msg.get("message") if isinstance(msg, dict) and msg.get("type") in NOTICES else None,
         ]
         if any(
