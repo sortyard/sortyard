@@ -28,7 +28,7 @@ from sortyard import principals as p
 from sortyard.api.store import ApiError
 from sortyard.credential_precedence import Binding, Credential, Setting, resolve
 from sortyard.principals import ActingIdentity, Member
-from sortyard.secrets.slots import NAME, is_personal, personal_name
+from sortyard.secrets.slots import NAME, is_reserved, keys_of, personal_name
 from sortyard.services.credential_pool import StoreCredentialPool
 from tests.pg import migrated_database, requires_postgres
 
@@ -282,12 +282,14 @@ def test_among_several_matching_names_the_store_default_rule_picks() -> None:
 
 
 def test_a_personal_credential_has_a_reserved_store_name() -> None:
-    name = personal_name(ALICE, "mine")
-    assert is_personal(name) and NAME.fullmatch(name)
-    assert personal_name(BOB, "mine") != name
-    assert not is_personal("team") and not is_personal("p-team")
+    name = personal_name(WS, ALICE, "mine")
+    assert is_reserved(name) and NAME.fullmatch(name)
+    assert personal_name(WS, BOB, "mine") != name
+    # One principal's personal name differs from workspace to workspace.
+    assert personal_name(OTHER_WS, ALICE, "mine") != name
+    assert not is_reserved("team") and not is_reserved("p-team")
     with pytest.raises(ValueError):
-        personal_name(ALICE, "x" * 30)
+        personal_name(WS, ALICE, "x" * 30)
 
 
 class _Listing:
@@ -298,12 +300,33 @@ class _Listing:
         return [{"name": n, "set": True, "updated_at": "t"} for n in self.names]
 
 
-def test_the_unbound_pool_never_runs_a_job_on_a_personal_credential() -> None:
-    def no_db() -> Any:
-        raise AssertionError("nothing to look up")
+class _Registry:
+    """A connection answering the registry's personal slots (and no capacity marks)."""
 
-    pool = StoreCredentialPool(_Listing([personal_name(ALICE, "mine")]), no_db)  # type: ignore[arg-type]
-    assert pool.usable(["byok/anthropic"]) == ([], None)
+    def __init__(self, personal: list[str]) -> None:
+        self.personal = personal
+
+    def __enter__(self) -> _Registry:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
+    def execute(self, sql: str, params: Any = None) -> Any:
+        rows = [(s,) for s in self.personal] if "model_credential" in sql else []
+        return type("Rows", (), {"fetchall": lambda _self: rows})()
+
+
+def test_the_unbound_pool_never_runs_a_job_on_a_personal_credential() -> None:
+    mine = personal_name(WS, ALICE, "mine")
+    # A shared credential stored under a name of the reserved shape before the reservation
+    # (the registry does not say it is personal) stays in the pool.
+    legacy = "p-0123abcd-team"
+    pool = StoreCredentialPool(
+        _Listing([mine, legacy]),  # type: ignore[arg-type]
+        lambda: _Registry([f"byok/anthropic/{mine}"]),  # type: ignore[arg-type,return-value]
+    )
+    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == [f"byok/anthropic/{legacy}"]
 
 
 # --- the store: rights, bindings, recording -----------------------------------------------
@@ -340,6 +363,13 @@ class FakeSecrets:
     def __init__(self) -> None:
         self.values: dict[str, dict[str, bytes]] = {}
 
+    def list(self, kind: str) -> list[dict[str, Any]]:
+        return [
+            {"name": slot.rpartition("/")[2], "set": True}
+            for slot in sorted(self.values)
+            if slot.rpartition("/")[0] == kind
+        ]
+
     def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
         self.values[slot] = files
         return {"set": True}
@@ -366,6 +396,34 @@ class refused:
 TOKEN = {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}
 
 
+def put(
+    conn: psycopg.Connection[Any],
+    actor: Member,
+    *,
+    scope: str,
+    provider: str,
+    kind: str,
+    name: str,
+    secrets: FakeSecrets | None = None,
+    identity: ActingIdentity | None = None,
+    **kw: Any,
+) -> tuple[Credential, bool]:
+    """`set_credential` with a value of the credential's own keys."""
+    store_kind = cp.STORE_KIND[(provider, kind)]
+    return cp.set_credential(
+        conn,
+        actor,
+        identity,
+        scope=scope,
+        provider=provider,
+        kind=kind,
+        name=name,
+        files={k: f"sk-test-{k}" for k in keys_of(store_kind)},
+        secrets=secrets if secrets is not None else FakeSecrets(),  # type: ignore[arg-type]
+        **kw,
+    )
+
+
 @requires_postgres
 def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[Any]) -> None:
     roles = {r: join(conn, r, r) for r in p.ROLES}
@@ -387,27 +445,27 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
                 secrets=secrets,  # type: ignore[arg-type]
             )
             assert (made.id, made.scope, added) == (f"byos/claude/{name}", "workspace", True)
-            again, added = cp.set_credential(
+            again, added = put(
                 conn,
                 actor,
-                None,
                 scope="workspace",
                 provider="claude",
                 kind="subscription",
                 name=name,
+                secrets=secrets,
             )
             assert (again.id, added) == (made.id, False)  # rotated
             cp.remove_credential(conn, actor, None, made.id, secrets=secrets)  # type: ignore[arg-type]
         else:
             with refused("role"):
-                cp.set_credential(
+                put(
                     conn,
                     actor,
-                    None,
                     scope="workspace",
                     provider="claude",
                     kind="subscription",
                     name=name,
+                    secrets=secrets,
                 )
     assert secrets.values == {}
     # Own personal: set, rotate, remove by owner, admin and role=member; not a viewer.
@@ -415,9 +473,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
     for role, actor in roles.items():
         if role == "viewer":
             with refused("role"):
-                cp.set_credential(
-                    conn, actor, None, scope="personal", provider="codex", kind="key", name="mine"
-                )
+                put(conn, actor, scope="personal", provider="codex", kind="key", name="mine")
             continue
         made, added = cp.set_credential(
             conn,
@@ -431,9 +487,15 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             secrets=secrets,  # type: ignore[arg-type]
         )
         assert (made.scope, made.owner_id, added) == ("personal", actor.principal_id, True)
-        assert is_personal(made.id.rpartition("/")[2]) and made.id in secrets.values
-        assert not cp.set_credential(
-            conn, actor, None, scope="personal", provider="claude", kind="key", name="mine"
+        assert is_reserved(made.id.rpartition("/")[2]) and made.id in secrets.values
+        assert not put(
+            conn,
+            actor,
+            scope="personal",
+            provider="claude",
+            kind="key",
+            name="mine",
+            secrets=secrets,
         )[1]
         personal[role] = made
     # Another principal's personal credential: nobody acts on it, whatever their role.
@@ -444,10 +506,9 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             with refused("role" if role == "viewer" else "not_owner"):
                 cp.remove_credential(conn, actor, None, theirs.id)
             with refused("role" if role == "viewer" else "not_owner"):
-                cp.set_credential(
+                put(
                     conn,
                     actor,
-                    None,
                     scope="personal",
                     provider="claude",
                     kind="key",
@@ -474,13 +535,11 @@ def _seed(conn: psycopg.Connection[Any]) -> tuple[Member, Member, Member]:
     owner = join(conn, "olivia", "owner")
     alice = join(conn, "alice", "member")
     bob = join(conn, "bob", "member")
-    w = functools.partial(cp.set_credential, conn, owner, None, scope="workspace")
+    w = functools.partial(put, conn, owner, scope="workspace")
     w(provider="claude", kind="subscription", name="team")
     w(provider="codex", kind="subscription", name="team")
-    cp.set_credential(
-        conn, alice, None, scope="personal", provider="claude", kind="subscription", name="mine"
-    )
-    cp.set_credential(conn, bob, None, scope="personal", provider="codex", kind="key", name="mine")
+    put(conn, alice, scope="personal", provider="claude", kind="subscription", name="mine")
+    put(conn, bob, scope="personal", provider="codex", kind="key", name="mine")
     return owner, alice, bob
 
 
@@ -498,8 +557,8 @@ def _recorded(conn: psycopg.Connection[Any], run_id: str) -> tuple[Any, ...]:
 @requires_postgres
 def test_review_resolves_independently_of_build(conn: psycopg.Connection[Any]) -> None:
     _, alice, bob = _seed(conn)
-    alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
-    bob_key = f"byok/openai/{personal_name(bob.principal_id, 'mine')}"
+    alice_sub = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
+    bob_key = f"byok/openai/{personal_name(WS, bob.principal_id, 'mine')}"
     # The build is Alice's, on claude: her personal subscription.
     build = cp.bind_run(
         conn,
@@ -602,7 +661,7 @@ def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
     conn: psycopg.Connection[Any],
 ) -> None:
     owner, alice, _ = _seed(conn)
-    alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
+    alice_sub = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
     cp.put_setting(conn, WS, "item", "it-3", Setting(credential_pin=alice_sub), actor=SYSTEM)
     build = cp.bind_run(
         conn,
@@ -636,9 +695,7 @@ def test_a_pin_to_another_workspaces_credential_is_unauthorized(
 ) -> None:
     _, alice, _ = _seed(conn)
     olga = join(conn, "olga", "owner", OTHER_WS)
-    theirs, _ = cp.set_credential(
-        conn, olga, None, scope="workspace", provider="claude", kind="key", name="theirs"
-    )
+    theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="theirs")
     # Alice may be a member there too; the pin is still not of this run's workspace.
     p.add_member(conn, OTHER_WS, alice.principal_id, "admin", actor=SYSTEM)
     cp.put_setting(conn, WS, "stage", "build", Setting(credential_pin=theirs.id), actor=SYSTEM)
@@ -672,10 +729,10 @@ def test_the_stores_shared_credentials_are_synced_to_the_registry(
     """A sign-in writes to the store, not the registry: `sync_shared` registers what the store
     holds for the workspace, never a personal store name, and drops what it no longer holds."""
     _, alice, _ = _seed(conn)
-    alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
+    alice_sub = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
     held = _Store(
         {
-            "byos/claude": ["signed-in", personal_name(alice.principal_id, "mine")],
+            "byos/claude": ["signed-in", personal_name(WS, alice.principal_id, "mine")],
             "byok/openai": ["default"],
         }
     )
@@ -694,8 +751,224 @@ def test_the_stores_shared_credentials_are_synced_to_the_registry(
     assert by_id[alice_sub].scope == "personal"
     # Another workspace's registered slot is not taken over.
     olga = join(conn, "olga", "owner", OTHER_WS)
-    cp.set_credential(
-        conn, olga, None, scope="workspace", provider="claude", kind="key", name="elsewhere"
+    put(conn, olga, scope="workspace", provider="claude", kind="key", name="elsewhere")
+    assert cp.sync_shared(conn, WS, _Store({"byok/anthropic": ["elsewhere"]})) == []  # type: ignore[arg-type]
+    assert cp.get_credential(conn, "byok/anthropic/elsewhere").workspace_id == OTHER_WS  # type: ignore[union-attr]
+
+
+# --- the fixes of the review of this entry ------------------------------------------------
+
+
+@requires_postgres
+def test_a_slot_is_never_shared_and_a_personal_name_is_per_workspace(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A principal keeps the same personal name in two workspaces (one store: two slots); a
+    slot held by another credential (an 8-hex collision, another workspace's, or a value the
+    store holds outside the registry) is refused, never written over."""
+    alice = join(conn, "alice", "member")
+    there = p.add_member(conn, OTHER_WS, alice.principal_id, "member", actor=SYSTEM)
+    secrets = FakeSecrets()
+    here_one, _ = put(
+        conn, alice, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
     )
+    there_one, _ = put(
+        conn, there, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+    )
+    assert here_one.id != there_one.id and {here_one.id, there_one.id} <= set(secrets.values)
+    # Bob's slot, as an 8-hex collision would make it, held by Alice's credential: refused.
+    bob = join(conn, "bob", "member")
+    bobs = f"byok/anthropic/{personal_name(WS, bob.principal_id, 'mine')}"
+    conn.execute(
+        "UPDATE sortyard.model_credential SET id = %s, slot = %s WHERE id = %s",
+        [bobs, bobs, here_one.id],
+    )
+    before = dict(secrets.values)
     with refused("credential_slot"):
-        cp.sync_shared(conn, WS, _Store({"byok/anthropic": ["elsewhere"]}))  # type: ignore[arg-type]
+        put(
+            conn, bob, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+        )
+    assert secrets.values == before
+    # A value the store holds at a personal slot outside the registry is not taken over.
+    stray = FakeSecrets()
+    stray.values[f"byok/openai/{personal_name(WS, bob.principal_id, 'mine')}"] = {"x": b"y"}
+    with refused("credential_slot"):
+        put(conn, bob, scope="personal", provider="codex", kind="key", name="mine", secrets=stray)
+
+
+@requires_postgres
+def test_no_credential_is_registered_without_its_value(conn: psycopg.Connection[Any]) -> None:
+    alice = join(conn, "alice", "member")
+    for files in ({}, {"ANTHROPIC_API_KEY": ""}, {"OTHER": "x"}):
+        with refused("invalid"):
+            cp.set_credential(
+                conn,
+                alice,
+                None,
+                scope="personal",
+                provider="claude",
+                kind="key",
+                name="mine",
+                files=files,
+                secrets=FakeSecrets(),  # type: ignore[arg-type]
+            )
+    assert cp.credentials(conn, WS) == []
+
+
+def test_a_registered_credential_with_no_stored_value_is_not_used() -> None:
+    held = {c.id for c in EVERY} - {ALICE_SUB.id}
+    got = resolve(
+        stage="build",
+        provider="claude",
+        binding=Binding(WS, ALICE),
+        member=member(),
+        identity=None,
+        credentials=EVERY,
+        stage_setting=pin(ALICE_SUB.id),
+        now=NOW,
+        stored=held,
+    )
+    assert (got.step, got.reason) == ("stage_pin", "pin_missing")
+    got = resolve(
+        stage="build",
+        provider="claude",
+        binding=Binding(WS, ALICE),
+        member=member(),
+        identity=None,
+        credentials=EVERY,
+        now=NOW,
+        stored=held,
+    )
+    assert (got.step, got.credential_id) == ("personal", ALICE_KEY.id)
+
+
+def test_a_project_scoped_member_resolves_on_an_item_of_its_project() -> None:
+    scoped = Member(ALICE, WS, "member", "proj-a")
+
+    def of(project: str | None, setting: Setting = cp.UNSET) -> cp.Resolution:
+        return resolve(
+            stage="build",
+            provider="claude",
+            binding=Binding(WS, ALICE),
+            member=scoped,
+            identity=None,
+            credentials=EVERY,
+            stage_setting=setting,
+            now=NOW,
+            project_id=project,
+        )
+
+    assert (of("proj-a").step, of("proj-a").credential_id) == ("personal", ALICE_SUB.id)
+    assert of("proj-a", pin(TEAM_KEY.id)).credential_id == TEAM_KEY.id
+    assert of("proj-b").reason == "not_permitted"
+    assert of("proj-b", pin(TEAM_KEY.id)).reason == "pin_unauthorized"
+
+
+def _admitted(conn: psycopg.Connection[Any], item: str, by: Member, project: str) -> None:
+    from sortyard.api import store
+
+    conn.execute(
+        "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+        " VALUES (%s, %s, %s, 't', 'medium')",
+        [WS, item, project],
+    )
+    actor = {"kind": "operator", "id": by.principal_id}
+    store.audit(conn, WS, actor, "create", "item", item, None, {"id": item})
+
+
+@requires_postgres
+def test_the_lane_runtime_binds_and_resolves_each_model_stage_run(
+    conn: psycopg.Connection[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The production run path: each transition into building, fixing or reviewing binds its
+    run (the admitter's start, then inherited, or a person's granted request) and resolves it;
+    the transition records the binding and the credential's id and scope."""
+    from unittest.mock import MagicMock
+
+    from sortyard.lane import runtime
+
+    _, alice, bob = _seed(conn)
+    scoped = join(conn, "sam", "member")
+    conn.execute(
+        "UPDATE sortyard.workspace_member SET project_scope = 'proj-a' WHERE principal_id = %s",
+        [scoped.principal_id],
+    )
+    _admitted(conn, "it-run", alice, "proj-a")
+    _admitted(conn, "it-scoped", scoped, "proj-a")
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        runtime, "Ledger", lambda connect: MagicMock(record=lambda t: recorded.append(dict(t)))
+    )
+    connect = functools.partial(psycopg.connect, dbname=conn.info.dbname, autocommit=True)
+    built = runtime.build(
+        connect=connect,
+        lanes={},
+        github=MagicMock(),
+        jobs=MagicMock(),
+        config=MagicMock(providers=None),
+        probes={"runner-pool": MagicMock()},
+        choose=MagicMock(),
+        stage_run=cp.stage_runs(connect),
+    )
+
+    def enter(state: str, dispatch: int, item: str = "it-run", **move: Any) -> dict[str, Any]:
+        built.record(
+            {
+                "tenant": WS,
+                "item": item,
+                "state": state,
+                "state_kind": "work",
+                "owner": "executor",
+                "dispatch": dispatch,
+                "resumed": False,
+                "detail": {},
+                **move,
+            }
+        )
+        return dict(recorded[-1]["detail"]["stage_run"])
+
+    alice_sub = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
+    build = enter("building", 5)
+    assert (build["principal_id"], build["bound_by"]) == (alice.principal_id, "start")
+    assert (build["credential_id"], build["credential_scope"]) == (alice_sub, "personal")
+    assert enter("building", 5) == build  # recorded again (a retried step): the same run
+    review = enter("reviewing", 7)
+    assert (review["bound_by"], review["inherited_from"]) == ("inherit", build["id"])
+    assert (review["credential_id"], review["credential_scope"]) == ("byos/codex/team", "workspace")
+    # A fix Bob asked for and the decision granted: bound to Bob (fix runs on claude, and
+    # Bob's own credential is a codex key: the workspace's).
+    asked = {"id": "req-1", "answer": "fix", "by": {"kind": "operator", "id": bob.principal_id}}
+    granted = {"question": {"request": asked}, "answer": "fix", "source": "policy"}
+    fix = enter("fixing", 9, decision=granted)
+    assert (fix["principal_id"], fix["bound_by"]) == (bob.principal_id, "fix")
+    assert (fix["credential_id"], fix["credential_scope"]) == ("byos/claude/team", "workspace")
+    # A request the decision did not grant binds nothing: the next run inherits Bob's fix.
+    refused_ = {"question": {"request": {**asked, "id": "req-2"}}, "answer": "escalate"}
+    again = enter("building", 11, decision=refused_)
+    assert (again["bound_by"], again["inherited_from"]) == ("inherit", fix["id"])
+    rows = conn.execute(
+        "SELECT count(*) FROM sortyard.run_binding WHERE item_id = 'it-run'"
+    ).fetchone()
+    assert rows is not None and rows[0] == 4
+    # A project-scoped member who admitted an item of its project resolves on it.
+    mine = enter("building", 5, item="it-scoped")
+    assert (mine["credential_step"], mine["credential_reason"]) == ("workspace", None)
+    # An item admitted by no principal of the workspace: no binding, the transition as it was.
+    conn.execute(
+        "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+        " VALUES (%s, 'it-legacy', 'proj-a', 't', 'medium')",
+        [WS],
+    )
+    built.record(
+        {
+            "tenant": WS,
+            "item": "it-legacy",
+            "state": "building",
+            "state_kind": "work",
+            "owner": "executor",
+            "dispatch": 3,
+            "resumed": False,
+            "detail": {},
+        }
+    )
+    assert "stage_run" not in recorded[-1]["detail"]

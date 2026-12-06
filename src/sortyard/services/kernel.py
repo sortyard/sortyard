@@ -85,6 +85,7 @@ from typing import Any
 import psycopg
 import psycopg.conninfo
 
+from sortyard import credential_precedence
 from sortyard.api.handlers import PROVIDER_DEFAULTS
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy
@@ -334,9 +335,13 @@ def assemble(settings: Settings) -> Runtime:
     cluster. Nothing is contacted here."""
     github = github_apps(settings)
     jobs = settings.jobs()
+    pool = credential_pool(settings, jobs)
+    connect = functools.partial(psycopg.connect, settings.conninfo)
     return build(
-        credentials=credential_pool(settings, jobs),
-        connect=functools.partial(psycopg.connect, settings.conninfo),
+        credentials=pool,
+        # SY-DEC-028 (3): each model stage's run bound and resolved, against the store's values.
+        stage_run=credential_precedence.stage_runs(connect, None if pool is None else pool.store),
+        connect=connect,
         lanes=settings.lanes,
         github=github,
         jobs=jobs,

@@ -15,7 +15,11 @@ expiring, refresh-failed, expired, or unknown (set some other way, so nothing is
 A provider with no credential is missing, by having none listed.
 
 Workspace-level credentials only (I98): every sign-in is the workspace's, and only a
-workspace-wide admin or operator starts, polls, submits or cancels one (SY-DEC-033).
+workspace-wide admin or operator starts, polls, submits or cancels one (SY-DEC-033). A
+sign-in never writes a personal credential (SY-DEC-028 (3)): its name may not be one's slot nor,
+for a new credential, a personal name's shape; a completed one is registered as the
+workspace's shared credential for the resolver (`sortyard.credential_precedence`). Personal
+credentials are not listed here: they are their owners' alone.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from typing import Any, NamedTuple
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard import credential_precedence
 from sortyard.api import credentials, permissions, store
 from sortyard.api.handlers import Reply, Request, closed, handles, workspace_wide
 from sortyard.api.store import ApiError, Doc, conflict, not_found, unprocessable
@@ -156,6 +161,16 @@ def _locked_flow(req: Request, provider: str) -> Doc:
     return row
 
 
+def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
+    """A sign-in signs the workspace in: it never writes a personal credential's slot, nor a
+    new one under a personal name's shape (SY-DEC-028 (3); credential_precedence)."""
+    try:
+        stored = bool(store_.describe(slot).get("set"))
+    except CredentialStoreError as error:
+        raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+    credential_precedence.check_shared_slot(req.conn, slot, stored=stored)
+
+
 def _typed_name(body: Doc) -> str:
     """The credential name a sign-in writes: what the person typed, slugified.
 
@@ -184,6 +199,7 @@ def start_codex_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
+    _shared_only(req, creds.store, f"byos/codex/{name}")
     # One live flow per credential name: concurrent starts queue on this lock.
     req.conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -273,6 +289,9 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
+    if slot in credential_precedence.personal_slots(req.conn):
+        reason = "signed in, but the credential's name is a personal credential's now"
+        return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
         # The write names the flow, so a retry can tell that it happened.
         creds.store.put(slot, {"auth.json": document}, revision=flow)
@@ -288,6 +307,7 @@ def _complete(req: Request, row: Doc, slot: str, claims: Doc | None) -> Doc:
     known only to the poll that wrote it, so the status says the expiry is not known."""
     claims = claims or {}
     who = claims.get("email") or claims.get("account_id")
+    credential_precedence.register_shared(req.conn, req.workspace_id, slot)
     record_status(
         req, slot, revision=row["flow_id"], signed_in_as=who, access_expires_at=claims.get("exp")
     )
@@ -378,6 +398,11 @@ def start_claude_sign_in(req: Request) -> Reply:
         raise unprocessable("the body must be a JSON object")
     closed(body, {"name"})
     name = _typed_name(body)
+    _shared_only(
+        req,
+        credentials.open_store(credentials.credential_access(req)),
+        f"byos/claude/{name}",
+    )
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext('sign_in:claude'))")
     req.conn.execute(
         "UPDATE sortyard.sign_in_flow SET state = 'expired', reason = %s,"
@@ -448,6 +473,7 @@ def poll_claude_sign_in(req: Request) -> Reply:
     # when the Job's own report was lost or the poll comes after the flow's deadline.
     stored = _stored_at(req, slot, row["flow_id"])
     if stored is not None:
+        credential_precedence.register_shared(req.conn, req.workspace_id, slot)
         record_status(
             req,
             slot,
@@ -620,13 +646,18 @@ def list_subscriptions(req: Request) -> Reply:
         clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
     assert clock is not None
     now: datetime = clock["now"]
+    personal = credential_precedence.personal_slots(req.conn)
     items = []
     for provider, kind in PROVIDERS.items():
         try:
             listed = creds.store.list(kind)
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
-        slots_of = {f"{kind}/{found['name']}": found for found in listed}
+        slots_of = {
+            f"{kind}/{found['name']}": found
+            for found in listed
+            if f"{kind}/{found['name']}" not in personal  # its owner's alone
+        }
         out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-031)
         named = [
             {

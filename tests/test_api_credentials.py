@@ -487,41 +487,98 @@ def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api
     assert subscription() == {"state": "ok", "until": None}
 
 
+def _store_raw(api: Api, kind: str, name: str, value: bytes) -> None:
+    """A value written to the store directly, as a sign-in Job or an earlier version of
+    Sortyard writes it: no registry row with it."""
+    from sortyard.lane.jobs import KubeJobs
+    from sortyard.secrets.kubernetes import KubernetesCredentialStore
+    from sortyard.secrets.slots import keys_of
+
+    cluster = api.cluster
+    assert cluster is not None
+    client = KubeJobs(cluster.url, cluster.namespace, token=lambda: cluster.token)
+    (file,) = keys_of(kind)
+    KubernetesCredentialStore(client).put(f"{kind}/{name}", {file: value})
+
+
+def _registered(api: Api, slot: str) -> list[tuple[Any, ...]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT id, workspace_id, scope, provider, kind FROM sortyard.model_credential"
+            " WHERE id = %s",
+            [slot],
+        ).fetchall()
+    return [tuple(r) for r in rows]
+
+
 @requires_postgres
 def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registered(
     api: Api,
 ) -> None:
-    """SY-DEC-028 (3): a personal credential (its reserved store name) is its owner's alone, so
-    the workspace's operations neither list nor reach it; a shared one written here is the
-    resolver's workspace credential (sortyard.credential_precedence)."""
-    import base64
-
+    """SY-DEC-028 (3): a personal credential (the registry's) is its owner's alone, so the
+    workspace's operations (the credential API, both subscription sign-ins, the subscription
+    list) neither list nor reach it; a shared one written here is the resolver's workspace
+    credential (sortyard.credential_precedence)."""
+    from sortyard import principals
     from sortyard.secrets.slots import personal_name
 
-    assert api.cluster is not None
-    mine = personal_name("principal-alice", "mine")
-    secret = api.cluster.objects[("secret", "sortyard-credential-byos-claude")]
-    secret.setdefault("data", {})[data_key(mine, "CLAUDE_CODE_OAUTH_TOKEN")] = base64.b64encode(
-        b"personal"
-    ).decode()
+    with api.db() as conn:
+        pid = principals.ensure_principal(conn, "https://idp.test/", "alice-personal")
+        principals.add_member(conn, WS, pid, "member", actor={"kind": "system", "id": "t"})
+        mine = personal_name(WS, pid, "mine")
+        for kind, provider in (("byos/claude", "claude"), ("byos/codex", "codex")):
+            conn.execute(
+                "INSERT INTO sortyard.model_credential"
+                " (id, workspace_id, scope, owner_id, provider, kind, name, slot)"
+                " VALUES (%s, %s, 'personal', %s, %s, 'subscription', 'mine', %s)",
+                [f"{kind}/{mine}", WS, pid, provider, f"{kind}/{mine}"],
+            )
+    _store_raw(api, "byos/claude", mine, b"personal")
+    _store_raw(api, "byos/codex", mine, b"{}")
     assert mine not in names(api, "byos/claude")
     token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
     for method in ("PUT", "DELETE"):
         r = api.ws(method, f"/credentials/byos/claude/{mine}", "admin", token)
         assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
-
-    def registered() -> list[Any]:
-        with api.db() as conn:
-            return conn.execute(
-                "SELECT id, workspace_id, scope, provider, kind FROM sortyard.model_credential"
-                " WHERE id = 'byos/claude/shared-one'"
-            ).fetchall()
+    # Neither sign-in writes it, and the subscription list does not show it.
+    for provider in ("codex", "claude"):
+        r = api.ws("POST", f"/credentials/byos/{provider}/sign-in", "admin", {"name": mine})
+        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    subs = api.ws("GET", "/subscriptions", "admin")
+    assert subs.status == 200, subs.body
+    shown = {c["name"] for p in subs.body["items"] for c in p["credentials"]}
+    assert mine not in shown
 
     assert api.ws("PUT", "/credentials/byos/claude/shared-one", "admin", token).status == 201
-    assert [tuple(r) for r in registered()] == [
+    assert _registered(api, "byos/claude/shared-one") == [
         ("byos/claude/shared-one", WS, "workspace", "claude", "subscription")
     ]
     assert api.ws("PUT", "/credentials/byos/claude/shared-one", "admin", token).status == 200
-    assert len(registered()) == 1
+    assert len(_registered(api, "byos/claude/shared-one")) == 1
     assert api.ws("DELETE", "/credentials/byos/claude/shared-one", "admin").status == 204
-    assert registered() == []
+    assert _registered(api, "byos/claude/shared-one") == []
+
+
+@requires_postgres
+def test_a_shared_credential_stored_under_a_personal_shape_stays_the_workspaces(
+    api: Api,
+) -> None:
+    """A shared name of the personal shape stored before the reservation is still listed,
+    rotated, removed and registered as the workspace's; a new one of that shape is refused.
+    What the store holds outside the registry (a sign-in Job's write) is registered by a
+    listing."""
+    legacy = "p-0123abcd-team"
+    _store_raw(api, "byos/claude", legacy, b"legacy")
+    _store_raw(api, "byos/claude", "signed-in-elsewhere", b"signed")
+    assert legacy in names(api, "byos/claude")
+    for slot in (f"byos/claude/{legacy}", "byos/claude/signed-in-elsewhere"):
+        assert [r[2] for r in _registered(api, slot)] == ["workspace"]
+    subs = api.ws("GET", "/subscriptions", "admin")
+    assert legacy in {c["name"] for p in subs.body["items"] for c in p["credentials"]}
+    token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
+    assert api.ws("PUT", f"/credentials/byos/claude/{legacy}", "admin", token).status == 200
+    assert api.ws("DELETE", f"/credentials/byos/claude/{legacy}", "admin").status == 204
+    assert _registered(api, f"byos/claude/{legacy}") == []
+    r = api.ws("PUT", "/credentials/byos/claude/p-89abcdef-new", "admin", token)
+    assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    assert api.ws("DELETE", "/credentials/byos/claude/signed-in-elsewhere", "admin").status == 204

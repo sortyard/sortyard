@@ -12,8 +12,11 @@ A value goes from the request body straight to the CredentialStore (`sortyard.se
 database row, audit entry, event, log line, problem body or response holds it. The audit entry
 names the slot, its keys and the actor. The API never calls the store's `read`. A credential
 set here is registered as the workspace's shared credential for the resolver
-(`sortyard.credential_precedence`, SY-DEC-028 (3)); a personal credential's store name
-(`slots.is_personal`) is neither listed nor reached here: it is its owner's alone.
+(`sortyard.credential_precedence`, SY-DEC-028 (3)), and a listing registers what the store
+holds besides (`sync_shared`). A personal credential (the registry's: `personal_slots`) is
+neither listed nor reached here: it is its owner's alone. A new credential may not take a
+personal one's name shape (`slots.is_reserved`); one stored under it before stays the
+workspace's.
 
 The store is the installation's, not a workspace's (the worker Jobs of the installation mount
 it), so the credentials belong to one workspace, SORTYARD_CREDENTIAL_WORKSPACE. Unset, every
@@ -45,7 +48,7 @@ from sortyard.api.handlers import (
 from sortyard.api.store import ApiError, Doc, forbidden, unprocessable
 from sortyard.secrets import CredentialStore, CredentialStoreError
 from sortyard.secrets.capacity import marked
-from sortyard.secrets.slots import KINDS, is_personal, keys_of, slugify, split
+from sortyard.secrets.slots import KINDS, keys_of, slugify, split
 
 #: The largest setCredential body the service reads (a subscription login is a few KiB).
 MAX_BODY = 64 * 1024
@@ -109,13 +112,6 @@ def _slot(req: Request) -> str:
         split(slot)
     except ValueError as error:
         raise unprocessable(str(error), "credential_slot") from None
-    if is_personal(slug):
-        # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential,
-        # and these operations are the workspace's.
-        raise unprocessable(
-            f"{slug!r} is a personal credential's name, not one of the workspace's",
-            "credential_slot",
-        )
     return slot
 
 
@@ -167,9 +163,12 @@ def list_credentials(req: Request) -> Reply:
     listed = {kind: _call(functools.partial(credentials.list, kind)) for kind in KINDS}
     every = {f"{k}/{f['name']}": f for k, found in listed.items() for f in found if f.get("set")}
     out = marked(req.conn, every, time.time())
+    # The resolver's registry follows the store (a sign-in or an earlier version wrote there).
+    _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
+    personal = credential_precedence.personal_slots(req.conn)
     kinds = []
     for kind in KINDS:
-        shared = [f for f in listed[kind] if f.get("set") and not is_personal(f["name"])]
+        shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in personal]
         entries = [_entry(kind, f, writers, out) for f in shared]
         kinds.append({"kind": kind, "keys": list(keys_of(kind)), "credentials": entries})
     return Reply(200, {"kinds": kinds})
@@ -195,6 +194,8 @@ def set_credential(req: Request) -> Reply:
     credentials = open_store(access)
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
+    # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
+    credential_precedence.check_shared_slot(req.conn, slot, stored=existed)
     # Audited first, inside the request's transaction: a failed store write rolls it back.
     store.record(
         req.conn,
@@ -235,6 +236,7 @@ def remove_credential(req: Request) -> Reply:
     _serialize(req, slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)
+    credential_precedence.check_shared_slot(req.conn, slot, stored=True)
     store.record(
         req.conn,
         req.workspace_id,

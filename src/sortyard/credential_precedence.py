@@ -5,8 +5,13 @@
 (shared) and one principal's (personal). `model_credential` is their registry, never a value:
 the value is in the credential store (`sortyard.secrets`), at the credential's slot, and the
 credential's id *is* that slot (`byos/claude/team`). A personal credential's store name is
-reserved (`slots.personal_name`: `p-<8 hex of the owner>-<name>`) so it never meets a shared
-one, and the kernel's unbound credential pool never runs a Job on it. Who may set, rotate and
+`slots.personal_name` (`p-<8 hex of its workspace and owner>-<name>`), a shape a new shared
+credential may not take; a slot is never shared by two credentials (a collision is refused,
+never written over), and a personal credential needs a slot nothing is stored at yet. What is
+personal is what this registry says, not the shape (`personal_slots`): a shared credential
+stored under such a name before the reservation stays the workspace's. The workspace's
+credential and subscription APIs neither list nor write a personal one, and the kernel's
+unbound credential pool never runs a Job on one. Who may set, rotate and
 remove one is `principals.can`'s (2).4 rows: a shared credential is an owner's or admin's; a
 personal one its owner's alone, whatever their role short of viewer; nobody acts on another
 principal's personal credential. Removing a member revokes their personal credentials in the
@@ -28,12 +33,13 @@ if one is there, else a key, within the scope); among several matching names the
 store's `default_name` rule picks (the only one, else `default`, else the first by name). A pin
 overrides the kind. **An unusable pin never falls through**: it stops the stage with its reason,
 
-- ``pin_missing``: no credential has the id;
+- ``pin_missing``: no credential has the id, or nothing is stored at its slot;
 - ``pin_revoked``: it is revoked (its owner was removed);
 - ``pin_expired``: it is past its expiry;
 - ``pin_wrong_provider``: it is for another provider than the stage's;
 - ``pin_unauthorized``: it is of another workspace, personal to another principal, or the bound
-  principal (with its acting identity's narrowed rights) may not start a stage.
+  principal (with its acting identity's narrowed rights) may not start a stage on the item
+  (a project-scoped member: on an item of its project).
 
 Steps 3 and 4 never reach another principal's personal credential or another workspace's.
 *View* uses no model credential: it resolves to none and starts. Without a usable step the
@@ -49,16 +55,28 @@ binding is resolved, not enforced: nothing here holds or refuses a run (build en
 review resolves independently of its build, and records the credential's id and scope (never
 its value), the step and the reason on the run.
 
+**The run path** (`record_stage_run`, called by the lane runtime as it records each transition
+into building, fixing or reviewing): the run of that stay is bound by the person's granted
+request that sent the item there, else inherits the item's latest run, else is bound to the
+principal who admitted the item (its `start`); then it is resolved, and the resolution goes on
+the transition. A run whose action was taken by no principal of the workspace (a bearer token
+of a role binding) gets no binding.
+
+The workspace-shared registry follows the credential store: the credential API registers what
+it writes, a subscription sign-in what it completes, and `sync_shared` (the API service at
+start and each credential listing) what was stored before or around them.
+
 Open points of the build entry, settled here for now: a run with no binding is not resolved
-here (every run this module records has one); among several matching names the store's
+here; among several matching names the store's
 `default_name` rule; the reason codes above (with ``pin_expired`` apart from ``pin_revoked``).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,8 +86,8 @@ from sortyard import principals as p
 from sortyard.api import store
 from sortyard.api.store import Conn
 from sortyard.principals import ActingIdentity, Member, Resource, can
-from sortyard.secrets import CredentialStore
-from sortyard.secrets.slots import NAME, default_name, is_personal, keys_of, personal_name
+from sortyard.secrets import CredentialStore, CredentialStoreError
+from sortyard.secrets.slots import NAME, default_name, is_reserved, keys_of, personal_name
 
 WORKSPACE, PERSONAL = "workspace", "personal"
 SCOPES = (WORKSPACE, PERSONAL)
@@ -201,6 +219,8 @@ def _pin(
     identity: ActingIdentity | None,
     lookup: Mapping[str, Credential],
     now: dt.datetime,
+    project_id: str | None,
+    stored: frozenset[str] | None,
 ) -> Resolution:
     found = lookup.get(pin)
     if found is None:
@@ -209,11 +229,13 @@ def _pin(
         return _stop(step, PIN_UNAUTHORIZED, f"{pin!r} is another workspace's credential")
     if found.scope == PERSONAL and found.owner_id != binding.principal_id:
         return _stop(step, PIN_UNAUTHORIZED, f"{pin!r} is another principal's credential")
-    allowed = can(member, identity, p.START_STAGE, Resource(workspace_id=binding.workspace_id))
+    allowed = _may_start(member, identity, binding, project_id)
     if not allowed:
         return _stop(
             step, PIN_UNAUTHORIZED, f"the bound principal may not use it: {allowed.detail}"
         )
+    if stored is not None and found.id not in stored:
+        return _stop(step, PIN_MISSING, f"nothing is stored for credential {pin!r}")
     if found.revoked_at is not None:
         return _stop(step, PIN_REVOKED, f"{pin!r} is revoked")
     if found.expires_at is not None and found.expires_at <= now:
@@ -225,6 +247,18 @@ def _pin(
             f"{pin!r} is a {found.provider} credential; the stage runs on {provider}",
         )
     return Resolution(step, found)
+
+
+def _may_start(
+    member: Member | None,
+    identity: ActingIdentity | None,
+    binding: Binding,
+    project_id: str | None,
+) -> p.Decision:
+    """Whether the bound principal may start a stage on the item (its project's, for a
+    project-scoped member)."""
+    resource = Resource(workspace_id=binding.workspace_id, project_id=project_id)
+    return can(member, identity, p.START_STAGE, resource)
 
 
 def _pick(candidates: list[Credential], kind: str) -> Credential | None:
@@ -248,11 +282,15 @@ def resolve(
     stage_setting: Setting = UNSET,
     item_setting: Setting = UNSET,
     now: dt.datetime | None = None,
+    project_id: str | None = None,
+    stored: Iterable[str] | None = None,
 ) -> Resolution:
     """The credential a stage run of ``binding`` uses, by SY-DEC-028 (3).3. ``credentials`` is
     every credential the lookup found (a pin's lookup is by id, whatever its workspace);
     ``member`` and ``identity`` are the bound principal's membership and acting identity as
-    stored now (None: not a member; no identity)."""
+    stored now (None: not a member; no identity); ``project_id`` the item's project.
+    ``stored`` is the ids the credential store holds a value for: a registered credential
+    with none is not usable (None: the store was not read, the registry is trusted)."""
     if stage not in STAGES:
         raise ValueError(f"no stage {stage!r}")
     if stage not in MODEL_STAGES:
@@ -260,6 +298,7 @@ def resolve(
     now = now or dt.datetime.now(dt.UTC)
     every = list(credentials)
     lookup = {c.id: c for c in every}
+    held = None if stored is None else frozenset(stored)
     for step, setting in ((STAGE_PIN, stage_setting), (ITEM_PIN, item_setting)):
         if setting.credential_pin is not None:
             return _pin(
@@ -271,8 +310,10 @@ def resolve(
                 identity=identity,
                 lookup=lookup,
                 now=now,
+                project_id=project_id,
+                stored=held,
             )
-    allowed = can(member, identity, p.START_STAGE, Resource(workspace_id=binding.workspace_id))
+    allowed = _may_start(member, identity, binding, project_id)
     if not allowed:
         return _stop(NONE, NOT_PERMITTED, f"the bound principal may use none: {allowed.detail}")
     kind = effective_kind(stage_setting, item_setting)
@@ -283,6 +324,7 @@ def resolve(
             and c.provider == provider
             and c.revoked_at is None
             and (c.expires_at is None or c.expires_at > now)
+            and (held is None or c.id in held)
         )
 
     own = [c for c in every if usable(c) and c.scope == PERSONAL]
@@ -323,7 +365,9 @@ def credentials(conn: Conn, workspace_id: str) -> list[Credential]:
     return [_credential(r) for r in rows]
 
 
-def slot_of(scope: str, owner_id: str | None, provider: str, kind: str, name: str) -> str:
+def slot_of(
+    scope: str, owner_id: str | None, provider: str, kind: str, name: str, workspace_id: str
+) -> str:
     """The store slot, which is also the credential's id."""
     if (provider, kind) not in STORE_KIND:
         raise store.unprocessable(f"no {kind!r} credential for provider {provider!r}")
@@ -334,11 +378,11 @@ def slot_of(scope: str, owner_id: str | None, provider: str, kind: str, name: st
     if scope == PERSONAL:
         assert owner_id is not None
         try:
-            stored = personal_name(owner_id, name)
+            stored = personal_name(workspace_id, owner_id, name)
         except ValueError as error:
             raise store.unprocessable(str(error)) from None
     elif scope == WORKSPACE:
-        if is_personal(name):
+        if is_reserved(name):
             raise store.unprocessable(f"{name!r} is a reserved (personal) credential name")
         stored = name
     else:
@@ -364,28 +408,42 @@ def set_credential(
     provider: str,
     kind: str,
     name: str,
-    files: Mapping[str, str] | None = None,
-    secrets: CredentialStore | None = None,
+    files: Mapping[str, str],
+    secrets: CredentialStore,
     owner_id: str | None = None,
     expires_at: dt.datetime | None = None,
 ) -> tuple[Credential, bool]:
     """Add or rotate a credential: a shared one (an owner's or admin's) or a personal one (its
-    owner's: ``owner_id``, default the actor). The value goes to ``secrets`` only; the registry
-    keeps its metadata. Answers the credential and whether it was added (False: rotated)."""
+    owner's: ``owner_id``, default the actor). The value, required, goes to ``secrets`` only;
+    the registry keeps its metadata, and is never left naming a slot with no value. Answers
+    the credential and whether it was added (False: rotated). A slot held by another
+    credential (another workspace's or owner's, or a shared one stored there outside the
+    registry) is refused, never written over."""
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
     owner = (owner_id or actor.principal_id) if scope == PERSONAL else None
     right, resource = _write_right(scope, owner, actor.workspace_id)
     can(actor, identity, right, resource).require()
-    slot = slot_of(scope, owner, provider, kind, name)
-    if files is not None:
-        keys = keys_of(slot.rpartition("/")[0])
-        if set(files) != set(keys) or not all(isinstance(v, str) and v for v in files.values()):
-            raise store.unprocessable(f"files must carry exactly the keys {list(keys)}")
+    slot = slot_of(scope, owner, provider, kind, name, actor.workspace_id)
+    store_kind, _, stored_name = slot.rpartition("/")
+    keys = keys_of(store_kind)
+    if (
+        not isinstance(files, Mapping)
+        or set(files) != set(keys)
+        or not all(isinstance(v, str) and v for v in files.values())
+    ):
+        raise store.unprocessable(f"files must carry exactly the keys {list(keys)}")
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
     before = get_credential(conn, slot, lock=True)
-    if before is not None and before.workspace_id != actor.workspace_id:
-        raise store.conflict(f"{slot!r} is another workspace's credential", "credential_slot")
+    if before is not None and (before.workspace_id, before.scope, before.owner_id) != (
+        actor.workspace_id,
+        scope,
+        owner,
+    ):
+        raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
+    if before is None and scope == PERSONAL and _set_in(secrets, store_kind, stored_name):
+        # Stored outside the registry: a shared credential under a name of this shape.
+        raise store.conflict(f"{slot!r} holds another credential", "credential_slot")
     row = conn.execute(
         "INSERT INTO sortyard.model_credential"
         " (id, workspace_id, scope, owner_id, provider, kind, name, slot, expires_at)"
@@ -409,9 +467,12 @@ def set_credential(
         after=made.body(),
     )
     # Last, inside the transaction: a failed store write rolls the registry and audit back.
-    if files is not None and secrets is not None:
-        secrets.put(slot, {k: v.encode() for k, v in files.items()})
+    secrets.put(slot, {k: v.encode() for k, v in files.items()})
     return made, added
+
+
+def _set_in(secrets: CredentialStore, store_kind: str, name: str) -> bool:
+    return any(e.get("name") == name and e.get("set") for e in secrets.list(store_kind))
 
 
 @p._atomic
@@ -463,12 +524,39 @@ def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:
 OF_STORE_KIND: Mapping[str, tuple[str, str]] = {v: k for k, v in STORE_KIND.items()}
 
 
+def personal_slots(conn: Conn) -> frozenset[str]:
+    """The store slots that hold a personal credential, whatever the workspace: the registry
+    says which are personal, not a name's shape."""
+    rows = conn.execute(
+        "SELECT slot FROM sortyard.model_credential WHERE scope = 'personal'"
+    ).fetchall()
+    return frozenset(r[0] for r in rows)
+
+
+def check_shared_slot(conn: Conn, slot: str, *, stored: bool) -> None:
+    """Refuse a workspace operation (the credential API, a subscription sign-in) on ``slot``
+    when it is a personal credential's, or, for a credential not ``stored`` yet, when its name
+    has the shape reserved for personal ones. A shared credential stored under such a name
+    before the reservation stays the workspace's to rotate and remove."""
+    if slot in personal_slots(conn):
+        raise store.unprocessable(
+            f"{slot!r} is a personal credential, not one of the workspace's", "credential_slot"
+        )
+    if not stored and is_reserved(slot.rpartition("/")[2]):
+        raise store.unprocessable(
+            f"{slot.rpartition('/')[2]!r} is a reserved (personal) credential name",
+            "credential_slot",
+        )
+
+
 def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
     """Register (or keep) the workspace-shared credential at ``slot``, written by the
-    workspace's credential API (sortyard.api.credentials), which checks and audits the write.
+    workspace's credential API (sortyard.api.credentials) or a subscription sign-in, which
+    check and audit the write. A slot registered as a personal credential or another
+    workspace's is refused.
     """
     store_kind, _, name = slot.rpartition("/")
-    if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name) or is_personal(name):
+    if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name):
         raise store.unprocessable(f"{slot!r} is no workspace credential slot", "credential_slot")
     provider, kind = OF_STORE_KIND[store_kind]
     row = conn.execute(
@@ -477,11 +565,12 @@ def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
         " VALUES (%s, %s, 'workspace', NULL, %s, %s, %s, %s)"
         " ON CONFLICT (id) DO UPDATE SET updated_at = now()"
         " WHERE sortyard.model_credential.workspace_id = EXCLUDED.workspace_id"
+        " AND sortyard.model_credential.scope = 'workspace'"
         f" RETURNING {_COLUMNS}",
         [slot, workspace_id, provider, kind, name, slot],
     ).fetchone()
     if row is None:
-        raise store.conflict(f"{slot!r} is another workspace's credential", "credential_slot")
+        raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
     return _credential(row)
 
 
@@ -494,17 +583,33 @@ def forget_shared(conn: Conn, workspace_id: str, slot: str) -> None:
     )
 
 
+def stored_slots(secrets: CredentialStore) -> frozenset[str]:
+    """Every slot the store holds a value at."""
+    return frozenset(
+        f"{store_kind}/{entry['name']}"
+        for store_kind in OF_STORE_KIND
+        for entry in secrets.list(store_kind)
+        if entry.get("set")
+    )
+
+
 def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list[str]:
-    """Make the registry's workspace-shared credentials those set in the store (a sign-in
-    writes to the store, not here): registers each set, non-personal credential and drops the
-    rows of those no longer set. Answers the registered ids."""
-    found: list[str] = []
-    for store_kind in OF_STORE_KIND:
-        for entry in secrets.list(store_kind):
-            if entry.get("set") and not is_personal(entry["name"]):
-                found.append(
-                    register_shared(conn, workspace_id, f"{store_kind}/{entry['name']}").id
-                )
+    """Make the registry's workspace-shared credentials those set in the store (``secrets`` is
+    the workspace's: SORTYARD_CREDENTIAL_WORKSPACE): registers each set credential that is not
+    registered as personal or as another workspace's, and drops the rows of those no longer
+    set. Answers the registered ids. The API service runs it at start and on each listing."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential-sync:{workspace_id}"])
+    taken = {
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM sortyard.model_credential"
+            " WHERE scope = 'personal' OR workspace_id <> %s",
+            [workspace_id],
+        ).fetchall()
+    }
+    found = sorted(slot for slot in stored_slots(secrets) if slot not in taken)
+    for slot in found:
+        register_shared(conn, workspace_id, slot)
     conn.execute(
         "DELETE FROM sortyard.model_credential"
         " WHERE workspace_id = %s AND scope = 'workspace' AND NOT (id = ANY(%s))",
@@ -665,9 +770,16 @@ def _provider(conn: Conn, workspace_id: str, stage: str) -> str:
     return str(row[0]) if row is not None else PROVIDER_DEFAULTS[stage][0]
 
 
-def resolve_run(conn: Conn, run_id: str, *, now: dt.datetime | None = None) -> Resolution:
-    """Resolve a run by its own binding and its stage's provider and settings, and record the
-    credential's id and scope, the step and the reason on the run."""
+def resolve_run(
+    conn: Conn,
+    run_id: str,
+    *,
+    now: dt.datetime | None = None,
+    secrets: CredentialStore | None = None,
+) -> Resolution:
+    """Resolve a run by its own binding, its item's project and its stage's provider and
+    settings, and record the credential's id and scope, the step and the reason on the run.
+    With ``secrets``, a registered credential the store holds no value for is not usable."""
     run = get_run(conn, run_id)
     if run is None:
         raise store.not_found("run_binding", run_id)
@@ -682,6 +794,10 @@ def resolve_run(conn: Conn, run_id: str, *, now: dt.datetime | None = None) -> R
             if elsewhere is not None:
                 found.append(elsewhere)
     member = p.member(conn, ws, binding.principal_id)
+    project = conn.execute(
+        "SELECT project_id FROM sortyard.item WHERE (workspace_id, id) = (%s, %s)",
+        [ws, run.item_id],
+    ).fetchone()
     identity = None
     if binding.acting_identity_id is not None:
         identity = p.get_identity(conn, ws, binding.acting_identity_id)
@@ -689,6 +805,12 @@ def resolve_run(conn: Conn, run_id: str, *, now: dt.datetime | None = None) -> R
             identity = ActingIdentity(
                 binding.acting_identity_id, ws, "", "", "", frozenset(), dt.datetime.now(dt.UTC)
             )
+    held = None
+    if secrets is not None:
+        try:
+            held = stored_slots(secrets)
+        except CredentialStoreError:  # not read now: the registry is trusted, as without one
+            held = None
     resolution = resolve(
         stage=run.stage,
         provider=provider,
@@ -699,6 +821,8 @@ def resolve_run(conn: Conn, run_id: str, *, now: dt.datetime | None = None) -> R
         stage_setting=stage_setting,
         item_setting=item_setting,
         now=now,
+        project_id=None if project is None else project[0],
+        stored=held,
     )
     conn.execute(
         "UPDATE sortyard.run_binding SET provider = %s, credential_id = %s,"
@@ -714,3 +838,128 @@ def resolve_run(conn: Conn, run_id: str, *, now: dt.datetime | None = None) -> R
         ],
     )
     return resolution
+
+
+# --- the run path ---------------------------------------------------------------------------
+
+#: The action a person's granted request binds a run of each stage by.
+REQUEST_ACTION: Mapping[str, str] = {"build": "retry", "fix": "fix", "review": "review_start"}
+
+
+def run_id_of(workspace_id: str, item_id: str, stage: str, dispatch: int) -> str:
+    """The run of one stay: the same for each record of it (a retried record step, a resume)."""
+    digest = hashlib.sha256(f"{workspace_id}\0{item_id}\0{stage}\0{dispatch}".encode())
+    return f"run-{digest.hexdigest()[:40]}"
+
+
+def _principal(conn: Conn, workspace_id: str, actor: Any) -> str | None:
+    """The workspace member an action's actor ({"kind": "operator", "id": ...}) is; None for
+    any other (an agent, a role binding's token naming no principal)."""
+    if not isinstance(actor, Mapping) or actor.get("kind") != "operator":
+        return None
+    found = p.member(conn, workspace_id, str(actor.get("id", "")))
+    return None if found is None else found.principal_id
+
+
+def _admitted_by(conn: Conn, workspace_id: str, item_id: str) -> Any:
+    row = conn.execute(
+        "SELECT doc -> 'actor' FROM sortyard.audit_log WHERE workspace_id = %s"
+        " AND action = 'create' AND doc -> 'object' = %s ORDER BY recorded_at, id LIMIT 1",
+        [workspace_id, Jsonb({"kind": "item", "id": item_id})],
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def record_stage_run(
+    conn: Conn,
+    *,
+    workspace_id: str,
+    item_id: str,
+    stage: str,
+    dispatch: int,
+    requested_by: Any = None,
+    secrets: CredentialStore | None = None,
+) -> tuple[Run, Resolution] | None:
+    """The run of a stay in a model stage, as the lane runtime records the transition into it:
+    bound once, when first recorded, by the person's granted request that sent the item there
+    (``requested_by``, the request's actor), else inheriting the item's latest run, else to
+    the principal who admitted the item (`start`); then resolved (each record again: what is
+    stored now). None when no principal of the workspace took the action (no binding)."""
+    if stage not in MODEL_STAGES:
+        raise ValueError(f"no model stage {stage!r}")
+    run_id = run_id_of(workspace_id, item_id, stage, dispatch)
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"run:{workspace_id}:{item_id}"])
+    run = get_run(conn, run_id)
+    if run is None:
+        requester = _principal(conn, workspace_id, requested_by)
+        latest = conn.execute(
+            "SELECT id FROM sortyard.run_binding WHERE (workspace_id, item_id) = (%s, %s)"
+            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            [workspace_id, item_id],
+        ).fetchone()
+        if requester is not None:
+            run = bind_run(
+                conn,
+                workspace_id=workspace_id,
+                item_id=item_id,
+                stage=stage,
+                principal_id=requester,
+                action=REQUEST_ACTION[stage],
+                run_id=run_id,
+            )
+        elif latest is not None:
+            run = inherit_run(conn, latest[0], stage=stage, run_id=run_id)
+        else:
+            admitter = _principal(conn, workspace_id, _admitted_by(conn, workspace_id, item_id))
+            if admitter is None:
+                return None
+            run = bind_run(
+                conn,
+                workspace_id=workspace_id,
+                item_id=item_id,
+                stage=stage,
+                principal_id=admitter,
+                action="start",
+                run_id=run_id,
+            )
+    return run, resolve_run(conn, run.id, secrets=secrets)
+
+
+def run_record(run: Run, resolution: Resolution) -> dict[str, Any]:
+    """What the transition into the stay records of its run: the binding and the credential's
+    id and scope (never its value), the step and the reason."""
+    return {
+        "id": run.id,
+        "principal_id": run.binding.principal_id,
+        "acting_identity_id": run.binding.acting_identity_id,
+        "bound_by": run.bound_by,
+        "inherited_from": run.inherited_from,
+        "credential_id": resolution.credential_id,
+        "credential_scope": resolution.scope,
+        "credential_step": resolution.step,
+        "credential_reason": resolution.reason,
+    }
+
+
+def stage_runs(
+    connect: Callable[[], Any], secrets: CredentialStore | None = None
+) -> Callable[[str, str, str, int, Any], dict[str, Any] | None]:
+    """The lane runtime's `stage_run` (sortyard.lane.runtime): `record_stage_run` in its own
+    transaction, answering `run_record`, or None when the run has no binding."""
+
+    def stage_run(
+        tenant: str, item: str, stage: str, dispatch: int, requested_by: Any
+    ) -> dict[str, Any] | None:
+        with connect() as conn:
+            got = record_stage_run(
+                conn,
+                workspace_id=tenant,
+                item_id=item,
+                stage=stage,
+                dispatch=dispatch,
+                requested_by=requested_by,
+                secrets=secrets,
+            )
+        return None if got is None else run_record(*got)
+
+    return stage_run

@@ -30,6 +30,12 @@ Three things happen here that no single adapter owns:
   No look is made for a stay the item has left, so a pass that read it before does not merge.
   A delete refused past `CLEANUP_ESCALATE_AFTER` writes one escalation Event with the error,
   and the step stops: its Jobs are left to whoever answers it (SY-V3-CLEANUP-ESCALATES).
+- **The run of a model stage** (SY-DEC-028 (3), build entry 4). A transition into building,
+  fixing or reviewing binds the stay's run (`stage_run`, which the kernel service gives:
+  `credential_precedence.record_stage_run`, outside the counted packages: the
+  person's granted request that sent the item there, else the item's latest run, else whoever
+  admitted it) and resolves the credential it would run on; the binding and the credential's
+  id and scope go on the recorded transition (`detail.stage_run`). Resolved, not enforced.
 - **A decision the table may not answer** (SY-V3-CHURN-BOUNDED). An item that enters a state
   owned by a person (escalated) is recorded with one escalation Event per stay. The person's
   owner dispatches nothing: a person answers with a decision request. On a table of version 3
@@ -89,6 +95,9 @@ UNREAD_FIRST_AFTER = 300.0  # seconds since the withdrawal (see the module's doc
 CLEANUP_ESCALATE_AFTER = 900.0  # seconds since it ended: a refused cleanup is escalated, once
 _IN_STATE = "SELECT 1 FROM sortyard.item WHERE (workspace_id, id, state) = (%s, %s, %s)"
 _FREE_SLOT = "DELETE FROM sortyard.item_slot WHERE (workspace_id, item_id) = (%s, %s)"
+#: Binds and resolves a model stage's run: (tenant, item, stage, dispatch, requested by) ->
+#: what the transition records of it, or None (no binding).
+StageRun = Callable[[str, str, str, int, Any], Mapping[str, Any] | None]
 
 
 def ensure_pull(port: GitHub, spec: ItemSpec) -> None:
@@ -148,13 +157,16 @@ def build(
     table: StateTable | None = None,
     ci_outage: Outage = lambda: None,
     credentials: worker.CredentialPool | None = None,
+    stage_run: StageRun | None = None,
 ) -> Runtime:
     """`probes` gives the probes this module cannot make: the runner pool's, and any that
     replaces the repository, secret, service or worker-image probe of the two ports. `choose`
     gives the (provider, model, effort) a tenant's stage runs on. `ci_outage` is the CI
     provider's status read: true when down, false when operational, none when not read.
     `credentials` is the pool of stored credentials Jobs run on (SY-DEC-031); none: lane
-    secrets alone."""
+    secrets alone. `stage_run` binds and resolves the run of a stay in a model stage (tenant,
+    item, stage, dispatch, the granted request's actor or None) and answers what the transition
+    records of it, or None when the run has no binding; none: no run is bound."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
     def needs(tenant: str, item: str) -> TaskNeeds:
@@ -256,8 +268,31 @@ def build(
     }
     ledger = Ledger(connect)
 
+    def bound(tenant: str, item: str, transition: Payload) -> Payload:
+        """The transition with its stage run's binding and resolution (SY-DEC-028 (3))."""
+        decision = transition.get("decision") or {}
+        request = (decision.get("question") or {}).get("request") or {}
+        granted = request and decision.get("answer") == request.get("answer")
+        assert stage_run is not None
+        run = stage_run(
+            tenant,
+            item,
+            worker.MODES[str(transition["state"])],
+            int(transition["dispatch"]),
+            request.get("by") if granted else None,
+        )
+        if run is None:  # no principal of the workspace took the action: no binding
+            return transition
+        return {**transition, "detail": {**transition["detail"], "stage_run": dict(run)}}
+
     def record(transition: Payload) -> None:
         tenant, item = str(transition["tenant"]), str(transition["item"])
+        if (
+            stage_run
+            and transition["state"] in worker.MODES
+            and transition["state_kind"] != "terminal"
+        ):
+            transition = bound(tenant, item, transition)
         if config.providers and transition["state"] in worker.MODES:  # the stay names its agent
             # The provider and model are shown, not relied on: a stage with no command, or a
             # cluster or database that does not answer now, records the stay without them.
