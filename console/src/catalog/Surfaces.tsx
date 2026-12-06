@@ -24,13 +24,16 @@ const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
 // passed on prefixed with ENDED_KEY ("=", which no risky key starts with), and components.tsx strips
 // it again. The result is still a map the catalog accepts, so the check made where the Board renders
 // (isValidComponent) judges it as the saved view's own check did. A binding is passed on as sent.
-// Any other value (an older saved Board's, such as []) is accepted and not read, so it is dropped:
-// passed on, a binding-shaped entry inside it would make the Board read that path, and a failed read
+// Any other value (an older saved Board's, such as [] or a map holding a non-Text value) is accepted
+// and not read, so it is dropped: passed on, a binding-shaped entry inside it would make the Board read that path, and a failed read
 // would replace its cards with an error.
 const DROP = Symbol("drop");
 const endedBlockers = (v: unknown): unknown => {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return DROP;
   if (Object.hasOwn(v, "@path")) return v;
+  // A map is the catalog's only when every value is Text (a string or a binding); a map holding any
+  // other value (`{"sy-x": [{"@path": "/gone"}]}`) is an older saved Board's, accepted and not read.
+  if (!Object.values(v).every((x) => typeof x === "string" || isBinding(x))) return DROP;
   return Object.fromEntries(Object.entries(v).map(([k, x]) => [ENDED_KEY + k, x]));
 };
 const boardItem = (e: unknown) =>
