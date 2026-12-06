@@ -319,6 +319,20 @@ def build(
 
         return guarded
 
-    decide: Any = (policy or policies.shipped()).decide
+    deployment_policy = policy or policies.shipped()
+
+    def decide(question: Payload) -> Payload | None:
+        # The policy the item pinned at admission (an adopted version, SY-DEC-040), else the
+        # deployment's. Read by this step, not the workflow, so the workflow is unchanged.
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT decision_policy FROM sortyard.item_spec"
+                " WHERE workspace_id = %s AND item_id = %s",
+                (question["tenant"], question["item"]),
+            ).fetchone()
+        pinned = row[0] if row is not None else None
+        chosen = policies.from_record(pinned) if pinned else deployment_policy
+        return chosen.decide(question)
+
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

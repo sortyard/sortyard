@@ -24,7 +24,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from sortyard import models
+from sortyard import definitions, models
 from sortyard.api import auth, store
 from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
@@ -33,6 +33,7 @@ from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.kernel.states import StateTable, merged_states, with_checking_limit
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -42,17 +43,11 @@ SignalItem = Callable[[str, str, Any], None]
 @dataclass(frozen=True)
 class Kernel:
     """What admission needs beyond the database: the lanes this deployment runs, and how to
-    start an item's workflow (tenant, item, risk tier). `start_item` raises `ValueError` when
-    the item's workflow was started before."""
+    start an item's workflow (tenant, item, risk tier, the state table it runs on for its
+    life). `start_item` raises `ValueError` when the item's workflow was started before."""
 
     lanes: Mapping[str, Lane]
-    start_item: Callable[[str, str, str], None]
-    #: A lane's own start, for a lane whose items run on a table of its own (its check-limit);
-    #: it takes the same arguments as `start_item`, which serves every lane not named here.
-    lane_starts: Mapping[str, Callable[[str, str, str], None]] = field(default_factory=dict)
-
-    def start_for(self, lane: str) -> Callable[[str, str, str], None]:
-        return self.lane_starts.get(lane, self.start_item)
+    start_item: Callable[[str, str, str, StateTable], None]
 
 
 @dataclass
@@ -1286,7 +1281,17 @@ def load_item(req: Request) -> str:
 @handles("getItemTimeline")
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
-    return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+    pinned = req.conn.execute(
+        "SELECT definitions FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    return Reply(
+        200,
+        {
+            "items": ledger.timeline(req.conn, req.workspace_id, item_id) or [],
+            "definitions": pinned[0] if pinned is not None else None,
+        },
+    )
 
 
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
@@ -1471,7 +1476,8 @@ def list_item_runs(req: Request) -> Reply:
 
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
-    "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"
+    "       s.base, s.needs, s.spec, s.definitions, i.state, i.state_kind, i.owner,"
+    "       i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"
@@ -1782,8 +1788,27 @@ def admit(
         milestone=text["milestone_id"],
         replaces=text["replaces"],
     )
+    # The definitions the item runs under for its life (SY-DEC-040): its project's, else the
+    # workspace's, else the image's; a lane's check-limit still applies on top.
+    found = {
+        kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
+        for kind in definitions.KINDS
+    }
+    lane = req.kernel.lanes.get(asked.lane)
+    table = with_checking_limit(
+        definitions.table_of(found[definitions.STATE_TABLE]),
+        lane.check_limit if lane is not None else None,
+    )
+    rules = found[definitions.DECISION_POLICY]
+    pinned = admission.Pinned(
+        {kind: definition.ref() for kind, definition in found.items()},
+        tuple(merged_states(table)),
+        # An adopted policy is pinned; with none, the deployment's own answers (its chart may
+        # replace the image's), as before the registry.
+        dict(rules.record) if rules.scope != "default" else None,
+    )
     try:
-        created = admission.admit(req.conn, req.kernel.lanes, asked)
+        created = admission.admit(req.conn, req.kernel.lanes, asked, table, pinned)
     except admission.Different as different:
         raise conflict(str(different), "different_item") from None
     except admission.Refused as refused:
@@ -1796,7 +1821,7 @@ def admit(
         ) from None
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_for(asked.lane)(req.workspace_id, asked.item, asked.risk_tier)
+        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, table)
     except ValueError:
         pass  # started by an earlier admission of the same item
     except (EngineUnavailable, TimeoutError):

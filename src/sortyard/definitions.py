@@ -94,7 +94,7 @@ def _image_table() -> states.StateTable:
 
 
 def _policy_record(loaded: policy.Policy) -> dict[str, Any]:
-    return {"version": 1, "rules": [dict(rule) for rule in loaded.rules]}
+    return policy.to_record(loaded)
 
 
 def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
@@ -360,4 +360,4 @@ def table_of(definition: Definition) -> states.StateTable:
 
 def policy_of(definition: Definition) -> policy.Policy:
     assert definition.kind == DECISION_POLICY
-    return policy.Policy(tuple(dict(rule) for rule in definition.record["rules"]))
+    return policy.from_record(definition.record)

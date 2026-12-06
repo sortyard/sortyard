@@ -38,6 +38,7 @@ from sortyard.engine import Engine
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item
+from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import BRIEF_KEY, TOKEN_KEY
 from sortyard.services import kernel
 from sortyard.services.api import load_lanes
@@ -245,8 +246,10 @@ async def world(tmp_path: pathlib.Path) -> AsyncIterator[World]:
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
-        def start(tenant: str, item: str, risk_tier: str) -> None:
-            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+        def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+            blocking.call(
+                lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
+            )
 
         door = handlers.Kernel(load_lanes(str(lanes)), start)
         apis = running_api(signal_item=blocking.signal, kernel=door)

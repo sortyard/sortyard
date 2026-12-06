@@ -27,6 +27,7 @@ from sortyard.api import bootstrap, handlers
 from sortyard.engine.blocking import BlockingEngine
 from sortyard.engine.testing import local_engine
 from sortyard.kernel.item import start_item, workflow_id
+from sortyard.kernel.states import StateTable
 from sortyard.services import api as api_service
 from sortyard.services.api import provisional_installation
 from tests.api_harness import Api
@@ -218,8 +219,10 @@ def test_bootstrap_creates_what_a_file_declares_and_a_token_for_a_declared_bindi
         async with local_engine() as local:
             blocking = BlockingEngine(local.target)
 
-            def start(tenant: str, iid: str, risk_tier: str) -> None:
-                blocking.call(lambda e: start_item(e, iid, tenant=tenant, risk_tier=risk_tier))
+            def start(tenant: str, iid: str, risk_tier: str, table: StateTable) -> None:
+                blocking.call(
+                    lambda e: start_item(e, iid, tenant=tenant, risk_tier=risk_tier, table=table)
+                )
 
             kernel = handlers.Kernel({LANE.name: LANE}, start)
             try:
