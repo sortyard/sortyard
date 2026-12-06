@@ -25,7 +25,9 @@ credential operation answers 503 (nothing is shared by default); another workspa
 404. A write to one slot holds a
 transaction-scoped advisory lock from before it looks whether the slot is set until it
 commits, so add or rotate (201 or 200) and the audit's order follow the order of the writes,
-across API replicas.
+across API replicas. Every write holds the credential registry's lock shared, and a listing
+holds it exclusively from before it reads the store (`credential_precedence.REGISTRY_LOCK`), so
+a listing never shows a value whose ownership row changed after it was read.
 """
 
 from __future__ import annotations
@@ -160,6 +162,9 @@ def _serialize(req: Request, slot: str) -> None:
 @handles("listCredentials")
 def list_credentials(req: Request) -> Reply:
     credentials = open_store(credential_access(req))
+    # No credential write lands between the store's listing and the registry read that says
+    # whose each listed value is: both under the registry lock, held until the request ends.
+    credential_precedence.lock_for_read(req.conn)
     writers = _writers(req)
     listed = {kind: _call(functools.partial(credentials.list, kind)) for kind in KINDS}
     every = {f"{k}/{f['name']}": f for k, found in listed.items() for f in found if f.get("set")}
@@ -194,6 +199,7 @@ def set_credential(req: Request) -> Reply:
     if not all(isinstance(value, str) and value for value in files.values()):
         raise unprocessable("each file must be a non-empty string", "credential_keys")
     credentials = open_store(access)
+    credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
     # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
@@ -235,6 +241,7 @@ def remove_credential(req: Request) -> Reply:
     slot = _slot(req)
     kind, _ = split(slot)
     credentials = open_store(access)
+    credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)

@@ -11,7 +11,10 @@ never written over), and a personal credential needs a slot nothing is stored at
 personal is what this registry says, not the shape (`personal_slots`): a shared credential
 stored under such a name before the reservation stays the workspace's. The workspace's
 credential and subscription APIs neither list nor write a personal one or another workspace's
-(`foreign_slots`), and the kernel's unbound credential pool never runs a Job on either. Who
+(`foreign_slots`), and the kernel's unbound credential pool never runs a Job on either, nor
+a Job of another workspace than the store's on any. Writes and these reads are ordered by the
+registry lock (`REGISTRY_LOCK`). An item's reads show a run's personal credential id to the
+principal it is bound to alone (`sortyard.api.handlers._own_runs`). Who
 may set, rotate and remove one is `principals.can`'s (2).4 rows: a shared credential is an
 owner's or admin's; a personal one its owner's alone, whatever their role short of viewer;
 nobody acts on another principal's personal credential. Removing a member revokes their
@@ -343,6 +346,27 @@ def resolve(
     return _stop(NONE, NO_CREDENTIAL, f"no {kind} credential for {provider}")
 
 
+# --- the registry lock --------------------------------------------------------------------
+
+#: The installation's credential store and the registry change together under this lock: a
+#: write (of a value, or of a row saying whose a slot is) holds it shared until it commits, and
+#: a read of the store that the registry then filters (a listing, `sync_shared`, the kernel's
+#: pool) holds it exclusively from before the store is read until its own transaction ends, so
+#: the registry it reads says whose each value it read is, and no write lands in between.
+REGISTRY_LOCK = "credential-registry"
+
+
+def lock_for_write(conn: Conn) -> None:
+    """Take the registry lock shared, until the transaction ends (before any slot lock)."""
+    conn.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", [REGISTRY_LOCK])
+
+
+def lock_for_read(conn: Conn) -> None:
+    """Take the registry lock exclusively, until the transaction ends: no credential write is
+    in flight while it is held. Take it before reading the store."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [REGISTRY_LOCK])
+
+
 # --- credentials: set, rotate, remove -----------------------------------------------------
 
 _COLUMNS = (
@@ -435,6 +459,7 @@ def set_credential(
     if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
         raise RuntimeError("set_credential commits as it goes: call it outside a transaction")
     with conn.transaction():
+        lock_for_write(conn)
         actor, identity, owner, slot = _may_set(
             conn, actor, identity, scope, provider, kind, name, files, owner_id
         )
@@ -447,6 +472,7 @@ def set_credential(
                 [slot, actor.workspace_id, scope, owner, provider, kind, name, slot, expires_at],
             )
     with conn.transaction():
+        lock_for_write(conn)
         actor, identity, owner, slot = _may_set(
             conn, actor, identity, scope, provider, kind, name, files, owner_id
         )
@@ -551,6 +577,7 @@ def remove_credential(
     ``secrets`` (required) before the registry row goes: a personal value left in the store
     without its row would be taken for a shared credential (the kernel's pool, `sync_shared`).
     A failed removal rolls the row back; a failed commit leaves a row with no value, unusable."""
+    lock_for_write(conn)
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
     found = get_credential(conn, credential_id, lock=True)
@@ -691,17 +718,22 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
     """Make the registry's workspace-shared credentials those set in the store (``secrets`` is
     the workspace's: SORTYARD_CREDENTIAL_WORKSPACE): registers each set credential that is not
     registered as personal or as another workspace's, and drops the rows of those no longer
-    set. Answers the registered ids. The API service runs it at start and on each listing."""
-    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential-sync:{workspace_id}"])
-    taken = foreign_slots(conn, workspace_id)
-    found = sorted(slot for slot in stored_slots(secrets) if slot not in taken)
-    for slot in found:
-        register_shared(conn, workspace_id, slot)
-    conn.execute(
-        "DELETE FROM sortyard.model_credential"
-        " WHERE workspace_id = %s AND scope = 'workspace' AND NOT (id = ANY(%s))",
-        [workspace_id, found],
-    )
+    set. Answers the registered ids. The API service runs it at start and on each listing.
+
+    It holds the registry lock exclusively (`lock_for_read`) from before it reads the store
+    until the caller's transaction ends: a credential write (which holds it shared until it
+    commits) is never between its read of the store and its registration or bulk delete."""
+    with conn.transaction():
+        lock_for_read(conn)
+        taken = foreign_slots(conn, workspace_id)
+        found = sorted(slot for slot in stored_slots(secrets) if slot not in taken)
+        for slot in found:
+            register_shared(conn, workspace_id, slot)
+        conn.execute(
+            "DELETE FROM sortyard.model_credential"
+            " WHERE workspace_id = %s AND scope = 'workspace' AND NOT (id = ANY(%s))",
+            [workspace_id, found],
+        )
     return found
 
 

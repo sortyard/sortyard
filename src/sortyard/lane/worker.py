@@ -190,10 +190,14 @@ class CredentialPool(Protocol):
     file the template mounts) and `marker` (what changes when it is written again). Never a
     value."""
 
-    def usable(self, kinds: Sequence[str]) -> tuple[list[Mapping[str, str]], str | None]:
+    def usable(
+        self, kinds: Sequence[str], workspace: str | None = None
+    ) -> tuple[list[Mapping[str, str]], str | None]:
         """The credentials of `kinds` not out of capacity, in preference order (the kinds'
         order, then `default`, then by name); and, when there are credentials of them but none
-        is usable, the earliest time (ISO 8601) one is again."""
+        is usable, the earliest time (ISO 8601) one is again. `workspace` is the workspace of
+        the Job they are for: none of another workspace's credentials is usable for it (None:
+        a look for no Job, a preflight probe's)."""
 
     def exhaust(self, slot: str, marker: str, until: str) -> None:
         """Mark the credential out of capacity until `until` (ISO 8601), for this write of it
@@ -567,7 +571,7 @@ class Launcher:
         if (old := self._jobs.get(name)) and (kept := _kept(old)):
             return kept
         if name in self._pinned:  # its credential as of now: one marked since is not run on
-            self._pinned[name] = self._recheck(self._pinned[name])
+            self._pinned[name] = self._recheck(self._pinned[name], tenant)
             return self._pinned[name]
         mode = MODES[state]
         provider, model, effort = self._choose(tenant, mode)
@@ -578,7 +582,7 @@ class Launcher:
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
-                if credential := self._credential(provider, made["kinds"]):
+                if credential := self._credential(provider, made["kinds"], tenant):
                     made["credential"] = credential
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
@@ -589,12 +593,15 @@ class Launcher:
         self._pinned[name] = made
         return made
 
-    def _credential(self, provider: str, kinds: Sequence[str]) -> dict[str, str] | None:
-        """The first usable stored credential of `kinds` for a Job of `provider`, with where
-        its file goes: its slot is recorded, never its value. None when none of them is stored;
-        `Exhausted` when every stored one is out of capacity."""
+    def _credential(
+        self, provider: str, kinds: Sequence[str], tenant: str
+    ) -> dict[str, str] | None:
+        """The first usable stored credential of `kinds` for a Job of `provider` in the
+        workspace `tenant`, with where its file goes: its slot is recorded, never its value.
+        None when none of them is stored; `Exhausted` when every stored one is out of
+        capacity."""
         assert self._credentials is not None
-        usable, again = self._credentials.usable(kinds)
+        usable, again = self._credentials.usable(kinds, tenant)
         if not usable:
             if again is not None:  # every one is out of capacity: wait for the first back
                 raise Exhausted(again, kinds)
@@ -609,16 +616,16 @@ class Launcher:
             )
         return {**found, "path": path}
 
-    def _recheck(self, made: dict[str, Any]) -> dict[str, Any]:
+    def _recheck(self, made: dict[str, Any], tenant: str) -> dict[str, Any]:
         """A pinned choice with its stored credential chosen again when it was marked out of
         capacity (or rotated, or removed) since it was pinned; the provider and model stay."""
         held = made.get("credential")
         if not held or self._credentials is None:
             return made
-        usable, _ = self._credentials.usable(made["kinds"])
+        usable, _ = self._credentials.usable(made["kinds"], tenant)
         if any(found["slot"] == held["slot"] for found in usable):
             return made
-        if credential := self._credential(str(made.get("provider", "")), made["kinds"]):
+        if credential := self._credential(str(made.get("provider", "")), made["kinds"], tenant):
             return {**made, "credential": credential}
         return {key: value for key, value in made.items() if key != "credential"}
 
@@ -727,7 +734,7 @@ class Launcher:
         handed = 0 if name == first else int(name.rpartition("-f")[2])
         left = _left(stay.get("deadline"), self._clock())
         try:
-            nxt = self._credential(str(kept.get("provider", "")), kinds)
+            nxt = self._credential(str(kept.get("provider", "")), kinds, tenant)
         except Exhausted as every:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:
@@ -763,11 +770,16 @@ def stored_wait(until: str, kinds: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def capacity_back(credentials: CredentialPool, wait: Mapping[str, Any]) -> bool:
-    """Whether a wait on model capacity for stored credentials (`stored_wait`) can end now:
-    one of its kinds is usable again (back, written again, or newly stored)."""
+def capacity_back(
+    credentials: CredentialPool, wait: Mapping[str, Any], workspace: str | None = None
+) -> bool:
+    """Whether a wait on model capacity for stored credentials (`stored_wait`) of a stay in
+    `workspace` can end now: one of its kinds is usable again for it (back, written again, or
+    newly stored)."""
     kinds = list(wait.get("kinds") or [])
-    return wait.get("need") == CAPACITY_NEED and bool(kinds) and bool(credentials.usable(kinds)[0])
+    if wait.get("need") != CAPACITY_NEED or not kinds:
+        return False
+    return bool(credentials.usable(kinds, workspace)[0])
 
 
 def _left(deadline: Any, now: float) -> float | None:

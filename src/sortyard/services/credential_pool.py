@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
-from sortyard.credential_precedence import foreign_slots
+from sortyard.credential_precedence import foreign_slots, lock_for_read
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
 from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
@@ -32,8 +32,11 @@ from sortyard.secrets.store import RetiredCredential
 
 class StoreCredentialPool:
     """``workspace`` is the workspace the store's credentials belong to
-    (SORTYARD_CREDENTIAL_WORKSPACE): a Job never runs on a credential the registry holds as
-    personal or as another workspace's (with none configured: on no registered one)."""
+    (SORTYARD_CREDENTIAL_WORKSPACE): a Job of another workspace never runs on any of them,
+    and a Job never runs on a credential the registry holds as personal or as another
+    workspace's (with none configured: on no registered one). The store is read and the
+    registry filtered under the registry's lock (`credential_precedence.lock_for_read`), so no
+    write changes whose a listed value is in between."""
 
     def __init__(
         self,
@@ -49,16 +52,19 @@ class StoreCredentialPool:
     def store(self) -> CredentialStore:
         return self._store
 
-    def usable(self, kinds: Sequence[str]) -> tuple[list[Mapping[str, str]], str | None]:
+    def usable(
+        self, kinds: Sequence[str], workspace: str | None = None
+    ) -> tuple[list[Mapping[str, str]], str | None]:
+        if workspace is not None and self._workspace is not None and workspace != self._workspace:
+            return [], None  # the store's credentials are the credential workspace's alone
         listed: dict[str, Mapping[str, Any]] = {}
         order: list[tuple[str, str]] = []
-        stored = {
-            kind: {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
-            for kind in dict.fromkeys(kinds)
-        }
+        stored = self._stored(kinds)
         foreign: frozenset[str] = frozenset()
         if any(stored.values()):  # the registry says whose each is, not a name's shape
-            with self._connect() as conn:
+            with self._connect() as conn, conn.transaction():
+                lock_for_read(conn)  # read again under the lock: no write lands in between
+                stored = self._stored(kinds)
                 foreign = foreign_slots(conn, self._workspace)
         for kind, found in stored.items():  # the kinds' order, then `default`, then by name
             # A personal credential is used only on its owner's behalf (SY-DEC-028 (3).6): a
@@ -88,6 +94,12 @@ class StoreCredentialPool:
             )
         again = min(out.values()).isoformat() if out and not usable else None
         return usable, again
+
+    def _stored(self, kinds: Sequence[str]) -> dict[str, dict[str, Mapping[str, Any]]]:
+        return {
+            kind: {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
+            for kind in dict.fromkeys(kinds)
+        }
 
     def _retired(self, slot: str) -> bool:
         """Whether the store says `slot` holds only files of its kind's earlier format. The

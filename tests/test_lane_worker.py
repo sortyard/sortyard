@@ -1768,7 +1768,9 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         def __init__(self) -> None:
             self.stored: list[Mapping[str, str]] = []
 
-        def usable(self, kinds: Any) -> tuple[list[Mapping[str, str]], str | None]:
+        def usable(
+            self, kinds: Any, workspace: Any = None
+        ) -> tuple[list[Mapping[str, str]], str | None]:
             return [c for c in self.stored if c["slot"].rpartition("/")[0] in kinds], None
 
         def exhaust(self, slot: str, marker: str, until: str) -> None:

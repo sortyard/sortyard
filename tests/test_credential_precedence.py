@@ -313,6 +313,9 @@ class _Registry:
     def __exit__(self, *_: Any) -> None:
         return None
 
+    def transaction(self) -> contextlib.nullcontext[None]:
+        return contextlib.nullcontext()
+
     def execute(self, sql: str, params: Any = None) -> Any:
         rows = [(s,) for s in self.personal] if "model_credential" in sql else []
         return type("Rows", (), {"fetchall": lambda _self: rows})()
@@ -1129,15 +1132,19 @@ def test_the_pool_and_the_listings_keep_out_of_another_workspaces_slots(
     def connect() -> Iterator[psycopg.Connection[Any]]:
         yield conn
 
-    def pool(workspace: str | None) -> list[str]:
+    def pool(workspace: str | None, job: str | None = None) -> list[str]:
         made = StoreCredentialPool(
             _Listing(stored),  # type: ignore[arg-type]
             connect,  # type: ignore[arg-type]
             workspace=workspace,
         )
-        return sorted(u["slot"] for u in made.usable(["byok/anthropic"])[0])
+        return sorted(u["slot"] for u in made.usable(["byok/anthropic"], job)[0])
 
     assert pool(WS) == ["byok/anthropic/ours", "byok/anthropic/unregistered"]
+    # A Job of the credential workspace runs on its credentials; a Job of another workspace
+    # on none of the store's, whatever the registry says of them.
+    assert pool(WS, WS) == ["byok/anthropic/ours", "byok/anthropic/unregistered"]
+    assert pool(WS, OTHER_WS) == []
     assert pool(None) == ["byok/anthropic/unregistered"]
     # The registry follows the store for this workspace, and leaves another's alone.
     secrets = FakeSecrets()
@@ -1145,3 +1152,114 @@ def test_the_pool_and_the_listings_keep_out_of_another_workspaces_slots(
         secrets.put(f"byok/anthropic/{name}", {"ANTHROPIC_API_KEY": b"x"})
     assert cp.sync_shared(conn, WS, secrets) == [ours.id, "byok/anthropic/unregistered"]  # type: ignore[arg-type]
     assert cp.get_credential(conn, theirs.id).workspace_id == OTHER_WS  # type: ignore[union-attr]
+
+
+# --- the fixes of the fourth review of this entry -----------------------------------------
+
+
+def test_the_launcher_asks_the_pool_for_the_jobs_own_workspace() -> None:
+    """The kernel's launcher names the Job's workspace to the pool, so a Job of a workspace
+    other than the credential workspace never runs on the store's credentials."""
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.preflight import CAPACITY_NEED
+    from sortyard.lane import worker
+
+    asked: list[Any] = []
+
+    class Pool:
+        def usable(self, kinds: Any, workspace: Any = None) -> Any:
+            asked.append(workspace)
+            return [], None
+
+        def exhaust(self, slot: str, marker: str, until: str) -> None:
+            raise AssertionError("not marked here")
+
+    launcher = worker.Launcher.__new__(worker.Launcher)
+    launcher._credentials = Pool()
+    launcher._config = MagicMock(providers={})
+    assert launcher._credential("claude", ["byok/anthropic"], OTHER_WS) is None
+    assert (
+        worker.capacity_back(
+            Pool(),
+            {"need": CAPACITY_NEED, "kinds": ["byok/anthropic"]},
+            OTHER_WS,
+        )
+        is False
+    )
+    assert asked == [OTHER_WS, OTHER_WS]
+
+
+def test_an_items_reads_withhold_another_principals_personal_credential() -> None:
+    from sortyard.api.handlers import _own_runs
+
+    run = {
+        "id": "run-1",
+        "principal_id": ALICE,
+        "credential_id": "byos/claude/p-0123abcd-mine",
+        "credential_scope": "personal",
+        "credential_step": "personal",
+    }
+    shared = {**run, "credential_id": "byos/claude/team", "credential_scope": "workspace"}
+    detail = {"stage_run": run, "rounds": [{"stage_run": run}]}
+    alice, bob = {"kind": "operator", "id": ALICE}, {"kind": "operator", "id": BOB}
+    assert _own_runs(detail, alice) == detail
+    for other in (bob, {"kind": "agent", "id": ALICE}, {"kind": "operator"}):
+        hidden = _own_runs(detail, other)
+        assert hidden["stage_run"]["credential_id"] is None
+        assert hidden["rounds"][0]["stage_run"]["credential_id"] is None
+        assert hidden["stage_run"]["credential_scope"] == "personal"
+    assert _own_runs({"stage_run": shared}, bob) == {"stage_run": shared}
+
+
+@requires_postgres
+def test_a_credential_write_and_a_registry_read_never_interleave(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """Every credential write holds the registry lock shared until it commits; `sync_shared`,
+    the listings and the kernel's pool hold it exclusively from before they read the store. So a
+    removal cannot drop an ownership row between a listing's store read and its registry read,
+    and a write cannot commit between `sync_shared`'s store read and its bulk delete."""
+    alice = join(conn, "alice", "member")
+    owner = join(conn, "owen", "owner")
+    secrets = FakeSecrets()
+    made, _ = put(
+        conn, alice, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+    )
+    dsn = psycopg.conninfo.make_conninfo(dbname=conn.info.dbname)
+
+    def blocked(what: Any) -> bool:
+        conn.execute("SET lock_timeout = '300ms'")
+        try:
+            what()
+        except (psycopg.errors.LockNotAvailable, ApiError) as error:
+            if isinstance(error, ApiError):
+                raise
+            return True
+        finally:
+            conn.execute("RESET lock_timeout")
+        return False
+
+    with psycopg.connect(dsn) as writer:  # a write in flight
+        cp.lock_for_write(writer)
+        assert blocked(lambda: cp.sync_shared(conn, WS, secrets))  # type: ignore[arg-type]
+
+        @contextlib.contextmanager
+        def connect() -> Iterator[psycopg.Connection[Any]]:
+            yield conn
+
+        pool = StoreCredentialPool(secrets, connect, workspace=WS)  # type: ignore[arg-type]
+        assert blocked(lambda: pool.usable(["byok/anthropic"], WS))
+        writer.rollback()
+    with psycopg.connect(dsn) as reader:  # a listing or a sync in flight
+        cp.lock_for_read(reader)
+        assert blocked(
+            lambda: cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+        )
+        assert blocked(
+            lambda: put(conn, owner, scope="workspace", provider="claude", kind="key", name="team")
+        )
+        reader.rollback()
+    assert made.id in secrets.values and cp.get_credential(conn, made.id) is not None
+    cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+    assert made.id not in secrets.values

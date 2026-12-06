@@ -1446,6 +1446,27 @@ def _named(value: Any) -> Any:
     }
 
 
+def _own_runs(value: Any, caller: Doc) -> Any:
+    """`value` (a stored detail) with the id of each stage run's personal credential
+    (`stage_run`, SY-DEC-028 (3)) withheld, at any depth, unless the caller is the principal
+    the run is bound to: a personal credential is its owner's alone, and an item's reader may
+    be anyone of the workspace."""
+    if isinstance(value, list):
+        return [_own_runs(inner, caller) for inner in value]
+    if not isinstance(value, dict):
+        return value
+    own = caller.get("kind") == "operator" and caller.get("id")
+    shown = {key: _own_runs(inner, caller) for key, inner in value.items()}
+    run = shown.get("stage_run")
+    if (
+        isinstance(run, dict)
+        and run.get("credential_scope") == "personal"
+        and (not own or run.get("principal_id") != own)
+    ):
+        shown["stage_run"] = {**run, "credential_id": None}
+    return shown
+
+
 def _when(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
@@ -1462,7 +1483,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(row["detail"] or {}))),
+            "detail": _masked(_named(_shown(_own_runs(row["detail"] or {}, req.actor)))),
         }
         for row in rows
     ]
@@ -1648,7 +1669,7 @@ def get_item(req: Request) -> Reply:
         {
             **found,
             "entered_at": entered.isoformat() if entered else None,
-            "detail": found["detail"] or {},
+            "detail": _own_runs(found["detail"] or {}, req.actor),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

@@ -198,6 +198,7 @@ def _not_shared(req: Request, slot: str) -> str | None:
     """Why a sign-in may not complete at ``slot`` (a personal credential's, another
     workspace's, or a personal name's shape), under the slot's write lock until the request's
     transaction ends; None when it may."""
+    credential_precedence.lock_for_write(req.conn)
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:{slot}",))
     if slots.is_reserved(slot.rpartition("/")[2]):
         return f"{slot!r} has the shape reserved for personal credentials"
@@ -669,7 +670,10 @@ def list_subscriptions(req: Request) -> Reply:
         clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
     assert clock is not None
     now: datetime = clock["now"]
-    # Neither a personal credential nor another workspace's is this workspace's to see.
+    # Neither a personal credential nor another workspace's is this workspace's to see; the
+    # registry lock, held until the request ends, keeps every credential write out from here
+    # until after the store is listed, so the registry read says whose each listed value is.
+    credential_precedence.lock_for_read(req.conn)
     foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     items = []
     for provider, kind in PROVIDERS.items():

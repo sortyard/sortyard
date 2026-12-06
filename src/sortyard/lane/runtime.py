@@ -240,7 +240,9 @@ def build(
         detail = stay.get("detail") or {}
         # Every stored credential of the stage was out: one written again since (a rotation, a
         # new one) or back ends the wait now, not at the old time (SY-DEC-031).
-        if credentials is not None and worker.capacity_back(credentials, detail):
+        if credentials is not None and worker.capacity_back(
+            credentials, detail, str(stay["tenant"])
+        ):
             return {"outcome": "closed", "detail": {}}
         if detail.get("need") != DEPENDENCY:
             return preflight.wait(stay if dispatched else {**stay, "action": None})
