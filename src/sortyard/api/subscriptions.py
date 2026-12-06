@@ -693,6 +693,9 @@ def list_subscriptions(req: Request) -> Reply:
             listed = creds.store.list(kind)
         except CredentialStoreError as error:
             raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
+        stored = [f"{kind}/{found['name']}" for found in listed]
+        # One the registry does not hold that another workspace last wrote is not this one's.
+        foreign |= credential_precedence.unregistered_foreign(req.conn, req.workspace_id, stored)
         slots_of = {
             f"{kind}/{found['name']}": found
             for found in listed

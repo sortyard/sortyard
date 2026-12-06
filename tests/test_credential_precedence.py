@@ -317,7 +317,9 @@ class _Registry:
         return contextlib.nullcontext()
 
     def execute(self, sql: str, params: Any = None) -> Any:
-        rows = [(s,) for s in self.personal] if "model_credential" in sql else []
+        # No record of an earlier write (the audit log) names any slot.
+        personal = "model_credential" in sql and "audit_log" not in sql
+        rows = [(s,) for s in self.personal] if personal else []
         return type("Rows", (), {"fetchall": lambda _self: rows})()
 
 
@@ -1416,3 +1418,74 @@ def test_a_refused_slot_never_tells_whose_it_is_or_whether_a_value_is_stored(
     assert len(answers) == 1, answers
     assert cp.foreign_slot(conn, WS, mine.id) == cp.NOT_SHARED.format(slot=mine.id)
     assert cp.foreign_slot(conn, WS, theirs.id) == cp.NOT_SHARED.format(slot=theirs.id)
+
+
+# --- the fixes of the ninth review of this entry ------------------------------------------
+
+
+@requires_postgres
+def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """Migration 0019 starts with an empty registry. A value the store held before it is
+    adopted by the credential workspace only when the newest record of it (the audit log, a
+    sign-in flow) is that workspace's, or there is none: one another workspace's credential API
+    wrote, the credential workspace since changed, is registered as that workspace's, and is
+    neither listed, run on, reserved nor written over here, before the sync or after it."""
+    from sortyard.api.store import audit
+
+    join(conn, "olga", "owner", OTHER_WS)
+    join(conn, "owen", "owner")
+
+    def wrote(ws: str, slot: str, action: str = "create") -> None:
+        audit(conn, ws, SYSTEM, action, "credential", slot, None, None)
+
+    theirs, ours, plain, gone = (f"byok/anthropic/{n}" for n in ("theirs", "ours", "plain", "gone"))
+    wrote(OTHER_WS, theirs)
+    wrote(WS, ours)
+    wrote(OTHER_WS, gone)
+    wrote(OTHER_WS, gone, "delete")  # removed by them, then stored again unaudited
+    signed = "byos/claude/signed"  # a sign-in of theirs whose records were never finished
+    conn.execute(
+        "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+        " expires_at, ended_at, created_by) VALUES (%s, 'f-legacy', 'claude', 'signed',"
+        " 'expired', now(), now(), %s)",
+        [OTHER_WS, Jsonb(SYSTEM)],
+    )
+    secrets = FakeSecrets()
+    for slot in (theirs, ours, plain, gone):
+        secrets.put(slot, {"ANTHROPIC_API_KEY": b"x"})
+    secrets.put(signed, {"CLAUDE_CODE_OAUTH_TOKEN": b"x"})
+
+    @contextlib.contextmanager
+    def connect() -> Iterator[psycopg.Connection[Any]]:
+        yield conn
+
+    def pool() -> list[str]:
+        names = [s.rpartition("/")[2] for s in (theirs, ours, plain, gone)]
+        made = StoreCredentialPool(
+            _Listing(names),  # type: ignore[arg-type]
+            connect,  # type: ignore[arg-type]
+            workspace=WS,
+        )
+        return sorted(u["slot"] for u in made.usable(["byok/anthropic"], WS)[0])
+
+    # Before any sync: not run on, not this workspace's to write or reserve.
+    assert pool() == sorted([ours, plain, gone])
+    assert cp.foreign_slots(conn, WS, [theirs, ours, plain, gone, signed]) == {theirs, signed}
+    for slot in (theirs, signed):
+        with refused("credential_slot"):
+            cp.check_shared_slot(conn, WS, slot, stored=True)
+    with refused("credential_slot"):
+        cp.reserve_shared(conn, WS, signed)
+    assert cp.get_credential(conn, signed) is None
+    # The sync adopts what this workspace wrote (or what nothing says another did), and
+    # registers the rest as the workspace's that wrote it.
+    assert cp.sync_shared(conn, WS, secrets) == sorted([gone, ours, plain])  # type: ignore[arg-type]
+    for slot in (theirs, signed):
+        found = cp.get_credential(conn, slot)
+        assert found is not None and (found.workspace_id, found.scope) == (OTHER_WS, "workspace")
+    assert pool() == sorted([ours, plain, gone])
+    assert cp.foreign_slots(conn, WS) == {theirs, signed}
+    # The workspace that wrote it adopts it in turn, with no record against it.
+    assert cp.sync_shared(conn, OTHER_WS, secrets) == sorted([signed, theirs])  # type: ignore[arg-type]

@@ -172,7 +172,7 @@ def list_credentials(req: Request) -> Reply:
     # The resolver's registry follows the store (a sign-in or an earlier version wrote there).
     _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
     # Neither a personal credential nor another workspace's is this workspace's to see.
-    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
+    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id, every)
     kinds = []
     for kind in KINDS:
         shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in foreign]
