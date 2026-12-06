@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -15,13 +16,14 @@ def objects(stdout: str) -> Iterator[dict[str, Any]]:
     end at a newline only (JSON lines): a JSON string may hold any other line separator
     (U+2028, U+0085, a form feed) as it is, which `str.splitlines` would split it at. A line
     nested too deep to decode (`RecursionError`) is skipped like any other line that is not
-    JSON: it does not lose the usage the other lines give."""
+    JSON: it does not lose the usage the other lines give. A number with a fraction or an
+    exponent is a `Decimal`, as written: a reported amount is never cut to a float's digits."""
     for line in stdout.split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
-            found = json.loads(line)
+            found = json.loads(line, parse_float=Decimal)
         except (ValueError, RecursionError):
             continue
         if isinstance(found, dict):
@@ -38,12 +40,12 @@ def count(source: Any, name: str, default: int | None = None) -> int:
 
 def money(value: Any) -> Decimal:
     """A reported amount; `UsageUnreadable` when it is not one."""
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
+    if isinstance(value, bool) or not isinstance(value, int | float | str | Decimal):
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}")
     try:
         found = Decimal(str(value))
     except InvalidOperation as error:
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}") from error
-    if not found.is_finite() or found < 0:
+    if not found.is_finite() or found < 0 or not math.isfinite(float(found)):
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}")
     return found

@@ -69,8 +69,13 @@ def _money(value: Decimal | None, currency: str | None) -> dict[str, Any] | None
 
 
 def _given(reported: Money) -> dict[str, Any]:
-    """A reported amount as given: never rounded (a cost below the millionth is kept)."""
-    return {"amount": float(reported.amount), "currency": reported.currency[:NAME_LIMIT]}
+    """A reported amount as given: never rounded (a cost below the millionth is kept). `amount`
+    is the nearest JSON number; when that is not the amount itself (more digits than a float
+    holds), `exact` keeps the amount as its decimal text, which totals read."""
+    made = {"amount": float(reported.amount), "currency": reported.currency[:NAME_LIMIT]}
+    if Decimal(repr(made["amount"])) != reported.amount:
+        made["exact"] = str(reported.amount)
+    return made
 
 
 def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[Any, Any]:
@@ -130,6 +135,7 @@ def record(
             "amount": cost["amount"] if cost else None,
             "currency": cost["currency"] if cost else None,
             "basis": basis,
+            **({"exact": cost["exact"]} if cost and "exact" in cost else {}),
         },
         "list_equivalent": _money(listed, currency),
         "source": "reported" if basis in ("reported", "unclassified") else "computed",
@@ -147,7 +153,14 @@ def record(
 def _add(into: dict[str, Decimal], money: Any) -> None:
     if isinstance(money, Mapping) and isinstance(money.get("amount"), int | float):
         currency = str(money.get("currency"))
-        into[currency] = into.get(currency, Decimal(0)) + Decimal(str(money["amount"]))
+        value = Decimal(str(money["amount"]))
+        if isinstance(money.get("exact"), str):  # the amount as reported, past a float's digits
+            try:
+                exact = Decimal(money["exact"])
+            except ArithmeticError:
+                exact = value
+            value = exact if exact.is_finite() else value
+        into[currency] = into.get(currency, Decimal(0)) + value
 
 
 def totals(records: Iterable[Mapping[str, Any] | None]) -> dict[str, dict[str, Decimal]]:

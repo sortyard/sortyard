@@ -507,3 +507,32 @@ def test_an_agents_command_running_a_cli_a_parser_reads_has_its_usage() -> None:
     codex = fixture("codex/exec-0.172.0.jsonl")
     assert "usage" in worker._with_usage(built, {"agent": ["codex", "exec"]}, "0", codex)
     assert "usage" not in worker._with_usage(built, {"agent": ["agent", "--build"]}, "0", output)
+
+
+def test_installed_parsers_that_cannot_be_read_lose_no_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed entry-point metadata is no usage: the result stands, with a provider named or
+    not (an `agents` command's brief, whose CLI names its parser)."""
+
+    def broken(**_: Any) -> Any:
+        raise ValueError("malformed entry point metadata")
+
+    monkeypatch.setattr("importlib.metadata.entry_points", broken)
+    built = {"outcome": "built", "head": HEAD}
+    output = fixture("claude/api-key-2.1.331.jsonl")
+    assert worker._with_usage(dict(built), {"provider": "claude"}, "0", output) == built
+    assert worker._with_usage(dict(built), {"agent": ["claude", "-p"]}, "0", output) == built
+
+
+def test_a_reported_cost_with_more_digits_than_a_float_holds_is_kept_exactly() -> None:
+    line = '{"type":"result","total_cost_usd":0.123456789012345678,'
+    line += '"usage":{"input_tokens":1,"output_tokens":2}}'
+    got = ClaudeCodeParser().parse("claude", line, 0)
+    assert got is not None and got.reported_cost == Money(Decimal("0.123456789012345678"), "USD")
+    usage = record(got, TABLE)
+    assert usage["cost"]["exact"] == "0.123456789012345678"
+    assert usage["cost"]["amount"] == 0.123456789012345678
+    sent = json.loads(json.dumps(usage))  # as the worker's result carries it
+    assert totals([sent])["unclassified"] == {"USD": Decimal("0.123456789012345678")}
+    assert "exact" not in record(parsed(reported_cost=Money(Decimal("2.75"), "USD")), TABLE)["cost"]

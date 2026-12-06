@@ -18,6 +18,7 @@ billing is `unknown` (its cost is `unclassified` until a run binding says otherw
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from typing import Any
 
 from sortyard.usage.parsers._json import count, money, objects
@@ -49,7 +50,7 @@ def _by_model(result: dict[str, Any]) -> tuple[ModelTokens, ...]:
 
 
 def _seconds(duration: Any) -> float | None:
-    if isinstance(duration, bool) or not isinstance(duration, int | float):
+    if isinstance(duration, bool) or not isinstance(duration, int | float | Decimal):
         return None
     try:
         seconds = float(duration) / 1000

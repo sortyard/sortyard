@@ -834,12 +834,19 @@ def _with_usage(
     from sortyard.usage.capture import capture
     from sortyard.usage.discovery import named_by
 
-    # A lane's `agents` command has no provider: the CLI it runs, when a parser reads it.
-    agents = brief.get("agent")
-    named = named_by([str(part) for part in agents]) if isinstance(agents, list) else None
+    # A brief with no provider (a lane's `agents` command made before its choice named one):
+    # the CLI it runs, when a parser reads it. Looking that up reads the installed entry
+    # points, which can be malformed: that is no usage, never a lost result.
+    provider, agents = brief.get("provider"), brief.get("agent")
+    if not provider and isinstance(agents, list):
+        try:
+            provider = named_by([str(part) for part in agents])
+        except Exception as error:
+            print(f"usage: not recorded: {type(error).__name__}: {error}"[:500], file=sys.stderr)
+            return result
     model = brief.get("model")
     usage = capture(
-        str(brief.get("provider") or named or ""),
+        str(provider or ""),
         answer,
         int(status) if status.lstrip("-").isdigit() else -1,
         model=str(model) if isinstance(model, str) else None,
