@@ -97,6 +97,17 @@ test("a remembered project missing from the list is dropped", async () => {
   expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("");
 });
 
+test("a board URL for an unlisted (empty) project stays on its board, the picker naming it", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  history.replaceState(null, "", "/console/v/board/proj-b");
+  mockApi();
+  render(<App />);
+  await screen.findByText("p1");
+  await waitFor(() => expect(sessionStorage.getItem("sortyard.project")).toBe("proj-b"));
+  expect(window.location.pathname).toBe("/console/v/board/proj-b");
+  expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("proj-b");
+});
+
 test("returning to the console root with a project picked opens its board", async () => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   sessionStorage.setItem("sortyard.project", "p1");

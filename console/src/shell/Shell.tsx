@@ -141,9 +141,12 @@ export function Shell({
         if (!live) return;
         setProjects(p);
         // A remembered project that is no longer listed (no items, or out of scope) is dropped,
-        // and a board opened for it (the home restored below) is left for the Overview.
+        // and a board opened for it by the home restored below is left for the Overview. A board
+        // URL opened directly names its project: an empty project is not listed (the list holds
+        // only projects with items), and its empty board is shown, the picker naming it.
         const kept = sessionStorage.getItem(PROJECT_KEY);
-        if (kept && !p.some((x) => x.project_id === kept)) {
+        const fromUrl = kept !== null && routeProjectRef.current === kept && homeRestoredRef.current !== kept;
+        if (kept && !fromUrl && !p.some((x) => x.project_id === kept)) {
           pick("");
           if (routeProjectRef.current === kept) leaveProjectRoute();
         }
@@ -224,6 +227,8 @@ export function Shell({
     : {};
   const routeProject = Object.hasOwn(targetParams, "project_id") && targetParams.project_id !== "" ? targetParams.project_id : undefined;
   const routeProjectRef = useRef(routeProject);
+  // The project whose board the console root was sent to (the remembered pick), not a URL's.
+  const homeRestoredRef = useRef<string | null>(null);
   routeProjectRef.current = routeProject;
   useEffect(() => {
     if (routeProject !== undefined && routeProject !== sessionStorage.getItem(PROJECT_KEY)) pick(routeProject);
@@ -239,6 +244,7 @@ export function Shell({
     const r = routeFromHash();
     const kept = sessionStorage.getItem(PROJECT_KEY);
     if (!kept || r.bad || r.path !== "" || r.screen !== undefined) return;
+    homeRestoredRef.current = kept;
     history.replaceState(null, "", boardPath(kept) + window.location.search);
     setRoute(routeFromHash());
   }, [viewsSettled]);
@@ -321,6 +327,11 @@ export function Shell({
                 {p.project_id}
               </option>
             ))}
+            {project && !projects.some((p) => p.project_id === project) ? (
+              <option key={`unlisted:${project}`} value={project}>
+                {project}
+              </option>
+            ) : null}
           </select>
           {projectsFailed && (
             <span role="alert" className="text-sm text-red-600 dark:text-red-400">

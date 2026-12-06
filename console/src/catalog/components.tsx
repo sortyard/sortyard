@@ -61,7 +61,11 @@ const BoardItem = z
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
     // A map never keyed `@path` (the schema's propertyNames): such an object is the binding.
-    ended_blockers: z.union([path, z.record(z.string().refine((k) => k !== "@path"), Text)]).nullable().optional(),
+    // Surfaces.tsx passes a literal map on as its [id, state] entries (see endedBlockers there).
+    ended_blockers: z
+      .union([path, z.record(z.string().refine((k) => k !== "@path"), Text), z.array(z.tuple([z.string(), Text]))])
+      .nullable()
+      .optional(),
   })
   .passthrough();
 
@@ -762,7 +766,11 @@ export function formatAge(v: unknown): string {
 // An item id as the item schema allows it (spec/common.schema.json#/$defs/id, copied: the image's
 // console stage has only the catalog schema): `lane:job`, `a/b`. The row template percent-encodes it
 // as one segment.
-const ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
+// A saved Board may also name ids the catalog has always linked (`legacy~7`, `_imported`): those
+// plain `/`-joined segments link as before.
+const KERNEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
+const SEGMENTS_ID = /^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/;
+const ITEM_ID = { test: (id: string) => KERNEL_ID.test(id) || SEGMENTS_ID.test(id) };
 const records = (v: unknown): Resolved[] =>
   Array.isArray(v) ? v.filter((x): x is Resolved => typeof x === "object" && x !== null && !Array.isArray(x)) : [];
 const strings = (v: unknown): string[] =>
@@ -777,7 +785,11 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   // A blocker that ended without merging (getProjectQueue's ended_blockers) is named with its state.
   const ended = (b: string): string => {
     const e = item.ended_blockers;
-    return typeof e === "object" && e !== null && !Array.isArray(e) && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
+    if (Array.isArray(e)) {
+      const hit = e.find((x): x is unknown[] => Array.isArray(x) && x[0] === b);
+      return hit ? literal(hit[1]) : "";
+    }
+    return typeof e === "object" && e !== null && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
   };
   const body = (
     <Card className="flex flex-col gap-1 p-3">

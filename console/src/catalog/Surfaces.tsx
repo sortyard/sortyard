@@ -19,10 +19,24 @@ import { catalog } from "./registry";
 // A Board item's fields beyond the ones a card reads are dropped here, before the processor walks
 // them: they are not read, and a reserved key inside one would discard the surface and its siblings.
 const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
+// A literal ended_blockers map is keyed by item ids, and an id such as `constructor` or `toString`
+// would be renamed below like any risky key, losing the blocker it names: such a map is passed on
+// as its [id, state] entries, which components.tsx reads back. An array is no shape the schema
+// accepts, so one sent as is is made invalid (false) rather than read as such entries.
+const endedBlockers = (v: unknown) =>
+  Array.isArray(v)
+    ? false
+    : typeof v === "object" && v !== null && !Object.hasOwn(v, "@path")
+      ? Object.entries(v)
+      : v;
 const boardItem = (e: unknown) =>
   typeof e !== "object" || e === null || Array.isArray(e)
     ? e
-    : Object.fromEntries(Object.entries(e).filter(([k]) => BOARD_ITEM_KEYS.has(k)));
+    : Object.fromEntries(
+        Object.entries(e)
+          .filter(([k]) => BOARD_ITEM_KEYS.has(k))
+          .map(([k, x]) => (k === "ended_blockers" ? [k, endedBlockers(x)] : [k, x])),
+      );
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
 // Keys the processor would coerce or call (valueOf, toString, ...) are renamed with the reserved ones.
