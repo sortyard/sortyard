@@ -4998,13 +4998,24 @@ together, as definition keys with these defaults, before the other preventions.
        refuses a `send` carrying item content ((6).3), and each adapter's build entry
        confirms the vendor's no-notification-on-edit behaviour (Build entries 6 and 7).
      - **A hard deadline on the vendor call, on no wall clock.** Every `fill` claim returns
-       `notify.send_window` (default 30 seconds, shorter than the lease) as a duration, and
+       `notify.send_window` (default **2 seconds**, shorter than the lease) as a duration, and
        the dispatcher measures it on its **monotonic clock from the moment it issued the
        claim request**, which precedes the claim transaction in real time: it does not begin
        the vendor call once `send_window` has elapsed since that moment, aborts any vendor
        call not answered within `notify.call_timeout` (default 15 seconds, also monotonic,
        from the call's start), and reports the attempt abandoned (`retryable`), so the row is
        claimed again and rechecked; a slow request or response only shortens its window.
+       **A `fill` claim is the access check made just before the call, not a reservation
+       taken ahead of it.** The dispatcher claims a `fill` row only when an adapter worker is
+       free to begin that vendor call at once, one row per claim (never a batch of fills
+       queued behind each other), so the API's locked eligibility check of the claim (the
+       recipient's membership and project scope, the binding, the preference and the
+       channel's `one_tap`, below) is at most `send_window` (2 seconds by default) older
+       than the moment the call begins; a worker that cannot begin within it abandons the
+       attempt, and the next claim checks access again. A revocation that commits before a
+       fill's claim closes it `ineligible`; one that commits after can only meet a call
+       that was cleared by the API at most `send_window` earlier, the same position as a
+       message already on the wire when the change is made.
        **No bound of this record is a wall-clock reading, the dispatcher's or the
        database's:** neither the fill's deadline nor the time the edit that must follow it
        may begin is stored or compared as a timestamp, so a dispatcher or database clock that
@@ -5042,7 +5053,15 @@ together, as definition keys with these defaults, before the other preventions.
        the transaction that records `overran`, treats it as a fill landing now: for every
        content-removal row already written for the delivery ((2).5 below) it writes a new
        trailing row of the same edit, so a removal that the late fill may have overtaken is
-       applied again after it. What no check can see is a host or virtual machine whose
+       applied again after it. **An `overran` report is never dropped:** the API accepts it
+       for the attempt's claim whatever has happened to the row since (its lease lapsed, it
+       was claimed again, closed `ineligible` or its delivery redacted), since the late
+       landing is a fact about the vendor, not about the row; the dispatcher keeps an
+       unrecorded `overran` in memory and retries it, claims nothing while one is
+       unrecorded (it reports itself not ready), and on shutdown waits for it to be
+       recorded before it exits. What is left is a process killed outright between a late
+       landing and that report, after a pause no clock of the host counted (below); the
+       record accepts it, as it accepts the pause. What no check can see is a host or virtual machine whose
        clock does not advance while it is paused and is not corrected on resume; the
        dispatcher is deployed only where the guest clock catches up on resume (a Kubernetes
        pod is never suspended; a VM live migration under `kvmclock` resumes with
@@ -5208,8 +5227,8 @@ together, as definition keys with these defaults, before the other preventions.
      **The residual, recorded:** on Slack and Telegram, a member who loses access may read a
      message filled before the change, or filled after it by a `fill` **claimed** before it
      (the claim committed first under the guard rows' share locks, so the sweep found it
-     claimed; its vendor call may begin up to `send_window` after the claim and land up to
-     `fill_hold` after it), until its `redact` edit is applied, which is one claim cycle for
+     claimed; its vendor call may begin up to `send_window`, 2 seconds by default, after
+     that access check and land up to `fill_hold` after it), until its `redact` edit is applied, which is one claim cycle for
      a reported fill and at most `fill_hold` after the redaction is written for any attempt
      that may still land, retried with backoff up to `notify.redact_deadline`. No `fill`
      claimed after the change commits carries content (its locked re-read closes it
@@ -5229,8 +5248,12 @@ together, as definition keys with these defaults, before the other preventions.
      and Telegram offer no idempotency key or bot-side search to find it again); content-free
      messages on Slack and Telegram for good (a one-tap answer to a question the presser
      cannot read is a blind answer); a dispatcher-side access re-check before the vendor
-     call (narrows the window without closing it, and the dispatcher is not the authority
-     on access; `send_window` is a bound on time, not an access decision); a fill deadline
+     call (the dispatcher is not the authority on access, and the API's check made at the
+     claim is already at most `send_window` before the call begins; a second round trip
+     would move the check later by one network round trip and leave the same form of
+     window between it and the call); a `send_window` of tens of seconds with fills
+     claimed in batches ahead of free workers (the access check could then be half a
+     minute older than the call that discloses the content); a fill deadline
      stored as a database timestamp and compared with the dispatcher's wall clock (a
      dispatcher clock behind the database's would begin a vendor call after that deadline
      and land a fill after the trailing redaction; NTP alone bounds the offset only by operations' discipline, and a stepped
@@ -5261,7 +5284,9 @@ together, as definition keys with these defaults, before the other preventions.
        question; its claim and the access change serialize on the guard rows ((2).5), so a
        fill claimed after the change is closed `ineligible`, and one claimed before it is
        removed by the sweep's trailing `redact`, which waits that fill's `fill_hold` and
-       lands after it (the residual of (2).5). Tests: Build entry 3 (a `redact` due after
+       lands after it (the residual of (2).5). The fill's claim is that access check, taken
+       one row at a time when a worker can call at once, so the call begins at most
+       `send_window` (2 seconds by default) after access was last confirmed. Tests: Build entry 3 (a `redact` due after
        an in-flight fill is applied after it) and Build entry 4 (claim and revocation
        ordering).
      - *The vendor accepts a Slack or Telegram message but its outcome (and so its
@@ -5283,8 +5308,11 @@ together, as definition keys with these defaults, before the other preventions.
        removed fill.* Every elapsed-time bound is read on `CLOCK_BOOTTIME`, which counts
        suspension, never `CLOCK_MONOTONIC`; the clock is read again when the call returns
        and an attempt past `send_window` plus `call_timeout` is reported `overran`, which
-       writes a new trailing removal after it ((2).5). Test: Build entry 3 (the fake boot
-       clock moved on and the fake `CLOCK_MONOTONIC` not: the fill is never sent).
+       writes a new trailing removal after it ((2).5), a report the dispatcher retries until
+       it is recorded, claiming nothing meanwhile, and the API records for the claim
+       whatever has become of the row. Tests: Build entry 3 (the fake boot clock moved on
+       and the fake `CLOCK_MONOTONIC` not: the fill is never sent; an `overran` refused at
+       first is retried and recorded for a row closed since).
      - *A deployer's table maps a one-tap answer name to a destructive transition.* The
        one-tap class is a set of transitions in the item's pinned table, not of answer
        names; a tap or a stale session carries a `bound` of the one-tap pairs that table
@@ -5546,7 +5574,20 @@ together, as definition keys with these defaults, before the other preventions.
      flag on the transition (the table's author, a project admin, would then decide what
      skips step-up, and a table adopted without a fresh second factor could mark
      `withdraw` one-tap); a structural rule alone ("any non-terminal target") (it admits
-     `recheck → merging`, a gate override with a non-terminal target). And because an
+     `recheck → merging`, a gate override with a non-terminal target).
+     **The rule keys main's rules level 9 put in the table** ("Amended 2026-12-06: rules
+     level 9, every path rule of `item.py` a table key": `review`, `probe`, `history`,
+     `progress`, `slot = "release"`, and on a decision state `not-by-table` and
+     `always-person`) do not change what a tap can do. A one-tap pair is checked against
+     the decision state's `next` in the pinned table, and those keys choose no answer's
+     target: they decide what an owner is handed, what blocks a verify round and whether
+     the table may answer a decision itself, for every route into the state alike, so a
+     table that loosens them (an empty `review.blocking`, a decision state without
+     `always-person`) loosens the state for a console answer and an owner's outcome as much
+     as for a tap, and is itself an adoption under a fresh second factor (below). Until
+     the second step of that amendment, the registry adopts a level 9 table only with the
+     image's rule values, so these keys cannot yet differ from the shipped ones at all.
+     And because an
      adopted table or decision policy decides what each answer does, **adopting either
      through the registry (SY-DEC-040's `adoptDefinitionVersion` and the console's Settings > Workflows page) is a
      gate-override-class operation**: it needs a fresh second factor ((4).5), like the
@@ -5807,7 +5848,7 @@ together, as definition keys with these defaults, before the other preventions.
      claim can at worst let a closed-question notice through. A `redact` or `strip` row, or a closing edit of a delivery that may hold content
      ((2).5), is the exception: it is handed out (a trailing row with its `fill_hold`) whatever the recipient's
      membership and binding, and whether or not its channel is draining, since it only
-     removes content (a `fill` row is checked as a `send` row, above). Every `fill` claim carries `send_window` as a duration ((2).5), and the
+     removes content (a `fill` row is checked as a `send` row, above). A `fill` row is claimed one at a time and only when a worker can begin its call at once, and every `fill` claim carries `send_window` (default 2 seconds) as a duration ((2).5), and the
      dispatcher never begins a vendor call once it has elapsed on its monotonic clock
      since the claim request; an item `send` claim carries no
      item content, so it needs none. A retry, after a failure
@@ -6364,8 +6405,14 @@ a build entry settles is listed as its open points; this record does not settle 
    naming it; a dispatcher whose lists name neither a channel the fake API records
    `enabled` with nothing filled refuses to start too, and a reload dropping such a channel
    is refused with the adapter kept; with the fake boot clock moved on and the fake
-   `CLOCK_MONOTONIC` not (a host suspend), a claimed `fill` is never sent; a fill call the
-   fake holds past `send_window` plus `call_timeout` is reported `overran`; a fill claimed
+   `CLOCK_MONOTONIC` not (a host suspend), a claimed `fill` is never sent; the dispatcher
+   claims a `fill` row only with an adapter worker free and one row per claim, and a fill
+   whose worker cannot begin within the claim's 2 s `send_window` is abandoned, its next
+   claim after a revocation closed `ineligible`; a fill call the
+   fake holds past `send_window` plus `call_timeout` is reported `overran`, and an
+   `overran` the fake API refuses at first is retried until recorded, the dispatcher
+   claiming nothing and reporting not ready meanwhile, and recorded for a claim whose row
+   has since been closed `ineligible`, writing the new trailing `redact`; a fill claimed
    with the claim's `send_window` and `call_timeout` and the dispatcher's configuration
    then reloaded with other values still runs on the claim's). **Content-removal edits** (`redact`, `strip`, and a closing edit of a delivery that
    may hold content) are claimed at once (a trailing row then held `fill_hold`), retried
@@ -6421,7 +6468,8 @@ a build entry settles is listed as its open points; this record does not settle 
    `inbound` and `edit` whose `one_tap` is true writing a **`fill` `edit` row**, the only
    claim that carries the item's title, reason and question, claimed only with the
    channel's current `one_tap` true and no `redact`, `strip` or closing edit of its
-   delivery, and **carrying `send_window` as a duration** (`notify.send_window`, default 30 s, a
+   delivery, claimed one row at a time and only when an adapter worker can begin its call
+   at once, and **carrying `send_window` as a duration** (`notify.send_window`, default 2 s, a
    new setting; `notify.call_timeout`, default 15 s, `notify.vendor_settle`, default 60 s,
    and `notify.settle_margin`, default 30 s, also new, `vendor_settle` refused at start
    unless it is at least `call_timeout` plus `settle_margin`), no fill or edit bound
@@ -6629,6 +6677,8 @@ a build entry settles is listed as its open points; this record does not settle 
    `spec/PERMISSIONS.md`, the SSE keep-alive and filter parameters, the `edit` attempt
    bound, the data file's syntax for an answer-to-transition pair, whether a workspace may
    add pairs for its own renamed states (default deny keeps them `console` until it does),
+   whether the registry's second rules-level-9 step (project rule values) should show the
+   adopting admin which one-tap pairs the table's rule keys make reach a release slot,
    and how the console's Settings > Workflows page shows which answers of a table are
    one-tap.
 5. **`sy-notify-email`**: *SMTP channel adapter.* **Spec amendments:** address = verified
