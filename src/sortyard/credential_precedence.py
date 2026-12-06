@@ -546,14 +546,22 @@ def _slot_held(
     slot: str,
     secrets: CredentialStore,
 ) -> Credential | None:
-    """The credential registered at ``slot``, locked; refused when it is another's, or when a
-    personal slot nothing is registered at holds a value stored outside the registry."""
+    """The credential registered at ``slot``, locked; refused when it is another's, when a
+    personal slot nothing is registered at holds a value stored outside the registry, or when a
+    shared slot nothing is registered at was last written by another workspace (a value stored
+    before the registry, migration 0019: `unregistered_foreign`), which is that workspace's."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
     before = get_credential(conn, slot, lock=True)
     if before is not None and (before.workspace_id, before.scope, before.owner_id) != (
         actor.workspace_id,
         scope,
         owner,
+    ):
+        raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
+    if (
+        before is None
+        and scope == WORKSPACE
+        and unregistered_foreign(conn, actor.workspace_id, [slot])
     ):
         raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
     store_kind, _, stored_name = slot.rpartition("/")

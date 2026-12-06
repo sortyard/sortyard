@@ -1489,3 +1489,43 @@ def test_a_value_stored_before_the_registry_is_the_workspace_that_wrote_it(
     assert cp.foreign_slots(conn, WS) == {theirs, signed}
     # The workspace that wrote it adopts it in turn, with no record against it.
     assert cp.sync_shared(conn, OTHER_WS, secrets) == sorted([signed, theirs])  # type: ignore[arg-type]
+
+
+# --- the fixes of the tenth review of this entry ------------------------------------------
+
+
+@requires_postgres
+def test_the_shared_setter_never_writes_over_a_value_another_workspace_stored_before(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A value stored before the registry that another workspace last wrote (the record of
+    its write) is that workspace's: `set_credential` refuses a shared write there, as it does
+    one at a registered slot of another's, and the value is left as it was. One this workspace
+    wrote, or that nothing says another did, is the workspace's to rotate."""
+    from sortyard.api.store import audit
+
+    owen = join(conn, "owen", "owner")
+    join(conn, "olga", "owner", OTHER_WS)
+    theirs, ours = "byok/anthropic/theirs", "byok/anthropic/ours"
+    audit(conn, OTHER_WS, SYSTEM, "create", "credential", theirs, None, None)
+    audit(conn, WS, SYSTEM, "create", "credential", ours, None, None)
+    secrets = FakeSecrets()
+    for slot in (theirs, ours):
+        secrets.put(slot, {"ANTHROPIC_API_KEY": b"before"})
+    with refused("credential_slot"):
+        put(
+            conn,
+            owen,
+            scope="workspace",
+            provider="claude",
+            kind="key",
+            name="theirs",
+            secrets=secrets,
+        )
+    assert secrets.values[theirs] == {"ANTHROPIC_API_KEY": b"before"}
+    assert cp.get_credential(conn, theirs) is None
+    made, _ = put(
+        conn, owen, scope="workspace", provider="claude", kind="key", name="ours", secrets=secrets
+    )
+    assert (made.workspace_id, made.scope) == (WS, "workspace")
+    assert secrets.values[ours] != {"ANTHROPIC_API_KEY": b"before"}
