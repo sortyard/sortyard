@@ -691,6 +691,8 @@ class AttestedOutput:
         self._theirs.close()
 
     def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self.flush()  # what was copied is ours to pass on, however the run ended
         self._theirs.close()
         self._ours.close()
 
@@ -727,7 +729,7 @@ class AttestedOutput:
                     break  # what was queued is gone: not ours to wait for
                 continue
             if not data:
-                break  # every holder closed it: nothing more can come
+                break  # every holder closed it: nothing more can come (its exit: `_exited`)
             writer = [
                 struct.unpack("i", body[:4])[0]
                 for level, kind, body in extra
@@ -738,9 +740,13 @@ class AttestedOutput:
             if writer == [child.pid]:
                 answer = (answer + data)[-self._limit :]
             left -= len(data) if left > 0 else 0
+        return answer
+
+    def flush(self) -> None:
+        """Flush our copy of the command's output: after its exit's time is taken (`_exited`),
+        so a slow reader of ours never counts in the command's own run."""
         if self._echo is not None:
             self._echo.flush()
-        return answer
 
 
 def _left(until: float | None) -> float | None:
@@ -765,7 +771,8 @@ def _run(
     stay's usage is read from it; no verdict or stuck line is, `_report`), and its status is
     `LIMIT_STATUS` only when it exited 124 itself (its work kept, its checks passed); else its
     own, marked as stopped. The monotonic time it exited (when its exit was seen, before its
-    queued output was read and ours flushed; else when it was reaped) is appended to `exits`."""
+    queued output was read and ours flushed; else when it was reaped, a command that closed its
+    output before it exited waited for first) is appended to `exits`; ours is flushed after."""
     until = None if limit is None else time.monotonic() + limit
     answer = b""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
@@ -779,10 +786,12 @@ def _run(
                 answer = error.output
             code, more = _stop(child, output, grace)
             _exited(output, exits)
+            output.flush()
             answer = (answer + more)[-output.limit :]
             status = LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
             return status, answer.decode(errors="replace")
         _exited(output, exits)
+        output.flush()
     return str(child.returncode), answer.decode(errors="replace")
 
 
