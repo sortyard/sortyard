@@ -790,12 +790,12 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
         </span>
       ) : null}
       {reason !== "" ? (
-        <span className="break-words text-xs text-amber-900">
+        <span className="break-words text-xs text-amber-900 dark:text-amber-200">
           Reason: <InertText value={reason} />
         </span>
       ) : null}
       {blockers.length > 0 ? (
-        <span className="break-words text-xs text-red-700">
+        <span className="break-words text-xs text-red-700 dark:text-red-300">
           Blocked by:{" "}
           {blockers.map((b, i) => (
             <span key={i}>

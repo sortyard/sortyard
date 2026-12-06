@@ -75,6 +75,15 @@ describe("Board", () => {
     );
   });
 
+  test("the saved item route /items/{item_id} links each card, literal or bound", () => {
+    const want = items.map((i) => `#/items/${i.id}`).sort();
+    const c = board({ items, group_by: "state", route: "/items/{item_id}", id_param: "item_id" });
+    expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href")).sort()).toEqual(want);
+    cleanup();
+    const b = board({ items, group_by: "state", route: { "@path": "/r" }, id_param: "item_id" }, { r: "/items/{item_id}" });
+    expect(Array.from(b.querySelectorAll("a")).map((a) => a.getAttribute("href")).sort()).toEqual(want);
+  });
+
   test("id_param defaults to the template's one placeholder; an id with a slash is one encoded segment", () => {
     const c = board({ items: [{ ...items[0], id: "group/ITEM-1" }], group_by: "state", route: "/items/{id}" });
     expect(c.querySelector("a")?.getAttribute("href")).toBe("#/items/group%2FITEM-1");

@@ -415,7 +415,7 @@
   {
    "valid": true,
    "component": {
-    "id": "\u00e9",
+    "id": "é",
     "component": "Text",
     "text": "x"
    }
@@ -452,7 +452,7 @@
     "id": "root",
     "component": "Column",
     "children": [
-     "\u00e9"
+     "é"
     ]
    }
   },
@@ -901,6 +901,26 @@
     "items": [],
     "group_by": "state",
     "id_param": "bad-name"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [],
+    "group_by": "state",
+    "route": "/items/{item_id}",
+    "id_param": "item_id"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/items/{item_id}"
    }
   }
  ]

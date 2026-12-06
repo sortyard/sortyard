@@ -1417,10 +1417,11 @@
      "type": "object"
     },
     "Route": {
-     "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and the item destination `/items/{id}` a Board links to).",
+     "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and the item destination a Board links to: `/items/{id}`, or `/items/{item_id}` as a saved view's route names it).",
      "enum": [
       "/overview",
       "/items/{id}",
+      "/items/{item_id}",
       "/settings"
      ]
     },
