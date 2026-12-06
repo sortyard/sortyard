@@ -1590,13 +1590,14 @@ def _verified(
 def _verify_evidence(evidence: Sequence[Any], result: Mapping[str, Any]) -> dict[str, Any]:
     """A redacted verify answer's `evidence` as its result carries it, beside `result` within
     `RESULT_BUDGET` (the findings keep their room): each entry masked, without NUL or lone
-    surrogate and cut to `TEXT_LIMIT` characters as an approve's is; entries that do not fit
-    are counted in `evidence_dropped`, and the last one kept is cut until it fits."""
-    said = [
-        _no_surrogates(masked(str(entry).replace("\x00", "")).strip()[:TEXT_LIMIT])
-        for entry in evidence
-    ]
-    kept: dict[str, Any] = {"evidence": [], REDACTED: True}
+    surrogate, as the answer's redaction kept it (`_as_kept`, searched across adjacent entries
+    as so kept): no entry is cut shorter before it is placed, for entries cut after that search
+    could stand next to each other as a secret it never saw. Entries that do not fit are counted
+    in `evidence_dropped`, and only the last one kept is cut to fit (nothing follows it), which
+    is counted in `cut`."""
+    said = [_as_kept(_no_surrogates(masked(str(entry).replace("\x00", "")))) for entry in evidence]
+    # `cut` is held while the room is measured, so counting a cut never overruns the budget.
+    kept: dict[str, Any] = {"evidence": [], REDACTED: True, "cut": 1}
     if said:
         kept["evidence_dropped"] = len(said)
     used = len(json.dumps({**result, **kept}).encode())
@@ -1612,6 +1613,9 @@ def _verify_evidence(evidence: Sequence[Any], result: Mapping[str, Any]) -> dict
         used += len(json.dumps(cut).encode()) + 2
         if cut != entry:
             break
+    last = len(kept["evidence"]) - 1
+    if last < 0 or kept["evidence"][last] == said[last]:
+        kept.pop("cut")  # the last entry kept is whole
     if not kept.get("evidence_dropped"):
         kept.pop("evidence_dropped", None)
     kept.pop(REDACTED)

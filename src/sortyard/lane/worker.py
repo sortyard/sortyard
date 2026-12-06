@@ -558,7 +558,10 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
             # An older image's (unmarked) new findings are never kept as it said them: the
             # stay keeps their outline, how many there were and the blocking ones apart by
             # kind (`_outlined`), so a blocking one still blocks. No verdict is kept from it.
-            detail["new"] = _marked(detail["new"], result)
+            # Its keys are kept apart from the recorded ones, which a key it shared would name
+            # as not fixed (the kernel's `_verified`) and so reopen.
+            taken = [f.get("key") for f in pin.get("recorded") or [] if isinstance(f, Mapping)]
+            detail["new"] = _marked(detail["new"], result, taken)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
             found = found if isinstance(found, list) else []
@@ -598,12 +601,13 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 KEY_WITHHELD = "withheld (its worker redacted nothing)"
 
 
-def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
+def _marked(findings: list[Any], result: Mapping[str, Any], taken: Sequence[Any] = ()) -> list[Any]:
     """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
     gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
-    which names the recorded findings, names only those a redacting worker gave."""
+    which names the recorded findings, names only those a redacting worker gave. An outline's
+    keys are none of `taken` (`_outlined`)."""
     if result.get(REDACTED) is not True:
-        return _outlined(findings)
+        return _outlined(findings, taken)
     return [{**f, REDACTED: True} if isinstance(f, Mapping) else f for f in findings]
 
 
@@ -631,10 +635,23 @@ def _counted(found: Mapping[str, Any]) -> int:
     return 1
 
 
-def _outlined(findings: list[Any]) -> list[Any]:
+def _unclaimed(key: str, taken: set[Any]) -> str:
+    """`key`, or `key` with the first "-2", "-3"... suffix that makes it none of `taken`."""
+    n, made = 1, key
+    while made in taken:
+        n += 1
+        made = f"{key}-{n}"
+    taken.add(made)
+    return made
+
+
+def _outlined(findings: list[Any], taken: Sequence[Any] = ()) -> list[Any]:
     """An unmarked result's findings as a stay keeps them: how many there were, the blocking
     ones (with the first one's kind) apart from the others, never a key or text the agent wrote
-    (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`)."""
+    (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`). Its keys
+    are none of `taken` (a verify round's recorded keys): a new finding that shared one would
+    be read as naming that recorded finding not fixed, and reopen it."""
+    claimed = set(taken)
     found = [f for f in findings if isinstance(f, Mapping)]
     blocking = [f for f in found if f.get("kind") in BLOCKING_KINDS]
     ordinary = sum(_counted(f) for f in found if f not in blocking)
@@ -642,7 +659,7 @@ def _outlined(findings: list[Any]) -> list[Any]:
     if blocking:
         outline.append(
             {
-                "key": OUTLINE_BLOCKING_KEY,
+                "key": _unclaimed(OUTLINE_BLOCKING_KEY, claimed),
                 "text": OUTLINE_TEXT.format(n=sum(_counted(f) for f in blocking)),
                 "kind": blocking[0]["kind"],
                 REDACTED: False,
@@ -650,7 +667,11 @@ def _outlined(findings: list[Any]) -> list[Any]:
         )
     if ordinary:
         outline.append(
-            {"key": OUTLINE_KEY, "text": OUTLINE_TEXT.format(n=ordinary), REDACTED: False}
+            {
+                "key": _unclaimed(OUTLINE_KEY, claimed),
+                "text": OUTLINE_TEXT.format(n=ordinary),
+                REDACTED: False,
+            }
         )
     return outline
 

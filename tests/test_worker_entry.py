@@ -3911,3 +3911,24 @@ def test_a_verdict_entry_within_the_items_bound_is_kept_whole_and_a_longer_one_c
         answer = json.dumps({"verdict": "findings", "findings": [{"key": "k", "text": text}]})
         found = entry._verdict(answer, "h", None, True)
         assert len(found["findings"][0]["text"]) == size and found.get("cut") == cut
+
+
+def test_a_verify_rounds_evidence_is_cut_only_where_the_result_ends_and_the_cut_is_counted() -> (
+    None
+):
+    """A verify answer's evidence is searched for secrets across adjacent entries as the item
+    keeps them (`_as_kept`); entries are not cut shorter after that, where two cut ends could
+    stand next to each other as a secret the search never saw. Only the last entry kept is cut
+    to fit the result, with nothing after it, and that cut is counted."""
+    evidence = ["a" * 1200, "b" * 1200, "c" * 1500]
+    result = entry._verdict(
+        verify_answer({"k": True}, [], evidence=evidence), "f" * 64, ["k"], True
+    )
+    assert result["evidence"][:2] == evidence[:2]
+    assert evidence[2].startswith(result["evidence"][2]) and result["evidence"][2] != evidence[2]
+    assert result["cut"] == 1 and "evidence_dropped" not in result
+    assert len(json.dumps(result).encode()) <= entry.RESULT_BUDGET
+    whole = entry._verdict(
+        verify_answer({"k": True}, [], evidence=evidence[:2]), "f" * 64, ["k"], True
+    )
+    assert whole["evidence"] == evidence[:2] and "cut" not in whole

@@ -676,6 +676,12 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
         },
         {"key": "withheld", "text": worker.OUTLINE_TEXT.format(n=1), "redacted": False},
     ]
+    # An unmarked verify round's outline takes no recorded finding's key: one that shared it
+    # would be read by the workflow as naming that finding not fixed, and reopen it.
+    taken = {"head": HEAD, "recorded": [{"key": "withheld-blocking"}, {"key": "withheld"}]}
+    unmarked = result("approved", fixed="11", new=leaky, noticed_dropped=0)
+    new = outcome_of("reviewing", unmarked, 0.0, taken)["detail"]["new"]  # type: ignore[index]
+    assert [found["key"] for found in new] == ["withheld-blocking-2", "withheld-2"]
     # A verify round's report carries no verdict of its own: its findings are judged there.
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
