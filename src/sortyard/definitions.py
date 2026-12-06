@@ -27,7 +27,7 @@ import os
 import pathlib
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,16 +36,22 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import item, policy, states
+from sortyard.kernel import policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 KINDS = (STATE_TABLE, DECISION_POLICY)
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
-#: The rules levels the running workflow interprets that a table may be adopted at: 8, whose
-#: rules are partly in code, and 9, whose rules are all in the table (SY-DEC-040, amended).
-LEVELS = (8, states.RULES_IN_TABLE)
+#: The rules levels a table may be adopted at. The workflow reads level 9 too (every path rule a
+#: table key), but this release neither ships nor stores it: the release before it reads only
+#: level 8, and a stored or pinned level 9 table would stop admission and replay there after a
+#: rollback. The release after this one, once this one is the rollback floor, ships level 9 and
+#: adds it here (SY-DEC-040, amended).
+LEVELS = (8,)
+#: The rules levels a stored table is admitted from: every level the workflow reads, so that this
+#: release admits from what the next one stores if it is rolled back to.
+READ = (8, states.RULES_IN_TABLE)
 #: What the first slice's definitions are of: the delivery item (spec/workflow.schema.json).
 NAME = "item"
 #: The ledger and audit object kind of an adoption.
@@ -103,7 +109,7 @@ def _policy_record(loaded: policy.Policy) -> dict[str, Any]:
     return policy.to_record(loaded)
 
 
-def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of a state table's text, and its record when there is none.
 
     The loader stops at the first rule it finds broken; the slice's own rules below are all
@@ -119,10 +125,15 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         record = states.to_record(states.load(text))
     image = _image_table()
     level = raw.get("version")
-    if level not in LEVELS:
+    if level == states.RULES_IN_TABLE and level not in levels:
+        errors.append(
+            f"version: rules level {level} is read by this release but not yet adopted; it can be "
+            "stored once no release that reads only level 8 can be rolled back to"
+        )
+    elif level not in levels:
         errors.append(
             f"version: the table states rules level {level!r}; the running workflow "
-            f"interprets levels {list(LEVELS)}"
+            f"interprets levels {list(levels)}"
         )
     body = raw.get("states")
     body = body if isinstance(body, Mapping) else {}
@@ -206,27 +217,15 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
                     f"state {name!r}: the running workflow reports {verdict!r} from a "
                     "verify round; next must handle it"
                 )
-    # The rule keys of level 9 take values of their own only once no release that reads them as
-    # version 8 can be rolled back to: an item started on a table whose rules differ would not
-    # replay there (the follower's rollback check). Until then a level 9 table keeps the image
-    # table's rules; its states, limits, defaults and transitions are the project's.
-    if record is not None and level == states.RULES_IN_TABLE:
-        mine, shipped = item.rules_of(states.from_record(record)), item.rules_of(image)
-        if mine != shipped:
-            differ = [
-                f.name for f in fields(mine) if getattr(mine, f.name) != getattr(shipped, f.name)
-            ]
-            errors.append(
-                f"rules: {', '.join(differ)} differ from the image table's; a level 9 table keeps "
-                "its rule keys as shipped until no release that reads them as version 8 can be "
-                "rolled back to"
-            )
     return errors, (record if not errors else None)
 
 
-def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
+def check(
+    kind: str, text: str, levels: tuple[int, ...] = LEVELS
+) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of `text` as a definition of `kind`, and its checked record when it
-    breaks none."""
+    breaks none. `levels` are the state-table rules levels accepted: those a table may be adopted
+    at, or, for a stored table checked again at admission, `READ`."""
     if kind not in KINDS:
         raise ValueError(f"kind is one of {list(KINDS)}")
     if not isinstance(text, str) or not text.strip():
@@ -234,7 +233,7 @@ def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
     if "\x00" in text:
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
-        found, record = _table_errors(text)
+        found, record = _table_errors(text, levels)
     else:
         found = policy.errors(text)
         record = None if found else _policy_record(policy.load(text))

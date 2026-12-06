@@ -262,7 +262,7 @@ def test_the_shipped_table_declares_every_section_3_1_state_and_no_blocked_state
         "decision",
         "unanswered",
     )
-    assert table.version == 9
+    assert table.version == 8  # level 9 ships in the next release (SY-DEC-040)
     assert [state.kind for state in table.states.values()] == [
         *["queue", "work", "work", "work", "work", "work", "work", "need", "decision", "need"],
         *["terminal", "terminal"],
