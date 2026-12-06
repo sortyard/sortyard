@@ -400,7 +400,7 @@ the same image), and give the agent's command line in `kernel.worker.agents`. Th
 in the item's clone with the brief on standard input, and never holds the GitHub token.
 `replica/worker/` is a complete example with a scripted agent.
 
-**Install the kernel before or with the worker image** (SY-DEC-042): move the pin of both in
+**Install the kernel before or with the worker image** (SY-DEC-043): move the pin of both in
 one change, never the worker image alone. A newer worker under an older kernel keeps a review's
 findings as a summary only (the verdict's outline and how many findings there were, never their
 text), so the fixer and the chain view lose them.
