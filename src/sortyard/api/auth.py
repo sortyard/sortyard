@@ -12,13 +12,16 @@ A token belongs to one RoleBinding of one workspace and is stored only as its SH
   holds a transaction lock on the service account itself (not just the binding), so two
   overlapping issuances through different bindings of one account cannot both pass the check.
   A project-scoped admin issues only tokens confined to its own project.
-- **Operator tokens** — the interim operator credential until OIDC sessions land
+- **Sessions** — a person signed in through the auth adapter (``sortyard.api.signin``) holds a
+  ``sys_`` session token (a cookie in the console): `authenticate_session` reads the member as
+  stored now and maps its workspace role to a §7 role (`SESSION_ROLES`).
+- **Operator tokens** — the operator credential for machines and break-glass
   (``sortyard-api --issue-operator-token <role-binding>``). The role is always the binding's
   current role (admin, operator, viewer or filer); changing or deleting the binding takes
   effect on the next request. No token is issued for a disabled operator, and an operator's
   token is refused while the operator is disabled. A ``filer`` token (it files backlog entries
-  and reads) renews itself (``renewSession``): a fresh token of the same binding, the
-  presented one revoked.
+  and reads) renews itself (``renewSession``): a fresh token of the same binding; the
+  presented one is not revoked and stays valid until its own expiry (SY-DEC-035).
 
 A binding whose scope is a project names that project (``scope.ref``; the RoleBinding schema
 refuses one without it at creation). One stored without it, from before that rule or written
@@ -38,6 +41,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
+from sortyard import principals
 from sortyard.api import permissions, store
 from sortyard.api.store import ApiError, Conn, Doc
 
@@ -190,9 +194,11 @@ def issue_operator_token(
 def renew_filer_token(
     conn: Conn, principal: Principal, ttl_seconds: int = DEFAULT_TTL_SECONDS
 ) -> Issued:
-    """renewSession: a filer token for a fresh one of the same role binding, and the presented
-    token revoked in the same transaction (the caller's), both written to the AuditLog and the
-    ledger. Refused (401) when the token was revoked or expired meanwhile, or its binding is
+    """renewSession: a filer token for a fresh one of the same role binding, written to the
+    AuditLog and the ledger. The presented token is NOT revoked: one token is shared through
+    the credential store and copies of it are held by more than one holder, so revoking it
+    here would strand the others — it stays valid until its own expiry (SY-DEC-035).
+    Refused (401) when the token was revoked or expired meanwhile, or its binding is
     gone or disabled; the lifetime is the one --issue-operator-token gives by default, capped
     at the server's."""
     refused = ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated")
@@ -245,9 +251,9 @@ def renew_filer_token(
     ).fetchone()
     if token is None or not token[0]:
         raise refused
-    conn.execute(
-        "UPDATE sortyard.api_token SET revoked_at = now() WHERE id = %s", [principal.token_id]
-    )
+    # SY-DEC-035: no revocation here. The presented token keeps working until its own
+    # expires_at; a token revoked outright, an expired one, a disabled operator or a deleted
+    # binding is still refused at once, by authenticate() on every request.
     issued = _store_token(conn, binding, "filer", min(OPERATOR_TTL_SECONDS, ttl_seconds))
     summary = {k: v for k, v in issued.body().items() if k != "token"}
     store.record(
@@ -402,9 +408,45 @@ def _stage_run_project(conn: Conn, workspace_id: str, stage_run_id: str) -> str 
     return None if row is None else row[0]
 
 
+#: The kernel role a signed-in person's workspace role acts with on the §7 matrix, until the
+#: session cutover (SY-DEC-028 build entry 8) gives sessions their own checks: an owner or admin
+#: acts as ``admin``, ``role=member`` as ``operator`` (starts and changes work, no
+#: administration), a viewer as ``viewer``. The member's project scope confines it as a
+#: project-scoped RoleBinding does (SY-DEC-021).
+SESSION_ROLES = {
+    principals.OWNER: "admin",
+    principals.ADMIN: "admin",
+    principals.MEMBER: "operator",
+    principals.VIEWER: "viewer",
+}
+
+
+def authenticate_session(conn: Conn, token: str) -> Principal | None:
+    """The person behind a session token (browser sign-in, `sortyard.api.signin`), as a
+    caller of the §7 matrix; None when the session is unknown, expired, revoked, or its
+    principal is no longer a member. The role is read at each request, never cached."""
+    found = principals.live_session(conn, token)
+    if found is None:
+        return None
+    member = found.member
+    role = SESSION_ROLES.get(member.role)
+    if role is None:
+        return None
+    return Principal(
+        actor={"kind": "operator", "id": member.principal_id},
+        role=role,
+        workspace_id=member.workspace_id,
+        project_id=member.project_scope,
+        token_id=found.id,
+        expires_at=found.expires_at,
+    )
+
+
 def authenticate(conn: Conn, token: str) -> Principal | None:
-    """The principal behind a bearer token; None when unknown, expired, revoked, or its
-    binding no longer grants it."""
+    """The principal behind a bearer token or a session token; None when unknown, expired,
+    revoked, or its binding (membership) no longer grants it."""
+    if token.startswith(principals.SESSION_PREFIX):
+        return authenticate_session(conn, token)
     row: Any = conn.execute(
         "SELECT t.id, t.workspace_id, t.principal, t.role, t.project_id, t.stage_run_id,"
         " rb.doc, t.expires_at FROM sortyard.api_token AS t"

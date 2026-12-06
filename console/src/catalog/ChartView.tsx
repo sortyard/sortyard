@@ -48,7 +48,7 @@ function Tick({
     else if (index === visibleTicksCount - 1) anchor = "end";
   }
   return (
-    <text x={x} y={y} dy={dy} textAnchor={anchor} fontSize={12} fill="#64748b">
+    <text x={x} y={y} dy={dy} textAnchor={anchor} fontSize={12} fill="var(--sy-muted-foreground)">
       <InertText value={payload?.value} />
     </text>
   );

@@ -56,10 +56,11 @@ _OPERATIONS = [
     # The token's own workspace, role and scope: outside the workspace path, because the
     # token names its workspace.
     Operation("getSession", "GET", "/v1/session", frozenset(ROLES), None),
-    # A filer token exchanges itself for a fresh one of the same binding (the old one is
-    # revoked in the same transaction). No other role renews: operators sign in again.
+    # A filer token exchanges itself for a fresh one of the same binding; the old one is
+    # not revoked and lives until its own expiry (SY-DEC-035). No other role renews:
+    # operators sign in again.
     Operation("renewSession", "POST", "/v1/session/renew", frozenset({"filer"}), None),
-    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
+    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(
         "listItemProjects",
@@ -83,6 +84,12 @@ _OPERATIONS = [
         "getItemTimeline",
         "GET",
         "/items/{item_id}/timeline",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
+        "listItemRuns",
+        "GET",
+        "/items/{item_id}/runs",
         "admin operator viewer filer conductor grooming-agent",
     ),
     _op(
@@ -118,6 +125,9 @@ _OPERATIONS = [
     # value, and setCredential is admin's alone, like createSecret. removeCredential is admin's,
     # and an operator's for a subscription (byos) only: the handler refuses an operator any
     # other source (SY-DEC-033).
+    # Console views (owner intent I96): the workspace's stored views and the built-in ones.
+    _op("listViews", "GET", "/views", "admin operator viewer"),
+    _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),

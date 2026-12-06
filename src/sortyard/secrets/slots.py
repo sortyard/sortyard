@@ -33,6 +33,42 @@ DEFAULT = "default"
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 
 
+#: The characters a typed name's spaces are made of, here and in the console's
+#: slugifyCredentialName: JavaScript's \s set, spelled out, because Python's \s is a
+#: different set (it has \x85 and lacks \ufeff) and the same typed name must slugify
+#: the same way on both sides.
+_SPACES = " \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
+
+def slugify(name: str) -> str:
+    """The stored form of a credential name a person typed (owner ruling, 2026-12-04).
+
+    A stored name is a slug (NAME above: it is part of a Secret key and of a label name),
+    but a person adding a subscription types a name, not a slug — so the name is normalized
+    instead of refused: lower-cased, spaces and underscores become dashes, any other
+    character is dropped, dashes are collapsed and trimmed, and the result is cut to 40
+    characters on a dash boundary where one is in reach. The empty string when nothing
+    usable remains; the caller refuses then, asking for a name with a letter or a digit.
+
+    A name that already matches NAME is a stored name and comes back unchanged —
+    team--blue stays team--blue: normalizing it would address a different credential.
+    Idempotent.
+    """
+    if NAME.fullmatch(name):
+        return name
+    slug = re.sub(f"[{_SPACES}_]+", "-", name.lower())
+    slug = re.sub(r"[^a-z0-9-]", "", slug)
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if len(slug) > 40:
+        cut = slug[:40]
+        if slug[40] != "-" and "-" in cut:
+            head = cut[: cut.rfind("-")]
+            if head:
+                cut = head
+        slug = cut.rstrip("-")
+    return slug
+
+
 #: kind -> file names it held before (the byos/claude login file, before the token): a write or
 #: removal of a credential clears them, and a read of a credential that has only those says so.
 RETIRED: MappingProxyType[str, tuple[str, ...]] = MappingProxyType(

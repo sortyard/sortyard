@@ -34,9 +34,12 @@ FIRST = ["installation", "workspace"]
 # Tables that hold no §3 object: the API's tokens, the workflow kernel's projection (items,
 # runs and links, typed columns written by the item workflow; migration 0003), and what the
 # lane runtime keeps (specs, lane slots, capability-gap items, probe results; migration 0004),
-# the backlog of entries not yet admitted (migration 0006), the provider configuration per
+# the backlog of entries not yet admitted (migration 0006), saved console views and their
+# version history (migration 0007), the provider configuration per
 # stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
-# and which stored credentials are out of capacity (migration 0014).
+# which stored credentials are out of capacity (migration 0014), each failed check run's
+# read (migration 0016), and principals, their memberships, acting identities, invites and
+# sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -48,10 +51,20 @@ INFRASTRUCTURE = {
     "capability_gap_item",
     "probe_result",
     "backlog_entry",
+    "console_view",
+    "console_view_version",
     "provider_config",
     "sign_in_flow",
     "credential_status",
     "credential_capacity",
+    "check_run_read",
+    "principal",
+    "workspace_member",
+    "acting_identity",
+    "workspace_invite",
+    "principal_session",
+    "browser_sign_in",
+    "owner_claim",
 }
 
 
@@ -352,6 +365,57 @@ def test_streams_are_append_only(db: Database, name: str) -> None:
         f"TRUNCATE sortyard.{name}",
     ):
         assert "append-only" in db.error(statement), statement
+
+
+@requires_postgres
+def test_0007_applies_on_top_of_0006_and_view_history_only_grows(
+    empty_db: Database, tmp_path: pathlib.Path
+) -> None:
+    upto = tmp_path / "migrations"
+    upto.mkdir()
+    shutil.copy(MIGRATIONS / "migrate.sh", upto)
+    for p in migration_files():
+        if p.name < "0007":
+            shutil.copy(p, upto)
+    first = empty_db.migrate(upto)
+    assert first.returncode == 0, first.stderr
+    assert empty_db.value("SELECT to_regclass('sortyard.console_view') IS NULL") == "t"
+    shutil.copy(MIGRATIONS / "0007_console_views.sql", upto)
+    second = empty_db.migrate(upto)
+    assert second.returncode == 0, second.stderr
+    assert "applying 0007_console_views" in second.stdout
+    seed(empty_db)
+    spec = json.dumps({"route": "/board", "a2ui": [], "bindings": []})
+    empty_db.run(
+        "INSERT INTO sortyard.console_view (workspace_id, id, title, route, spec, version,"
+        " created_by) VALUES ('ws-noncelogic', 'board', 'Board', '/board', :'spec'::jsonb, 1,"
+        " '{}');"
+        "INSERT INTO sortyard.console_view_version (workspace_id, view_id, version, title, route,"
+        " spec, written_by) VALUES ('ws-noncelogic', 'board', 1, 'Board', '/board',"
+        " :'spec'::jsonb, '{}')",
+        {"spec": spec},
+    )
+    for statement in (
+        "DELETE FROM sortyard.console_view_version",
+        "UPDATE sortyard.console_view_version SET title = 'x'",
+        "TRUNCATE sortyard.console_view_version",
+    ):
+        assert "append-only" in empty_db.error(statement), statement
+    assert empty_db.value("SELECT count(*) FROM sortyard.console_view_version") == "1"
+    # A view's route column is its spec's route.
+    assert (
+        "check" in empty_db.error("UPDATE sortyard.console_view SET route = '/elsewhere'").lower()
+    )
+    # A spec with no route, or a JSON null one, is refused too (not let through as NULL).
+    for missing in ("spec - 'route'", "jsonb_set(spec, '{route}', 'null')"):
+        refused = empty_db.error(f"UPDATE sortyard.console_view SET spec = {missing}")
+        assert "check" in refused.lower(), missing
+        refused = empty_db.error(
+            "INSERT INTO sortyard.console_view_version (workspace_id, view_id, version, title,"
+            f" route, spec, written_by) SELECT workspace_id, id, 2, title, route, {missing}, '{{}}'"
+            " FROM sortyard.console_view"
+        )
+        assert "check" in refused.lower(), missing
 
 
 @requires_postgres

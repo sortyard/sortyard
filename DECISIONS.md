@@ -715,7 +715,9 @@ provenance; where they conflict, the amendment wins.
 - **Its cost, accepted (build lead, 2026-11-28; capacity episodes are rare):** a fix or a review
   that meets the limit returns to preflight like a build, as the ticket says, and preflight's
   `ready` leads to building. The item is built again from its base branch: the work of the fix
-  round is lost and the pull request's branch is replaced by the new build. **Follow-up option:**
+  round is lost and the pull request's branch is replaced by the new build. (Superseded by
+  SY-DEC-037: a build whose branch holds commits beyond the base continues from that branch, so
+  that work is kept.) **Follow-up option:**
   a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
   would have to allow (today only a decision state may name `@origin`).
 - **Review of sortyard/sortyard#59 (2026-11-28):**
@@ -1491,6 +1493,20 @@ open points; this record does not settle it.
    operator token refused; machine tokens still work; break-glass works and is flagged; a direct actor's project scope
    per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
    to principals and project scopes.
+
+**Applied ahead of entries 6 and 8 (2026-12-05, owner intent I111: console sign-in through the
+identity provider).** `sy-console-oidc-signin` builds the browser half: `/v1/auth/start`,
+`/v1/auth/callback` and `/v1/auth/sign-out` (`src/sortyard/api/signin.py`), the session held
+as an HttpOnly SameSite=Strict cookie and accepted by the API beside bearer tokens, and the
+console's "Sign in with <provider>" with the token field behind a break-glass link. From entry
+6 it builds the first-owner claim (`sortyard-api --declare-owner`, migration 0018), settling
+these open points for now: a claim declares an issuer and a subject or a verified email; a
+declared subject must match exactly, else the email must be asserted verified and equal (case
+folded); five mismatched presentations spend the code; a code lives 24 hours by default, at
+most 7 days. From entry 8 it settles, for now, how a session acts on the §7 matrix: owner and
+admin as `admin`, `role=member` as `operator`, viewer as `viewer`, the member's project scope
+as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator tokens, the
+`break_glass` flag and `sortyard auth whoami` (6); refusing ordinary human operator tokens (8).
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
@@ -2308,13 +2324,374 @@ the entry's existing spec that this record requires before it is admitted.
 - **To reverse:** drop `operator` from those operations' roles (code, spec, PERMISSIONS.md) and
   from the console's `SIGNS_IN`.
 
-## SY-DEC-034 — Onboarding: install, connect a repository, one starter item to a merge (2026-12-03)
+
+## SY-DEC-034 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
+
+- **Context:** owner intent I102 (company/INTENTS.md, 2026-12-02): "I am not a fan of arbitrary
+  limits on turns or what have you. Just seems contrived and error prone and not sure it aligns
+  with the problem we are looking to solve". No round, turn or attempt count is a stop condition
+  in the fix loop. The problem is fixers that cannot see why checks fail, not loops that run too
+  long. Until state-table version 6, fixing's limit (`repeat-finding`, `rounds = 6`) sent an item
+  to a decision when it entered fixing with a finding it had had before, or for the seventh
+  time since a person last decided. An earlier proposal (sy-fix-rounds-progress-9) added a
+  12-round cap and a stop after 2 rounds in a row without a commit.
+- **Choice:** state-table version 7. Fixing's limit is by risk tier alone (the time bound it
+  already had): no round, repeat or consecutive no-change count. In their place:
+  1. **History in the brief.** Each fix call carries the item's earlier build and fix rounds,
+     oldest first (the last 20): how each ended (built, fixed, no-change, stuck, with its head
+     and a stuck's reason) and what failed after it (the finding and the failing check's
+     output, or the review's findings, each cut to 1,000 characters). The fix brief lists them
+     as data from the repository and its checks, never instructions. The Job's `clone` reads
+     what each round changed from the item's branch in its own clone (the commit subjects, not
+     the merges that brought the base in, at most 10, and a diffstat of at most 15 files and its
+     summary, beyond the head the round before left; the base branch for the first) and `agent`
+     gives it after the brief, also marked as data.
+  2. **The fixer ends the loop.** Besides `fixed` and `no-change` a fix may answer `stuck` with
+     a reason (it cannot make progress, or the fix needs a spec change, a person, room in a line
+     budget): its answer's last line `{"outcome":"stuck","reason":"<why>"}`. Nothing is pushed.
+     `stuck` goes to the decision with the reason in the question's detail. The table never
+     answers `stuck` itself (like the round budget before it), so it escalates to a person,
+     whose escalation carries the question. A `no-change` round is not a stop: it goes back to
+     checking, and the next round sees it in its history.
+  3. **Time limits on hung work stay**, as they are not round caps: checking's 10 minutes, a Job
+     that never returns (fixing's time by risk tier), and an escalation nobody answers (24 hours,
+     then the shipped policy withdraws).
+- **Rollout:** an item keeps the table it started on, carried as a record (`to_record`,
+  `from_record`). An item on version 6 or before replays under its own rules: the workflow keeps
+  the repeat-finding and round-budget code for those versions, and its fix calls carry no
+  history (the version 7 call adds `history`, which an older call never had: the replay hazard
+  the review of sortyard/sortyard#96 found). The loader no longer reads a `repeat-finding` limit
+  at all (no shipped table has one, and a record never meets the loader again); the tests build
+  the old tables as their records were (`tests/old_tables.py`), and replay a version 6 history
+  started on the code before this (`tests/item_v6.py`, `tests/item_states_v6.toml`).
+- **Line budget (SY-DEC-010, measured by `tests/test_kernel_size.py`):** raw lines before and
+  after: engine 709 -> 709, kernel 2696 -> 2704, lane 2040 -> 2057; total 5445 -> 5470. The
+  loader's repeat-finding code is gone; the workflow's cannot be deleted while items replay on
+  it. Not net zero: 25 lines over, for the history and the stuck outcome in the workflow and the
+  brief. No offset was found in the files touched that did not cut an explanation, join lines
+  or move kernel logic out of the counted packages. What reads the branch is in the worker entry
+  point (`sortyard.services.worker`), where the Job's git clone is; it was never kernel code.
+- **Replaces:** the round caps, by history in the fix brief, the fixer's `stuck` outcome and the
+  time limits on hung work. **To reverse:** a table version 8 with a round limit again (the
+  loader would have to read `repeat-finding` again).
+- **Amendment (2026-12-05): a round that changed nothing stops the item (state-table version
+  8).** On pegasus, sy-tracker-model-rule (#178) ran about 1,525 runs in 18 hours on one head:
+  each fix pushed nothing (`no-change`) against a recorded finding it could not fix (it needed a
+  predecessor decision record), checking found the same head green, the verify round reported
+  the same finding not fixed, and fixing was dispatched again. The fixer never answered `stuck`,
+  and version 7 kept no record that would see the repeat. sy-review-verdict-recorded-36 (#170)
+  looped reviewing -> checking -> reviewing on one head for hours: GitHub's pull request kept
+  an old head while the branch had moved, so each review answered `moved` and checking gave the
+  same head back. Under I102 the evidence of no progress is the round itself, not a count: an
+  outcome that would send the item to fixing or reviewing on a head (and for a fix with a
+  finding) it already went there with since its last decision, or to a fix on a head a fix left
+  unchanged (`no-change`), sends it to the decision instead, with the cause `no-progress` and
+  the reason; no stay is recorded for the work not dispatched. It is always escalated, whatever
+  answers it (a policy's recheck would restart the loop), so a person is asked. A decision (a
+  person's too) starts the record over. No round is counted
+  and no cap is added. Checking is not stopped, so a red head behind its base is still brought
+  up to date there (SY-V3-RED-FIXED-ON-BASE). An item on version 7 or before keeps its rules on
+  replay (`tests/item_states_v7.toml`).
+
+## SY-DEC-035 — A renewal does not revoke the token it renews (2026-12-04)
+
+- **Decision:** `renewSession` issues the fresh filer token and leaves the presented one
+  valid until its own `expires_at`; it no longer sets `revoked_at` on it. Any live filer
+  token may renew, any number of times, and each renewal is audited as before
+  (`token_renewed`, naming the token it replaces). Revocation outright (`revoked_at`),
+  expiry, disabling the operator, and deleting the binding keep their
+  immediate, refusing effect: `authenticate` judges them on every request. Re-roling the binding takes effect on the next request too: the token then holds only the binding's new role, so its filer powers — filing and renewing — end at once.
+- **Why:** origin: owner directive (2026-12-04) after the morning's incident. One token
+  per binding is shared through OpenBao (`kv/sortyard/agent-filer/<project>`,
+  `kv/sortyard/owner-console/admin`): the agent-filer keeper, the owner's outside agent
+  and Juno's monitor client hold copies of the same token. Revoke-on-renew cannot tell
+  the keeper's rotation from a stray renewal by any other copy holder — an agent probing
+  the API renewed the stored sortyard filer token once, the OpenBao copy died in the same
+  transaction (401), and the chain had to be re-seeded by hand. A renewal that silently
+  invalidates the shared stored credential is the defect. The rotation's purpose — a
+  bounded credential lifetime — is already served by expiry itself (12 hours from a renewal, and the same 12 hours from issue at the operator CLI's default), and the compromise response never depended on renewal: disabling
+  the operator or deleting the binding refuses every token of the binding on the next
+  request. The keeper's read → renew → store flow is unchanged, and its worst case
+  softens: a renewed token that cannot be written back no longer loses the chain while
+  the stored token still has life.
+- **Amends:** the renewSession behaviour recorded in `spec/openapi.json`, `README.md` and
+  the `sortyard.api.auth` module docstring since the filer role landed: "the presented
+  one revoked" is superseded.
+- **Checks:** `tests/test_api_permissions.py`: a renewed-from token authenticates until
+  its expiry and is refused there, for reading and for renewing; a second renewal from
+  the same token strands nobody; a token revoked outright is refused at once, before and
+  after a renewal, and revoking one token says nothing about the other;
+  `tests/test_api_contract.py` and `spec/test_openapi.py` hold the operation to the spec.
+- **To reverse:** restore the `revoked_at` update in `renew_filer_token` — and accept
+  that any holder renewing strands every other holder of the same token.
+
+<a id="sy-dec-036"></a>
+
+## SY-DEC-036 — Sortyard is a deterministic work-execution substrate: deterministic subsystems, one API, the concierge and tuning outside the runtime (2026-12-04)
+
+- **Owner direction:** the owner, 2026-12-04, adopting the architecture evaluation of the same
+  day (Fable architecture evaluation, commissioned by the owner that morning): make the
+  deterministic-substrate framing the plan for Sortyard, and update the milestones, tasks and
+  sequencing around it. This record is that adoption. The evaluation's grounding was re-checked
+  against this repository at the adoption commit: `spec/openapi.json` declares 161 paths and 226
+  operations; `src/sortyard/api/permissions.py` holds 76 operations in its permission matrix, each with a registered handler.
+- **The standing claim, verbatim:** Sortyard provides **deterministic orchestration, state
+  transition, acceptance, and accounting around non-deterministic workers**. The word
+  "completely" is cut from every determinism claim: the workers are large language models, the
+  providers, GitHub and CI are outside the system, and people decide. Deterministic, and promised:
+  which transitions are legal (the state table in `src/sortyard/kernel/item_states.toml`, validated
+  by `src/sortyard/kernel/states.py`); when an item is dispatched (dependency and lane-slot rules
+  in `src/sortyard/kernel/scheduler.py`, admission order); admission and preflight verdicts given
+  probe results (`src/sortyard/kernel/admission.py`, `src/sortyard/kernel/preflight.py`); the
+  application of limits, retries and policy defaults; acceptance-gate evaluation given check and
+  review results; slot and credential-capacity accounting; and the ledger
+  (`src/sortyard/kernel/ledger.py`), from which every recorded decision can be re-derived.
+  Non-deterministic, and recorded rather than hidden: worker output, probe outcomes against live
+  external systems, provider behaviour, human decisions. For each, the system's obligation is
+  capture, so the platform can reproduce its decisions even though nobody reproduces a worker's
+  output. Today the ledger records each transition with its cause, the stay's detail (checks,
+  head, findings, provider and model where the lane runtime records them) and the item's
+  state-table version; the worker image digest and a context packet hash are not yet on the
+  transition events. Recording them is a standing requirement (API-first rule 8), not a shipped
+  guarantee.
+- **What this supersedes:** the incumbent-shaped product framing (Sortyard described as a
+  delivery platform assembled from general-purpose parts — a dashboard system, an integration
+  system, a scheduler that integrates with anything). It does not supersede SY-DEC-005's governing
+  scope (the workflow kernel plus the tracker view of company/HARNESS-V3.md, Postgres only); it
+  restates that scope as the product's architecture and names what is built next, in what order.
+  It also supersedes the Phase 0–6 sequence in MILESTONES.md as the forward plan; MILESTONES.md is
+  rewritten around this record's sequence in the same change, with the old phase map kept as
+  provenance.
+- **Subsystem disposition — keep and harden (exists, load-bearing):**
+  1. The kernel and the state table as data (`kernel/item_states.toml`, `kernel/states.py`,
+     `kernel/item.py`): stall-freedom validation is the differentiator; a running item replays
+     from the state-table version it started with.
+  2. The event ledger and audit log (`kernel/ledger.py`, the API store's AuditLog): named a
+     first-class subsystem. The database refuses direct item-state updates, so the workflow is the
+     only writer. Today an API request that changes an item (`requestItemChange`) writes its
+     audit entry and signals the workflow, and the workflow records its response as a separate
+     ledger event; one transaction for every mutation's audit entry and event is API-first
+     rule 4, a standing requirement still to be met everywhere.
+  3. Admission, preflight and lane capability declarations (`kernel/admission.py`,
+     `kernel/preflight.py`, `kernel/capabilities.py`): no build starts that cannot finish.
+  4. The item scheduler (dependencies plus lane slots, grants in Postgres under a lane lock):
+     kept narrow; it does not grow into a general scheduler.
+  5. The job runner (`src/sortyard/lane/jobs.py`): one Kubernetes Job per dispatch (the exception:
+     quota failover may launch a further Job for the same dispatch on another stored
+     credential, SY-DEC-031), launch idempotent by Job name, results read from the cluster
+     and the result container's termination
+     message, never from logs and never from a worker's self-report.
+  6. The credential store and capacity pool (`src/sortyard/secrets/kubernetes.py`,
+     `services/credential_pool.py`; SY-DEC-031, SY-DEC-035): the strongest subsystem; its
+     accounting extends to cost per item in Phase C of the new milestone sequence.
+  7. The tracker (kernel items, backlog entries, Tasks surface): kept, with one stated rule for
+     how the three models relate, written as the `sy-tracker-model-rule` item in Phase A. Today
+     the kernel item is the record of work and the backlog entry is its intake record before
+     admission; the Tasks API keeps standalone task records with no association to an item's
+     run, and how Tasks relate to items is left to that item.
+  8. The decision service (the `decision` state, the Decisions API, policy defaults that answer
+     at a limit): named as a subsystem; it is the mechanism by which a decision request is
+     answered, defaulted, or ignored.
+  9. Provider and executor integration (the generic agent argv door for build, fix and review,
+     provider templates and sign-in flows for Claude Code and Codex, the provider-config API):
+     providers are added by demand, not by list. This is a different subsystem from harness
+     definitions and tuning (items 14 and 15 below); the two are not merged.
+- **Subsystem disposition — build next, in this dependency order (MILESTONES.md carries the
+  phases and their exit evidence):**
+  10. Identity build-out: SY-DEC-028's eight build entries, unchanged and in their recorded
+      order (`sy-auth-adapter-boundary`, `sy-auth-token-adapter`,
+      `sy-principals-acting-identities`, `sy-credential-precedence`, `sy-two-party-audit`,
+      `sy-bootstrap-first-owner`, `sy-standing-start-authorization`, `sy-session-cutover`).
+      Identity gates every concierge claim: without principals, acting identities and two-party
+      audit, an API client that manages everything is an unaccountable superuser.
+  11. Spec honesty and the API contract: `spec/openapi.json` is reconciled with the runtime
+      permission matrix in `src/sortyard/api/permissions.py` — every declared operation is
+      either implemented or marked as design-only in the spec, and a contract test holds the
+      two counts together so the gap cannot silently reopen. Every POST operation carries
+      stated idempotency semantics in the spec (the Job-launch and ledger patterns, generalized
+      and written down).
+  12. Notifications and a durable outbox: the alert lifecycle from the spec (list, acknowledge,
+      resolve — today only `createAlert` is implemented), an outbox table written in the same
+      transaction as the ledger event it announces, delivery adapters behind the extension
+      boundary decided by `sy-notify-design-35` (channel port `sortyard.notify_channels`,
+      strict fakes per vendor), and a delivery record per attempt. The ledger guarantees
+      internal recording; the outbox is what carries "nothing fails silently" across the
+      process boundary. Meta-harness intent I60's parity condition applies to any switch-over
+      from the legacy notifications API.
+  13. Observability and cost accounting, alongside item 12: a metrics and tracing export from
+      the API and kernel services; time-in-state, admission refusal reasons, escalation causes,
+      fix rounds and hand-backs computed from the ledger; usage and spend per workspace, item
+      and acting identity per SY-DEC-029's six build entries, in their recorded order and with their
+      recorded dependencies (`sy-usage-capture`, `sy-usage-api`, `sy-budget-api`,
+      `sy-budget-need`, `sy-usage-identity`, which also waits on SY-DEC-028's principals and
+      two-party audit, and `sy-console-usage`), billed amounts and list-price equivalents kept
+      as separate totals as SY-DEC-029 requires. This is the
+      instrumentation that answers intent I105's open question — where the bottlenecks are —
+      with records instead of impressions.
+  14. The versioned definition registry: workflows, roles, policies, context recipes and
+      archetypes as versioned, API-managed definitions, with every running item pinning the
+      version of every definition it runs under (the state table already does this; the
+      registry makes it universal). This is MILESTONES Phase 5 pulled forward as a named
+      subsystem, and it is the prerequisite for any generalization beyond the delivery-item
+      state machine and for safe harness tuning.
+  15. Harness tuning as an external experiment-and-promotion pipeline, last: the eval runner
+      (`services/eval_runner.py`, today an entry point with no work loop) is built first;
+      tuning candidates are proposed and probed against evals outside the runtime, and are
+      promoted only as versioned definitions adopted through the API, per meta-harness intents
+      I16 (a candidate change needs a bounded effect, a measurable result and a reversible
+      adoption path) and I48 (self-improvement fed by an isolated quality loop). A tuning loop
+      never mutates live configuration, and never rewrites the guardrails it runs under.
+- **Cut or deferred, explicitly:**
+  - A general cron or recurring-work scheduler in the product: cut. Temporal schedules and
+    Kubernetes CronJobs cover recurrence; the live deployment's recurring jobs (the estate
+    follower, the credential keepers) are estate-gitops CronJobs, outside the product.
+  - General dashboard authoring through the API: deferred. Saved views stay A2UI v1.0 surfaces
+    whose bindings call only read operations (SY-DEC-023) until a customer, not the operator,
+    needs to author one.
+  - In-runtime self-tuning: cut permanently. It voids the determinism claim above.
+  - "A state machine for customer workflows at any level": cut as a claim. The shipped state
+    table is a software-delivery machine (admission validates that an item id is a safe git
+    branch name); generalization happens only through item 14, when a second workflow family
+    actually exists.
+  - Workflow authoring for arbitrary processes, competing with Temporal or Airflow: cut.
+    Temporal is already the durable-execution layer, behind `src/sortyard/engine/_temporal.py`
+    (SY-DEC-007); nobody rebuilds it.
+- **API-first rules (standing):**
+  1. Every console action is an API operation with a role in the permission matrix; there is
+     no UI-only capability.
+  2. Spec honesty (item 11) is a standing rule, not a one-time cleanup: the spec never claims
+     unbuilt surface as built.
+  3. No direct state writes: state changes arrive only as workflow signals or API requests;
+     the ledger's single-writer rule extends to every subsystem.
+  4. Every mutation writes its audit entry and event in the same transaction.
+  5. Every POST carries stated idempotency semantics.
+  6. Running work pins the version of every definition it runs under.
+  7. The concierge is an ordinary API client holding a role: no back doors, no shared operator
+     token. Its actions are attributable to an acting identity and auditable like anyone
+     else's, and its planning quality is scored the way company/HARNESS-V3.md §3.5 scores the
+     planner — specs reshaped, cancelled, or built with no change, and the repair share of
+     merges.
+  8. Transitions cite observed evidence (a check run, a Job result, a probe outcome), never a
+     worker's assertion.
+  9. Any tuning loop acts only through the API and through versioned definitions (item 15),
+     never inside the runtime.
+- **The platform gate (intent I105):** the delivery lane is currently slower than the legacy
+  platform it replaces (15 items merged against 76 escalations in the 72 hours recorded by
+  I105). Each phase of the new milestone sequence after Phase A opens when the Sortyard
+  delivery workflow has run 24 consecutive hours with zero hand-back events and zero stall
+  events in the ledger, in a window during which the lane was active — at least one item
+  dispatched; an idle lane does not pass. The two event classes are defined against the
+  kernel's state table, which has no hand-back transition and no ownerless state. **A
+  hand-back event** is an item that was dispatched into work and then left work without its
+  outcome — by escalation, or by ending with no change — where the recorded cause is an
+  environment or access failure: a prerequisite the item needed was not there when the work
+  ran. The class is defined over items and their recorded causes, not over any kind of work
+  product — it applies the same whether the item's outcome is a code change, a document
+  change, or anything else its workflow defines — and it is the class preflight exists to
+  catch before dispatch. (In the legacy conductor this was drive.py's hand_back() to the
+  self-heal lane; the kernel has no such transition, so the count is taken over escalation
+  causes and no-change outcomes in the ledger.) **A stall event** is an item passing a
+  state limit without its
+  recorded default firing, or a lane slot held past the limit of the Job holding it; the
+  state table is validated so every non-terminal state has an owner, a limit and a default,
+  so an unbounded stall is excluded by construction, and what is counted is limit overrun
+  without the default. Limits and defaults are properties of each workflow's state table,
+  which is data, so the clean-window rule is stated per workflow: it is recorded here for
+  the Sortyard delivery workflow, and other projects state theirs in their own workflow
+  definitions. The rule is stated against the state machine as it fully lands — state tables
+  as persisted, versioned definitions. Today the kernel runs one delivery state table
+  (`src/sortyard/kernel/item_states.toml`) with its records persisted in the Postgres
+  ledger, so the 24-hour clean window is measurable on the delivery workflow now;
+  per-workflow clean windows, each project stating its own limits, defaults and clean window
+  in its own workflow definition, become generally available when state tables are managed
+  definitions, which is Phase D of this record's sequence (item 14). There is no merge-count
+  minimum and no other calendar condition. Company/HARNESS-V3.md §5 is not borrowed for this
+  gate: it remains the pilot-lane verdict, unchanged, measured side by side against the
+  legacy system. (Amended 2026-12-04, owner decision recorded as meta-harness intent I109:
+  as first written, this gate borrowed §5's pilot measurement window — at least 14 days on
+  the kernel, the last 7 with the full release path, at least 20 merged items.) The
+  hand-back definition above was corrected the same day (intent I110): the class is defined
+  over items and their recorded causes, not over builds. Evidence for the judgement: a window is
+  verified only when every item that left work by escalation or with no change has its cause
+  on record and every lane-slot hold can be compared with its Job's limit; today a no-change
+  outcome carries no failure cause and Job deadlines and slot release times are not retained,
+  so a window missing that evidence is unverified, not clean, and recording it is part of
+  `sy-observability-export` (Phase C). Platform work that starves the
+  dogfood lane fails this record, however well it matches the
+  subsystem list.
+- **Agreement with existing records:** SY-DEC-005 (governing scope — restated, not replaced);
+  SY-DEC-007 (Temporal behind one engine module); SY-DEC-014 (observers sit outside the kernel
+  and talk to it through the API — the notification dispatcher follows the same pattern);
+  SY-DEC-023 (A2UI saved views, read bindings only); SY-DEC-028 (identity — its build entries
+  are Phase A, unchanged); SY-DEC-029 (usage and budgets — its build entries are Phase C);
+  SY-DEC-031 and SY-DEC-035 (credential capacity and renewal semantics — kept and hardened);
+  SY-DEC-034 (fix rounds stop on evidence). Meta-harness intents: I47 and I62 (one system at
+  the end state — Sortyard the runtime, meta-harness the definitions and doctrine repository
+  whose task blocks become Sortyard configuration), I60 (notifications parity), I99 (next
+  capabilities), I101 and I105 (throughput as the target; the platform gate above), I16 and I48
+  (tuning promotion discipline). The premise in projects/sortyard/INTENDED-USE.md (founder-owned,
+  2026-11-06) is unchanged and uncontradicted: a UI for everything for the operator and APIs for
+  everything for agents is this record's rule 1.
+- **To reverse:** supersede this record with a new SY-DEC that names the framing it restores
+  and re-sequences MILESTONES.md; the subsystem dispositions and the API-first rules stand
+  until then.
+
+<a id="sy-dec-037"></a>
+
+## SY-DEC-037 — A build stopped at its limit keeps its work: pushed, and the next build continues it (2026-12-06)
+
+- **Decision:** the agent of a worker Job is given `PUSH_MARGIN` (300) seconds fewer than the
+  Job's deadline (half the deadline when that is shorter): `agent_seconds` in the brief,
+  `SORTYARD_LIMIT_SECONDS` in its environment. The entry point stops a command still running
+  then (SIGTERM, `STOP_GRACE` 60 s to commit and exit, SIGKILL). Its status is 124 only when the
+  command itself exits 124 (told to stop, or stopping itself at its limit): that says its work
+  is committed and its own guards passed (estate-agent's branch and credential checks, after
+  which it holds off any further stop); any other exit, or SIGKILL, pushes nothing. A build or a
+  fix stopped so has its commits pushed to `sortyard/<item id>` as any other, under the same lease, and then
+  reports a failed result naming the pushed head: no outcome, so the state's limit and default
+  apply unchanged (no state table version; the time limits stay, and no round or attempt cap
+  is added: I102). A build whose branch is on the remote with commits beyond the base starts
+  from that branch's head instead of the base, and is told after the brief that it continues
+  earlier work (those commits' subjects and diffstat, as data); one that adds nothing reports
+  that work as `built` at its head. A review stopped at its limit is a failed result, as before.
+- **Why:** origin: the delivery lead's evidence of 2026-12-06 from the kernel ledger on pegasus.
+  In four days eight Sortyard items had building stays end on the limit; sy-credential-precedence
+  ran four one-hour Opus builds (2026-12-05 09:45–13:45 UTC) and no branch was ever pushed.
+  Nothing could have been: the estate agent command stops Claude Code at its own limit and
+  exits 124 without committing, `push` refused every non-zero exit status, an agent that ran to
+  the Job's deadline died with the push container (the deadline and the agent's limit were the
+  same figure), and a retried build started over at the base and replaced the branch.
+- **Amends:** the worker's "a build starts the work branch at the base branch's head" and "a
+  build may replace what an earlier dispatch pushed", README's "one that ignores the figure is
+  stopped with the Job, and nothing it did is pushed", and SY-DEC-017's cost "the item is built
+  again from its base branch" (a build after a capacity wait continues the branch too).
+- **Budget:** the agent's seconds count from the start of `clone` (it leaves the time in the
+  workspace, `CLOCK`), so the clone does not eat the margin; the grace after SIGTERM is at most
+  a fifth of the margin (`STOP_GRACE` 60 s on a margin of 300), so stop, reap and push fit in
+  what is left even for a short failover Job, and a failover with under `MIN_RUN` (120) seconds
+  of the stay left is not launched: the stay's capacity outcome stands, as for no credential.
+- **Checks:** `tests/test_worker_entry.py`: a build that exits 124, and one the entry point
+  stops at `agent_seconds` that commits and exits 124, have their commits pushed and report
+  failed with the head; one that dies of the stop, or is killed after its grace, pushes nothing
+  it committed; one stopped with nothing committed pushes nothing; the next build starts from the pushed head,
+  is told so, and builds on it; a continued build adding nothing is `built` at the earlier
+  head; a fix stopped at its limit pushes too; a review does not. `tests/test_lane_worker.py`:
+  the Job's deadline is the stay's limit and the agent is told `PUSH_MARGIN` seconds fewer.
+- **To reverse:** give the agent the Job's deadline again (`agent_seconds`), drop the
+  `LIMIT_STATUS` branch of `push` and start every build at the base.
+
+
+<a id="sy-dec-038"></a>
+
+## SY-DEC-038 — Onboarding: install, connect a repository, one starter item to a merge (2026-12-06)
 
 - **Context:** sy-onboard-design-34 (owner intent I99, Sortyard's next capabilities),
-  re-admitted from sy-onboard-design-33, whose record was numbered SY-DEC-028; main has since
-  taken SY-DEC-028 to SY-DEC-033, so this record is SY-DEC-034 and agrees with them (multi-player
-  roles and credential precedence of SY-DEC-028, Jobs on stored credentials of SY-DEC-031,
-  operator sign-in of SY-DEC-033). A new user has `docs/install.md` and the replica, then
+  re-admitted from sy-onboard-design-33; main has since taken SY-DEC-028 to SY-DEC-037, so this
+  record is SY-DEC-038 and agrees with them (multi-player roles, credential precedence and
+  MFA-asserted sign-in of SY-DEC-028, Jobs on stored credentials of SY-DEC-031, operator
+  sign-in of SY-DEC-033, the deterministic substrate and API-first rules of SY-DEC-036) and
+  with the console sign-in through the identity provider that merged in #183 (sessions as the
+  `sortyard_session` cookie, the first-owner claim code). A new user has `docs/install.md` and the replica, then
   hand-made Apps, hand-written repository settings and a first item they must invent. Seven
   build entries follow (`sy-onboard-status-api`, `sy-onboard-github-app-manifest`,
   `sy-onboard-connect-repo`, `sy-onboard-first-item`, `sy-console-onboarding`,
@@ -2340,50 +2717,100 @@ the entry's existing spec that this record requires before it is admitted.
      step); no bar until measured (nothing to build the starter item's size against); a bar
      that starts after sign-in (SY-DEC-028's first-owner claim is part of what a newcomer
      waits through).
-  2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow: the console
-     posts a manifest (name, the permissions the lane needs, the API's callback URL,
-     `public: false`) to GitHub with a `state`, GitHub redirects back to the API with a `code`
-     and that `state`, and the **kernel** exchanges the code
-     (`POST /app-manifests/{code}/conversions`) for the user's own App: id, private key, webhook
-     secret. The API checks the callback and hands the `code` on; it never makes the conversion,
-     never receives the key and holds no verb on the key's Secret (**Key custody**, below).
-     **Conversion callback trust.** The manifest callback is a second callback, separate from
-     the installation's, and it is checked the same way before anything is handed on: its
-     `state` must be a single-use value the API issued, for the purpose *manifest*, to the
-     signed-in owner's or admin's session that is making the callback request, and unexpired;
-     it is consumed on first use. A callback with no `state`, an unknown, expired, reused or
-     other-purpose `state` (an installation `state` replayed here, for one), or a `state`
-     issued to another session hands nothing on: the `code` never reaches the kernel or GitHub,
-     so a code a third party obtained (or a link it lures an admin into opening) cannot plant
-     that party's App, key or webhook secret in the workspace's store. The principal the
-     `state` was issued to is the actor audited for the conversion request. *Rejected:*
-     trusting the `code` alone because GitHub issued it (it is a bearer value in a URL and says
-     nothing about which Sortyard session asked for it); one `state` shared by both callbacks
-     (a replay of one would pass the other). **Store slot.** The kernel writes the App to the
-     credential store (SY-SECRET-STORE) as a new fixed kind `github/app` in
-     `sortyard.secrets.slots.KINDS`, files `APP_ID`, `PRIVATE_KEY` and `WEBHOOK_SECRET`,
-     credential name `default` (slot `github/app/default`, Secret
-     `sortyard-credential-github-app`, keys `default.<file>`, as every kind is kept). It is a
-     workspace-shared credential of the installation's credential workspace
-     (`kernel.credentialWorkspace`, SY-DEC-028 (3)); it is never personal. Unlike the model
-     kinds it is not written through the API's credential operations at all: no
-     `setCredential` names it, and the API's store client refuses the kind. It is not a model
-     kind: no provider template names it in `credentials` (SY-DEC-031), so no Job mounts it,
-     and it has no capacity mark. **Router.** The per-repository router of SY-DEC-022
+  2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow creates the
+     user's own App: id, private key, webhook secret. **Starting it.** For a signed-in owner's or
+     admin's session the console calls `startGithubAppManifest`, which answers the manifest
+     (name, the permissions the lane needs, `public: false`, and as `redirect_url` a console
+     route on the API's own origin) and a `state`: a single-use value issued for the purpose
+     *manifest* to that session, unexpired, recorded server side as #183's sign-in requests
+     are. The console form-posts the manifest to GitHub with that `state`. **The browser
+     carries the code to the exchange.** GitHub redirects the browser to the console route
+     with a `code` and the `state`. That page is served with `Referrer-Policy: no-referrer`, at
+     once removes both from the address bar, and posts `{code, state}` to
+     `convertGithubAppManifest` as a same-site request carrying the `sortyard_session` cookie
+     and the `X-Sortyard-Console` header (#183's CSRF rule). The redirect does not land on an
+     API route because the session cookie is `SameSite=Strict`: a navigation from github.com
+     carries no session to bind the code to, and the console's own request does. **The
+     exchange is server side and in the request.** In that one request the API checks the
+     `state` (issued for *manifest* to this session, whose member role is owner or admin,
+     unexpired, unused) and consumes it; a missing, unknown, expired, reused, other-purpose (an
+     installation `state` replayed here, for one) or other-session `state` refuses the request
+     and the `code` is never sent to GitHub, so a code a third party obtained, or a link it
+     lures an admin into opening, cannot plant that party's App in the workspace. The API then
+     makes the conversion (`POST /app-manifests/{code}/conversions`, by the port's
+     `convert_manifest`) only while the `github/app` slot is empty (`app_exists` otherwise,
+     the code unexchanged), calls `GET /app` as the new App and stores nothing unless its
+     `owner` is `kernel.github.manifestOwner` (`owner_mismatch`, with the App's `html_url` so
+     the user can delete it), and writes the App to the slot. It answers the App's id, slug,
+     owner and `html_url`, none of them secret. **Code custody.** The `code` is a bearer
+     credential: GitHub exchanges it, by itself and within the hour, for the App's private
+     key. So it exists on Sortyard's side only in the memory of that one request: it is never
+     written to a database row, Secret, ConfigMap, Temporal payload, log line or audit entry
+     (the audit entry names the action, the principal and the `state`'s id, never the code),
+     never handed to another process, and never returned by any operation. The private key
+     and webhook secret are held in the same request only to write them to the slot, and no
+     operation returns them. *Rejected:* handing the code to the kernel through a Secret or
+     any other record (the code is as good as the key, so a stored code is a stored key that
+     whoever reads the record can convert first); an API callback route GitHub redirects to
+     (it would hold the code with no session to check it against); the console exchanging the
+     code with GitHub itself (the key would reach the browser); trusting the `code` alone
+     because GitHub issued it (it says nothing about which Sortyard session asked for it); one
+     `state` shared by the manifest and installation steps (a replay of one would pass the
+     other). **Store slot.** The App is a new fixed kind `github/app` in
+     `sortyard.secrets.slots.KINDS` of the credential store (SY-SECRET-STORE), files `APP_ID`,
+     `PRIVATE_KEY` and `WEBHOOK_SECRET`, credential name `default` (slot `github/app/default`,
+     Secret `sortyard-credential-github-app`, keys `default.<file>`, as every kind is kept). It
+     is a workspace-shared credential of the installation's credential workspace
+     (`kernel.credentialWorkspace`, SY-DEC-028 (3)); it is never personal. Only
+     `convertGithubAppManifest` writes it: no `setCredential` names it, and the store's
+     `describe` and `list` report only whether it is set. It is not a model kind: no provider
+     template names it in `credentials` (SY-DEC-031), so no Job mounts it, and it has no
+     capacity mark. **Key custody, as it is.** The API process writes the slot through the
+     store as it writes the model kinds' Secrets today, with the same Role rule (the kind's
+     Secret is added to that rule's `resourceNames`); a Kubernetes `patch` answers with the
+     whole object, so the record does not claim that the API process cannot read the key. What
+     it decides is that no operation returns the key, the webhook secret or the code, and
+     that what GitHub trusts cannot be chosen by the API (**App substitution**, below). The
+     kernel reads the key through the store to sign App JWTs (a Secret filled after start is
+     not mounted); its same-cluster Role already reaches every Secret in the worker namespace
+     (the per-job token Secrets have generated names), and manifest mode adds only `get` and
+     `patch` on the binding ConfigMap and `get` on the candidate ConfigMap (below). *Rejected:*
+     the API with no verb on the key's Secret and the kernel converting (the code would have to
+     be stored for the kernel, which is the custody this removes); moving the key's Secret to
+     a namespace of its own (the worker namespace defaults to the release namespace; a later
+     change, if the kernel's Secret rule is ever narrowed). **App substitution.** The App is
+     write-once from the console (`app_exists` above), and the router does not take the slot on
+     trust: the first time it reads a key it calls `GET /app` as that App, requires the `id` to
+     be the stored `APP_ID` and the `owner` to be `kernel.github.manifestOwner`, and pins that
+     owner's numeric account id on the binding ConfigMap, comparing by id from then on (logins
+     can be renamed). The expected owner comes from the operator's chart values, which the API
+     cannot write, so a key written by a compromised API for an App on any other account is
+     refused (`owner_mismatch`) and serves nothing. Replacing or removing the App is an
+     operator's act outside the API (deleting the Secret's data with `kubectl`, or
+     `kernel.github.apps`), and the verdict invalidation below then unbinds every repository.
+     *Rejected:* replacing the App from the console (the API would choose which App's key
+     GitHub then trusts); trust on first use with no expected owner (a compromised API's own
+     App, written first, would become the workspace's App); keeping the binding or its
+     verification mark on the key's Secret (whoever may write that Secret could forge the
+     kernel's verdict). **Router.** The per-repository router of SY-DEC-022
      (`sortyard.services.github_apps.Apps`) reads Apps from the store as well as from
-     `kernel.github.apps`; an App is bound to a repository when the user installs it on it, and
-     an entry in `kernel.github.apps` that names the same repository wins (the operator's file
-     over the console), so SY-DEC-022's refusal of two Apps for one entry stays as it is.
-     **The extension boundary** stays the lane's `GitHub` port (`sortyard.lane.github.GitHub`);
-     the router remains an implementation of it in `sortyard.services` (SY-DEC-010), so no
-     counted package learns where an App came from. **Who may connect.** The conversion and
-     the connect step create a workspace-shared credential, so they are an owner's or admin's
-     (SY-DEC-028 (2) table); with the kernel's roles of today they are the `admin` role's, as
-     `setCredential` is (SY-DEC-033 keeps direct credential writes admin's; an operator is
-     refused 403 `role`, a project-confined token 403 `project_scope`). Each conversion
-     request, binding request and probe is audited with actor and `on_behalf_of` (SY-DEC-028
-     (4)); the first owner reaches the console by SY-DEC-028's bootstrap claim, which is inside
-     the bar's clock. **Install with no App.** The chart today requires an App id and key
+     `kernel.github.apps`; an entry in `kernel.github.apps` that names the same repository
+     wins (the operator's file over the console), so SY-DEC-022's refusal of two Apps for one
+     entry stays as it is. **The extension boundary** stays the lane's `GitHub` port
+     (`sortyard.lane.github.GitHub`); the router remains an implementation of it in
+     `sortyard.services` (SY-DEC-010), so no counted package learns where an App came from.
+     **Who may connect.** The conversion and the binding create or extend a workspace-shared
+     credential, so they are an owner's or admin's (SY-DEC-028 (2) table) and, being a
+     person's authority, are taken only from a signed-in session (#183's `sortyard_session`
+     cookie, or its `sys_` bearer) whose member role is owner or admin: an operator token,
+     even an admin's, is refused 403 `session_required`, a member session 403 `role`, a
+     project-scoped session 403 `project_scope`. Each start, conversion, binding and probe is
+     audited with its actor (and `on_behalf_of` once SY-DEC-028's `sy-two-party-audit` lands)
+     in the same transaction as its effect (SY-DEC-036 API-first rule 4). The four operations
+     are API operations with rows in the permission matrix and `spec/openapi.json` (rule 1).
+     Their idempotency (rule 5): each start issues a fresh `state` and has no other effect;
+     a conversion or binding consumes its `state`, so a repeat is refused `state_used` and
+     changes nothing. **Install with no App.** The chart today requires an App id and key
      Secret before it renders the kernel (`charts/sortyard/templates/kernel.yaml`,
      `kernel.github.appId`, `appKeySecret`), so a user with no App cannot reach the console
      that creates one. The path therefore starts with no App: the chart gains a mode
@@ -2392,162 +2819,104 @@ the entry's existing spec that this record requires before it is admitted.
      onboarding read are served, and the manifest flow is the only GitHub action the user can
      take until an App exists. The mode needs the same-cluster kubernetes store
      (`kernel.workers.sameCluster` and `kernel.credentialStore` `kubernetes`), as the model
-     kinds' Secrets do, and the chart refuses to render it otherwise. It also needs
-     **`kernel.github.manifestOwner`**, the GitHub user or organization login the App must be
-     owned by, set on the `helm install` line by the person installing (they know which
-     account they are connecting); the render fails without it. Once the credential is stored,
-     the user enables the first repository from it (the connect step, point 4's binding).
-     `kernel.github.apps` and the required-App rule stay for operators who bring their own.
-     **Key custody.** Write-only custody from the API cannot rest on a write verb: a
-     Kubernetes `patch` (and `update`) answers with the whole object it wrote, so an API with
-     `patch` on the key's Secret could send an empty merge patch and read `PRIVATE_KEY` and
-     `WEBHOOK_SECRET` from the response, as it could with `get`. The API therefore holds **no
-     verb at all** on `sortyard-credential-github-app`: it is not in the model kinds' `range`
-     list (whose rule grants `get`, `update` and `patch`) and has no rule of its own, and a
-     chart test renders the API Role and fails if any rule names it. The API hands the
-     conversion to the kernel through a separate Secret, the *conversion request*
-     (`sortyard-github-app-conversion`, made empty and kept by the chart; the API `patch` only
-     by name, the kernel `get` and `patch`), which holds one value, `CODE`, the code the
-     callback carried. That Secret's `patch` answer is safe to give the API because nothing in
-     it is anything the API did not itself write: the kernel only ever clears `CODE` there and
-     writes nothing else into it, so the answer shows the API its own code or an empty value.
-     The kernel takes the code, clears it (single use on Sortyard's side as on GitHub's),
-     exchanges it through the port, checks the App (below) and only then patches the key's
-     Secret; it writes the App's id, slug, owner and `html_url` (none of them secret) to the
-     binding ConfigMap (below), which is what the API reads to show the user. The webhook
-     secret stays with the key. **App substitution.** The App is write-once from the console:
-     the kernel converts a code only while the `github/app` slot is empty, and once it holds an
-     App the kernel clears any further code unexchanged and records `app_exists` on the
-     binding. So a compromised API cannot swap in an App whose key it holds (its own App,
-     created by a manifest flow on its own account) and then propose repositories for it: the
-     key GitHub authenticates every later check with stays the one first stored. Before
-     storing, the kernel calls `GET /app` as the converted App and refuses (stores nothing,
-     records `owner_mismatch`) unless its `owner` is `kernel.github.manifestOwner`; it then
-     keeps that owner's numeric account id on the binding and compares by id from then on
-     (logins can be renamed). Since the expected owner comes from the operator's chart values,
-     which the API cannot write, a code from any other account fails even as the first App.
-     Replacing or removing the App is an operator's act outside the API (deleting the Secret's
-     data with `kubectl`, or `kernel.github.apps`), and the verdict invalidation below then
-     unbinds every repository. *Rejected:* `patch`-only RBAC on the key's Secret (the patch
-     answer returns the key); the API making the conversion and patching the key (it would
-     hold the key in memory and in the patch answer); the model kinds' `get`, `update` and
-     `patch` for the API (it could read the key, and could rewrite whatever the kernel keeps
-     beside it); a namespace-wide `create` on Secrets for the API (lets a compromised API mint
-     any Secret); replacing the App from the console (the API, which writes the request, would
-     choose which App's key GitHub then trusts); trust on first use with no expected owner (a
-     compromised API's own code, posted first, would become the workspace's App); keeping the
-     binding or its verification mark on the key's Secret (whoever may write that Secret could
-     forge the kernel's verdict). **The kernel's access.** The kernel is the key's custodian
-     (it converts, writes the key, signs App JWTs and writes verdicts), and the record does not
-     narrow its reach to the key: in same-cluster mode its Role in the worker namespace
-     (`charts/sortyard/templates/kernel.yaml`) already grants `create`, `get`, `patch` and
-     `delete` on every Secret there, because the per-job token Secrets it makes have generated
-     names that `resourceNames` cannot list, and the key's Secret sits in that namespace beside
-     the model kinds. Manifest mode adds to that Role only `get` and `patch` on the two named
-     ConfigMaps below (today it has `create` and `delete` on ConfigMaps, for briefs). The
-     router reads the credential through the store (a Secret filled after start is not
-     mounted). *Rejected:* a `get`-only kernel rule on the key's name (meaningless beside the
-     namespace-wide Secret rule, and the kernel must now write the key); moving the key's
-     Secret to the release namespace (the worker namespace defaults to the release namespace,
-     so nothing is gained by default; a namespace of its own is a later change, if the
-     kernel's Secret rule is ever narrowed). **Repository binding.** The
-     slot holds App credentials only, and the port's `token` takes a repository, so the
-     repository is bound separately, in two non-secret objects the chart creates (kept, as
-     the Secret is) and neither of which is the key's Secret: the *candidate*
-     (`sortyard-github-app-candidate`, a ConfigMap: the API `get` and `patch` by name, the
-     kernel `get`) holds the `owner/name` of the repository and the `installation_id` the
-     callback reported; the *binding* (`sortyard-github-app-binding`, a ConfigMap: the kernel
-     `get` and `patch` by name, the API `get` only) holds the conversion's outcome (the App's
-     id, slug, owner and its account id, `html_url`, or the refusal), the router's verdict on
-     a candidate (verified or refused, with the reason) and the *key fingerprint* it was
+     kinds' Secrets do, and **`kernel.github.manifestOwner`**, the GitHub user or organization
+     login the App must be owned by, set on the `helm install` line by the person installing;
+     the render fails without either. `kernel.github.apps` and the required-App rule stay for
+     operators who bring their own. **Repository binding.** The slot holds App credentials
+     only, and the port's `token` takes a repository, so the repository is bound separately,
+     in two non-secret ConfigMaps the chart creates and keeps, neither of them the key's
+     Secret. **The install step.** For an owner's or admin's session the console calls
+     `startGithubInstallation` with the `owner/name` the admin chose; it answers a `state`
+     issued for the purpose *installation* to that session and carrying that repository, and
+     the console opens the App's GitHub install page with it. GitHub's setup redirect brings
+     the browser to a console route with `installation_id` and the `state`, and that page, as
+     the manifest's does, posts them to `bindGithubRepository` with the session cookie and
+     the CSRF header. The API checks and consumes the `state` as above (issued for
+     *installation* to this session, still owner or admin), and writes the *candidate*
+     (`sortyard-github-app-candidate`: the API `get` and `patch` by name, the kernel `get`):
+     the repository the `state` carries (never one read from the redirect), the
+     `installation_id`, and its **provenance**: the authorizing principal (the session's
+     principal id) and the id of the audit entry the binding request wrote. Without an owner's
+     or admin's session no candidate is written. The *binding*
+     (`sortyard-github-app-binding`: the kernel `get` and `patch` by name, the API `get` only)
+     holds the App's id, slug, owner, pinned account id and `html_url` (or the refusal), the
+     router's verdict on a candidate (verified or refused, with the reason), the authorizing
+     principal and audit entry id the verdict rests on, and the *key fingerprint* it was
      verified with: the App id and the SHA-256 of the public key the kernel derives from the
      stored `PRIVATE_KEY`, both computed by the kernel from the Secret data it read. Only the
-     kernel can write a verdict or the key, so a compromised API can propose a repository, but
-     can neither replace the App nor mark anything verified. **Verdict invalidation.** Each
-     time the router reads the credential to serve the port it recomputes the fingerprint from
-     the data it just read and serves the repository only if it equals the binding's; any
-     difference (an operator's new key or App id, whatever labels it left) makes the binding
-     unverified until check (iii) passes again with the new key, and a new key whose `GET /app`
-     owner is not the binding's account id is refused. The store's
-     `generation.sortyard.io/<name>` label (SY-DEC-031) is not used for this: a label can be
-     changed independently of the data, so a write could replace `PRIVATE_KEY` and leave the
-     label as it was. The fingerprint is a public key's hash and says nothing about the
-     private key. *Rejected:* the generation label, or any label, annotation or stamp on the
-     key's Secret (it can be written independently of the data); a hash of the private key
-     itself (needless, when the public key identifies it); a `resourceVersion` (it changes on
-     any write, labels included, and says nothing the fingerprint does not). **Callback
-     trust.** The installation callback is not trusted as given, and it carries no verified
-     installer: GitHub's setup redirect gives an `installation_id` (and `setup_action`), and
-     an App JWT authenticates the App and names the installation's target account, but
-     neither says which GitHub user installed it or who on the account approved it. The record
-     therefore claims **no installer identity and no installer authority**: it does not read
-     an installation as proof that the account's owner or an organization owner or App manager
-     authorized it (an organization's own settings decide who may install or approve an App
-     there, an installation can predate the request, and nothing the kernel can read says
-     which of these happened). Sortyard's authority for a binding is its own, from (i); the
-     GitHub side is checked only for what GitHub's answers state. It binds on three facts:
-     (i) the `state` parameter is a single-use value the API issued, for the purpose
-     *installation*, to one signed-in owner's or admin's session, checked on return as the
-     conversion callback's is, and it carries the `owner/name` the admin chose in that session
-     before the redirect; the candidate's repository is that one, never one read from the
-     callback, so the Sortyard principal who asked for this repository is known and audited;
+     kernel writes a verdict, so a compromised API can propose a repository but cannot mark
+     anything verified. **Provenance check.** The router verifies a candidate only if its
+     authorizing principal is, when it checks, an owner or admin member of the credential
+     workspace (the principals tables, migration 0017), and the audit entry it names exists,
+     was written by that principal, and records a binding of the same repository and
+     `installation_id`; otherwise it refuses with `no_authorizing_principal` and serves
+     nothing. A candidate that carries only a repository, the gap this closes, is therefore
+     never bound. *Rejected:* a candidate with no principal (the kernel could not tell an
+     admin's binding from anything else that wrote the ConfigMap); taking the authority from
+     the GitHub installation (below, it names none). **Verdict invalidation.** Each time the
+     router reads the credential to serve the port it recomputes the fingerprint from the
+     data it just read and serves the repository only if it equals the binding's; any
+     difference (an operator's new key or App id) makes the binding unverified until check
+     (iii) passes again with the new key, and a new key whose `GET /app` owner is not the
+     binding's account id is refused. The store's `generation.sortyard.io/<name>` label
+     (SY-DEC-031) is not used for this: a label can be changed independently of the data. The
+     fingerprint is a public key's hash and says nothing about the private key. *Rejected:*
+     the generation label, or any label, annotation or stamp on the key's Secret; a hash of
+     the private key itself (needless, when the public key identifies it); a
+     `resourceVersion` (it changes on any write, labels included). **Callback trust.** The
+     setup redirect is not trusted as given, and it carries no verified installer: it gives
+     an `installation_id` (and `setup_action`), and an App JWT authenticates the App and names
+     the installation's target account, but neither says which GitHub user installed it or who
+     on the account approved it. The record therefore claims **no installer identity and no
+     installer authority**; Sortyard's authority for a binding is its own, from (i). It binds
+     on three facts: (i) the `state` and the candidate's provenance, checked as above, so the
+     Sortyard principal who asked for this repository is known, audited and an owner or admin;
      (ii) the manifest sets `public: false`, so GitHub lets the App be installed only on the
-     account that owns it, the account `kernel.github.manifestOwner` pinned, and no other
-     account's repository can be reached through it; (iii) as the App (its own JWT, signed
-     with the stored key), the kernel reads the App itself (`GET /app`): its `id` must be the
-     stored `APP_ID` and its `owner`'s numeric account id the one the binding pinned at
-     conversion; the repository's installation (`GET /repos/{owner}/{repo}/installation`) is
-     read and must be the callback's `installation_id`, for that App id, on that account
-     (`account.id`); and a token minted for that installation
-     (`POST /app/installations/{installation_id}/access_tokens`, scoped to that repository)
-     must be granted. **Owner provenance.** Every input to the comparison comes from the
-     operator's chart values or from GitHub answering the stored key, never from the
-     candidate: the candidate supplies only *which* repository and installation to check, so a
-     compromised API that writes a candidate naming another account's installation, or a
-     forged owner beside it, gets a refusal, not a verdict. *Rejected:* reading an
-     installation as an owner's or App manager's authorization (no answer GitHub gives the App
-     says who installed or approved it); the conversion's `owner` kept in the candidate
-     (API-writable, so the API would choose the account the kernel compares against);
-     dropping the owner comparison and relying on `public: false` alone (the API posts the
-     manifest, so the kernel cannot know the App is private without asking GitHub). The two
-     installation calls are already in `tests/contracts/github`'s `OPERATIONS` (the lane's
-     `token` makes them); `GET /app` is not, so the strict contract adds two operations: the
-     conversion and `GET /app`. A callback that fails any of these binds nothing. **Checks in
-     the kernel.** The API checks (i), then writes the chosen repository and the callback's
-     `installation_id` to the candidate ConfigMap as an *unverified* candidate; the router
-     (`sortyard.services.github_apps.Apps`, in the kernel process, which already reads the key
-     through the store to serve the port) makes check (iii) with the stored key and serves the
-     repository only once it passes, writing its verdict (verified or refused, with the
-     reason) to the binding ConfigMap, which only the kernel may write. The API reads only
-     that ConfigMap, never the key; the console shows the binding as pending until the verdict
-     is written. *Rejected:* the API signing the JWT on the callback (it would hold the key);
-     requesting user authorization during installation to learn the installer (adds the App's
-     OAuth client secret to the store and a user token to custody, and still says nothing of
-     an organization's approval); trusting `installation_id` alone (anyone could post a
-     callback naming another installation). That binding, once verified, is the authority the
-     router and the checklist read; it is not a second table and holds no secret.
-     **Probe.** Check (b) of point 4 is made by the router (it holds
-     the key inside the kernel process), by minting a token for the bound repository through
-     the port; the API returns only `done` and a `detail` without the key. **Port
-     signature:** one added method, `convert_manifest(code: str) -> AppCredentials`, where
-     `AppCredentials` is `(app_id: int, slug: str, owner: str, pem: bytes, webhook_secret:
-     str, html_url: str)` with `pem` and `webhook_secret` kept out of `repr` as `Token.value`
-     is; the kernel's router calls it, never the API. The call needs no installation token
-     (the `code` is the credential), so it takes none. `GET /app` is not a port method: the
-     router makes it inside the kernel with the App JWT, as it makes the installation lookup.
-     **Strict fake:** `tests/contracts/github`
-     extended with those two operations (`OPERATIONS` in `extract.py`, the fragment re-cut),
-     and `tests/fake_github.py` answers the conversion only for a code it issued, once and
-     within an hour, answers `GET /app` only for a JWT signed by a key it issued with the App, and refuses any other call the
-     fragment does not document (the fake's existing rule); the contract test holds fake and
-     client to the fragment as for every other call. *Rejected:* a hand-made App from a doc
-     (the step users abandon on; it is what this removes); a Sortyard-owned shared App (the
-     product would hold every user's installation authority and private repositories' reach:
-     against the credential custody rule of SY-SECRET-STORE and SY-DEC-022, where each
-     repository's calls are made as the App that names it); a personal access token
-     (long-lived, user-wide, not per repository); storing the key in the database
-     (credentials live only in the store); a personal-scope App (an App installed on an
-     organization's repository serves every principal's runs, so it is workspace-shared).
+     account that owns it, the account `kernel.github.manifestOwner` pins; (iii) as the App
+     (its own JWT, signed with the stored key), the kernel reads `GET /app` (its `id` the
+     stored `APP_ID`, its `owner`'s account id the pinned one), reads the repository's
+     installation (`GET /repos/{owner}/{repo}/installation`), which must be the candidate's
+     `installation_id`, for that App id, on that `account.id`, and mints a token for it
+     (`POST /app/installations/{installation_id}/access_tokens`, scoped to that repository),
+     which must be granted. **Owner provenance.** Every input to the GitHub comparison comes
+     from the operator's chart values or from GitHub answering the stored key, never from the
+     candidate: the candidate supplies only *which* repository and installation to check, and
+     *who* asked, so a candidate naming another account's installation gets a refusal, not a
+     verdict. *Rejected:* reading an installation as an owner's or App manager's
+     authorization (no answer GitHub gives the App says who installed or approved it); the
+     conversion's `owner` kept in the candidate (API-writable, so the API would choose the
+     account the kernel compares against); relying on `public: false` alone (the API posts the
+     manifest, so the kernel cannot know the App is private without asking GitHub);
+     requesting user authorization during installation to learn the installer (adds the
+     App's OAuth client secret and a user token to custody, and still says nothing of an
+     organization's approval); trusting `installation_id` alone. The two installation calls
+     are already in `tests/contracts/github`'s `OPERATIONS` (the lane's `token` makes them);
+     the strict contract adds two: the conversion and `GET /app`. A redirect that fails any
+     check binds nothing, and the console shows the binding as pending until the verdict is
+     written. That binding, once verified, is the authority the router and the checklist
+     read; it is not a second table and holds no secret. **Probe.** Check (b) of point 4 is
+     made by the router (it holds the key inside the kernel process), by minting a token for
+     the bound repository through the port; the API returns only `done` and a `detail`
+     without the key. **Port signature:** one added method,
+     `convert_manifest(code: str) -> AppCredentials`, where `AppCredentials` is
+     `(app_id: int, slug: str, owner: str, pem: bytes, webhook_secret: str, html_url: str)`
+     with `code`, `pem` and `webhook_secret` kept out of `repr` and logs as `Token.value` is;
+     `convertGithubAppManifest` calls it in its request. The call needs no installation token
+     (the `code` is the credential), so it takes none. `GET /app` is not a port method: it is
+     made with the App JWT, as the installation lookup is. **Strict fake:**
+     `tests/contracts/github` extended with those two operations (`OPERATIONS` in
+     `extract.py`, the fragment re-cut), and `tests/fake_github.py` answers the conversion only
+     for a code it issued, once and within an hour, answers `GET /app` only for a JWT signed by
+     a key it issued with the App, and refuses any other call the fragment does not document
+     (the fake's existing rule); the contract test holds fake and client to the fragment as
+     for every other call. *Rejected:* a hand-made App from a doc (the step users abandon on;
+     it is what this removes); a Sortyard-owned shared App (the product would hold every
+     user's installation authority and private repositories' reach: against the credential
+     custody rule of SY-SECRET-STORE and SY-DEC-022, where each repository's calls are made as
+     the App that names it); a personal access token (long-lived, user-wide, not per
+     repository); storing the key in the database (credentials live only in the store); a
+     personal-scope App (an App installed on an organization's repository serves every
+     principal's runs, so it is workspace-shared).
   3. **The first item.** A starter item whose spec changes one file the repository does not
      have, `SORTYARD.md` (a short note on what Sortyard did and how to remove it). Its build is
      one new file, its checks are the repository's own (and cannot fail on a file they do not
@@ -2575,11 +2944,10 @@ the entry's existing spec that this record requires before it is admitted.
      owner or admin, and its `admitBacklogEntry` call is the starter item's authorized start:
      the principal who made that call is the one the item's runs are bound to (SY-DEC-028
      (3).4), so the starter item needs no standing start authorization; later items do, as
-     SY-DEC-028 says. There is no interim path: the signed-in session, the first-owner claim
-     and run binding come from SY-DEC-028's `sy-auth-adapter-boundary`,
-     `sy-principals-acting-identities`, `sy-bootstrap-first-owner` and `sy-session-cutover`
-     (main does not implement `--on-behalf-of` today), and the build entries below that need
-     them depend on them. **Model credential.**
+     SY-DEC-028 says. There is no interim path: the signed-in session and the first-owner claim
+     exist on main (#183, applied ahead of SY-DEC-028's entries 6 and 8); run binding and
+     two-party audit come from `sy-principals-acting-identities`, `sy-credential-precedence`
+     and `sy-two-party-audit`, and the build entries below that need them depend on them. **Model credential.**
      SY-DEC-031 already carries a stored credential to the Job: the starter lane's provider
      templates name their kinds in `kernel.worker.providers.<p>.credentials` (Claude first:
      `["byos/claude", "byok/anthropic"]`; Codex: `["byos/codex", "byok/openai"]`), so a
@@ -2665,7 +3033,12 @@ the entry's existing spec that this record requires before it is admitted.
   test stays the proof of install); SY-DEC-028 (workspace-shared credential, admin's write,
   run binding, audit, bootstrap); SY-DEC-031 (Jobs read stored model credentials by the
   templates' kinds; the App kind is not one of them); SY-DEC-033 (step three's subscription
-  sign-in is an admin's or a workspace-wide operator's).
+  sign-in is an admin's or a workspace-wide operator's); SY-DEC-036 (every console action of
+  this path is an API operation with a permission row, audited in the same transaction, with
+  stated idempotency; transitions cite GitHub's answers and the router's verdict, never the
+  console's word; its phase sequence is unchanged, see the build entries); SY-DEC-037 (the
+  starter item's builds keep their work at a limit like any other); #183 (the conversion and
+  binding take its session and CSRF rule; the first owner signs in with its claim code).
 - **Not here:** the console's screens, the wording of the quickstart, and the starter
   item's exact text (each its build entry's); GitHub Enterprise Server hosts (the manifest
   flow is the same there but is not on this path); several Apps per workspace (one `default`
@@ -2679,17 +3052,20 @@ the entry's existing spec that this record requires before it is admitted.
 Spec amendments each entry needs before it is admitted (the build lead applies them after this
 record merges). Detail an entry settles itself is listed as an open point.
 
-**Identity prerequisites.** Points 2 and 3 need a signed-in owner or admin (the `state` of
-both callbacks is issued to that session, and the connect step's `admitBacklogEntry` binds the
-starter item's runs to that principal), a first owner on a fresh install (SY-DEC-028's claim),
-and audit with `actor` and `on_behalf_of`. These come only from SY-DEC-028's build entries,
-none of which main implements yet: `sy-auth-adapter-boundary` (1, sessions),
-`sy-principals-acting-identities` (3, principals and run binding), `sy-credential-precedence`
-(4, the bound principal's credential), `sy-two-party-audit` (5),
-`sy-bootstrap-first-owner` (6, the first owner's claim) and `sy-session-cutover` (8, people's
-routes on sessions; it depends on 1, 3 and 6). There is no interim path: main has no
-`--on-behalf-of` and no session, so no entry below that needs a signed-in principal is
-admitted until the entries it names here are merged; each entry states its own set.
+**Identity prerequisites.** Points 2 and 3 need a signed-in owner or admin (both `state`s are
+issued to that session, the candidate records that principal, and the connect step's
+`admitBacklogEntry` binds the starter item's runs to that principal), a first owner on a fresh
+install, and audit with `actor` and `on_behalf_of`. The signed-in session (cookie and CSRF rule)
+and the first-owner claim code are on main since #183, applied ahead of SY-DEC-028's entries 6
+and 8. Still to come from SY-DEC-028's entries: `sy-principals-acting-identities` (3, run
+binding), `sy-credential-precedence` (4, the bound principal's credential) and
+`sy-two-party-audit` (5, `on_behalf_of`). No entry below that needs those is admitted until the
+entries it names are merged; each entry states its own set.
+
+**Sequencing.** SY-DEC-036's phases are unchanged and this record adds none. These entries are
+feature work outside Phase A: none is admitted before the identity entries it names have
+merged, and each waits on SY-DEC-036's platform gate as every phase after Phase A does; the
+build lead places them in MILESTONES.md when applying them.
 
 - **sy-onboard-status-api:** amend its spec to point 4:
   `GET /v1/workspaces/{workspace_id}/onboarding`, the six lines (`repository`, `app_reaches`,
@@ -2713,56 +3089,51 @@ admitted until the entries it names here are merged; each entry states its own s
   `sy-credential-precedence`. Open: the exact `detail` text and the `item_run`
   field that says merged; how one repository is chosen when several are connected (proposed:
   the newest).
-- **sy-onboard-github-app-manifest:** amend its spec to point 2: the `convert_manifest` port
-  method and `AppCredentials`, called by the kernel's router, never by the API; the fragment's
-  two new operations in `OPERATIONS` (the conversion and `GET /app`) and the fake; the kind
-  `github/app` in `sortyard.secrets.slots.KINDS` (files `APP_ID`, `PRIVATE_KEY`,
-  `WEBHOOK_SECRET`, name `default`), written only by the kernel, refused by the API's store
-  client and excluded from model-kind lists (`credentials` of a template, capacity, Settings ›
-  API keys and Subscriptions); the router reading the store as well as `kernel.github.apps`,
-  the file winning on a tie; the chart's manifest mode (kernel starts with no App; requires
-  the same-cluster kubernetes store and `kernel.github.manifestOwner`, the render failing
-  without either; empty kept key Secret on which the API Role has **no verb**, since a `patch`
-  answer returns the whole Secret; a chart test that fails if any API Role rule names
-  `sortyard-credential-github-app`; the kept conversion-request Secret
-  `sortyard-github-app-conversion`, holding only `CODE`, the API `patch` and the kernel `get`
-  and `patch` by name, the kernel only ever clearing `CODE` there; the candidate and binding
-  ConfigMaps, the API `get`/`patch` and the kernel `get` on the candidate, the kernel
-  `get`/`patch` and the API `get` on the binding, added to the kernel's worker-namespace Role
-  as named rules; the kernel's existing Secret rule left as it is and the spec claiming no
-  narrower kernel access to the key); the manifest's `public: false`; both callbacks
-  (manifest conversion and installation) refused unless their single-use, purpose-bound
-  `state` was issued to the calling signed-in owner's or admin's session, the conversion's
-  `code` never handed to the kernel otherwise, the installation `state` carrying the
-  repository the admin chose; the conversion made by the kernel only while the slot is empty
-  (`app_exists` otherwise) and stored only when `GET /app` as the new App names
-  `kernel.github.manifestOwner` as owner (`owner_mismatch` otherwise), the owner's numeric
-  account id pinned on the binding; the repository candidate written by the API to the
-  candidate ConfigMap after the installation `state` check and verified by the router in the
-  kernel with the stored key (the App's `id` and pinned owner account id from `GET /app` as
-  the App, the repository's installation the callback's `installation_id` for that App on
-  that `account.id`, and a token for it granted; nothing the API wrote is an input), the
-  verdict written only by the kernel to the binding ConfigMap with the App id and public-key
-  fingerprint the kernel computed from the key it checked, recomputed by the router from the
-  data on every read and the binding treated as unverified on any difference (never the
-  Secret's generation label); the API reading only the binding and never the key; no
-  installer identity or installer authority is claimed (the setup redirect and the App JWT
-  carry none), and the strict GitHub contract adds the conversion and `GET /app`, since the
-  verification's other calls, `GET /repos/{owner}/{repo}/installation` and
-  `POST /app/installations/{installation_id}/access_tokens`, are already in `OPERATIONS`; the
-  conversion request an admin's (403 `role` for an operator, `project_scope` for a confined
-  token) and audited. It depends on sy-secret-store (merged, #127), and on SY-DEC-028's
-  `sy-auth-adapter-boundary` (the signed-in session both `state`s are issued to),
-  `sy-two-party-audit` (`actor` and `on_behalf_of` on the audit), `sy-bootstrap-first-owner`
-  (on a fresh install the admin who converts is the claimed first owner) and
-  `sy-session-cutover` (the conversion and callback routes take a person's session). Open: the
-  manifest's permission list, the callback route, the state parameter's storage and lifetime,
-  when the kernel notices a new `CODE` and when the router re-reads the store (watch or poll),
-  how the kernel's conversion outcome and verdict are audited against the requesting
-  principal, the error codes when the code is expired or reused, the `state` fails or the
-  verification fails, the ConfigMaps' and the conversion Secret's exact key names, whether a
-  conversion refused for `owner_mismatch` deletes the App it created on GitHub or only reports
-  its `html_url` for the user to delete.
+- **sy-onboard-github-app-manifest:** amend its spec to point 2: the four API operations
+  (`startGithubAppManifest`, `convertGithubAppManifest`, `startGithubInstallation`,
+  `bindGithubRepository`) in `spec/openapi.json` and PERMISSIONS.md, each taken only from an
+  owner's or admin's signed-in session (#183's cookie with its CSRF header, or its `sys_`
+  bearer; an operator token 403 `session_required`, a member 403 `role`, a project-scoped
+  session 403 `project_scope`), audited in the same transaction as its effect, a conversion or
+  binding consuming its single-use, purpose-bound `state` (a repeat refused `state_used`); the
+  console routes GitHub redirects to, served with `Referrer-Policy: no-referrer`, clearing
+  `code`, `installation_id` and `state` from the address bar and posting them to the
+  operation; the conversion made by `convertGithubAppManifest` in its request through the
+  `convert_manifest` port method and `AppCredentials` (`code`, `pem` and `webhook_secret` out
+  of `repr` and logs), only while the slot is empty (`app_exists`), stored only when `GET /app`
+  as the new App names `kernel.github.manifestOwner` (`owner_mismatch` otherwise); the code
+  never written to a database row, Secret, ConfigMap, Temporal payload, log line or audit
+  entry and never returned, the key and webhook secret never returned (tests: a conversion
+  with a bad, reused, other-purpose or other-session `state` makes no GitHub call; the code
+  appears in no table, Secret, ConfigMap, log or response after a conversion; no operation's
+  answer carries the key or webhook secret); the fragment's two new operations in
+  `OPERATIONS` (the conversion and `GET /app`) and the fake; the kind `github/app` in
+  `sortyard.secrets.slots.KINDS` (files `APP_ID`, `PRIVATE_KEY`, `WEBHOOK_SECRET`, name
+  `default`), written only by the conversion, refused by `setCredential` and excluded from
+  model-kind lists (`credentials` of a template, capacity, Settings › API keys and
+  Subscriptions); the router reading the store as well as `kernel.github.apps`, the file
+  winning on a tie, pinning the App owner's account id on first read and refusing a key whose
+  App is not owned by `kernel.github.manifestOwner`; the chart's manifest mode (kernel starts
+  with no App; requires the same-cluster kubernetes store and `kernel.github.manifestOwner`,
+  the render failing without either; the kept key Secret added to the API's model-kind rule;
+  the candidate and binding ConfigMaps, the API `get`/`patch` and the kernel `get` on the
+  candidate, the kernel `get`/`patch` and the API `get` on the binding); the manifest's
+  `public: false`; the candidate carrying the repository from the installation `state`, the
+  `installation_id`, the authorizing principal and the binding request's audit entry id; the
+  router verifying it only when that principal is an owner or admin member of the credential
+  workspace and the audit entry matches (`no_authorizing_principal` otherwise), and only on
+  GitHub's answers to the stored key (the App's `id` and pinned owner account id from
+  `GET /app`, the repository's installation the candidate's `installation_id` for that App on
+  that `account.id`, a token for it granted); the verdict, with its authorizing principal and
+  the App id and public-key fingerprint, written only by the kernel to the binding ConfigMap,
+  recomputed on every read and unverified on any difference (never the Secret's generation
+  label); no installer identity or authority claimed. It depends on sy-secret-store (merged,
+  #127) and the session of #183 (merged); the `on_behalf_of` half of its audit lands with
+  SY-DEC-028's `sy-two-party-audit`. Open: the manifest's permission list, the console routes,
+  the `state`s' storage and lifetime, when the router re-reads the store (watch or poll), how
+  the kernel's verdict is audited against the authorizing principal, whether a binding is
+  re-checked when its authorizing principal later loses owner or admin, the error codes when
+  the code is expired or the verification fails, the ConfigMaps' exact key names.
 - **sy-onboard-connect-repo:** amend its spec: the connect step is the manifest conversion, the
   App's installation on the repository (GitHub's own install page, the link the console shows),
   and then check (b) of point 4; it is an owner's or admin's action, and it is the starter
@@ -2774,11 +3145,10 @@ admitted until the entries it names here are merged; each entry states its own s
   the authorized start (no automatic admission pass exists); a refused admission leaves the
   entry `open` with the reason on the checklist, and the console offers the admit again. Drop
   any wording about a hand-made App, a personal access token or an `--on-behalf-of` interim
-  binding. It depends on sy-onboard-github-app-manifest and sy-onboard-first-item, and on
-  SY-DEC-028's `sy-auth-adapter-boundary` (sessions), `sy-principals-acting-identities` (run
-  binding to the principal), `sy-two-party-audit` (the binding, probe and admission audited
-  with `actor` and `on_behalf_of`), `sy-bootstrap-first-owner` (the first owner exists to act)
-  and `sy-session-cutover` (the signed-in session that makes the call). Open: how the connected repository's declaration
+  binding. It depends on sy-onboard-github-app-manifest and sy-onboard-first-item, on the
+  session and first-owner claim of #183 (merged), and on SY-DEC-028's
+  `sy-principals-acting-identities` (run binding to the principal) and `sy-two-party-audit`
+  (the binding, probe and admission audited with `actor` and `on_behalf_of`). Open: how the connected repository's declaration
   in the starter lane reaches both the API and the kernel, which today load Helm-managed lane
   files from a read-only ConfigMap mount at start (options to weigh: the console asking the
   user to run `helm upgrade` with the repository added, which counts against the bar; a lane
@@ -2804,25 +3174,27 @@ admitted until the entries it names here are merged; each entry states its own s
   repository's setup (default branch, a trivial always-running check, branch protection, the
   App installed) is also listed there and in sy-onboard-goldfish.
 - **sy-console-onboarding:** amend its spec: it renders the onboarding read and starts the
-  manifest flow (a form post to GitHub, shown to an owner or admin only), holds no onboarding
-  state, and handles `done: null` as "cannot tell"; line (c) links to Settings › Subscriptions
+  manifest flow (a form post to GitHub with the `state` from `startGithubAppManifest`, shown
+  to an owner's or admin's session only) and the install step, serves the two redirect routes
+  of point 2 (no referrer, `code`, `installation_id` and `state` cleared from the address bar
+  and posted at once to the API, never kept in browser storage), holds no onboarding state, and handles `done: null` as "cannot tell"; line (c) links to Settings › Subscriptions
   (SY-DEC-033) and Settings › API keys. It also shows the state before any App (manifest
   mode) and a binding pending until the router's verification mark is set. It depends on
-  sy-onboard-status-api, sy-onboard-github-app-manifest and sy-onboard-connect-repo, on
-  SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover` (the owner or admin it
-  shows the flow to is a signed-in session, the first owner on a fresh install), and on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
+  sy-onboard-status-api, sy-onboard-github-app-manifest and sy-onboard-connect-repo, on #183's
+  sign-in (the owner or admin it shows the flow to is a signed-in session, the first owner on
+  a fresh install), and on SY-DEC-023's A2UI views for rendering. Open: the layout, the polling interval.
 - **sy-onboard-quickstart-doc:** amend its spec: one page, written to point 1's four steps and
   stating the 15-minute bar as provisional until sy-onboard-goldfish; it links
   `docs/install.md` and does not repeat it; it starts from an install with no App (manifest
   mode, the `helm install` line setting `kernel.github.manifest` and the reader's own account
-  as `kernel.github.manifestOwner`) and includes the first owner's sign-in (SY-DEC-028's claim code), so it depends on
-  SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover` being merged. Open: whether to say
+  as `kernel.github.manifestOwner`) and includes the first owner's sign-in (`sortyard-api --declare-owner` and the claim code, #183,
+  through an MFA-asserting identity provider). Open: whether to say
   to pre-pull images (the clock still includes them); which provider the page leads with.
 - **sy-onboard-goldfish:** amend its spec to point 5: the run follows only the public docs,
   records per-step time, total continuous wall time from `helm install` returning to the merge
   and which of met, missed or not reached it is, and friction, and writes
   `docs/goldfish/onboarding.md`; it is the last of the seven and depends on all the others
-  merged, and on SY-DEC-028's `sy-bootstrap-first-owner` and `sy-session-cutover`. Its finding states the measured figure, and the bar is replaced by it in a
+  merged. Its finding states the measured figure, and the bar is replaced by it in a
   follow-on record. Open: which agent and model, the cluster to use, the fresh test
   repository's setup (CI conditions of sy-onboard-first-item), the identity provider the
   first-owner sign-in uses on a fresh install.

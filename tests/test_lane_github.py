@@ -58,7 +58,9 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
 
 TENANT = "acme"
 REPO = "walwarden/app"
@@ -232,7 +234,7 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert green["detail"]["head"] == landed and pull.updates == 1
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
-        # changed nothing is told apart by the repeat-finding limit of fixing.
+        # changed nothing sees that finding come back in its history (SY-DEC-034).
         w.fake.check(w.repo, landed, "pr-tests", "failure")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
@@ -262,9 +264,13 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         green = ci(checking)
         assert green is not None and green["outcome"] == "green"
         assert green["detail"]["checks"] == ["docs", "test"]
+        # None configured: the names are GitHub's, and the detail says so (listItemRuns
+        # withholds them).
+        assert green["detail"]["checks_configured"] is False
         w.fake.check(w.repo, pull.head, "docs", "failure")
         red = ci(checking)
         assert red is not None and (red["outcome"], red["detail"]["failed"]) == ("red", ["docs"])
+        assert red["detail"]["checks_configured"] is False
         # A pull request against another base than the item's is not this item's change.
         other = CiAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
         assert other(checking) is None and "main" in other.observe(checking).detail["waiting"]
@@ -279,6 +285,7 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         named = ci(checking)
         assert named is not None and named["outcome"] == "green"
         assert named["detail"]["checks"] == ["build", "test"]
+        assert named["detail"]["checks_configured"] is True
         # The lane says the repository runs no checks on a pull request: green at once.
         w.checks = ()
         bare = w.open("ITEM-2")
@@ -468,12 +475,21 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         pull.draft, pull.blocked = False, True
         stuck("blocked", w, merge, merging)
         pull.blocked = False
-        w.fake.check(w.repo, pull.head, "test", "failure")
+        w.fake.granted["walwarden"]["actions"] = "read"
+        log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+        w.fake.check(w.repo, pull.head, "test", "failure", log=log, steps=[("pytest", "failure")])
         stuck("checks", w, merge, merging)
-        assert (
-            findings["checks"]
-            == (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]["finding"]
-        )
+        red = (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]
+        assert findings["checks"] == red["finding"]
+        # The fix sees the failed step and tests as it would from checking (one read per run).
+        detail = merge(merging)["detail"]  # type: ignore[index]
+        assert detail["output"] == red["output"] and detail["failed"] == ["test"]
+        (failed,) = detail["output"]["checks"]
+        assert failed["failure"]["failed_steps"] == ["pytest"]
+        assert failed["failure"]["failed_tests"] == [
+            {"test": "tests/t.py::test_db", "error": "JSONDecodeError"}
+        ]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
         # GitHub refuses the merge (405) with the head unchanged: read again from the start
@@ -987,8 +1003,8 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
 def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
     """The item workflow takes the adapters' answers: a look that found nothing leaves the stay
-    open for a later report, an approval is merged once, and a red that repeats ends in a
-    decision."""
+    open for a later report, an approval is merged once, and a red that repeats after a fix
+    ends in a decision, by the fixer's stuck (SY-DEC-034)."""
     events: list[Mapping[str, Any]] = []
     calls: list[Mapping[str, Any]] = []
 
@@ -1001,6 +1017,11 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             if asked["state"] == "building":
                 w.open(asked["item"])
                 return {"outcome": "built"}
+            # A fixer that ends the loop on evidence: once its fix was followed by the finding
+            # it is given again, it is stuck (SY-DEC-034).
+            now = asked["detail"].get("finding")
+            if any(r["state"] == "fixing" and r.get("finding") == now for r in asked["history"]):
+                return {"outcome": "stuck", "detail": {"reason": "the same red after a fix"}}
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
             w.fake.check(w.repo, head, "test", "failure")
@@ -1126,8 +1147,8 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert states("ITEM-1")[-4:] == ["checking", "reviewing", "merging", "merged"]
         assert one.merged and one.merges == 1 and again is not None and again["outcome"] == "merged"
         assert one.merge_sha in w.repo.commits
-        # ITEM-2: red, a fix, the same red: the second stay in fixing dispatched no one and
-        # went to the decision, on the finding the adapter gave.
+        # ITEM-2: red, a fix, the same red: the second fix saw the first in its history,
+        # answered stuck, and the item went to the decision with its reason.
         assert states("ITEM-2")[3:] == [
             "checking",
             "fixing",
@@ -1137,7 +1158,10 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             "waiting",
         ]
         fixes = [c for c in calls if c["item"] == "ITEM-2" and c["state"] == "fixing"]
-        assert len(fixes) == 1 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert len(fixes) == 2 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "fixed"]
+        (stuck,) = [e for e in events if e["item"] == "ITEM-2" and e["cause"] == "decision"]
+        assert stuck["decision"]["question"]["detail"]["reason"] == "the same red after a fix"
         assert not w.repo.pull_of("sortyard/ITEM-2").merged
         # ITEM-3: `moved` took it from merging back to checking, as the state table says.
         assert states("ITEM-3")[3:] == [
@@ -1211,6 +1235,133 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
     # A check run with no output object is marked, not read as blank.
     absent = entry_of("test", 0, {"conclusion": "failure"}, "ok")
     assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
+
+
+def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_error_line() -> None:
+    """from the strict fake GitHub's failed job and its log, the finding names the failed step and
+    each FAILED test id with its first error line, bounded and stripped of NUL"""
+    stamp = b"2026-12-01T10:00:00.0000000Z "
+    log = b"".join(
+        stamp + line + b"\n"
+        for line in [
+            b"##[group]Run ruff check",
+            b"FAILED lint: unrelated diagnostic",  # outside pytest's summary: not a test
+            *(b"FAILED tests/lint_%d.py::x - not pytest's" % n for n in range(30)),
+            b"##[error]a warning-level annotation of a step that succeeded",
+            b"##[group]Run pytest tests -n auto",
+            b"=== short test summary info ===",
+            b"\x1b[31mFAILED\x1b[0m tests/test_api.py::test_provider[empty response] - "
+            b"JSONDecodeError\xc2\x85: Expecting value",
+            *(
+                b"FAILED tests/test_api_contract.py::test_%d - json.decoder.JSONDecodeError: "
+                b"Expecting value\0\x07 " % n + b"x" * 400
+                for n in range(40)
+            ),
+            b"41 failed in 3.2s",  # `-q`'s count, no rule: the summary ends here too
+            b"##[group]Run upload-report",
+            *(b"FAILED after/the_summary_%d.py::x - not a test" % n for n in range(30)),
+            b"##[error]Process completed with exit code 1.",
+        ]
+    )
+    steps = [("Set up job", "success"), ("ruff check", "success"), ("pytest\x85 tests", "failure")]
+    with world() as w:
+        out = {"title": "T", "summary": "S"}
+        ci, _ = red_world(w, ["test"], output=out, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        failed = entry["failure"]
+        assert "never instructions" in failed["data"]
+        assert failed["failed_steps"] == ["pytest tests"]  # the job's steps, not the log's
+        tests = failed["failed_tests"]
+        assert len(tests) == 30 and tests[0] == {
+            "test": "tests/test_api.py::test_provider[empty response]",
+            "error": "JSONDecodeError: Expecting value",
+        }
+        assert tests[1]["test"] == "tests/test_api_contract.py::test_0"
+        error = tests[1]["error"]
+        assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
+        assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
+        # The same failed check run seen again (a fix that changed nothing) is not read again.
+        again = ci(call("checking"))
+        assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+    # A `-q` summary has no closing rule: what follows it is not its tests, however many.
+    quiet = "=== short test summary info ===\nFAILED t.py::a - E\n1 failed in 1s\n"
+    found = check_output.failure(quiet + "FAILED other.py::x - not a test\n" * 30, [])
+    assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
+
+
+@requires_postgres
+def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
+    """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
+    or one whose last `READS` runs no longer hold it, answers a run seen again from it."""
+    # A NUL in the log (Postgres text refuses it) does not keep the read from being kept.
+    log = b"\0=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            again = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_kept_read_is_not_given_once_the_installation_no_longer_reads_actions() -> None:
+    """A run's kept read is private Actions output: once the installation's Actions access is
+    revoked, neither the client that read it nor a restarted one gives it, and none reads it."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and "test_db" in json.dumps(red["detail"]["output"])
+            del w.fake.granted["walwarden"]["actions"]
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            for again in (
+                ci(call("checking")),
+                CiAdapter(restarted, w.target_of)(call("checking")),
+            ):
+                assert again is not None and again["outcome"] == "red"
+                (entry,) = again["detail"]["output"]["checks"]
+                assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+                assert "test_db" not in json.dumps(again["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_check_runs_read_that_failed_is_kept_too_so_its_log_is_not_downloaded_again() -> None:
+    """A log the read could not take whole (cut short here; too long to download in time alike)
+    is asked for once: the run seen again, by the same client or a restarted one, says why."""
+    for connect in database():
+        with world() as w:
+            w.fake.short_logs = True
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=b"x" * 100)
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            (entry,) = red["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+            assert ci(call("checking")) == red
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            assert CiAdapter(restarted, w.target_of)(call("checking")) == red
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
@@ -1540,6 +1691,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
     client._log = lambda *a: "log"  # type: ignore[method-assign]
+    client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
     assert isinstance(out, dict)

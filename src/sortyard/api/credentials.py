@@ -41,7 +41,7 @@ from sortyard.api.handlers import (
 from sortyard.api.store import ApiError, Doc, forbidden, unprocessable
 from sortyard.secrets import CredentialStore, CredentialStoreError
 from sortyard.secrets.capacity import marked
-from sortyard.secrets.slots import KINDS, keys_of, split
+from sortyard.secrets.slots import KINDS, keys_of, slugify, split
 
 #: The largest setCredential body the service reads (a subscription login is a few KiB).
 MAX_BODY = 64 * 1024
@@ -94,7 +94,13 @@ def _call(what: Callable[[], Any]) -> Any:
 
 
 def _slot(req: Request) -> str:
-    slot = "/".join(req.params[k] for k in ("source", "provider", "name"))
+    source, provider, name = (req.params[k] for k in ("source", "provider", "name"))
+    # A name in the path was typed by a person: it is slugified, as a sign-in's name is,
+    # so "Hessian" addresses the credential stored as "hessian" instead of being refused.
+    slug = slugify(name)
+    if not slug:
+        raise unprocessable("the name must contain at least one letter or digit", "credential_slot")
+    slot = f"{source}/{provider}/{slug}"
     try:
         split(slot)
     except ValueError as error:

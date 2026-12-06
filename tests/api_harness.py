@@ -354,6 +354,8 @@ class Api:
     cluster: FakeCluster | None = None
     #: The Codex issuer's fake the service's sign-in calls.
     codex: FakeCodex | None = None
+    #: The workflow engine's signal fake, when the service runs on the default one.
+    signals: FakeSignals | None = None
 
     def call(
         self,
@@ -382,7 +384,7 @@ class Api:
             status, headers = err.code, dict(err.headers)
         answer = Response(status, json.loads(raw) if raw else None, headers)
         if role and token is None and path == "/v1/session/renew" and status == 201:
-            self.tokens[role] = answer.body["token"]  # the renewed token replaces the revoked one
+            self.tokens[role] = answer.body["token"]  # track the fresh token (SY-DEC-035)
         return answer
 
     def ws(self, method: str, rest: str, role: str | None = None, body: Any = None) -> Response:
@@ -467,6 +469,7 @@ def running_api(
     credentials: bool = True,
     credential_workspace: str | None = WS,
     claude: bool = True,
+    sign_in: Any = None,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -478,7 +481,8 @@ def running_api(
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
     The Codex issuer is its strict fake (`Api.codex`). `claude`: the Claude sign-in channel
     Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
-    sign-in image is configured.
+    sign-in image is configured. `sign_in`: browser sign-in (a `sortyard.api.signin.SignIn`);
+    None leaves it off.
     """
     for database in migrated_database():
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
@@ -519,13 +523,19 @@ def running_api(
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
             claude=ApiChannel(client) if claude else None,
+            sign_in=sign_in,
         )
         # A short poll: shutdown waits for the loop's next look, half a second by default.
         threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         ).start()
         handle = Api(
-            f"http://127.0.0.1:{server.server_address[1]}", conninfo, tokens, cluster, codex
+            f"http://127.0.0.1:{server.server_address[1]}",
+            conninfo,
+            tokens,
+            cluster,
+            codex,
+            signals if isinstance(signals, FakeSignals) else None,
         )
         try:
             for role, scope in AGENT_SCOPE.items():
