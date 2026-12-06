@@ -81,7 +81,9 @@ digest) with the usage parser of the brief's `provider`, prices it from `prices.
 leaves it out when the answer has no usage, cannot be read, or would not fit. Its wall time,
 when the answer gives none, is the worker's own measure. It never fails a result. A review's
 verdict, and a fix's stuck line, are read from the CLI's final message when the command printed
-its CLI's JSON events (`_answered`), and from the output as it is otherwise.
+its CLI's JSON events (`_answered`), and from the output as it is otherwise. A review run as
+`codex exec --json` has no verdict: Codex can drop an agent message from that stream without
+saying so, so its last visible message is not known to be the answer.
 
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
@@ -764,7 +766,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     mode = brief.get("mode")
     said = answer
     if mode in ("review", "fix"):
-        said = _answered(answer, lagged_unread=mode == "review")
+        said = _answered(answer, verdict=mode == "review")
     try:
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
@@ -781,16 +783,18 @@ def _reason(error: BaseException) -> str:
     return scrub(f"{type(error).__name__}: {error}", token)[:500]
 
 
-def _answered(answer: str, lagged_unread: bool = True) -> str:
+def _answered(answer: str, verdict: bool = True) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
     usage is read from the whole output; the verdict or stuck line from the answer. JSON lines
     end at a newline only: a JSON string may hold U+2028 or another line separator as it is.
     A line nested too deep to decode is not JSON (`RecursionError`), as a line that fails to is.
-    When Codex dropped events, the last visible message may not be the answer: a review's
-    verdict is then none (`lagged_unread`); a fix's stuck line still read from the last visible
-    message, since a stuck answer seen is not one to push past (stuck commits nothing)."""
+    Codex's `exec --json` events give no verdict (`verdict`: the answer is a review's): Codex
+    0.172.0 can drop an agent message from that stream, with or without a warning that it
+    lagged, so the last visible message may not be the answer, and nothing in the stream
+    proves it is. A fix's stuck line is still read from the last visible message, since a
+    stuck answer seen is not one to push past (stuck commits nothing)."""
     lines = [line for line in answer.split("\n") if line.strip()]
     try:
         last = json.loads(lines[-1]) if lines else None
@@ -809,8 +813,8 @@ def _answered(answer: str, lagged_unread: bool = True) -> str:
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message
     # is never the answer: a final turn with none has answered nothing ("").
-    if lagged_unread and any(_lagged(line) for line in lines):
-        return ""  # Codex dropped events: the final message may be one of them, unread
+    if verdict:
+        return ""  # a dropped agent message may be the answer: no verdict is read from these
     for index in range(len(lines) - 1, -1, -1):
         try:
             event = json.loads(lines[index])
@@ -832,26 +836,6 @@ def _answered(answer: str, lagged_unread: bool = True) -> str:
         ):
             return str(item["text"])
     return ""
-
-
-def _lagged(line: str) -> bool:
-    """Whether a Codex event is its warning that it dropped events ("in-process app-server
-    event stream lagged; dropped N events"), as an `error` event or an `error` item: an agent
-    message it dropped is not in the output, so the last one there may not be the answer."""
-    if "lagged" not in line:
-        return False
-    try:
-        event = json.loads(line)
-    except (ValueError, RecursionError):
-        return False
-    if not isinstance(event, Mapping):
-        return False
-    item = event.get("item")
-    said = [event.get("message"), item.get("message") if isinstance(item, Mapping) else None]
-    error = event.get("error")
-    if isinstance(error, Mapping):
-        said.append(error.get("message"))
-    return any(isinstance(text, str) and "lagged" in text for text in said)
 
 
 def _with_usage(

@@ -346,9 +346,14 @@ CODEX_REVIEW = (
 
 
 def test_the_verdict_is_read_from_the_clis_final_message_and_usage_from_the_output() -> None:
-    for output in (CLAUDE_REVIEW, CODEX_REVIEW):
-        verdict = worker._verdict(worker._answered(output), HEAD)
-        assert verdict == {"outcome": "approved", "head": HEAD}
+    verdict = worker._verdict(worker._answered(CLAUDE_REVIEW), HEAD)
+    assert verdict == {"outcome": "approved", "head": HEAD}
+    # Codex's exec --json stream may drop the final agent message unannounced: no verdict.
+    assert worker._answered(CODEX_REVIEW) == ""
+    with pytest.raises(worker.WorkerError):
+        worker._verdict(worker._answered(CODEX_REVIEW), HEAD)
+    said = worker._answered(CODEX_REVIEW, verdict=False)  # a fix's answer: its last message
+    assert worker._verdict(said, HEAD) == {"outcome": "approved", "head": HEAD}
     assert worker._answered('plain text\n{"a": 1}') == 'plain text\n{"a": 1}'
     stuck = json.dumps({"type": "result", "result": '{"outcome":"stuck","reason":"why"}'})
     assert worker._stuck(worker._answered(stuck)) == "why"
@@ -479,15 +484,15 @@ def test_a_codex_final_turn_with_no_agent_message_answers_nothing_not_an_earlier
     done = {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}
     lines = [{"type": "turn.started"}, message, done, {"type": "turn.started"}, done]
     output = "\n".join(json.dumps(line) for line in lines)
-    assert worker._answered(output) == ""
+    assert worker._answered(output, verdict=False) == ""
     with pytest.raises(worker.WorkerError):
-        worker._verdict(worker._answered(output), HEAD)
+        worker._verdict(worker._answered(output, verdict=False), HEAD)
     # With no turn.started between them, an earlier turn's end bounds the final turn too.
     output = "\n".join(json.dumps(line) for line in [message, done, done])
-    assert worker._answered(output) == ""
+    assert worker._answered(output, verdict=False) == ""
     # The final turn's own message is the answer.
     output = "\n".join(json.dumps(line) for line in [{"type": "turn.started"}, message, done])
-    assert worker._verdict(worker._answered(output), HEAD)["outcome"] == "approved"
+    assert worker._verdict(worker._answered(output, verdict=False), HEAD)["outcome"] == "approved"
 
 
 def test_a_verdict_or_stuck_line_holding_a_unicode_line_separator_is_read_whole() -> None:
@@ -1096,7 +1101,8 @@ def test_a_codex_stream_that_dropped_events_has_no_verdict(warning: dict[str, ob
     head, tail = CODEX_REVIEW.split("\n", 1)
     output = head + "\n" + json.dumps(warning) + "\n" + tail
     assert worker._answered(output) == ""
-    assert worker._answered(CODEX_REVIEW) != ""
+    assert worker._answered(CODEX_REVIEW) == ""  # no warning: still no verdict
+    assert worker._answered(CODEX_REVIEW, verdict=False) != ""
 
 
 def test_a_codex_fix_that_dropped_events_keeps_its_visible_stuck_answer_and_pushes_nothing(
@@ -1264,10 +1270,9 @@ def test_a_lagged_codex_stream_that_wrote_to_the_cache_is_unreadable(shape: str)
             ]
         return "\n".join(json.dumps(line) for line in lines)
 
-    with pytest.raises(UsageUnreadable):
-        CodexParser().parse("codex", stream(110), 0)
-    got = CodexParser().parse("codex", stream(0), 0)
-    assert got is not None and (got.input_tokens, got.output_tokens) == (250, 2)
+    for writes in (110, 0):  # with no writes too: a dropped usage update leaves it short
+        with pytest.raises(UsageUnreadable):
+            CodexParser().parse("codex", stream(writes), 0)
 
 
 def test_claude_init_model_lacking_a_count_takes_usages_beside_a_matching_side_model() -> None:
@@ -1300,3 +1305,85 @@ def test_a_charge_past_the_largest_float_is_kept_exactly() -> None:
     assert Decimal(usage["list_equivalent"]["exact"]) == Decimal("2e308")
     assert usage["cost"]["amount"] == usage["list_equivalent"]["amount"] < float("inf")
     assert totals([usage])["billed"]["USD"] == Decimal("2e308")
+
+
+def test_a_codex_review_stream_with_no_lag_warning_still_gives_no_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex can drop an agent message without a warning: a stale approval visible last is
+    never read as the review's verdict; the review fails, its usage kept."""
+    work, state = _sealed_stay(tmp_path, "0", "\n".join(
+        [json.dumps({"type": "thread.started", "thread_id": "t"}),
+         json.dumps({"type": "turn.started"}), CODEX_REVIEW]))  # fmt: skip
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    brief = {"mode": "review", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED
+    assert result["usage"]["output_tokens"] == 20
+
+
+def test_an_earlier_shape_codex_stream_not_opening_with_its_task_start_is_unreadable() -> None:
+    """The worker keeps only the end of a long output: a first count with no task start
+    before it holds turns cut away, its cache writes split on their merged counts."""
+    total = {"input_tokens": 250, "cached_input_tokens": 0, "cache_write_input_tokens": 110,
+             "output_tokens": 2}  # fmt: skip
+    lines = [
+        {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+        {"id": "0", "msg": {"type": "task_complete"}},
+    ]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
+    whole = [{"id": "0", "msg": {"type": "task_started"}}, *lines]
+    got = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in whole), 0)
+    assert got is not None and got.cache_write_tokens == 110
+
+
+def test_claude_init_model_lacking_a_count_takes_a_whole_usage_beside_a_matching_side_model() -> (
+    None
+):
+    """`usage` gives every count; the init model lacks its output count and a side model's
+    counts are `usage`'s too: the init event names `usage`'s model, which takes it."""
+    result = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None
+    shares = {
+        s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens, s.cache_write_tokens)
+        for s in got.by_model
+    }
+    assert shares == {"claude-sonnet-4-5": (5, 7, 11, 13), "claude-haiku-4-5": (5, 7, 0, 0)}
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_sole_model_cache_counts_contradicting_usages_are_unreadable(partial: bool) -> None:
+    """The only model's input and output are `usage`'s, and a cache count both give differs:
+    which one is the stay's is not there, neither dropped for the other."""
+    usage = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}
+    if partial:
+        del usage["output_tokens"]
+    result = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3}
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    result["modelUsage"]["claude-sonnet-4-5"]["cacheReadInputTokens"] = 11  # type: ignore[index]
+    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert got is not None and got.cache_read_tokens == 11

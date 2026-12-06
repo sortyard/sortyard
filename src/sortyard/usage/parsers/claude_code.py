@@ -17,13 +17,16 @@ there, never 0 to compare a model's own with, and a model lacking a count `usage
 from there when it is `usage`'s model), so a model whose counts are `usage`'s takes the cache
 counts it omits from there (unless another model's counts are `usage`'s too and `usage`'s
 omitted cache counts are not 0: which model they are is then not there, unreadable; the only
-model is `usage`'s even when its counts differ), and when one model in `modelUsage` gives no
+model is `usage`'s even when its counts differ, but when its input and output counts are
+`usage`'s and a cache count both give differs, which is the stay's is not there: unreadable),
+and when one model in `modelUsage` gives no
 input or output count (a cost only, say), it takes `usage`'s and the others keep theirs, if the
 counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is that
 model's, and the one omitting counts a side model whose tokens are not there: unreadable, not a
-part recorded as the whole, as when more than one model gives no counts); without `modelUsage`
-the tokens are `usage`'s, the model the one stream-json's `system` `init` event names; the model
-named is otherwise the one with the most output tokens;
+part recorded as the whole, as when more than one model gives no counts; unless the stream's
+init event names the model omitting counts: `usage` is then its, the others side models);
+without `modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init`
+event names; the model named is otherwise the one with the most output tokens;
 `wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
 `total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
@@ -124,11 +127,16 @@ def _with_usage(
         if all(aggregate[mine] == value for mine, value in given.items() if mine in aggregate)
     ]
     matching = _main(matching, init)
+    short = [name for name, given in named if (name, given) not in giving]
+    if len(short) == 1 and short[0] == init and init not in matching:
+        matching = []  # the init event names the model lacking a count: it is `usage`'s
     for name, given in named:
         if "input_tokens" not in given or "output_tokens" not in given:
             lacking.append((name, given))
             continue
         main = name in matching or len(named) == 1  # the only model is `usage`'s
+        if len(named) == 1:
+            _agrees(name, given, aggregate)
         omitted = [mine for mine in aggregate if mine not in given]
         if main and len(matching) > 1 and any(aggregate[mine] for mine in omitted):
             raise UsageUnreadable(
@@ -150,7 +158,9 @@ def _with_usage(
         raise UsageUnreadable(
             f"model {name[:80]!r} gives counts that are not `usage`'s: its others are not there"
         )
-    if any(all(getattr(m, mine) == value for mine, value in aggregate.items()) for m in found):
+    if name != init and any(
+        all(getattr(m, mine) == value for mine, value in aggregate.items()) for m in found
+    ):
         raise UsageUnreadable(
             f"`usage` counts another model: the tokens of model {name[:80]!r} are not there"
         )
@@ -183,6 +193,8 @@ def _with_partial(
     found = []
     for name, given in named:
         main = name in matching or len(named) == 1
+        if len(named) == 1:
+            _agrees(name, given, {**given_usage, **caches})
         omitted = [mine for mine in caches if mine not in given]
         if main and len(named) > 1 and len(matching) > 1 and any(caches[m] for m in omitted):
             raise UsageUnreadable(
@@ -195,6 +207,21 @@ def _with_partial(
         found.append(ModelTokens(model=name, **filled))
     _taken(named, caches, bool(matching) or len(named) == 1)
     return found
+
+
+def _agrees(name: str, given: dict[str, int], usage: dict[str, int]) -> None:
+    """Raise when the only model's input and output counts `usage` gives are `usage`'s (it is
+    then exactly `usage`'s model) and a cache count both give differs: one of the two cache
+    counts is wrong, and which is not there (neither is dropped for the other)."""
+    shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
+    if not shared or any(given.get(mine) != usage[mine] for mine in shared):
+        return
+    for mine in ("cache_read_tokens", "cache_write_tokens"):
+        if mine in given and mine in usage and given[mine] != usage[mine]:
+            raise UsageUnreadable(
+                f"model {name[:80]!r} has `usage`'s counts and a {mine} `usage` contradicts: "
+                "which is the stay's is not there"
+            )
 
 
 def _taken(named: list[tuple[str, dict[str, int]]], usage: dict[str, int], main: bool) -> None:

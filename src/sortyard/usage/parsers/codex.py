@@ -25,9 +25,11 @@ part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.
 in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
 when it fits there (kept apart otherwise), decided turn by turn on each turn's own counts (a
 running total less the one before), never on the sum. When Codex dropped events (its `error`
-warning that its event stream "lagged"), a turn may be missing, its counts then merged into the
-next one's: the cache writes cannot be placed turn by turn, so a lagged stay with any cache
-writes is unreadable (without writes the split is the same however turns combine). A usage
+warning that its event stream "lagged"), the stay is unreadable: a dropped usage update leaves
+the last usage seen short of the stay's, and a missing turn's counts merged into the next one's
+cannot have their cache writes placed turn by turn. In the earlier shape the output must open
+with its first task's start (`task_started`): the worker keeps only the end of a long output,
+and a cut one's first count holds turns that are not there. A usage
 object of all zeros is Codex's default when it has no token usage data: it is no usage, not a
 stay of zero tokens; a stay where some turns give it and others measured usage is unreadable, as
 a stay where some turns give no usage is. Codex writes no model in these events (None: the
@@ -105,11 +107,12 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
 
 
 def _whole(totals: list[list[int]], lagged: bool) -> list[int]:
-    """`_stay`, refusing a lagged stream whose cache writes may be split on merged turns."""
-    if lagged and totals and totals[-1][2]:
+    """`_stay`, refusing a lagged stream: a dropped event may be a usage update (the last
+    usage seen then short of the stay's) or a turn whose writes are merged into the next."""
+    if lagged:
         raise UsageUnreadable(
-            "Codex dropped events and the stay wrote to the cache: a missing turn's writes "
-            "cannot be placed turn by turn"
+            "Codex dropped events: the last usage seen may be short of the stay's, and a "
+            "missing turn's cache writes cannot be placed turn by turn"
         )
     return _stay(totals)
 
@@ -182,6 +185,10 @@ class CodexParser:
         info = counts[-1].get("info")
         if info is None:
             return None  # a token count before any turn: nothing used yet
+        if msgs[0].get("type") != "task_started":
+            # The worker keeps only the end of a long output: a stream not opening with its
+            # first task's start was cut, its first count holding turns that are not there.
+            raise UsageUnreadable("the output was cut before its first task started")
         last_count = max(i for i, msg in enumerate(msgs) if msg.get("type") == "token_count")
         last_start = max(
             (i for i, msg in enumerate(msgs) if msg.get("type") == "task_started"), default=-1
