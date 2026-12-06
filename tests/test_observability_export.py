@@ -2588,11 +2588,12 @@ def test_a_reclaim_stalled_past_its_deadline_gives_its_thread_to_the_jobs_waitin
     assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
 
 
-def test_jobs_waiting_on_a_ledger_every_reclaim_thread_is_stalled_in_are_counted_here(
+def test_jobs_waiting_on_a_ledger_every_reclaim_thread_is_stalled_in_wait_for_its_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With as many reclaiming threads alive as allowed, every one stalled past its deadline,
-    the Jobs waiting are counted here (unclaimed) rather than waiting for the ledger forever."""
+    a Job waiting is not counted unclaimed (another kernel may have claimed it): it waits,
+    and the stalled thread, once its call returns, gives its place to a claim of it."""
     from sortyard.services import kernel_telemetry
 
     monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
@@ -2601,16 +2602,32 @@ def test_jobs_waiting_on_a_ledger_every_reclaim_thread_is_stalled_in_are_counted
     ledger, telemetry = _GatedClaims(), KernelTelemetry()
     stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
     stalled = ledger.gates["sy-d-1"] = threading.Event()
-    ledger.gates["sy-d-2"] = stalled
+    ledger.gates["sy-d-2"] = threading.Event()
+    ledger.gates["sy-d-2"].set()
     try:
         telemetry._owing_ended("sy-d-1", _reclaim_labels("Stalled"), False, stay)
         telemetry._owing_ended("sy-d-2", _reclaim_labels("Queued"), False, stay)
-        assert telemetry.reclaimed(5)
+        assert not telemetry.reclaimed(0.8)
         assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
-        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 0
     finally:
         stalled.set()
-    time.sleep(0.2)
-    assert ledger.claimed == ["sy-d-1"]
+    assert telemetry.reclaimed(5)
+    assert ledger.claimed == ["sy-d-1", "sy-d-2"]
     assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
     assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+
+
+def test_a_late_deadline_never_releases_the_thread_on_its_next_job() -> None:
+    """A claim's deadline firing after that claim returned (its thread on the next Job) does
+    not give up the thread's place: no second thread claims the Jobs behind it."""
+    telemetry = KernelTelemetry()
+    held, returned = [True], [True]
+    with telemetry._reclaimed:
+        telemetry._reclaiming = 1
+    telemetry._release_reclaimer(held, returned)
+    assert held == [True]
+    assert telemetry._reclaiming == 1
+    telemetry._release_reclaimer(held, [False])
+    assert held == [False]
+    assert telemetry._reclaiming == 0

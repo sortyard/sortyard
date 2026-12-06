@@ -91,7 +91,7 @@ OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
 _RECLAIMERS = 4  # threads claiming again Jobs whose owed write did not commit, at most
 # Reclaiming threads alive at all, at most, those a deadline released while stalled in the
-# ledger included: past it, the ledger is taken as stalled and Jobs waiting are counted here.
+# ledger included: past it, Jobs waiting wait until one of those returns from the ledger.
 _RECLAIM_THREADS = 4 * _RECLAIMERS
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed", "_owing")  # what a call holds of its own, never kept past it
@@ -971,25 +971,21 @@ class KernelTelemetry:
     def _start_reclaimer(self) -> None:
         """Start a reclaiming thread if Jobs wait and fewer than `_RECLAIMERS` claim them. A
         thread stalled in the ledger past its claim's deadline no longer holds its place (a
-        new one takes the Jobs waiting); with `_RECLAIM_THREADS` alive and none of them free,
-        the ledger is taken as stalled and each Job waiting is counted here, unclaimed, as its
-        own deadline would have it, so none waits for a ledger that never answers."""
-        stalled: list[tuple[str, dict[str, str], Payload]] = []
+        new one takes the Jobs waiting); with `_RECLAIM_THREADS` alive, none of them free, the
+        Jobs waiting stay waiting, never counted unclaimed (another kernel may have claimed
+        them): the first stalled thread whose call returns starts another
+        (`_reclaiming_loop`), so they are claimed once the ledger answers."""
         with self._reclaimed:
-            start = bool(self._reclaims) and self._reclaiming < _RECLAIMERS
-            if start and self._reclaim_threads >= _RECLAIM_THREADS:
-                start = False
-                if self._reclaiming == 0:
-                    stalled = list(self._reclaims)
-                    self._reclaims.clear()
-                    self._reclaimed.notify_all()
+            start = (
+                bool(self._reclaims)
+                and self._reclaiming < _RECLAIMERS
+                and self._reclaim_threads < _RECLAIM_THREADS
+            )
             if start:
                 self._reclaiming += 1
                 self._reclaim_threads += 1
-        for name, labels, _stay in stalled:
-            self._settle_unclaimed(labels, False, False, name)
         if not start:
-            return  # a reclaiming thread alive takes them next
+            return  # a reclaiming thread alive (or one returning from the ledger) takes them
         try:
             threading.Thread(target=self._reclaiming_loop, name="job-reclaim", daemon=True).start()
         except Exception:
@@ -1019,10 +1015,14 @@ class KernelTelemetry:
         finally:
             with self._reclaimed:
                 self._reclaim_threads -= 1
+            self._start_reclaimer()  # a place freed: Jobs left waiting for one are claimed
 
-    def _release_reclaimer(self, held: list[bool]) -> None:
+    def _release_reclaimer(self, held: list[bool], returned: list[bool]) -> None:
+        """Give up this thread's place for the claim whose deadline passed (`returned`, that
+        claim's own flag): one that has returned meanwhile (the thread perhaps on its next
+        Job) keeps it, so a late deadline never releases a thread mid-claim of another Job."""
         with self._reclaimed:
-            if not held[0]:
+            if not held[0] or returned[0]:
                 return
             held[0] = False
             self._reclaiming -= 1
@@ -1032,15 +1032,15 @@ class KernelTelemetry:
     def _reclaim_bounded(
         self, name: str, labels: dict[str, str], stay: Payload, held: list[bool] | None = None
     ) -> None:
-        returned = False
+        returned = [False]  # this claim's own: set, under the lock, when it returns
 
         def follow(done: bool) -> None:
             if not done:
                 self._settle_unclaimed(labels, False, False, name)
-            if not returned and held is not None:
+            if held is not None:
                 # Abandoned by its deadline, its claim still stalled: this thread's place is
                 # given up, so the Jobs waiting behind it are claimed by another.
-                self._release_reclaimer(held)
+                self._release_reclaimer(held, returned)
 
         gate = _Owing()  # the claim, too, is bounded by a deadline: abandoned, counted here
         gate.then(follow)
@@ -1050,7 +1050,8 @@ class KernelTelemetry:
         except Exception:
             log.exception("telemetry of an owed Job")
             written = False
-        returned = True
+        with self._reclaimed:
+            returned[0] = True
         gate.settle(written)
 
     def reclaimed(self, timeout: float | None = None) -> bool:
