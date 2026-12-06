@@ -2832,3 +2832,63 @@ def test_a_shutdown_write_that_stalls_past_its_wait_puts_its_jobs_back_and_rolls
     assert rolled_back == [True]
     assert ledger.owed == []
     assert [entry[0] for entry in telemetry._reclaims] == ["sy-g-1"]
+
+
+def test_a_shutdown_write_stalled_after_its_insert_puts_its_jobs_back_only_once_rolled_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At drain, a shutdown write that stalls after inserting an owed row (its transaction
+    open, the row not yet rolled back) keeps that Job out of the reclaim queue past the time it
+    is waited for: no reclaiming thread claims it beside an owed row that may still land. Once
+    the write resumes it rolls back, and only then does the Job go back to wait for a claim."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    ledger, telemetry = _OwingGatedClaims(), KernelTelemetry()
+    resume, ended = threading.Event(), threading.Event()
+    queued_at_rollback: list[list[str]] = []
+
+    def connect() -> Any:
+        rows: list[tuple[Any, ...]] = []
+
+        class Conn:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                with telemetry._reclaimed:
+                    queued_at_rollback.append([entry[0] for entry in telemetry._reclaims])
+                if exc[0] is None:
+                    ledger.owed.extend(rows)  # committed
+                ended.set()
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 7:
+                    rows.append(tuple(params))
+                    resume.wait(5)  # stalls with the owed row inserted, uncommitted
+                return None
+
+        return Conn()
+
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": connect}
+    with telemetry._reclaimed:
+        telemetry._reclaims.append(("sy-h-1", _reclaim_labels("Stalled"), stay))
+        telemetry._reclaiming = telemetry._reclaim_threads = 1  # no thread is started
+    try:
+        assert telemetry._owe_waiting(0.2) is False
+        with telemetry._reclaimed:
+            assert list(telemetry._reclaims) == []  # its transaction is still open
+    finally:
+        resume.set()
+    assert ended.wait(5)
+    assert queued_at_rollback == [[]]  # not put back before its rollback
+    assert ledger.owed == []
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with telemetry._reclaimed:
+            if [entry[0] for entry in telemetry._reclaims] == ["sy-h-1"]:
+                break
+        time.sleep(0.01)
+    assert [entry[0] for entry in telemetry._reclaims] == ["sy-h-1"]

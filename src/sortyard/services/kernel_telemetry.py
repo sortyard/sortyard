@@ -1116,7 +1116,7 @@ class KernelTelemetry:
             groups.setdefault(id(stay["_connect"]), (stay["_connect"], []))[1].append(row)
         written: set[str] = set()
         pending = {entry[0] for entry in waiting}  # neither written nor put back yet
-        committing: set[str] = set()  # past the abandonment check: may yet land
+        committing: set[str] = set()  # in an open transaction: an owed row may yet land
         abandoned = [False]
         done = threading.Event()
         left: list[tuple[str, dict[str, str], Payload]] = []
@@ -1144,13 +1144,21 @@ class KernelTelemetry:
                     try:
                         with connect() as conn:
                             conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
+                            with self._reclaimed:
+                                if abandoned[0]:
+                                    # Its Jobs are back in the queue: no owed row written.
+                                    raise _Abandoned(",".join(sorted(names)))
+                                # From its first insert until its transaction ends (committed
+                                # or rolled back), an owed row may be in it: its Jobs stay
+                                # out of the queue, put back only once it has rolled back.
+                                committing.update(names)
                             for row in rows:
                                 conn.execute(_JOB_OWE, row)
                             with self._reclaimed:
                                 if abandoned[0]:
-                                    # Its Jobs are back in the queue: roll back, no owed row.
+                                    # Given up on by the drain: roll back, no owed row; its
+                                    # Jobs go back once the rollback has ended (`finally`).
                                     raise _Abandoned(",".join(sorted(names)))
-                                committing.update(names)
                         with self._reclaimed:
                             written.update(names)
                             pending.difference_update(names)
@@ -1174,8 +1182,10 @@ class KernelTelemetry:
             done.set()
         if not done.wait(timeout):
             # The write stalled (its connection, say): it is abandoned, rolling back if it
-            # resumes, and the Jobs it holds go back at once, never hidden from a reclaiming
-            # thread until it ends. Only a group already at its commit stays with it.
+            # resumes, and the Jobs of groups it has not begun inserting go back at once. A
+            # group whose transaction is open (an owed row perhaps inserted, not yet rolled
+            # back) stays with it, put back only once that transaction has ended uncommitted,
+            # so no reclaiming thread claims a Job beside an owed row that may still land.
             with self._reclaimed:
                 abandoned[0] = True
             restore()
