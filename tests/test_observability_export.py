@@ -1292,3 +1292,59 @@ def test_the_item_label_cache_keeps_only_the_items_used_last(
     assert reads == [f"i{n}" for n in range(10)]
     telemetry_.where(connect, "ws", "i0")  # forgotten: read again, and still right
     assert reads[-1] == "i0" and len(telemetry_._where) == 3
+
+
+def test_a_failed_label_read_leaves_its_transition_unclaimed_for_the_retry() -> None:
+    """The labels are read in the claim's transaction, before the claim: a transient error
+    reading them rolls the claim back, and the step's retry counts the transition."""
+
+    class Flaky(FakeLedger):
+        fail = True
+
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if "item_spec" in sql and self.fail:
+                self.fail = False
+                raise RuntimeError("connection reset")
+            return super().execute(sql, params)
+
+    telemetry, ledger = KernelTelemetry(), Flaky()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 5)] = start
+    record = telemetry._record(lambda t: None, connect)
+    record(_transition(5, start))
+    assert ledger.counted == {}  # not claimed: nothing dropped
+    record(_transition(5, start))  # the retry
+    assert ledger.counted == {"ITEM-9": 5}
+    assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 1
+
+
+def test_a_reply_cut_short_after_a_2xx_counts_the_batch_and_keeps_the_exporter() -> None:
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"10\r\nshort")  # a chunk cut short: IncompleteRead
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{collector.server_address[1]}"
+        tracer = Tracer("sortyard-kernel", Registry(), base)
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        for n in range(2):
+            span = f"{n:016x}"
+            tracer.span("x", trace="a" * 32, span=span, start=start, end=start, attributes={})
+            tracer.flush()  # raises nothing
+        assert tracer.exported.value() == 2
+        assert tracer.dropped.value(why="export_failed") == 0
+    finally:
+        collector.shutdown()
+        collector.server_close()

@@ -180,19 +180,30 @@ class KernelTelemetry:
     def where(self, connect: Callable[[], Conn], tenant: str, item: str) -> Where:
         """The item's project and lane (fixed at admission, so kept once read, for the last
         `_REMEMBERED` items used)."""
+        if (known := self._known(tenant, item)) is not None:
+            return known
+        with connect() as conn:
+            return self._where_in(conn, tenant, item)
+
+    def _known(self, tenant: str, item: str) -> Where | None:
         key = (tenant, item)
         with self._lock:
             if (known := self._where.get(key)) is not None:
                 self._where.move_to_end(key)
-                return known
-        with connect() as conn:
-            row = conn.execute(
-                "SELECT i.project_id, s.lane FROM sortyard.item AS i"
-                " LEFT JOIN sortyard.item_spec AS s"
-                "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-                " WHERE i.workspace_id = %s AND i.id = %s",
-                (tenant, item),
-            ).fetchone()
+            return known
+
+    def _where_in(self, conn: Conn, tenant: str, item: str) -> Where:
+        """The item's labels read on `conn` (in its transaction), and kept."""
+        if (known := self._known(tenant, item)) is not None:
+            return known
+        key = (tenant, item)
+        row = conn.execute(
+            "SELECT i.project_id, s.lane FROM sortyard.item AS i"
+            " LEFT JOIN sortyard.item_spec AS s"
+            "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+            " WHERE i.workspace_id = %s AND i.id = %s",
+            (tenant, item),
+        ).fetchone()
         if row is None:
             return Where(UNKNOWN, UNKNOWN)
         found = Where(str(row[0]), str(row[1] or UNKNOWN))
@@ -312,6 +323,10 @@ class KernelTelemetry:
                 landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
                 if landed is None:
                     return  # not recorded: the step failed first, and its retry counts it
+                # Its labels before its claim, in the claim's transaction: a failed label read
+                # rolls the claim back (its retry counts it), and nothing read after the commit
+                # can drop a count already claimed.
+                where = self._where_in(conn, tenant, item)
                 claimed = conn.execute(_CLAIM, (tenant, item, sequence)).fetchone()
             if claimed is None:
                 return  # counted already
@@ -321,7 +336,7 @@ class KernelTelemetry:
             ours = all(transition.get(key) == value for key, value in row.items())
             stored = {**(transition if ours else {}), "tenant": tenant, "item": item}
             stored |= {"sequence": sequence, **row, "entered_at": entered}
-            self._transition(stored, since, self.where(connect, tenant, item))
+            self._transition(stored, since, where)
         except Exception:  # telemetry never fails the step it watches
             log.exception("telemetry of %s %s", tenant, item)
 

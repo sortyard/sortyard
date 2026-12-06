@@ -381,18 +381,27 @@ class Tracer:
                 headers={"Content-Type": "application/json", **self.headers},
             )
             try:
-                with _OPENER.open(request, timeout=10) as reply:
-                    reply.read(REPLY_BYTES)
-                self.exported.inc(len(batch), service=self.service)
-            except OSError as error:
+                reply = _OPENER.open(request, timeout=10)
+            except Exception as error:  # refused or unreachable (OSError, HTTPException, ...)
                 log.warning("trace export to %s failed: %s", self.endpoint, error)
                 self.dropped.inc(len(batch), service=self.service, why="export_failed")
                 return
+            # Answered 2xx: the collector took the batch, whatever its reply's body does then
+            # (cut short, say: http.client.IncompleteRead), and the exporter goes on.
+            self.exported.inc(len(batch), service=self.service)
+            try:
+                with reply:
+                    reply.read(REPLY_BYTES)
+            except Exception as error:
+                log.debug("trace export reply from %s unread: %s", self.endpoint, error)
 
     def _run(self, interval: float) -> None:
         event = threading.Event()
         while not event.wait(interval):
-            self.flush()
+            try:
+                self.flush()
+            except Exception:  # the exporter outlives any one batch
+                log.exception("trace export")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
