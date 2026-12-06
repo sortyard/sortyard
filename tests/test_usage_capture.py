@@ -3791,3 +3791,84 @@ def test_an_extensions_usage_log_after_its_stuck_line_hides_no_stuck_answer(
     }  # fmt: skip
     result = worker.push(brief, work, state)
     assert result.get("reason") != "WorkerError: git reached", result
+
+
+def _brief_fix_push(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output: str,
+    clipped: bool = False,
+    **brief: Any,
+) -> str:
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise worker.WorkerError("git reached")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    monkeypatch.setattr(worker, "_sealed", lambda work, key: ("0", output, 1.0, clipped))
+    record = {"key": "k", "before": HEAD, "seen": HEAD}
+    (tmp_path / worker.RECORD).write_text(json.dumps(record))
+    made = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": [], **brief}
+    return str(worker.push(made, tmp_path, tmp_path)["reason"])
+
+
+def test_a_claude_fix_with_a_codex_shaped_log_after_an_unfinished_session_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Claude agent prints no Codex event: a Codex-shaped cleanup log after a session's init
+    that gave no result is a log line, and the unfinished session still holds the fix back."""
+    init = {"type": "system", "subtype": "init", "session_id": "1", "model": "m"}
+    log = {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}
+    output = "\n".join(json.dumps(event) for event in [init, log])
+    reason = _brief_fix_push(tmp_path, monkeypatch, output, provider="claude")
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+    assert worker._claude_unfinished(output, codex=False)
+    stuck = {**RESULT, "session_id": "1", "result": "done"}
+    done = "\n".join(json.dumps(event) for event in [init, stuck, log])
+    assert not worker._claude_unproven(done, False, codex=False)
+
+
+def test_a_later_claude_result_with_usage_and_no_text_gives_no_verdict_and_no_push(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second session's success result naming its session and usage but no text answered
+    nothing: the first session's approval is not the verdict, and a fix is not pushed past it.
+    A cleanup status with neither is still a log line."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    init = {"type": "system", "subtype": "init", "session_id": "1", "model": "m"}
+    first = {**RESULT, "session_id": "1", "uuid": "u1", "result": approve}
+    later = {**RESULT, "session_id": "2", "uuid": "u2", "usage": {"input_tokens": 1}}
+    output = "\n".join(json.dumps(event) for event in [init, first, later])
+    assert worker._answered(output) == ""
+    reason = _brief_fix_push(tmp_path, monkeypatch, output, provider="claude")
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+    status = "\n".join(json.dumps(event) for event in [init, first, RESULT])
+    assert worker._answered(status) == approve
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_a_clipped_fix_whose_tail_is_only_a_log_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    """Only a cleanup log survived the clip: the CLI's final answer, a stuck one maybe, was in
+    what was lost, so the fix is not pushed; unclipped, the same tail is pushed."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    output = '{"level":"info","message":"cleanup done"}'
+    reason = _brief_fix_push(tmp_path / "a", monkeypatch, output, True, provider=provider)
+    assert reason.startswith("WorkerError:") and "clipped" in reason
+    plain = _brief_fix_push(tmp_path / "b", monkeypatch, output, provider=provider)
+    assert plain == "WorkerError: git reached"
+
+
+@pytest.mark.parametrize(
+    "said", ["job routed to worker-3", "the job was rerouted to the backup queue"]
+)
+def test_a_codex_warning_that_a_job_was_routed_drops_no_usage(said: str) -> None:
+    """A Codex warning that something other than the request or model was routed (a job, to a
+    worker) is no model reroute: the stay's usage is still read."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    plain = CodexParser().parse("codex", "\n".join(lines), 0)
+    notice = {"id": "0", "msg": {"type": "warning", "message": said}}
+    output = "\n".join([lines[0], json.dumps(notice), *lines[1:]])
+    assert CodexParser().parse("codex", output, 0) == plain is not None

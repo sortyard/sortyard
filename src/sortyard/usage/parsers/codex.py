@@ -157,8 +157,10 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
 def _rerouted(events: list[dict[str, Any]]) -> bool:
     """Whether Codex said it moved the session to another model (its `model_reroute` event, an
     `item.` event's reroute item, or a notice, `_notices`, that the request "was routed to" or
-    "rerouted" to a fallback model): some tokens are then another model's than the one named,
-    priced at neither alone. A log line's own `type` or `item` (a job's reroute, say) is none."""
+    "rerouted" to a fallback model, saying it of a model or of the request): some tokens are
+    then another model's than the one named, priced at neither alone. A log line's own `type`
+    or `item` (a job's reroute, say) is none, nor is a notice that something else was routed
+    (a job routed to a worker: no model's, no request's)."""
     for event in events:
         kind, item, msg = event.get("type"), event.get("item"), _msg(event)
         kinds = [
@@ -171,7 +173,8 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
         if any(isinstance(found, str) and "reroute" in found for found in kinds):
             return True
         if any(
-            "rerouted" in text or "routed to" in text
+            ("rerouted" in text or "routed to" in text)
+            and ("model" in text.lower() or "request" in text.lower())
             for notice in _notices(event)
             for text in _said(notice)
         ):
