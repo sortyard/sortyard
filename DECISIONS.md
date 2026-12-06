@@ -715,7 +715,9 @@ provenance; where they conflict, the amendment wins.
 - **Its cost, accepted (build lead, 2026-11-28; capacity episodes are rare):** a fix or a review
   that meets the limit returns to preflight like a build, as the ticket says, and preflight's
   `ready` leads to building. The item is built again from its base branch: the work of the fix
-  round is lost and the pull request's branch is replaced by the new build. **Follow-up option:**
+  round is lost and the pull request's branch is replaced by the new build. (Superseded by
+  SY-DEC-036: a build whose branch holds commits beyond the base continues from that branch, so
+  that work is kept.) **Follow-up option:**
   a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
   would have to allow (today only a decision state may name `@origin`).
 - **Review of sortyard/sortyard#59 (2026-11-28):**
@@ -2446,8 +2448,14 @@ the entry's existing spec that this record requires before it is admitted.
   the Job's deadline died with the push container (the deadline and the agent's limit were the
   same figure), and a retried build started over at the base and replaced the branch.
 - **Amends:** the worker's "a build starts the work branch at the base branch's head" and "a
-  build may replace what an earlier dispatch pushed", and README's "one that ignores the
-  figure is stopped with the Job, and nothing it did is pushed".
+  build may replace what an earlier dispatch pushed", README's "one that ignores the figure is
+  stopped with the Job, and nothing it did is pushed", and SY-DEC-017's cost "the item is built
+  again from its base branch" (a build after a capacity wait continues the branch too).
+- **Budget:** the agent's seconds count from the start of `clone` (it leaves the time in the
+  workspace, `CLOCK`), so the clone does not eat the margin; the grace after SIGTERM is at most
+  a fifth of the margin (`STOP_GRACE` 60 s on a margin of 300), so stop, reap and push fit in
+  what is left even for a short failover Job, and a failover with under `MIN_RUN` (120) seconds
+  of the stay left is not launched: the stay's capacity outcome stands, as for no credential.
 - **Checks:** `tests/test_worker_entry.py`: a build that exits 124, and one the entry point
   stops at `agent_seconds`, have their commits pushed and report failed with the head; one
   stopped with nothing committed pushes nothing; the next build starts from the pushed head,

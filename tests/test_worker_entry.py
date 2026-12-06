@@ -22,6 +22,7 @@ import hmac
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
@@ -237,10 +238,11 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert "stopped at its limit" in json.loads(text)["reason"] and first in text
 
-    # One that runs on past its seconds is stopped by the entry point, its commits pushed.
+    # One that runs on past its seconds is stopped by the entry point (SIGTERM), commits what it
+    # has, and that is pushed.
     hung = brief(bare, "build", agent_command(tmp_path, "hang:more.txt"), agent_seconds=1)
     began = time.monotonic()
-    status, text = run_worker(tmp_path / "job2", hung)
+    status, text = run_worker(tmp_path / "job2", hung, block_sigterm=True)
     assert time.monotonic() - began < 60
     second = remote_head(bare, BRANCH)
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
@@ -250,7 +252,7 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
 
     # Stopped with nothing committed: nothing is pushed, and the branch keeps its work.
     idle = brief(bare, "build", agent_command(tmp_path, "say:x"), agent_seconds=1)
-    idle["agent"] = [sys.executable, "-c", "import time\nwhile True: time.sleep(3600)"]
+    idle["agent"] = [sys.executable, "-c", "import signal\nwhile True: signal.pause()"]
     status, text = run_worker(tmp_path / "job3", idle)
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert "nothing committed" in json.loads(text)["reason"]
@@ -1492,3 +1494,102 @@ def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
         )
         == ""
     )
+
+
+def _signals_agent(tmp_path: pathlib.Path, on_term: str) -> tuple[list[str], pathlib.Path]:
+    """An agent command in a fresh repository that never ends by itself: on SIGTERM it commits
+    (`commit`), or it ignores SIGTERM (`ignore`). It closes its standard output first. It is
+    started with SIGTERM blocked (see `_blocked`) and unblocks it once its handler is in place,
+    so the test needs no timing: a stop sent at once waits for the handler."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "--quiet", ".", cwd=repo)
+    script = tmp_path / "signals.py"
+    script.write_text(
+        "import os, signal, subprocess, sys\n"
+        "os.close(1)\n"
+        "def stop(*_):\n"
+        "    open('work.txt', 'w').write('kept')\n"
+        "    subprocess.run(['git', 'add', 'work.txt'], check=True)\n"
+        "    subprocess.run(['git', '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit',\n"
+        "                    '-qm', 'wip'], check=True)\n"
+        "    sys.exit(0)\n"
+        f"signal.signal(signal.SIGTERM, {'stop' if on_term == 'commit' else 'signal.SIG_IGN'})\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+        "while True:\n"
+        "    signal.pause()\n"
+    )
+    return [sys.executable, str(script)], repo
+
+
+def _blocked(run: collections.abc.Callable[[], Any]) -> Any:
+    """`run()` with SIGTERM blocked in this thread, so a child it starts inherits the mask."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        return run()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop_is_kept(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The entry point stops a command at its limit, even one that closed its standard output
+    (SY-DEC-036): SIGTERM, a grace in which the command commits what it has, and status 124
+    whatever the command then exits with."""
+    argv, repo = _signals_agent(tmp_path, "commit")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    status, answer = _blocked(lambda: entry._run(argv, "", repo, env, limit=0.0, grace=60.0))
+    assert (status, answer) == (entry.LIMIT_STATUS, "")
+    assert git("log", "-1", "--format=%s", cwd=repo) == "wip"
+    assert (repo / "work.txt").read_text() == "kept"
+
+
+def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:
+    """A command that ignores SIGTERM is killed once its grace has passed; its status is still
+    124, and nothing it would have done on SIGTERM happened."""
+    argv, repo = _signals_agent(tmp_path, "ignore")
+    began = time.monotonic()
+    status, _ = _blocked(lambda: entry._run(argv, "", repo, dict(os.environ), limit=0.0, grace=0.0))
+    assert status == entry.LIMIT_STATUS and time.monotonic() - began < 30
+    assert not (repo / "work.txt").exists()
+
+
+def test_the_agents_seconds_count_from_the_clone_and_its_grace_fits_the_margin(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The agent's seconds count from when `clone` began (the time it left in the workspace,
+    which `agent` takes out), and its grace is at most a fifth of the seconds of the deadline it
+    is not given (SY-DEC-036): a short failover Job still has time to stop and push."""
+    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 100))
+    limit, grace = entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)
+    assert limit is not None and 3190 < limit <= 3200 and grace == entry.STOP_GRACE
+    assert not (tmp_path / entry.CLOCK).exists()
+    limit, grace = entry._budget({"limit_seconds": 90, "agent_seconds": 45}, tmp_path)
+    assert limit is not None and 44 < limit <= 45 and grace == 9
+    assert entry._budget({"mode": "build"}, tmp_path) == (None, entry.STOP_GRACE)
+    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 4000))  # spent already: at once
+    assert entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)[0] == 0.0
+
+
+def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The work branch shares no commit with a base that was replaced: the build still continues
+    it, told to compare the two trees."""
+    bare = make_remote(tmp_path)
+    alone = tmp_path / "alone"
+    git("init", "--quiet", "--initial-branch=x", str(alone), cwd=tmp_path)
+    (alone / "other.txt").write_text("unrelated\n")
+    git("add", "other.txt", cwd=alone)
+    git("commit", "--quiet", "-m", "unrelated work", cwd=alone)
+    git("push", "--quiet", bare.as_uri(), f"x:{BRANCH}", cwd=alone)
+    earlier = remote_head(bare, BRANCH)
+    status, text = run_worker(
+        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:more.txt"))
+    )
+    head = remote_head(bare, BRANCH)
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert git("rev-parse", f"{head}^", cwd=bare) == earlier
+    told = seen(tmp_path)["stdin"]
+    assert "git diff main HEAD" in told and "unrelated work" in told

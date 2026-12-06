@@ -94,6 +94,9 @@ CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as m
 # the commit of what it left when it is stopped, and the push after it have, so that a build
 # stopped at its limit is pushed before the Job's deadline kills the pod.
 PUSH_MARGIN = 300
+# The fewest seconds of a stay's limit a failover Job is launched with: under that the agent would
+# have no time to work in, and the stay's capacity outcome stands instead (SY-DEC-036).
+MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
 
@@ -285,9 +288,14 @@ def brief(
     lines = [
         f"Item {item} in repository {work.repository}.",
         f"Base branch: {work.base}. Work branch: {made['branch']} (checked out here).",
-        f"You have {made['agent_seconds']} seconds ({LIMIT_ENV}); then you are stopped, and what "
-        "you committed is pushed to the work branch, where the item's next build continues from "
-        "it. Commit your work as you go, and end before then.",
+        f"You have {made['agent_seconds']} seconds ({LIMIT_ENV}); then you are stopped. End "
+        "before then."
+        + (
+            ""
+            if mode == REVIEW
+            else " What you committed by then is pushed to the work branch, and the item's next "
+            "build continues from it: commit your work as you go."
+        ),
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
@@ -724,7 +732,7 @@ class Launcher:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:
             nxt = None
-        if nxt is None or handed >= FAILOVERS or (left is not None and left < 1):
+        if nxt is None or handed >= FAILOVERS or (left is not None and left < MIN_RUN):
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}

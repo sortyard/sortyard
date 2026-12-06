@@ -457,7 +457,8 @@ configured deadline (`kernel.worker.deadlineSeconds`, default 7200) when the sta
 The agent is given 5 minutes less (half the deadline, when that is shorter):
 `SORTYARD_LIMIT_SECONDS` in its environment, `agent_seconds` in the brief. An agent that
 commits its work and exits before then has that work pushed and reported as usual. One still
-running then is stopped (SIGTERM, then a minute to commit what it has and exit, then SIGKILL),
+running then is stopped (SIGTERM, then up to a minute to commit what it has and exit, then
+SIGKILL; the seconds count from the clone's start),
 and an agent that stops itself at its limit exits 124 (as `timeout` does). Either way what it
 committed is pushed to the work branch before the Job's deadline, and the Job reports a failed
 result naming the pushed head: the stay's limit and default apply as before. The item's next
