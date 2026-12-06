@@ -140,13 +140,33 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             errors.append(
                 "state 'checking': its limit must be a duration (a lane's check-limit replaces it)"
             )
-    known = {s.owner for s in image.states.values() if s.owner}
+    # The owners a worker registers (`item.register` holds every worker to the image table's
+    # non-decision owners) and the one decision step: a work state needs the first, a decision
+    # state the second.
+    workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
+    decider = next(s.owner for s in image.states.values() if s.decision)
     for name, state in body.items():
-        owner = state.get("owner") if isinstance(state, Mapping) else None
-        if isinstance(owner, str) and owner not in known:
+        if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
+            continue
+        owner, deciding = state["owner"], state.get("decision") is True
+        if deciding and owner != decider:
+            errors.append(f"state {name!r}: a decision state is owned by {decider!r}")
+        elif not deciding and owner not in workers:
             errors.append(
-                f"state {name!r}: no worker registers the owner {owner!r} (known: {sorted(known)})"
+                f"state {name!r}: no worker registers the owner {owner!r} "
+                f"(known: {sorted(workers)})"
             )
+    # The running workflow judges a verify round itself and reports approved or findings
+    # (SY-DEC-024): reviewing must handle both, wherever they lead.
+    reviewing = body.get("reviewing")
+    nexts = reviewing.get("next") if isinstance(reviewing, Mapping) else None
+    if isinstance(nexts, Mapping):
+        for verdict in ("approved", "findings"):
+            if verdict not in nexts:
+                errors.append(
+                    f"state 'reviewing': the running workflow reports {verdict!r} from a "
+                    "verify round; next must handle it"
+                )
     return errors, (record if not errors else None)
 
 
@@ -252,20 +272,44 @@ def adopt(
     reason: str | None = None,
 ) -> tuple[Definition, bool]:
     """Adopt `text` as the next version of `kind` in a scope. Returns the version and whether it
-    was made: text equal to the scope's latest version makes none and returns that one, so a
-    repeated request adopts once. Refused (and nothing written) when the text breaks a rule.
+    was made: the same text, adopter and reason as the scope's latest version make none and
+    return that one, so a repeated request adopts once; any other adoption is a version of its
+    own. Refused (and nothing written) when the text breaks a rule.
 
-    Runs in the caller's transaction; the audit entry and the ledger Event go with the row.
+    The row, the audit entry and the ledger Event are written together or not at all.
     The caller has checked that `project`, when given, is a project of `workspace`."""
     errors, record = check(kind, text)
     if errors:
         raise Refused(errors)
     assert record is not None
+    # One transaction for the row, its audit entry and its Event: the caller's, which its
+    # rollback undoes, or one of its own on an autocommit connection.
+    if not conn.autocommit:
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+    with conn.transaction():
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+
+
+def _adopt(
+    conn: Conn,
+    workspace: str,
+    kind: str,
+    text: str,
+    record: dict[str, Any],
+    actor: Doc,
+    project: str | None,
+    reason: str | None,
+) -> tuple[Definition, bool]:
     ident = definition_id(kind, workspace, project)
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
     current = latest(conn, workspace, kind, project)
-    if current is not None and current.text == text:
-        return current, False
+    if (
+        current is not None
+        and current.text == text
+        and current.adopted_by == dict(actor)
+        and current.reason == reason
+    ):
+        return current, False  # the same request again: one adoption
     number = (current.version or 0) + 1 if current is not None else 1
     doc: Doc = {
         "id": ident,

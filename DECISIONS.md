@@ -3407,6 +3407,13 @@ build lead places them in MILESTONES.md when applying them.
 
 ## SY-DEC-040 — The job is the primitive: event-driven lifecycle, state machines and job graphs as adopted definitions (2026-12-06)
 
+Owner intents I112 (the job model and user-configurable state machines and job graphs), I116
+(dependency and blocker planning as an upfront, per-project stage) and I117 (this record is the
+owner's, and only he amends it: "hopefully they won't get obliterated like the last revision we
+tried to make"). Drafted as "SY-DEC-038" in meta-harness `company/SORTYARD-JOB-MODEL.md`; main
+had taken SY-DEC-038 and SY-DEC-039 by its merge, so it is SY-DEC-040. A later design pass adds
+workflow-level preventions for agent-only failure modes to it, as an amendment.
+
 ### Context
 
 The owner (I112): "I am not a fan of this design. I tried to get a Fable 5.2 subagent on the
@@ -3935,8 +3942,11 @@ that checks before it saves. Every action is one of entry 2's operations (SY-DEC
   in `item.py`; pin-for-life; `blocked_by` as the only relation. Amends SY-DEC-036 as listed.
   Supersedes the order of SY-DEC-034's rollout paragraph for jobs (a job's rules are in its
   record, not in versioned code).
-- **To reverse:** until step 4 of the migration the legacy workflow is whole; set every
-  project back to it and new items run as today. After step 4 reversal is a rebuild.
+- **How to reverse:** a dated amendment by the owner only (I117). No build entry, review or
+  rewrite of another record narrows or cuts this one, as the 2026-12-04 rewrite of SY-DEC-036
+  cut workflow authoring without an owner amendment. (Mechanically: until step 4 of the
+  migration the legacy workflow is whole, and setting every project back to it runs new items
+  as today; after step 4 reversal is a rebuild.)
 - **Not verified in this design:** the Temporal history limit figure; that the ledger keeps
   enough of each transition's detail to rebuild event sequences for the equivalence test in
   migration step 2; that `spec/workflow.schema.json` (an ordered stage list, written before
@@ -3966,3 +3976,28 @@ in `item.py` that decides an item's path becomes a table key, as `progress` does
 no-progress rule; what still lives only in code afterwards is listed, with why it has to stay,
 in the entry that lands it.
 
+### Amended 2026-12-06: dependency planning is an upfront stage the project defines (I116)
+
+The owner (I116): many failures came from worker Jobs missing something the agent needed;
+"that dependency and blocker planning should probably be an upfront workflow so that never
+happens and is very project dependent so absolutely shouldn't be hard coded". How the registry
+carries it, without building it in this slice:
+
+- **The stage is a state of the project's table.** Today's `preflight` (owner
+  `capability-checker`) already sits before `building` and exercises the item's declared needs
+  against its lane; a project's table may already move it, give it its own limit and default,
+  or add states around it. A planning stage that resolves the job's dependencies (tools,
+  services, credentials, data, prerequisite jobs) and then gets them ready or holds the job
+  with the reason (a wait on a named need, which has its owner and limit) is the same shape: a
+  state with an owner, a limit, a default and outcomes. A new kind of work in it (provisioning,
+  say) is a new owner adapter, which is code and a release, as section 2 says of every owner.
+- **The dependency set becomes data in the registry.** Today it is split between the item's
+  `needs` (admission) and the lane's capability file (`defaults` and declared needs, the
+  `sortyard-lanes` ConfigMap). It becomes a registry kind of its own, adopted per workspace or
+  project and pinned at admission like the table and the policy: the registry's `kind` check
+  (migration 0020) is widened by a migration when that kind lands. The lane capability file's
+  move into the registry, already Phase D's, is where its `defaults` go.
+- **Nothing in the slice rules it out.** A stored table may add states before `building`; the
+  slice keeps only checking, reviewing and fixing fixed, and only until their rules are in the
+  table. An item pins the whole record it was admitted under, so a planning stage added by a
+  later version reaches new items only, as every other change does.

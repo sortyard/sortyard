@@ -18,6 +18,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from sortyard import definitions as d
+from sortyard.api import store as api_store
 from sortyard.kernel import policy, states
 from tests.api_harness import INSTALLATION, project
 from tests.pg import migrated_database, requires_postgres
@@ -63,6 +64,13 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
         (edited(TABLE, 'owner = "ci-adapter"', 'owner = "executor"'), "state 'checking'"),
         # An owner no worker registers.
         (edited(TABLE, 'owner = "merge-adapter"', 'owner = "deployer"'), "state 'merging'"),
+        # A queue owned by the decision step, which no worker dispatches.
+        (
+            edited(TABLE, 'owner = "scheduler"', 'owner = "decision-service"'),
+            "state 'admitted'",
+        ),
+        # A verify round's verdict the table no longer handles.
+        (edited(TABLE, 'findings = "fixing", ', ""), "state 'reviewing'"),
         # Another rules level.
         (edited(TABLE, "version = 8", "version = 9"), "version"),
         # A checking limit a lane's check-limit cannot replace.
@@ -125,12 +133,17 @@ def test_adopting_twice_gives_two_versions_readable_as_text_and_record(
     assert both[0].text == changed and both[1].text == TABLE
     assert d.table_of(both[0]).states["checking"].limit.text == "30m"  # type: ignore[union-attr]
     assert both[0].adopted_by == ACTOR and both[0].reason == "slow CI"
-    # The same text again adopts nothing: a repeated request is one adoption.
-    again, made = d.adopt(conn, WS, d.STATE_TABLE, changed, actor=ACTOR, project="proj-a")
+    # The same request again adopts nothing; the same text from someone else is an adoption.
+    again, made = d.adopt(
+        conn, WS, d.STATE_TABLE, changed, actor=ACTOR, project="proj-a", reason="slow CI"
+    )
     assert not made and again.version == 2
+    other = {"kind": "operator", "id": "op-b"}
+    theirs, made = d.adopt(conn, WS, d.STATE_TABLE, changed, actor=other, project="proj-a")
+    assert made and theirs.version == 3 and theirs.adopted_by == other
     # Going back is a new version with the earlier text.
     back, made = d.adopt(conn, WS, d.STATE_TABLE, TABLE, actor=ACTOR, project="proj-a")
-    assert made and back.version == 3 and back.text == TABLE
+    assert made and back.version == 4 and back.text == TABLE
 
 
 @requires_postgres
@@ -192,3 +205,20 @@ def test_a_project_resolves_project_then_workspace_then_image(
     assert d.resolve(conn, OTHER, d.STATE_TABLE, None).scope == "default"
     # The policy is resolved on its own.
     assert d.resolve(conn, WS, d.DECISION_POLICY, "proj-a").scope == "default"
+
+
+@requires_postgres
+def test_on_an_autocommit_connection_a_failed_event_leaves_no_version(
+    conn: psycopg.Connection[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn.commit()
+    conn.autocommit = True
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the ledger refused")
+
+    monkeypatch.setattr(api_store, "append_event", broken)
+    with pytest.raises(RuntimeError):
+        d.adopt(conn, WS, d.STATE_TABLE, TABLE, actor=ACTOR)
+    assert conn.execute("SELECT count(*) FROM sortyard.workflow").fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM sortyard.audit_log").fetchone() == (0,)

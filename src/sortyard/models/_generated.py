@@ -1679,7 +1679,10 @@ class Workflow(Model):
     item workflow runs on. Versions are numbered per scope and kind from 1 and are never changed.
     A project resolves to its latest version, else its workspace's, else the image's file. An
     item pins the state table it was admitted under for its whole life. The pre-kernel stage-list
-    shape of this object had no reader and was replaced (SY-DEC-040).
+    shape of this object had no reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain
+    objects' `workflow` references (versioned_ref) belong to the Task surface SY-DEC-039 retires
+    and are not resolved against this store; the design-only /workflows operations that
+    materialised the stage list from git are replaced by the registry's /definitions operations.
     """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/workflow.schema.json"
