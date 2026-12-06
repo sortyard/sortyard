@@ -1,0 +1,63 @@
+{
+  "id": "item",
+  "title": "Item",
+  "spec": {
+    "route": "/items/{item_id}",
+    "a2ui": [
+      {"version": "1.0", "createSurface": {"surfaceId": "item", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
+      {
+        "version": "1.0",
+        "updateComponents": {
+          "surfaceId": "item",
+          "components": [
+            {"id": "root", "component": "Column", "children": ["title", "facts", "who", "outcome_h", "outcome", "acceptance", "stays_h", "stays"]},
+            {"id": "title", "component": "Heading", "text": {"@path": "/item/title"}, "level": 1},
+            {"id": "facts", "component": "Row", "children": ["project", "lane", "repository", "risk", "state"]},
+            {"id": "project", "component": "Stat", "label": "Project", "value": {"@path": "/item/project_id"}},
+            {"id": "lane", "component": "Stat", "label": "Lane", "value": {"@path": "/item/lane"}},
+            {"id": "repository", "component": "Stat", "label": "Repository", "value": {"@path": "/item/repository"}},
+            {"id": "risk", "component": "Stat", "label": "Risk tier", "value": {"@path": "/item/risk_tier"}},
+            {"id": "state", "component": "Stat", "label": "State", "value": {"@path": "/item/state"}},
+            {"id": "who", "component": "Row", "children": ["owner", "limit", "reason"]},
+            {"id": "owner", "component": "Stat", "label": "Owner", "value": {"@path": "/item/owner"}},
+            {"id": "limit", "component": "Stat", "label": "Limit", "value": {"@path": "/item/limit"}},
+            {"id": "reason", "component": "Stat", "label": "Reason", "value": {"@path": "/item/reason"}},
+            {"id": "outcome_h", "component": "Heading", "text": "Outcome", "level": 2},
+            {"id": "outcome", "component": "Text", "text": {"@path": "/item/spec/outcome"}},
+            {
+              "id": "acceptance",
+              "component": "Table",
+              "rows": {"@path": "/item/spec/acceptance"},
+              "columns": [
+                {"key": "name", "header": "Acceptance", "kind": "text"},
+                {"key": "test", "header": "Test", "kind": "text"}
+              ],
+              "empty": "No acceptance recorded"
+            },
+            {"id": "stays_h", "component": "Heading", "text": "Stays", "level": 2},
+            {
+              "id": "stays",
+              "component": "Table",
+              "rows": {"@path": "/runs/items"},
+              "columns": [
+                {"key": "sequence", "header": "#", "kind": "count"},
+                {"key": "state", "header": "State", "kind": "state"},
+                {"key": "owner", "header": "Owner", "kind": "text"},
+                {"key": "dispatch", "header": "Dispatch", "kind": "text"},
+                {"key": "attempt", "header": "Attempt", "kind": "count"},
+                {"key": "entered_at", "header": "Entered", "kind": "age"},
+                {"key": "left_at", "header": "Left", "kind": "text"},
+                {"key": "cause", "header": "Cause", "kind": "text"}
+              ],
+              "empty": "No stays recorded"
+            }
+          ]
+        }
+      }
+    ],
+    "bindings": [
+      {"path": "/item", "operation": "getItem", "params": {"item_id": "{item_id}"}, "refresh_seconds": 15},
+      {"path": "/runs", "operation": "listItemRuns", "params": {"item_id": "{item_id}"}, "refresh_seconds": 15}
+    ]
+  }
+}
