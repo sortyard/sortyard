@@ -522,10 +522,14 @@ class FakeLedger:
                 if sequence > self.counted.get(item, 0)
             ]
             return _Row(None, pending[: params[0]])
-        elif "job_counted" in sql and "counted)" in sql:  # a cleanup's Job, owed
+        elif "job_counted" in sql and "counted)" in sql:  # a cleanup's Job, owed (or counted)
             with self._claiming:
-                if tuple(params[:2]) not in self.jobs_counted:
-                    self.jobs_owed.setdefault(tuple(params[:2]), tuple(params))
+                key = tuple(params[:2])
+                if key not in self.jobs_counted and key not in self.jobs_owed:
+                    if len(params) > 6 and params[6]:
+                        self.jobs_counted.add(key)
+                    else:
+                        self.jobs_owed[key] = tuple(params[:6])
         elif "job_counted WHERE NOT counted" in sql:  # the Jobs owed
             with self._claiming:
                 return _Row(None, list(self.jobs_owed.values())[: params[0]])
@@ -2300,3 +2304,30 @@ def test_a_job_read_ended_whose_pods_are_unread_is_counted_though_it_is_gone_nex
     assert verdicts == ["ended"]
     assert telemetry.settled(5)
     assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimit") == 1
+
+
+def test_a_job_counted_after_its_poll_claim_failed_is_not_owed_by_a_later_cleanup() -> None:
+    """The poll sees the Job fail, its claim fails (an outage), and it is counted here. A
+    cleanup then lists it ended and writes its row: counted, never owed, so the sweep (of this
+    kernel or one restarted) counts it no more."""
+    ledger = _ClaimlessLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 3}
+    telemetry._owner("w", lambda s: counted.settle(name), connect)(stay)  # type: ignore[attr-defined]
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+    later = {**stay, "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(later)
+    assert telemetry.settled(5)
+    assert not jobs.jobs and not ledger.jobs_owed
+    ledger.outage = False  # the outage ends
+    telemetry.recount_jobs(connect)
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(outcome="failed") == 1
+    assert restarted.job_outcomes.value(outcome="failed") == 0

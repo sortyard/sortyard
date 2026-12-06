@@ -134,11 +134,12 @@ _JOB_CLAIM = (
     " ON CONFLICT (workspace_id, job_name) DO UPDATE SET counted = true WHERE NOT c.counted"
     " RETURNING c.job_name"
 )
-# A Job a cleanup lists ended, owed before its delete: what its count needs, durably.
+# A Job a cleanup lists ended, owed before its delete: what its count needs, durably. One this
+# process counted already (its claim failed) is written counted: a claim, never owed again.
 _JOB_OWE = (
     "INSERT INTO sortyard.job_counted"
     " (workspace_id, job_name, item_id, stay_state, phase, reason, counted)"
-    " VALUES (%s, %s, %s, %s, %s, %s, false) ON CONFLICT DO NOTHING"
+    " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING"
 )
 _JOBS_OWED = (
     "SELECT workspace_id, job_name, item_id, stay_state, phase, reason"
@@ -235,6 +236,12 @@ class KernelTelemetry:
         # The owed-row writers alive (`owe_ended`): a cleanup finding none free writes no
         # owed row (its Jobs are counted in this process), so stalled writers never pile up.
         self._writers = threading.BoundedSemaphore(_OWE_WRITERS)
+        # The Jobs this process counted with no claim in the ledger (their claim failed): a
+        # cleanup listing one ended later writes it counted, never owed, so no sweep counts it
+        # again. And the Jobs a cleanup is writing owed (each its write): a claim failing while
+        # that write is in flight counts its Job only if the write does not commit.
+        self._unclaimed: OrderedDict[str, None] = OrderedDict()
+        self._owings: OrderedDict[str, _Owing] = OrderedDict()
         # How long a counted Job's claim is kept (`claim_seconds`; `keep_jobs` sets it).
         self.claim_seconds = claim_seconds(0)
 
@@ -764,6 +771,17 @@ class KernelTelemetry:
         stay = _STAY.get()
         if ended and stay is not None and "_connect" in stay and self._writers.acquire(False):
             connect, written = stay["_connect"], threading.Event()
+            owing = _Owing()
+            with self._lock:
+                # Decided with the claims' fallback (`_unclaimed_count`) under one lock: a Job
+                # counted unclaimed is written counted; any other is owed by this write.
+                counted = {name for name, _ in ended if name in self._unclaimed}
+                for name, _ in ended:
+                    if name not in counted:
+                        self._owings[name] = owing
+                        self._owings.move_to_end(name)
+                while len(self._owings) > _REMEMBERED:
+                    self._owings.popitem(last=False)
             rows = [
                 (
                     str(stay["tenant"]),
@@ -772,11 +790,10 @@ class KernelTelemetry:
                     str(stay.get("state") or UNKNOWN),
                     status.phase,
                     status.reason or UNKNOWN,
+                    name in counted,
                 )
                 for name, status in ended
             ]
-
-            owing = _Owing()
 
             def write() -> None:
                 done = False
@@ -800,7 +817,7 @@ class KernelTelemetry:
                 raise
             owed = stay.get("_owed")
             if written.wait(OWE_SECONDS) and isinstance(owed, set):
-                owed.update(name for name, _ in ended)
+                owed.update(name for name, _ in ended if name not in counted)
             else:
                 # Not written in time (or no set to hold it): it may still commit. Each count
                 # of these Jobs the ledger decides is settled once the write ends, owed or not.
@@ -854,10 +871,7 @@ class KernelTelemetry:
         if not read or stay is None:
             if stay is not None and name in stay.get("_owed", ()):
                 return  # owed in the ledger: the sweep counts it, with its labels, once
-            if isinstance(owing, _Owing):  # owed if its late write commits: counted if not
-                owing.then(lambda w: None if w else self.job_outcomes.inc(1.0, **labels))
-                return
-            self.job_outcomes.inc(1.0, **labels)
+            self._unclaimed_count(name, labels, owing)
             return
         # Claimed in the database so a restarted kernel seeing the Job again counts it no more,
         # and counted before the claim commits: a process that stops first leaves it unclaimed
@@ -880,19 +894,49 @@ class KernelTelemetry:
                 counted = True
         except Exception:
             log.debug("no claim of the Job %s", name, exc_info=True)
-            if not owed and isinstance(owing, _Owing):
-                # Its owed row's write was not done in time and may still commit: once it ends,
-                # the Job is counted as owed (by the sweep, so not here) or as not (here, once).
-                owing.then(lambda w: self._settle_unclaimed(labels, w, counted))
-            else:
+            if owed:
                 self._settle_unclaimed(labels, owed, counted)
+            elif counted:
+                # Counted, its claim's commit failed: as unclaimed, counted no more here.
+                self.job_outcomes.inc(-1.0, **labels)
+                self._unclaimed_count(name, labels, owing)
+            else:
+                self._unclaimed_count(name, labels, owing)
 
-    def _settle_unclaimed(self, labels: dict[str, str], owed: bool, counted: bool) -> None:
+    def _unclaimed_count(self, name: str, labels: dict[str, str], owing: Any) -> None:
+        """Count the Job `name`, which has no claim in the ledger and no owed row known to
+        this call. If a cleanup's owed row for it is being written (`owing`, or one this
+        process started), it is counted only if that write does not commit (owed, the sweep
+        counts it). Otherwise it is counted here and remembered: a cleanup listing it ended
+        later writes it counted, never owed, so no sweep counts it again."""
+        with self._lock:
+            if not isinstance(owing, _Owing):
+                owing = self._owings.get(name)
+            if not isinstance(owing, _Owing):
+                self._remember_unclaimed(name)
+        if isinstance(owing, _Owing):
+            owing.then(lambda w: self._settle_unclaimed(labels, w, False, name))
+        else:
+            self.job_outcomes.inc(1.0, **labels)
+
+    def _remember_unclaimed(self, name: str) -> None:
+        self._unclaimed[name] = None
+        self._unclaimed.move_to_end(name)
+        while len(self._unclaimed) > _REMEMBERED:
+            self._unclaimed.popitem(last=False)
+
+    def _settle_unclaimed(
+        self, labels: dict[str, str], owed: bool, counted: bool, name: str | None = None
+    ) -> None:
         """A Job whose claim failed: one the ledger holds owed is left to the sweep (its count,
-        if made, taken back); one it holds no owed row for is counted here, once."""
+        if made, taken back); one it holds no owed row for is counted here, once (and, by
+        `name`, remembered as counted unclaimed)."""
         if owed and counted:
             self.job_outcomes.inc(-1.0, **labels)
         elif not owed and not counted:
+            if name is not None:
+                with self._lock:
+                    self._remember_unclaimed(name)
             self.job_outcomes.inc(1.0, **labels)
 
 
