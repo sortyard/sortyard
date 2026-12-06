@@ -2323,7 +2323,6 @@ the entry's existing spec that this record requires before it is admitted.
   `console/src/settings/subscriptions.test.tsx` (an operator sees and drives both sign-ins).
 - **To reverse:** drop `operator` from those operations' roles (code, spec, PERMISSIONS.md) and
   from the console's `SIGNS_IN`.
->>>>>>> origin/main
 
 
 ## SY-DEC-034 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
