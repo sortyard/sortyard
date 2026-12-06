@@ -11,13 +11,15 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
+from psycopg.types.json import Jsonb
 
 from sortyard.kernel.asks import REROUTE, asked, open_asks
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.scheduler import Scheduler
-from tests.api_harness import WS
+from tests.api_harness import WS, project
 from tests.kernel_db import PROJECTS, Connect, admitted, database, enter
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
@@ -188,3 +190,107 @@ def test_the_route_is_the_operator_then_the_admin_every_two_hours() -> None:
     assert asked(start, start + timedelta(hours=1, minutes=59)) == ["operator"]
     assert asked(start, start + timedelta(hours=2)) == ["operator", "admin"]
     assert asked(start, start - timedelta(hours=1)) == ["operator"]  # clock skew asks no less
+
+
+def test_the_wait_is_elapsed_time_across_a_daylight_saving_change() -> None:
+    """Two times in one zone are an hour apart across the spring-forward, not two."""
+    zone = ZoneInfo("America/New_York")
+    opened = datetime(2026, 3, 8, 1, 30, tzinfo=zone)
+    assert asked(opened, datetime(2026, 3, 8, 3, 30, tzinfo=zone)) == ["operator"]
+    assert asked(opened, datetime(2026, 3, 8, 4, 30, tzinfo=zone)) == ["operator", "admin"]
+
+
+@requires_postgres
+def test_an_ask_shows_no_item_of_another_project(connect: Connect) -> None:
+    """What waits behind an ask is read within its project: an item of another project blocked
+    by it, and what waits only through that item, are neither counted nor named."""
+    with connect() as conn:
+        other = {**project("proj-other"), "workspace_id": WS}
+        conn.execute("INSERT INTO sortyard.project (doc) VALUES (%s)", [Jsonb(other)])
+    queued(connect, "A")
+    queued(connect, "B", blocked_by=("A",))
+    ledger = Ledger(connect)
+    ledger.create_item(tenant=WS, item="Z", project="proj-other", title="Item Z")
+    ledger.link(tenant=WS, item="Z", blocked_by="A")
+    enter(connect, "Z", "admitted")
+    queued(connect, "Y", blocked_by=("Z",))  # of this project, but held only through Z
+    escalate(connect, "A")
+    with connect() as conn:
+        (only,) = open_asks(conn, WS, PROJECT)
+    assert (only["item_id"], only["held"], only["held_ids"]) == ("A", 1, ["B"])
+    with connect() as conn:
+        sequence = conn.execute(
+            "SELECT sequence FROM sortyard.item WHERE workspace_id = %s AND id = 'A'", (WS,)
+        ).fetchone()[0]  # type: ignore[index]
+    at = datetime.now(UTC).isoformat()
+    transition = {"item": "A", "tenant": WS, "sequence": sequence, "state": "escalated"}
+    transition |= {"state_kind": "decision", "owner": "person", "limit": None, "reason": None}
+    transition |= {"entered_at": at, "from_state": "decision", "cause": "outcome"}
+    Ledger(connect).escalate(transition, {"person_must_answer": True})
+    with connect() as conn:
+        (facts,) = [
+            r[0]
+            for r in conn.execute(
+                "SELECT doc->'facts' FROM sortyard.event WHERE transition = 'escalation'"
+            ).fetchall()
+        ]
+    assert (facts["held"], facts["held_ids"]) == (1, ["B"])
+
+
+@requires_postgres
+def test_a_stay_resumed_after_a_request_keeps_its_ask_open_since_it_began(
+    connect: Connect,
+) -> None:
+    queued(connect, "A")
+    escalate(connect, "A")
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT sequence, entered_at FROM sortyard.item WHERE workspace_id = %s AND id = 'A'",
+            (WS,),
+        ).fetchone()
+    assert row is not None
+    dispatch, began = row
+    # A request that changes nothing: put to the decision, then the same stay resumes.
+    enter(connect, "A", "decision", cause="request")
+    enter(connect, "A", "escalated", dispatch=dispatch, cause="request")
+    with connect() as conn:
+        (ask_,) = open_asks(conn, WS, PROJECT, began + REROUTE + timedelta(seconds=1))
+    assert datetime.fromisoformat(ask_["entered_at"]) == began
+    assert ask_["asked"] == ["operator", "admin"]
+
+
+@requires_postgres
+def test_a_refused_cleanup_is_an_open_ask_that_reaches_the_admin(connect: Connect) -> None:
+    """An ended item whose Job cleanup was refused is escalated; it stays an open ask, and two
+    hours on the admin is asked as well."""
+    queued(connect, "A")
+    for state in ("preflight", "withdrawn"):
+        sequence = enter(connect, "A", state)
+    ended = datetime.now(UTC)
+    with connect() as conn:
+        assert open_asks(conn, WS, PROJECT) == []
+    transition = {
+        "item": "A",
+        "tenant": WS,
+        "sequence": sequence,
+        "state": "withdrawn",
+        "state_kind": "terminal",
+        "owner": None,
+        "limit": None,
+        "reason": None,
+        "entered_at": ended.isoformat(),
+        "from_state": "preflight",
+        "from_kind": "work",
+        "cause": "outcome",
+        "dispatch": sequence,
+        "attempt": 1,
+        "action": None,
+        "detail": {},
+        "deadline": None,
+    }
+    Ledger(connect).escalate(transition, {"job_cleanup_refused": "forbidden", "jobs": "a"})
+    with connect() as conn:
+        (now,) = open_asks(conn, WS, PROJECT, ended + timedelta(minutes=1))
+        assert (now["item_id"], now["state"], now["asked"]) == ("A", "withdrawn", ["operator"])
+        (later,) = open_asks(conn, WS, PROJECT, ended + REROUTE + timedelta(seconds=1))
+        assert later["asked"] == ["operator", "admin"]

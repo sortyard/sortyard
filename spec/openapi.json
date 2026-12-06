@@ -16001,7 +16001,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The items of a project a person must answer (in a state owned by the person: escalated), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask.",
+        "description": "The items of a project a person must answer (in a state owned by the person: escalated, or ended with its Job cleanup refused past its limit), each naming who is asked and how much waits on it (SY-DEC-040's I117 amendment, P4). `asked` is the route of SY-DEC-028's workspace roles: the operator, and once the ask has gone unanswered for two hours the admin as well. `held` is how many items of the project not ended wait on the item through blocked_by links, transitively, and `held_ids` are their ids. The list is ranked by `held`, most first, then by how long the ask has waited. Until a notification channel delivers asks, this list is the ask.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16048,7 +16048,7 @@
                             ]
                           },
                           "entered_at": {
-                            "description": "When the ask opened: the item entered its state.",
+                            "description": "When the ask opened: the item began its stay in the state (a stay resumed after a request keeps its start), or, for a refused cleanup, the ending the escalation is dated as.",
                             "type": "string",
                             "format": "date-time"
                           },
@@ -16065,7 +16065,7 @@
                             "minItems": 1
                           },
                           "held": {
-                            "description": "How many items not ended wait on this one, transitively.",
+                            "description": "How many items of the project not ended wait on this one, transitively.",
                             "type": "integer",
                             "minimum": 0
                           },

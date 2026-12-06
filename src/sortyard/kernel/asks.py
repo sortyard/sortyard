@@ -1,12 +1,16 @@
 """The open asks: every item a person must answer, who is asked and how much waits on it.
 
 SY-DEC-040's I117 amendment, P4: every ask has an addressee, and what holds the most work is
-asked first. An item asks while it is in a state its table gives the person owner (escalated).
-It names who is asked, from SY-DEC-028's workspace roles in `ROUTE`'s order: the workspace's
-operator first, and once the ask has gone unanswered for `REROUTE` the next role (admin) as
-well. It carries its held count, how many items not ended wait on it through blocked_by links,
-transitively, and their ids (`held`). The list of a project's open asks is ranked by that
-count, most first, then by how long each has waited.
+asked first. An item asks while it is in a state its table gives the person owner (escalated),
+from the start of that stay (a stay a request interrupted and resumed is the same ask); an
+ended item asks once its Job cleanup was refused past its limit (the lane runtime escalates it,
+and nothing on the item answers it). It names who is asked, from SY-DEC-028's workspace roles
+in `ROUTE`'s order: the workspace's operator first, and once the ask has gone unanswered for
+`REROUTE` the next role (admin) as well. It carries its held count, how many items of its
+project not ended wait on it through blocked_by links, transitively, and their ids (`held`):
+what an ask shows is read in the scope of its project, which the list's caller is admitted
+to. The list of a project's open asks is ranked by that count, most first, then by how long
+each has waited.
 
 Delivery to a channel is not here (SY-DEC-034's notifier); until it ships the API's list is the
 ask. Nothing here is read by the item workflow, so running workflows replay unchanged.
@@ -14,7 +18,7 @@ ask. Nothing here is read by the item workflow, so running workflows replay unch
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -27,46 +31,78 @@ ROUTE = ("operator", "admin")
 #: How long an ask goes unanswered before the next role in the route is asked as well.
 REROUTE = timedelta(hours=2)
 
-# The ids of the items that wait on item `i` (columns workspace_id, id): every item not ended
-# that is blocked by it, directly or through other items' blocked_by links. An ended item waits
-# on nothing, and what waits only through it is not counted. Used as a correlated subquery.
-HELD = (
-    "WITH RECURSIVE behind (id) AS ("
-    "    SELECT l.item_id FROM sortyard.item_link AS l JOIN sortyard.item AS h"
-    "        ON (h.workspace_id, h.id) = (l.workspace_id, l.item_id)"
-    "     WHERE l.workspace_id = i.workspace_id AND l.blocked_by = i.id"
-    "       AND h.state_kind IS DISTINCT FROM 'terminal'"
-    "    UNION"
-    "    SELECT l.item_id FROM behind AS b JOIN sortyard.item_link AS l ON l.blocked_by = b.id"
-    "      JOIN sortyard.item AS h ON (h.workspace_id, h.id) = (l.workspace_id, l.item_id)"
-    "     WHERE l.workspace_id = i.workspace_id AND h.state_kind IS DISTINCT FROM 'terminal'"
-    ") SELECT id FROM behind"
-)
+
+def _held(scope: str) -> str:
+    """The ids of the items that wait on item `i` (columns workspace_id, id, project_id): every
+    item not ended that is blocked by it, directly or through other items' blocked_by links. An
+    ended item waits on nothing, and what waits only through it is not counted. `scope` limits
+    the items followed (SQL on `h`, an item). Used as a correlated subquery."""
+    return (
+        "WITH RECURSIVE behind (id) AS ("
+        "    SELECT l.item_id FROM sortyard.item_link AS l JOIN sortyard.item AS h"
+        "        ON (h.workspace_id, h.id) = (l.workspace_id, l.item_id)"
+        "     WHERE l.workspace_id = i.workspace_id AND l.blocked_by = i.id"
+        f"       AND h.state_kind IS DISTINCT FROM 'terminal' AND {scope}"
+        "    UNION"
+        "    SELECT l.item_id FROM behind AS b JOIN sortyard.item_link AS l ON l.blocked_by = b.id"
+        "      JOIN sortyard.item AS h ON (h.workspace_id, h.id) = (l.workspace_id, l.item_id)"
+        "     WHERE l.workspace_id = i.workspace_id AND h.state_kind IS DISTINCT FROM 'terminal'"
+        f"       AND {scope}"
+        ") SELECT id FROM behind"
+    )
+
+
+#: Across the workspace: the scheduler's order, which shows no one the ids.
+HELD = _held("true")
+#: Within the item's project: what an ask shows, to a caller the project's scope admits, so it
+#: names no item of another project (and follows no link through one).
+HELD_IN_PROJECT = _held("h.project_id = i.project_id")
 
 
 def asked(entered_at: datetime, now: datetime) -> list[str]:
     """The roles asked by `now` for an ask that opened at `entered_at`: the first in the route,
     and one more for every `REROUTE` it has gone unanswered."""
-    waited = max(timedelta(0), now - entered_at)
+    # Elapsed time, not wall-clock: two times in one zone subtract as wall-clock times, which
+    # a daylight-saving change would put an hour out.
+    waited = max(timedelta(0), now.astimezone(UTC) - entered_at.astimezone(UTC))
     return list(ROUTE[: min(len(ROUTE), 1 + int(waited / REROUTE))])
 
 
 def held(conn: Conn, tenant: str, item: str) -> list[str]:
-    """The ids of the items not ended that wait on `item`, transitively, sorted."""
+    """The ids of the items of `item`'s project not ended that wait on it, transitively, sorted."""
     rows = conn.execute(
-        f"SELECT w.id FROM (SELECT %s::text AS workspace_id, %s::text AS id) AS i,"
-        f" LATERAL ({HELD}) AS w ORDER BY w.id",
+        f"SELECT w.id FROM sortyard.item AS i, LATERAL ({HELD_IN_PROJECT}) AS w"
+        " WHERE i.workspace_id = %s AND i.id = %s ORDER BY w.id",
         (tenant, item),
     ).fetchall()
     return [row[0] for row in rows]
 
 
+# A project's open asks, each with when it opened (`opened`) and what it holds:
+# - an item in a state the person owns. The ask opened as the stay began: the first run of the
+#   current run's dispatch, so a stay a request interrupted and resumed keeps its start.
+# - an ended item whose Job cleanup was refused past its limit (the lane runtime's escalation,
+#   which nothing later answers on the item): opened when that escalation is dated.
 _OPEN = (
-    "SELECT i.id, i.title, i.state, i.reason, i.entered_at,"
-    f"      ARRAY(SELECT id FROM ({HELD}) AS w ORDER BY id) AS held_ids"
+    "SELECT i.id, i.title, i.state, i.reason,"
+    "       COALESCE((SELECT o.entered_at FROM sortyard.item_run AS r JOIN sortyard.item_run AS o"
+    "                   ON (o.workspace_id, o.item_id, o.sequence)"
+    "                    = (r.workspace_id, r.item_id, r.dispatch)"
+    "                  WHERE (r.workspace_id, r.item_id, r.sequence)"
+    "                      = (i.workspace_id, i.id, i.sequence)), i.entered_at) AS opened,"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id) AS held_ids"
     " FROM sortyard.item AS i"
-    " WHERE i.workspace_id = %s AND i.project_id = %s AND i.owner = %s"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s AND i.owner = %(person)s"
     "   AND i.state_kind IS DISTINCT FROM 'terminal'"
+    " UNION ALL "
+    "SELECT i.id, i.title, i.state, i.reason, min((e.doc ->> 'ts')::timestamptz),"
+    f"      ARRAY(SELECT id FROM ({HELD_IN_PROJECT}) AS w ORDER BY id)"
+    " FROM sortyard.item AS i JOIN sortyard.event AS e"
+    "   ON (e.workspace_id, e.object_kind, e.object_id) = (i.workspace_id, 'item', i.id)"
+    " WHERE i.workspace_id = %(tenant)s AND i.project_id = %(project)s"
+    "   AND i.state_kind = 'terminal' AND e.transition = 'escalation'"
+    "   AND e.doc -> 'facts' ? 'job_cleanup_refused'"
+    " GROUP BY i.workspace_id, i.id, i.project_id"
 )
 
 
@@ -78,7 +114,8 @@ def open_asks(
     with conn.cursor(row_factory=dict_row) as cursor:
         if now is None:
             now = cursor.execute("SELECT now() AS now").fetchone()["now"]  # type: ignore[index]
-        rows = cursor.execute(_OPEN, (tenant, project, PERSON_OWNER)).fetchall()
+        values = {"tenant": tenant, "project": project, "person": PERSON_OWNER}
+        rows = cursor.execute(_OPEN, values).fetchall()
     assert now is not None
     asks = [
         {
@@ -86,13 +123,13 @@ def open_asks(
             "title": row["title"],
             "state": row["state"],
             "reason": row["reason"],
-            "entered_at": row["entered_at"].isoformat(),
-            "asked": asked(row["entered_at"], now),
+            "entered_at": row["opened"].isoformat(),
+            "asked": asked(row["opened"], now),
             "held": len(row["held_ids"]),
             "held_ids": list(row["held_ids"]),
         }
         for row in rows
     ]
-    order = {row["id"]: row["entered_at"] for row in rows}
+    order = {row["id"]: row["opened"] for row in rows}
     asks.sort(key=lambda ask: (-ask["held"], order[ask["item_id"]], ask["item_id"]))
     return asks

@@ -7,9 +7,10 @@ Among a lane's queued items whose blockers are merged, the one most others wait 
 (SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
 ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
 Between equal counts the one admitted first goes first; that is link order, since an item
-cannot be dispatched before what it is blocked by. The scheduler is outside the item workflow,
-so the order changes
-nothing a running workflow replays.
+cannot be dispatched before what it is blocked by. An item granted while queued items rank
+before it within the free slots grants them too, ahead of it, so the order holds whichever
+item asks first. The scheduler is outside the item workflow, so the order changes nothing a
+running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
@@ -58,7 +59,8 @@ FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
 def _ready(pinned: bool) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
     return (
-        "SELECT i.workspace_id, i.id FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
+        "SELECT i.workspace_id, i.id, i.state_kind FROM sortyard.item AS i"
+        " JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
         "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
@@ -111,11 +113,19 @@ class Scheduler:
             assert held is not None
             free = max(0, lane.slots - int(held[0]))
             ready = _ready(pins_ready(conn))
-            if (tenant, item) not in conn.execute(ready, {**values, "free": free}).fetchall():
+            ranked = [tuple(row) for row in conn.execute(ready, {**values, "free": free})]
+            keys = [row[:2] for row in ranked]
+            if (tenant, item) not in keys:
                 return None
-            conn.execute(
-                "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"
-                " ON CONFLICT DO NOTHING",
-                (tenant, item, lane.name),
-            )
+            place = keys.index((tenant, item))
+            # Held-first holds whichever asks first: the queued items ranked before the caller
+            # are granted with it, ahead of it, so one that holds more is not passed over while
+            # a slot is free. One not yet recorded is not: it is not dispatched until it asks.
+            for granted_tenant, granted_item, kind in ranked[: place + 1]:
+                if kind == "queue" or (granted_tenant, granted_item) == (tenant, item):
+                    conn.execute(
+                        "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane)"
+                        " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                        (granted_tenant, granted_item, lane.name),
+                    )
         return DISPATCHED

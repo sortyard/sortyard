@@ -68,8 +68,11 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
     queued(connect, "C", "D")
     queued(connect, "E", blocked_by=("B",))
     # Asked last to first. Two slots: A, and C, the next one that nothing holds back. B
-    # waits on A although it was created before C; D and E wait for a slot.
-    assert [ask(scheduler, item) for item in "EDCBA"] == [False, False, True, False, True]
+    # waits on A although it was created before C; D and E wait for a slot. C asks before A,
+    # and A, which holds B and E, is granted with it: a free slot never passes over it.
+    assert [ask(scheduler, item) for item in "EDC"] == [False, False, True]
+    assert granted(connect) == ["A", "C"]
+    assert [ask(scheduler, item) for item in "BA"] == [False, True]
     assert granted(connect) == ["A", "C"]
     # Asked again, the answer is the same and nothing more is granted.
     assert [ask(scheduler, item) for item in "ABCDE"] == [True, False, True, False, False]

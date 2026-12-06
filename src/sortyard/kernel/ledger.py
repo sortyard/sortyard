@@ -189,8 +189,8 @@ class Ledger:
         """An escalation Event after a recorded transition's, dated as it: appended once, or
         once for the tenant's `episode` when one is named, whichever item records it first.
 
-        Its facts name who is asked first (`asked`, SY-DEC-028's operator) and the items that
-        wait on the item, transitively (`held`, their count, and `held_ids`), read as it is
+        Its facts name who is asked first (`asked`, SY-DEC-028's operator) and the items of its
+        project that wait on it, transitively (`held`, their count, and `held_ids`), read as it is
         appended (SY-DEC-040, P4); the open asks list reads them again, as they are now."""
         event = event_for(transition)
         moved = {"name": "escalation", "from": transition["state"], "to": transition["state"]}
