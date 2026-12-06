@@ -2186,6 +2186,30 @@ def test_a_cleanup_whose_job_delete_fails_still_deletes_every_secret() -> None:
     assert list(jobs.jobs) == [names[0]]
 
 
+def test_a_cleanup_whose_secret_delete_fails_still_counts_a_job_listed_ended() -> None:
+    """A Job the listing shows ended whose Secret's delete fails is left for the retry, but
+    its outcome is counted now: the cluster may expire it before the retry lists it again."""
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+
+    class Refusing(FakeJobs):
+        def delete_secret(self, name: str) -> None:
+            raise JobsError("DELETE secrets answered 503")
+
+    telemetry, jobs = KernelTelemetry(), Refusing()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    with pytest.raises(JobsError):
+        counted.delete_earlier(label, 5)
+    assert telemetry.settled(5)
+    assert list(jobs.jobs) == [name]  # not deleted: its Secret still stands
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+    jobs.jobs.pop(name)  # expired before the retry; the retry counts nothing again
+    counted.delete_earlier(label, 5)
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed") == 1
+
+
 class _SlowClaimlessLedger(_SlowLedger):
     """A ledger whose owed-row write stalls until released and whose Job claims fail."""
 

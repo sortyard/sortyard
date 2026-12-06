@@ -1028,7 +1028,9 @@ class _CountedJobs:
         Each delete is tried whatever the one before it did (a Job's ConfigMap delete that
         fails holds no other Secret's delete): every Secret first, then the running Jobs; the
         first error is raised once all are tried, so the cleanup still fails (and is retried).
-        A Job any Secret's delete failed for is not deleted: it is retried whole."""
+        A Job any Secret's delete failed for is not deleted: it is retried whole. Its outcome,
+        when the listing shows it ended, is still written owed and counted now: the cluster may
+        expire the Job before the retry lists it again."""
         listed = self._inner.earlier_listed(item, dispatch)
         failed: list[Exception] = []
         revoked: set[str] = set()
@@ -1040,10 +1042,10 @@ class _CountedJobs:
                 failed.append(error)
         ended: list[tuple[str, JobStatus]] = []
         for name, status in listed:
-            if name not in revoked:
-                continue
             if status is not None:
                 ended.append((name, status))
+                continue
+            if name not in revoked:
                 continue
             try:
                 self._inner.delete_job(name)
@@ -1054,6 +1056,8 @@ class _CountedJobs:
         except Exception:  # telemetry never fails the cleanup it watches
             log.exception("telemetry of the Jobs of %s", item)
         for name, _ in ended:
+            if name not in revoked:
+                continue
             try:
                 self._inner.delete_job(name)
             except Exception as error:
