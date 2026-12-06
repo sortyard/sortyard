@@ -53,9 +53,16 @@ pilot-lane verdict, unchanged, measured side by side against the legacy system. 
 gate borrowed §5's pilot measurement window — at least 14 days on the kernel, the last 7
 with the full release path, at least 20 merged items.) The hand-back definition was
 corrected the same day (intent I110), generalised from builds to items and their
-recorded causes. Until Phase C's instrumentation
-lands, the gate is judged from the ledger and the lifecycle events by hand, and the
-judgement is recorded on the phase's first item.
+recorded causes. Until
+Phase C's instrumentation lands, the gate is judged from the ledger and the lifecycle events by
+hand, and the judgement is recorded on the phase's first item. The ledger does not yet hold
+everything the judgement needs: a no-change outcome carries its head commit but no failure
+cause, and Kubernetes Job deadlines and lane-slot release times are not retained. A window is
+verified only when, for every item that left work by escalation or with no change, its cause is
+on record (an escalation cause, or a cause recorded for the no-change outcome), and when every
+lane-slot hold can be compared with its Job's limit (the Job's deadline and the slot's release
+time recorded). A window missing any of that evidence is unverified, not clean; recording it is
+part of `sy-observability-export` in Phase C.
 
 ## Phase A — Identity and spec honesty (opens immediately)
 
@@ -66,8 +73,14 @@ their recorded dependencies: `sy-auth-adapter-boundary`, `sy-auth-token-adapter`
 `sy-principals-acting-identities`, `sy-credential-precedence`, `sy-two-party-audit`,
 `sy-bootstrap-first-owner`, `sy-standing-start-authorization`, `sy-session-cutover`.
 
+**What identity enables and constrains.** The concierge is an ordinary API client holding a
+role, its every action attributable to an acting identity and audited like anyone else's;
+this phase is what makes that true. Neither the concierge nor any tuning loop writes state
+directly or mutates live configuration: state changes arrive only as workflow signals or API
+requests, and tuning promotes only by adopting versioned definitions through the API (Phase E).
+
 **A2. Spec honesty and the API contract** — `sy-spec-honesty`: `spec/openapi.json` (161 paths,
-226 operations at adoption) is reconciled with `src/sortyard/api/permissions.py` (43 operations
+226 operations at adoption) is reconciled with `src/sortyard/api/permissions.py` (76 operations
 at adoption): every declared operation is implemented or marked design-only in the spec, and a
 contract test holds the declared and implemented counts together. `sy-api-idempotency-contract`:
 every POST operation carries stated idempotency semantics in the spec, with the contract test
@@ -106,16 +119,18 @@ outbox).
 
 `sy-observability-export`: the API and kernel services export metrics and traces (request and
 operation counts, state-transition counts, time-in-state histograms, dispatch and Job outcomes)
-in the deployment's existing observability format. Cost accounting is SY-DEC-029's build
-entries: `sy-usage-capture`, `sy-usage-identity` (depends on Phase A's principals and
-two-party audit), `sy-usage-api`, `sy-budget-api`, `sy-budget-need` — usage recorded per stay,
-priced from a data file, spend readable per workspace, item and acting identity, a spent budget
-pausing dispatch.
+in the deployment's existing observability format. Cost accounting is SY-DEC-029's six build
+entries, in their recorded order and with their recorded dependencies: `sy-usage-capture`,
+`sy-usage-api`, `sy-budget-api`, `sy-budget-need`, `sy-usage-identity` (depends on
+`sy-budget-need` and on Phase A's principals and two-party audit) and `sy-console-usage` —
+usage recorded per stay, priced from a data file, spend readable per workspace, item and acting
+identity, a spent budget pausing dispatch, and the console showing totals and budgets.
 
 **Exit evidence:** the I105 bottleneck question is answerable from the export for the dogfood
 lane (time per state, per stage, per check, with the slowest decile named); the HARNESS-V3 §5
 win criteria are computable from exported metrics and the ledger without hand assembly; spend
-per merged item on the dogfood lane is a number the API returns.
+per merged item on the dogfood lane is a number the API returns, with billed amounts and
+list-price equivalents as separate totals (SY-DEC-029).
 
 ## Phase D — Versioned definition registry (gated: platform gate; depends: Phases A–C)
 
@@ -178,10 +193,12 @@ The corpus of groomed work by milestone, from the frontier design pass of 2026-1
 (`CORPUS.md`), superseded as the forward plan by SY-DEC-036. Phase 0 (freeze the model),
 Phase 1A (foundation), Phase 1B (shadow truth — the shadow conductor and release side were
 removed by SY-DEC-027, 2026-12-03), Phase 2 (read-only glass over shadow data), Phase 3A (bound
-execution core — built: the kernel, admission, scheduler, job runner and credential pool in the
-current tree are this phase's product), Phase 3B (HARNESS authority cutover), Phase 4A (cutover
+execution core — mostly built: the kernel, admission, scheduler, job runner and credential pool
+in the current tree are this phase's product; its eval runner was not built and is planned in
+Phase E), Phase 3B (HARNESS authority cutover), Phase 4A (cutover
 factory), Phase 4B (product cutovers: Rove, Loopmentum, Cortexplane), Phase 4C (legacy
 retirement — proceeds independently, above), Phase 5 (definitions conformance — pulled forward
 as Phase D above), Phase 6A (release candidate) and Phase 6B (launch — re-sequenced after
-Phase D). The full text of the replaced map is in this file's git history at the SY-DEC-036
-adoption commit.
+Phase D). The full text of the replaced map, including the items it named (for example SORTYARD-16,
+which `docs/goldfish/phase-1-install-smoke.md` cites), is this file as of commit `bd43b6b`:
+https://github.com/sortyard/sortyard/blob/bd43b6b/MILESTONES.md
