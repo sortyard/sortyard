@@ -26,6 +26,8 @@ export function initialTheme(): "light" | "dark" {
 // Table row link there keeps showing the Overview.
 const ITEM_ROUTE = "items";
 const BOARD_ROUTE = "/board/{project_id}";
+// The roles getView admits (openapi.json getView security); any other token cannot open a view.
+const VIEW_ROLES = ["admin", "operator", "viewer"];
 interface Route {
   segments: string[];
   path: string;
@@ -189,9 +191,17 @@ export function Shell({
   // (api.py console_file: a `..` segment, `\`, NUL; a `%` may decode to any of them), as a project id
   // such as `team/../project` would be: that board is the fragment route (`/console/#/v/board/<id>`),
   // which the API never sees, so reloading or sharing it opens the same board.
-  const boardPath = (id: string) => {
-    const board = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id ?? "board";
-    return viewUrl(board, [id]);
+  // There is no board (null) for a role getView refuses (VIEW_ROLES: a conductor or grooming-agent
+  // token can pick a project but not open a view), nor when no listed view is routed
+  // `/board/{project_id}` and the workspace's view `board` has replaced the built-in with another
+  // route (opening it would read the project id as that route's parameter): the screen stays.
+  const boardPath = (id: string): string | null => {
+    if (!VIEW_ROLES.includes(session.role)) return null;
+    const routed = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id;
+    if (routed !== undefined) return viewUrl(routed, [id]);
+    const own = views.find((v) => v.id === "board");
+    if (own !== undefined && own.spec?.route !== BOARD_ROUTE) return null;
+    return viewUrl("board", [id]);
   };
 
   // Leaving a view that reads one project (its board) for the Overview, as the navigation does.
@@ -214,7 +224,9 @@ export function Shell({
       }
       return;
     }
-    clearRoute(boardPath(id));
+    const board = boardPath(id);
+    if (board === null) return;
+    clearRoute(board);
     setRoute(routeFromHash());
     contentRef.current?.focus();
   }
@@ -263,9 +275,10 @@ export function Shell({
     homeOpened.current = true;
     const r = routeFromHash();
     const kept = sessionStorage.getItem(PROJECT_KEY);
-    if (!kept || r.bad || r.path !== "" || r.screen !== undefined) return;
+    const board = kept ? boardPath(kept) : null;
+    if (!kept || board === null || r.bad || r.path !== "" || r.screen !== undefined) return;
     homeRestoredRef.current = kept;
-    history.replaceState(null, "", withQuery(boardPath(kept)));
+    history.replaceState(null, "", withQuery(board));
     setRoute(routeFromHash());
   }, [viewsSettled]);
 

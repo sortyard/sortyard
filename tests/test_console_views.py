@@ -143,3 +143,6 @@ def test_the_project_counts_read_keeps_only_the_asked_project(api: Api) -> None:
     # so a board URL with an empty project segment would show another project's counts).
     blank = api.ws("GET", "/item-projects?project_id=", "viewer")
     assert blank.status == 400
+    # A NUL is no text Postgres stores: refused as malformed, not passed to the driver (a 500).
+    nul = api.ws("GET", "/item-projects?project_id=proj%00a", "viewer")
+    assert nul.status == 400

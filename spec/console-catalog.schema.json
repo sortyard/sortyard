@@ -3,7 +3,7 @@
   "$id": "https://sortyard.ai/spec/console-catalog.schema.json",
   "title": "ConsoleCatalog",
   "description": "Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts. Every model-written string is the Text type and is rendered only as a React text node (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for http/https, anything else is shown as text. The A2UI basic catalog is never registered because its Text renders markdown.",
-  "x-sortyard-design-ref": "\u00a76",
+  "x-sortyard-design-ref": "§6",
   "x-sortyard-store": "config",
   "oneOf": [
     {
@@ -670,25 +670,32 @@
           ]
         },
         "ended_blockers": {
-          "description": "The blockers that ended without merging, each with its terminal state (withdrawn): the card names that state beside the blocker.",
+          "description": "The blockers that ended without merging, each with its terminal state (withdrawn): the card names that state beside the blocker. A value of no shape below that a card reads (an older saved Board's, such as []) is accepted and ignored, as before the field was read.",
           "oneOf": [
             {
-              "type": "object",
-              "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
-              "propertyNames": {
-                "not": {
-                  "const": "@path"
-                }
-              },
-              "additionalProperties": {
-                "$ref": "#/$defs/TextValue"
-              }
+              "$ref": "#/$defs/EndedBlockersMap"
             },
             {
               "$ref": "#/$defs/PathBinding"
             },
             {
               "type": "null"
+            },
+            {
+              "description": "Any other value (such as an older saved Board's `ended_blockers: []`, from before the field was read) is accepted and not read: the card names no terminal state.",
+              "not": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EndedBlockersMap"
+                  },
+                  {
+                    "$ref": "#/$defs/PathBinding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
             }
           ]
         }
@@ -769,6 +776,18 @@
       "minLength": 1,
       "not": {
         "const": "__proto__"
+      }
+    },
+    "EndedBlockersMap": {
+      "type": "object",
+      "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
+      "propertyNames": {
+        "not": {
+          "const": "@path"
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/TextValue"
       }
     }
   },

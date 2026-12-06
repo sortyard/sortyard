@@ -922,6 +922,111 @@
     "label": "x",
     "route": "/items/{item_id}"
    }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t",
+      "state": "s",
+      "blocked_by": [
+       "sy-x"
+      ],
+      "ended_blockers": []
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t",
+      "state": "s",
+      "blocked_by": [
+       "sy-x"
+      ],
+      "ended_blockers": [
+       [
+        "sy-x",
+        "withdrawn"
+       ]
+      ]
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t",
+      "state": "s",
+      "blocked_by": [
+       "sy-x"
+      ],
+      "ended_blockers": "x"
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t",
+      "state": "s",
+      "blocked_by": [
+       "sy-x"
+      ],
+      "ended_blockers": {
+       "sy-x": 5
+      }
+     }
+    ],
+    "group_by": "state"
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "b",
+    "component": "Board",
+    "items": [
+     {
+      "id": "i",
+      "title": "t",
+      "state": "s",
+      "blocked_by": [
+       "sy-x"
+      ],
+      "ended_blockers": {
+       "@path": "/a",
+       "x": 1
+      }
+     }
+    ],
+    "group_by": "state"
+   }
   }
  ]
 }

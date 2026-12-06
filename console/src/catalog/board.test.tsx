@@ -211,14 +211,19 @@ describe("Board extra item fields", () => {
     expect(c.textContent).toContain("Blocked by: constructor (withdrawn), toString (abandoned)");
   });
 
-  test("an ended_blockers array (no shape the catalog accepts) is invalid; a map is valid", () => {
+  test("an ended_blockers array (an older saved Board's) is valid and not read; a map is valid", () => {
     const raw = {
       id: "b",
       component: "Board",
       items: [{ id: "sy-q", title: "Q", state: "queued", blocked_by: ["sy-x"], ended_blockers: [["sy-x", "withdrawn"]] }],
       group_by: "state",
     };
-    expect(isValidComponent(raw)).toBe(false);
+    expect(isValidComponent(raw)).toBe(true);
+    expect(isValidComponent({ ...raw, items: [{ ...raw.items[0], ended_blockers: [] }] })).toBe(true);
+    expect(isValidComponent({ ...raw, items: [{ ...raw.items[0], ended_blockers: { "sy-x": 5 } }] })).toBe(true);
     expect(isValidComponent({ ...raw, items: [{ ...raw.items[0], ended_blockers: { "sy-x": "withdrawn" } }] })).toBe(true);
+    const text = board({ items: raw.items, group_by: raw.group_by }).textContent;
+    expect(text).toContain("Blocked by: sy-x");
+    expect(text).not.toContain("withdrawn");
   });
 });

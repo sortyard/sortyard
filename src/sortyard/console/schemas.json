@@ -1166,25 +1166,32 @@
        ]
       },
       "ended_blockers": {
-       "description": "The blockers that ended without merging, each with its terminal state (withdrawn): the card names that state beside the blocker.",
+       "description": "The blockers that ended without merging, each with its terminal state (withdrawn): the card names that state beside the blocker. A value of no shape below that a card reads (an older saved Board's, such as []) is accepted and ignored, as before the field was read.",
        "oneOf": [
         {
-         "additionalProperties": {
-          "$ref": "#/$defs/TextValue"
-         },
-         "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
-         "propertyNames": {
-          "not": {
-           "const": "@path"
-          }
-         },
-         "type": "object"
+         "$ref": "#/$defs/EndedBlockersMap"
         },
         {
          "$ref": "#/$defs/PathBinding"
         },
         {
          "type": "null"
+        },
+        {
+         "description": "Any other value (such as an older saved Board's `ended_blockers: []`, from before the field was read) is accepted and not read: the card names no terminal state.",
+         "not": {
+          "anyOf": [
+           {
+            "$ref": "#/$defs/EndedBlockersMap"
+           },
+           {
+            "$ref": "#/$defs/PathBinding"
+           },
+           {
+            "type": "null"
+           }
+          ]
+         }
         }
        ]
       },
@@ -1336,6 +1343,18 @@
      "description": "A component id: the identifier rule the A2UI message processor applies (UAX #31, the pattern of its common_types.json), unicode letters included; `pattern` is that ECMA 262 pattern, compiled with the u flag.",
      "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$",
      "type": "string"
+    },
+    "EndedBlockersMap": {
+     "additionalProperties": {
+      "$ref": "#/$defs/TextValue"
+     },
+     "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
+     "propertyNames": {
+      "not": {
+       "const": "@path"
+      }
+     },
+     "type": "object"
     },
     "FieldName": {
      "description": "The name of a field of the items of a data-model list. It selects a value; it is never displayed.",

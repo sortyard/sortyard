@@ -1268,6 +1268,9 @@ def list_item_projects(req: Request) -> Reply:
         # An empty filter names no project; read as omitted it would count every project.
         raise ApiError(400, "Bad Request", "project_id is empty", "malformed")
     asked = req.query.get("project_id")
+    if asked is not None and "\x00" in asked:
+        # Postgres stores no NUL in text: refused here, as malformed, not by the driver later.
+        raise ApiError(400, "Bad Request", "project_id holds a NUL character", "malformed")
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(
             _ITEM_PROJECTS, (req.workspace_id, only, only, asked, asked)

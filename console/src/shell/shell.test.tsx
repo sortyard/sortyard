@@ -475,3 +475,47 @@ test("a Table row link under /overview keeps the Overview, not an item destinati
   expect(screen.queryByRole("status")).toBeNull();
   window.location.hash = "";
 });
+
+function mockViews(role: string, views: unknown[]) {
+  const fn = vi.fn(async (url: string) => {
+    if (url === "/v1/session") return new Response(JSON.stringify({ ...SESSION, role }), { status: 200 });
+    if (url.endsWith("/item-projects"))
+      return new Response(JSON.stringify({ items: [{ project_id: "proj-a", counts: {} }] }), { status: 200 });
+    if (url.endsWith("/views")) return new Response(JSON.stringify({ items: views }), { status: 200 });
+    return new Response("{}", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
+test("a stored board routed elsewhere is not opened as the project's board; the screen stays", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  const board = { id: "board", title: "Board", builtin: false, spec: { route: "/items/{item_id}", messages: [], bindings: [] } };
+  mockViews("operator", [board]);
+  render(<App />);
+  await screen.findByText("proj-a");
+  fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+  expect(sessionStorage.getItem("sortyard.project")).toBe("proj-a");
+  expect(window.location.pathname).toBe("/console/");
+  expect(window.location.hash).toBe("");
+});
+
+test("a role getView refuses keeps its screen when it picks a project, and on return", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  for (const role of ["conductor", "grooming-agent"]) {
+    mockViews(role, []);
+    render(<App />);
+    await screen.findByText("proj-a");
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+    expect(sessionStorage.getItem("sortyard.project")).toBe("proj-a");
+    expect(window.location.pathname).toBe("/console/");
+    cleanup();
+    // The remembered project does not send the console root to a board either.
+    render(<App />);
+    await screen.findByText("proj-a");
+    await act(async () => {});
+    expect(window.location.pathname).toBe("/console/");
+    cleanup();
+    sessionStorage.removeItem("sortyard.project");
+  }
+});

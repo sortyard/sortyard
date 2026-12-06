@@ -63,11 +63,10 @@ const BoardItem = z
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
     // A map never keyed `@path` (the schema's propertyNames): such an object is the binding.
-    // Surfaces.tsx prefixes a literal map's keys with ENDED_KEY (see endedBlockers there).
-    ended_blockers: z
-      .union([path, z.record(z.string().refine((k) => k !== "@path"), Text)])
-      .nullable()
-      .optional(),
+    // Surfaces.tsx prefixes a literal map's keys with ENDED_KEY (see endedBlockers there). Any other
+    // value (an older saved Board's, such as []) is accepted and not read, as before the field was
+    // read: a saved view valid then stays valid.
+    ended_blockers: z.unknown().optional(),
   })
   .passthrough();
 
