@@ -363,6 +363,9 @@ class FakeLedger:
         # What each run row holds (state, from_state, cause), when not a withdrawal.
         self.held: dict[tuple[str, int], tuple[str, str | None, str]] = {}
         self.stages: dict[int, str] = {}
+        # sortyard.transition_counted: the highest sequence of each item claimed for counting.
+        self.counted: dict[str, int] = {}
+        self._claiming = threading.Lock()
 
     def __call__(self) -> FakeLedger:
         return self
@@ -373,20 +376,31 @@ class FakeLedger:
     def __exit__(self, *exc: object) -> None:
         pass
 
-    def execute(self, sql: str, params: Any = ()) -> FakeLedger:
-        self._row: tuple[Any, ...] | None = None
+    def execute(self, sql: str, params: Any = ()) -> _Row:
+        row: tuple[Any, ...] | None = None
         if "item_spec" in sql:
-            self._row = ("proj-a", "walwarden")
+            row = ("proj-a", "walwarden")
         elif "r.sequence - 1" in sql:
             _, item, sequence = params
             if (item, sequence) in self.runs:
                 held = self.held.get((item, sequence), ("withdrawn", "building", "decision"))
                 entered, since = self.runs[(item, sequence)], self.runs.get((item, sequence - 1))
-                self._row = (*held, entered, since)
+                row = (*held, entered, since)
+        elif "transition_counted" in sql:
+            _, item, sequence = params
+            with self._claiming:
+                if self.counted.get(item, 0) < sequence:
+                    self.counted[item] = sequence
+                    row = (sequence,)
         elif "dispatch = %s" in sql:
             stage = self.stages.get(params[2])
-            self._row = None if stage is None else (stage,)
-        return self
+            row = None if stage is None else (stage,)
+        return _Row(row)
+
+
+class _Row:
+    def __init__(self, row: tuple[Any, ...] | None) -> None:
+        self._row = row
 
     def fetchone(self) -> tuple[Any, ...] | None:
         return self._row
@@ -464,6 +478,11 @@ def test_a_transition_is_counted_once_when_its_record_step_fails_after_it_landed
     assert telemetry.time_in_state.count(**WHERE, state="building") == 1
     assert telemetry.time_in_state.sum(**WHERE) == 90
     assert len(telemetry.tracer.spans()) == 1
+    # A kernel restarted after it counted (its own counts start at zero) finds it claimed.
+    restarted = KernelTelemetry()
+    restarted._record(record, connect)(moved)
+    assert restarted.transitions.value(state="withdrawn") == 0
+    assert restarted.tracer.spans() == []
 
     # A step that failed before it landed counts nothing, and its retry counts it.
     def refused(transition: Any) -> None:
@@ -868,7 +887,7 @@ def test_an_ended_jobs_secret_goes_before_its_labels_are_read() -> None:
     calls: list[tuple[str, str]] = []
 
     class Ledger(FakeLedger):
-        def execute(self, sql: str, params: Any = ()) -> FakeLedger:
+        def execute(self, sql: str, params: Any = ()) -> _Row:
             calls.append(("ledger", sql.split()[1]))
             return super().execute(sql, params)
 
@@ -929,7 +948,7 @@ def test_a_stalled_label_read_holds_no_look() -> None:
     held: list[bool] = []
 
     class Stalled(FakeLedger):
-        def execute(self, sql: str, params: Any = ()) -> FakeLedger:
+        def execute(self, sql: str, params: Any = ()) -> _Row:
             reading.set()
             held.append(release.wait(5))
             return super().execute(sql, params)

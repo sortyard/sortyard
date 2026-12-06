@@ -8,11 +8,13 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
 
   sortyard_item_transitions_total{project,lane,from_state,state,cause}
       every recorded transition, counted once: counted when the ledger holds it (its run row),
-      whether or not the record step then failed (a withdrawal's Job cleanup), and claimed by
-      (workspace, item, sequence) first, so a retried or overlapping step counts nothing more.
-      Its labels, its time in state and its span are the committed run row's (and the row
-      before it), never the attempt's payload: of overlapping attempts at one sequence, the
-      one counted is the one the ledger holds, whichever attempt saw it first;
+      whether or not the record step then failed (a withdrawal's Job cleanup), and claimed in
+      the database (`sortyard.transition_counted`) in the transaction that reads that row, so
+      a retried or overlapping step, in this process or a restarted one, counts nothing more
+      (one whose process stops between the claim and the count is not counted). Its labels,
+      its time in state and its span are the committed run row's (and the row before it),
+      never the attempt's payload: of overlapping attempts at one sequence, the one counted is
+      the one the ledger holds, whichever attempt claimed it;
   sortyard_item_state_seconds{project,lane,state}
       time in state: how long the item stayed in the state it left, observed at the transition;
   sortyard_owner_calls_total{project,lane,state,owner,result}
@@ -34,7 +36,8 @@ An owner call's or a look's counts (its own, its dispatches, the Jobs it saw end
 on a thread of their own after it returns: the call never waits on a label's database read.
 
 These counts are the process's own (as every Prometheus counter is): a step another process
-ran before this one started is counted by that one.
+ran before this one started is counted by that one, and a transition claimed by it is not
+counted again here.
 
 Spans (OTLP, when a collector is configured): one per stay, from entering a state to leaving
 it, all of an item's stays in one trace whose id is fixed by the tenant and the item.
@@ -68,7 +71,7 @@ log = logging.getLogger(__name__)
 
 UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
-_REMEMBERED = 10_000  # transitions, dispatches and job ends counted, kept to count each once
+_REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
@@ -79,6 +82,14 @@ _LANDED = (
     " LEFT JOIN sortyard.item_run AS p ON (p.workspace_id, p.item_id, p.sequence)"
     "   = (r.workspace_id, r.item_id, r.sequence - 1)"
     " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
+)
+# The transition claimed for counting: an item's transitions land in order, so the highest
+# sequence counted is all that is kept. None comes back when it was claimed already.
+_CLAIM = (
+    "INSERT INTO sortyard.transition_counted AS c (workspace_id, item_id, sequence)"
+    " VALUES (%s, %s, %s) ON CONFLICT (workspace_id, item_id)"
+    " DO UPDATE SET sequence = EXCLUDED.sequence WHERE c.sequence < EXCLUDED.sequence"
+    " RETURNING c.sequence"
 )
 _STAGE = (
     "SELECT state FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
@@ -134,7 +145,6 @@ class KernelTelemetry:
         self._where: dict[tuple[str, str], Where] = {}
         self._ended: OrderedDict[str, None] = OrderedDict()
         self._launched: OrderedDict[str, None] = OrderedDict()
-        self._recorded: OrderedDict[tuple[str, str, int], None] = OrderedDict()
         self._stages: OrderedDict[str, str] = OrderedDict()
         # The Jobs launched and not yet seen to end, with the stay that launched each.
         self._open: OrderedDict[str, Payload] = OrderedDict()
@@ -275,15 +285,20 @@ class KernelTelemetry:
         return wrapped
 
     def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> None:
-        """Count the transition when the ledger holds it, the first time it is seen there, as
-        the ledger holds it."""
+        """Count the transition when the ledger holds it, as the ledger holds it, once: the run
+        row is read and the transition claimed in one transaction, and counted after it commits.
+        A row lock serializes overlapping claims, so of attempts at one sequence (retried,
+        overlapping, or in a restarted kernel) exactly one finds it unclaimed."""
         tenant, item = str(transition["tenant"]), str(transition["item"])
         sequence = int(transition["sequence"])
         try:
             with connect() as conn:
                 landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
-            if landed is None or not self._claim(self._recorded, (tenant, item, sequence)):
-                return  # not recorded (the step failed first), or counted already
+                if landed is None:
+                    return  # not recorded: the step failed first, and its retry counts it
+                claimed = conn.execute(_CLAIM, (tenant, item, sequence)).fetchone()
+            if claimed is None:
+                return  # counted already
             state, left, cause, entered, since = landed
             row = {"state": state, "from_state": left, "cause": cause}
             # The attempt's own facts (its outcome, its default) only when it is the one held.
