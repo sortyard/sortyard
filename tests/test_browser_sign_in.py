@@ -611,6 +611,24 @@ def test_the_declared_owner_claims_the_workspace_by_signing_in_alone(
 
 
 @requires_postgres
+def test_a_declared_owner_who_is_already_a_member_is_promoted_by_signing_in(
+    api: Api, fake: FakeProvider
+) -> None:
+    pid = member(api, "joe", "viewer", scope="p1")
+    declare(api, subject="joe")
+    done = fake_sign_in(api, fake, "joe")
+    assert done.location == "/console/", done.location
+    assert owners(api) == [pid]
+    assert api.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT project_scope FROM sortyard.workspace_member WHERE principal_id = %s", [pid]
+        ).fetchone()
+    assert row == (None,)
+    assert claimed_via(api) == ["sign_in"]
+
+
+@requires_postgres
 def test_no_automatic_claim_by_another_email_or_an_unverified_one(
     oidc_api: Api, issuer: Issuer
 ) -> None:
@@ -672,6 +690,8 @@ def test_another_account_cannot_claim_and_spends_attempts(api: Api, fake: FakePr
     assert fake_sign_in(api, fake, "joe", claim=claim.code).error == "claim_spent"
     assert fake_sign_in(api, fake, "joe").error == "claim_spent"
     assert owners(api) == []
+    # Nor is anyone told the workspace waits for its owner any more: the invite wording.
+    assert fake_sign_in(api, fake, "mallory").error == "not_a_member"
 
 
 @requires_postgres

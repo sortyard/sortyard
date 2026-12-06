@@ -640,8 +640,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_argument(
         "--declare-owner",
         metavar="WORKSPACE_ID",
-        help="declare the first owner of a workspace that has none and print the single-use "
-        "claim code they sign in with; needs --issuer and --email or --subject",
+        help="declare the first owner of a workspace that has none: their matching sign-in "
+        "claims it; also prints an optional single-use claim code; needs --issuer and --email "
+        "or --subject",
     )
     parser.add_argument("--issuer", default="", help="with --declare-owner: the issuer URL")
     parser.add_argument(
@@ -655,7 +656,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=int(principals.CLAIM_TTL.total_seconds()),
         metavar="SECONDS",
-        help="with --declare-owner: how long the claim code lives (default 86400, at most 7 days)",
+        help="with --declare-owner: how long the declaration (and its optional code) lives "
+        "(default 86400, at most 7 days)",
     )
     commands.add_argument(
         "--bootstrap",
