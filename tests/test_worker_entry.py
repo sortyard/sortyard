@@ -22,6 +22,7 @@ import hmac
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
@@ -137,6 +138,14 @@ def test_the_agent_is_told_the_seconds_the_job_has_and_its_work_is_pushed_when_i
     assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3600"
 
+    # A brief that gives the agent fewer seconds than the Job (SY-DEC-037) tells it those.
+    fewer = brief(make_remote(tmp_path / "fewer"), "build", agent_command(tmp_path, "commit:a"))
+    status, text = run_worker(
+        tmp_path / "job1", {**fewer, "limit_seconds": 3600, "agent_seconds": 3300}
+    )
+    assert (status, json.loads(text)["outcome"]) == (0, "built")
+    assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3300"
+
     other = make_remote(tmp_path / "other")
     plain = brief(other, "build", agent_command(tmp_path, "commit:new.txt"))
     status, text = run_worker(tmp_path / "job2", plain)
@@ -176,30 +185,115 @@ def test_the_entry_point_reports_no_change_when_the_agent_committed_nothing(
     assert status == 0
     assert json.loads(text) == {"outcome": "no-change", "head": base}
     assert remote_head(bare, BRANCH) is None  # nothing was pushed
-    # A build never reports the work of an earlier dispatch as its own: with the branch on
-    # the remote already, the agent still starts at the base, and committing nothing is
-    # no-change.
-    earlier = push_branch(tmp_path, bare, "earlier.txt")
+    # A branch on the remote at the base holds no earlier work: the build starts at the base.
+    git("push", "--quiet", ".", f"main:{BRANCH}", cwd=bare)
     status, text = run_worker(
         tmp_path / "job2", brief(bare, "build", agent_command(tmp_path, "say:x"))
     )
     assert json.loads(text) == {"outcome": "no-change", "head": base}
-    assert seen(tmp_path)["files"] == ["README.md"]
-    assert remote_head(bare, BRANCH) == earlier
+    assert "continuing earlier work" not in seen(tmp_path)["stdin"]
 
 
-def test_a_rebuild_replaces_the_branch_an_earlier_dispatch_pushed(tmp_path: pathlib.Path) -> None:
-    """A build after an earlier one starts from the base and replaces the branch it saw."""
+def test_a_rebuild_continues_from_the_branch_an_earlier_dispatch_pushed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A build of an item whose branch holds earlier work starts from that branch's head, is
+    told it continues that work, and adds to it (SY-DEC-037). One that adds nothing reports
+    the earlier work as built: it is on the remote already, and nothing is pushed."""
     bare = make_remote(tmp_path)
-    base = remote_head(bare, "main")
-    push_branch(tmp_path, bare, "earlier.txt")
+    earlier = push_branch(tmp_path, bare, "earlier.txt")
     status, text = run_worker(
         tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:again.txt"))
     )
     head = remote_head(bare, BRANCH)
     assert head is not None
     assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
-    assert git("rev-parse", f"{head}^", cwd=bare) == base
+    assert git("rev-parse", f"{head}^", cwd=bare) == earlier
+    agent = seen(tmp_path)
+    assert (agent["head"], agent["files"]) == (earlier, ["README.md", "earlier.txt"])
+    assert agent["stdin"].startswith("Build ITEM-7: the thing works.\n")
+    assert "You are continuing earlier work on this item" in agent["stdin"]
+    assert "add earlier.txt" in agent["stdin"] and "earlier.txt" in agent["stdin"]
+
+    status, text = run_worker(
+        tmp_path / "job2", brief(bare, "build", agent_command(tmp_path, "say:done already"))
+    )
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert remote_head(bare, BRANCH) == head
+
+
+def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_from_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A build whose agent command is stopped at its limit (it exits 124 itself, or the entry
+    point stops it at the brief's agent_seconds) has what it committed pushed to the branch,
+    and reports a failed result naming that head: no outcome, so the state's limit and default
+    apply. The next dispatch's build starts from the pushed head, not the base (SY-DEC-037)."""
+    bare = make_remote(tmp_path)
+    base = remote_head(bare, "main")
+    stopped = brief(bare, "build", agent_command(tmp_path, "exit:124:out of time"))
+    status, text = run_worker(tmp_path / "job", stopped)
+    first = remote_head(bare, BRANCH)
+    assert first is not None and git("rev-parse", f"{first}^", cwd=bare) == base
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert "stopped at its limit" in json.loads(text)["reason"] and first in text
+
+    # One that runs on past its seconds is stopped by the entry point (SIGTERM), commits what it
+    # has, and that is pushed.
+    hung = brief(bare, "build", agent_command(tmp_path, "hang:more.txt"), agent_seconds=1)
+    began = time.monotonic()
+    status, text = run_worker(tmp_path / "job2", hung, block_sigterm=True)
+    assert time.monotonic() - began < 60
+    second = remote_head(bare, BRANCH)
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert second is not None and git("rev-parse", f"{second}^", cwd=bare) == first
+    assert seen(tmp_path)["head"] == first  # it started from the pushed work
+    assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "1"
+
+    # Stopped, it does not say its work is kept (it dies of SIGTERM rather than exit 124): nothing
+    # is pushed, whatever it committed, and the branch keeps its work.
+    idle = brief(bare, "build", agent_command(tmp_path, "say:x"), agent_seconds=1)
+    idle["agent"] = [
+        sys.executable,
+        "-c",
+        "import pathlib, signal, subprocess\n"
+        "pathlib.Path('unchecked.txt').write_text('x')\n"
+        "subprocess.run(['git', 'add', '.'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'unchecked'], check=True)\n"
+        "while True: signal.pause()",
+    ]
+    status, text = run_worker(tmp_path / "job3", idle)
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert "stopped at its limit" in json.loads(text)["reason"]
+    assert remote_head(bare, BRANCH) == second
+    # One that exits 124 with nothing committed pushes nothing either.
+    empty = brief(bare, "build", [sys.executable, "-c", "raise SystemExit(124)"])
+    status, text = run_worker(tmp_path / "job3b", empty)
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert "nothing committed" in json.loads(text)["reason"]
+    assert remote_head(bare, BRANCH) == second
+
+    # The next build continues from it and finishes the item.
+    status, text = run_worker(
+        tmp_path / "job4", brief(bare, "build", agent_command(tmp_path, "commit:done.txt"))
+    )
+    head = remote_head(bare, BRANCH)
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert git("rev-parse", f"{head}^", cwd=bare) == second
+    assert seen(tmp_path)["files"] == ["README.md", "more.txt", "partial.txt"]
+
+    # A fix stopped at its limit keeps its commits on the branch the same way.
+    status, text = run_worker(
+        tmp_path / "job5",
+        brief(bare, "fix", agent_command(tmp_path, "exit:124:x"), finding={"finding": "k"}),
+    )
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert git("rev-parse", f"{remote_head(bare, BRANCH)}^", cwd=bare) == head
+    # A review stopped at its limit is a failed result, as any other exit status is.
+    status, text = run_worker(
+        tmp_path / "job6", brief(bare, "review", agent_command(tmp_path, "exit:124:x"))
+    )
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
 
 
 def test_a_fix_starts_from_the_branch_head_and_reports_fixed_or_no_change(
@@ -1415,3 +1509,102 @@ def test_a_rounds_changes_are_read_from_the_start_the_round_recorded(
         )
         == ""
     )
+
+
+def _signals_agent(tmp_path: pathlib.Path, on_term: str) -> tuple[list[str], pathlib.Path]:
+    """An agent command in a fresh repository that never ends by itself: on SIGTERM it commits
+    (`commit`), or it ignores SIGTERM (`ignore`). It closes its standard output first. It is
+    started with SIGTERM blocked (see `_blocked`) and unblocks it once its handler is in place,
+    so the test needs no timing: a stop sent at once waits for the handler."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "--quiet", ".", cwd=repo)
+    script = tmp_path / "signals.py"
+    script.write_text(
+        "import os, signal, subprocess, sys\n"
+        "os.close(1)\n"
+        "def stop(*_):\n"
+        "    open('work.txt', 'w').write('kept')\n"
+        "    subprocess.run(['git', 'add', 'work.txt'], check=True)\n"
+        "    subprocess.run(['git', '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit',\n"
+        "                    '-qm', 'wip'], check=True)\n"
+        "    sys.exit(124)\n"
+        f"signal.signal(signal.SIGTERM, {'stop' if on_term == 'commit' else 'signal.SIG_IGN'})\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+        "while True:\n"
+        "    signal.pause()\n"
+    )
+    return [sys.executable, str(script)], repo
+
+
+def _blocked(run: collections.abc.Callable[[], Any]) -> Any:
+    """`run()` with SIGTERM blocked in this thread, so a child it starts inherits the mask."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        return run()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop_is_kept(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The entry point stops a command at its limit, even one that closed its standard output
+    (SY-DEC-037): SIGTERM, a grace in which the command commits what it has; status 124 as the
+    command exits 124, saying its work is kept."""
+    argv, repo = _signals_agent(tmp_path, "commit")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    status, answer = _blocked(lambda: entry._run(argv, "", repo, env, limit=0.0, grace=60.0))
+    assert (status, answer) == (entry.LIMIT_STATUS, "")
+    assert git("log", "-1", "--format=%s", cwd=repo) == "wip"
+    assert (repo / "work.txt").read_text() == "kept"
+
+
+def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:
+    """A command that ignores SIGTERM is killed once its grace has passed. It never said its
+    work is kept: its status is SIGKILL's, marked as stopped, never 124, so nothing is pushed."""
+    argv, repo = _signals_agent(tmp_path, "ignore")
+    began = time.monotonic()
+    status, _ = _blocked(lambda: entry._run(argv, "", repo, dict(os.environ), limit=0.0, grace=0.0))
+    assert status == "-9 (stopped at its limit)" and time.monotonic() - began < 30
+    assert not (repo / "work.txt").exists()
+
+
+def test_the_agents_seconds_count_from_the_clone_and_its_grace_fits_the_margin(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The agent's seconds count from when `clone` began (the time it left in the workspace,
+    which `agent` takes out), and its grace is at most a fifth of the seconds of the deadline it
+    is not given (SY-DEC-037): a short failover Job still has time to stop and push."""
+    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 100))
+    limit, grace = entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)
+    assert limit is not None and 3190 < limit <= 3200 and grace == entry.STOP_GRACE
+    assert not (tmp_path / entry.CLOCK).exists()
+    limit, grace = entry._budget({"limit_seconds": 90, "agent_seconds": 45}, tmp_path)
+    assert limit is not None and 44 < limit <= 45 and grace == 9
+    assert entry._budget({"mode": "build"}, tmp_path) == (None, entry.STOP_GRACE)
+    (tmp_path / entry.CLOCK).write_text(repr(time.time() - 4000))  # spent already: at once
+    assert entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)[0] == 0.0
+
+
+def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_runs(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The work branch shares no commit with a base that was replaced: the build still continues
+    it, told to compare the two trees."""
+    bare = make_remote(tmp_path)
+    alone = tmp_path / "alone"
+    git("init", "--quiet", "--initial-branch=x", str(alone), cwd=tmp_path)
+    (alone / "other.txt").write_text("unrelated\n")
+    git("add", "other.txt", cwd=alone)
+    git("commit", "--quiet", "-m", "unrelated work", cwd=alone)
+    git("push", "--quiet", bare.as_uri(), f"x:{BRANCH}", cwd=alone)
+    earlier = remote_head(bare, BRANCH)
+    status, text = run_worker(
+        tmp_path / "job", brief(bare, "build", agent_command(tmp_path, "commit:more.txt"))
+    )
+    head = remote_head(bare, BRANCH)
+    assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
+    assert git("rev-parse", f"{head}^", cwd=bare) == earlier
+    told = seen(tmp_path)["stdin"]
+    assert "git diff main HEAD" in told and "unrelated work" in told
