@@ -45,18 +45,45 @@ def test_the_image_files_pass_every_check() -> None:
     assert d.check(d.DECISION_POLICY, POLICY)[0] == []
 
 
-def test_at_level_9_the_rule_keys_are_kept_as_shipped_for_now() -> None:
-    """The rules level 8 kept in code are keys of a level 9 table; until no release that reads
-    them as version 8 can be rolled back to, a stored table keeps them as shipped (an item on
-    other rules would not replay there). Its states, limits and transitions stay the
-    project's."""
-    text = edited(TABLE, "progress = {}\n", "")
-    text = edited(text, "keep = 20", "keep = 5")
+def test_the_adopted_level_is_the_deployments_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new rules level is read by one release and adopted once that release is the rollback
+    floor: the setting moves then, not the code. At 8 a level 9 table is refused, naming the
+    setting; it is still admitted from when stored (READ)."""
+    blocking = edited(TABLE, 'blocking = ["security", "data-loss"]', 'blocking = ["security"]')
+    assert d.check(d.STATE_TABLE, blocking)[0] == []  # unset: every level read
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "9")
+    assert d.check(d.STATE_TABLE, blocking)[0] == []
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "8")
+    errors, record = d.check(d.STATE_TABLE, blocking)
+    assert record is None and len(errors) == 1 and d.ADOPT_LEVEL_ENV in errors[0], errors
+    assert "adoptLevel" in errors[0]
+    assert d.check(d.STATE_TABLE, V8)[0] == []
+    assert d.check(d.STATE_TABLE, blocking, d.READ)[0] == []
+
+
+def test_a_review_blocks_only_on_kinds_every_worker_image_carries() -> None:
+    """A worker image before level 9 keeps only security and data-loss on a finding: another
+    blocking kind would reach the workflow bare and pass. A subset, or none, is the project's."""
+    odd = edited(TABLE, 'blocking = ["security", "data-loss"]', 'blocking = ["correctness"]')
+    errors, record = d.check(d.STATE_TABLE, odd)
+    assert record is None and any("review.blocking" in e and "correctness" in e for e in errors)
+    for kinds in ('["data-loss"]', "[]"):
+        text = edited(TABLE, 'blocking = ["security", "data-loss"]', f"blocking = {kinds}")
+        assert d.check(d.STATE_TABLE, text)[0] == []
+
+
+def test_a_setting_that_is_no_level_adopts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "nine")
+    errors, _ = d.check(d.STATE_TABLE, V8)
+    assert errors and d.ADOPT_LEVEL_ENV in errors[0], errors
+
+
+def test_a_level_8_table_with_a_history_section_still_passes() -> None:
+    """The releases before level 9 ignored top-level keys they did not read: a level 8 table
+    stored with a [history] section there is still admitted, and the section means nothing."""
+    text = V8 + '\n[history]\nnote = "project metadata"\n'
     errors, record = d.check(d.STATE_TABLE, text)
-    assert record is None and any(
-        e.startswith("rules:") and "progress" in e and "keep" in e for e in errors
-    ), errors
-    assert d.check(d.STATE_TABLE, edited(TABLE, 'limit = "30m"', 'limit = "45m"'))[0] == []
+    assert errors == [] and record is not None and "history" not in record
 
 
 def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:

@@ -31,6 +31,7 @@ from sortyard import definitions as d
 from sortyard.api import handlers
 from sortyard.kernel import policy, states
 from sortyard.kernel.admission import Admission, Pinned, admit
+from sortyard.kernel.item import rules_of
 from sortyard.kernel.ledger import Ledger
 from sortyard.kernel.scheduler import Scheduler
 from sortyard.lane.runtime import build
@@ -382,6 +383,31 @@ def test_a_stored_version_that_no_longer_passes_refuses_admission(
     refused = api.ws("POST", "/items", "operator", body("ITEM-1"))
     assert refused.status == 422 and "deployer" in str(refused.body), refused.body
     assert "ITEM-1" not in starts.tables
+
+
+@requires_postgres
+def test_a_project_changes_what_blocks_and_only_its_items_run_under_it(
+    api: Api, starts: FakeStarts
+) -> None:
+    """Level 9 (SY-DEC-040, amended): a project adopts a table whose review blocks on security
+    only, its next item runs under it, another project's does not."""
+    mine = TABLE.replace('blocking = ["security", "data-loss"]', 'blocking = ["security"]', 1)
+    assert mine != TABLE
+    adopt(api, mine, project="proj-a")
+    admit_ok(api, "ITEM-1")
+    admit_ok(api, "ITEM-2", project="proj-b")
+    assert rules_of(starts.tables["ITEM-1"]).review == {"reviewing": ("security",)}
+    assert rules_of(starts.tables["ITEM-2"]).review == {"reviewing": ("security", "data-loss")}
+
+
+@requires_postgres
+def test_at_setting_8_a_level_9_adoption_is_refused_naming_the_setting(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "8")
+    asked = {"text": TABLE, "project_id": "proj-b"}
+    refused = api.ws("POST", "/definitions/state-table/versions", "operator", asked)
+    assert refused.status == 422 and d.ADOPT_LEVEL_ENV in str(refused.body), refused.body
 
 
 def test_a_database_not_yet_migrated_answers_from_the_deployment_policy() -> None:

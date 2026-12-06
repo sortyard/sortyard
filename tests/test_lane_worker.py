@@ -1111,6 +1111,32 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert "review-steering" in verify["text"]  # the change is data in a verify round too
 
 
+def test_a_level_9_verify_brief_names_the_tables_blocking_kinds() -> None:
+    """Level 9 (SY-DEC-040, amended): the reviewing call carries the table's blocking kinds; the
+    brief tells the reviewer those, and hands them to the entry point to pack the report by.
+    Without them (level 8) the brief is as before."""
+    recorded = [{"key": "k1", "text": "t1"}]
+    green = {"head": HEAD, "checks": ["test"], "pull": 7}
+    with world() as w:
+        launcher = w.launcher()
+        calls = (
+            ("ITEM-1", 1, {**green, "recorded": recorded, "blocking": ["correctness"]}),
+            ("ITEM-2", 2, {**green, "recorded": recorded, "blocking": []}),
+            ("ITEM-3", 3, {**green, "recorded": recorded}),
+        )
+        for item, dispatch, detail in calls:
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+        mine, none, old = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n, _ in calls
+        )
+    assert mine["blocking"] == ["correctness"] and '"kind" "correctness"' in mine["text"]
+    assert "security" not in mine["text"]
+    assert none["blocking"] == [] and "none blocks the merge" in none["text"]
+    assert "blocking" not in old and '"kind" "security" or "data-loss"' in old["text"]
+
+
 def test_a_verify_round_judges_new_findings_against_the_commits_since_the_last_review() -> None:
     """SY-DEC-041: a verify round's brief names the head the last review gave its verdict on
     and blocks only new findings those commits introduced; with no earlier head (or one that

@@ -4025,25 +4025,47 @@ carries it, without building it in this slice:
 Built as owner-directed in "Amended 2026-12-06: the rules in code move into the table" above.
 The item workflow reads its rules from the table from rules level 9 (`sortyard.kernel.item.Rules`,
 `rules_of`); up to level 8 `rules_of` gives exactly the rules the code held, each from the
-version that brought it, so running items replay unchanged. The shipped table is level 9:
-version 8 with those rules written as keys (`review`, `probe`, `history` and `[history]`,
+version that brought it, so running items replay unchanged. The shipped table is level 9
+(from the second release, below): version 8 with those rules written as keys (`review`, `probe`, `history` and `[history]`,
 `progress`, `slot = "release"`, and on the decision state `not-by-table` and `always-person`;
 `src/sortyard/kernel/item_states.toml` says what each does). Proved equal: the version 8 table
 and the level 9 table give the same rules (the round budget's cause aside, which no table from
 version 7 can raise), the whole item-workflow suite runs on level 9 unchanged, and the #178,
 #170, red-unchanged, stuck, blocking-verify and probe traces give the same stays, calls,
-decisions and causes on both (`tests/test_rules_in_table.py`). The registry adopts tables at
-level 8 or 9; at either, `checking`, `reviewing` and `fixing` stay, with their owners (the slice
-limit, which the I117 amendment keeps).
+decisions and causes on both (`tests/test_rules_in_table.py`). At any level, `checking`,
+`reviewing` and `fixing` stay, with their owners (the slice limit, which the I117 amendment
+keeps).
 
-**Rolled out in two steps, for rollback replay.** An item started on a level 9 table whose rules
-differ from version 8's would not replay on a release that reads the table as version 8 (the
-estate follower checks rollback replay). So until no such release can be rolled back to, the
-registry adopts a level 9 table only with the image table's rule values: its states, limits,
-defaults and transitions are the project's, its rule keys are as shipped. The step that lifts
-this also has the worker pack a verify report by the item's own blocking kinds (today it marks
-an overflow as `security`), and is its own pull request. The loader already refuses, at level 9,
-a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
+**Rolled out in two releases, for rollback.** The release before level 9 reads only level 8: a
+stored level 9 table would make it refuse that project's admissions after a rollback, and an
+item started on one would not replay there (the estate follower's review of the first pin of
+this change found both, 2026-12-06). So the first release reads level 9 and neither ships nor
+stores it: the image table stays version 8 and the registry refuses to adopt a level 9 table,
+by name. It still admits from a stored level 9 table, so that it is a safe rollback target for
+the next release, which, once the first is the rollback floor, ships the level 9 table and
+adopts level 9 tables with rule values of their own. Below level 9 a top-level `[history]` is
+ignored, as the releases before ignored every top-level key they did not read. The commit
+that first shipped level 9 (04e382e) was never installed: its pin was refused, and on
+2026-12-06 the estate held no level 9 table or pin. It must not be installed while 854cd7f is a
+rollback target.
+
+The second release (sy-level9-adopt, 2026-12-06, with 3bbed37 as the rollback floor) ships the
+level 9 table and adopts level 9 tables with rule values of their own, so a project changes
+which finding kinds block, the progress guard, the probe and the history. The level the
+registry adopts is a deployment setting, `SORTYARD_ADOPT_LEVEL` (chart `definitions.adoptLevel`;
+empty adopts every level the image reads): a later level is read by one release and adopted by
+moving the setting once that release is the rollback floor, which is a pin change, not a second
+code release. A refusal under the setting names it; a setting that is no level adopts nothing.
+A level 9 review call carries the table's blocking kinds (sent to the record and the owner,
+kept out of what decisions read, so the workflow replays alike on the release before), and the
+worker packs a verify report by them: findings of other kinds are ordinary, and the overflow
+slot is marked with the item's first blocking kind, not `security`. The workflow blocks on the
+overflow slot whatever kind it is marked. The blocking kinds a table may name are a subset of
+`security` and `data-loss`: a lane's worker image is pinned on its own, and one before this
+release keeps only those kinds on a finding, so another kind would reach the workflow bare and
+pass. A later level adds kinds together with the image that carries them.
+
+The loader refuses, at level 9, a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
 with no decision state; each decision state's `not-by-table` and `always-person` apply to that
 state only, and an `unchanged-by` outcome spends a head only for the state that names it.
 
