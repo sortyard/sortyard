@@ -67,6 +67,7 @@ INFRASTRUCTURE = {
     "browser_sign_in",
     "owner_claim",
     "transition_counted",
+    "job_counted",
 }
 
 

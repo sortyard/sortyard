@@ -18,3 +18,15 @@ CREATE TABLE sortyard.transition_counted (
 -- the ledger holds, at its sweep: a count that failed is owed durably, across a restart.
 INSERT INTO sortyard.transition_counted (workspace_id, item_id, sequence)
 SELECT workspace_id, item_id, max(sequence) FROM sortyard.item_run GROUP BY workspace_id, item_id;
+
+-- Each worker Job seen to end is counted once (its outcome and reason): the kernel claims its
+-- name here before counting it, so a Job still visible to a restarted kernel's look, sweep or
+-- cleanup is not counted again. A claim is kept 30 days (a Job's name is never reused), and
+-- pruned by the claims that follow.
+CREATE TABLE sortyard.job_counted (
+    workspace_id text NOT NULL,
+    job_name text NOT NULL,
+    counted_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, job_name)
+);
+CREATE INDEX job_counted_at ON sortyard.job_counted (counted_at);

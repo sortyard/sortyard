@@ -486,6 +486,8 @@ class FakeLedger:
         self.stages: dict[int, str] = {}
         # sortyard.transition_counted: the highest sequence of each item claimed for counting.
         self.counted: dict[str, int] = {}
+        # sortyard.job_counted: the Jobs claimed as counted ended.
+        self.jobs_counted: set[tuple[str, str]] = set()
         self._claiming = threading.Lock()
 
     def __call__(self) -> FakeLedger:
@@ -514,6 +516,11 @@ class FakeLedger:
                 if sequence > self.counted.get(item, 0)
             ]
             return _Row(None, pending[: params[0]])
+        elif "job_counted" in sql:
+            with self._claiming:
+                if tuple(params) not in self.jobs_counted:
+                    self.jobs_counted.add(tuple(params))
+                    row = (params[1],)
         elif "transition_counted" in sql:
             _, item, sequence = params
             with self._claiming:
@@ -739,6 +746,25 @@ def test_a_job_that_failed_unobserved_is_counted_when_the_next_dispatch_deletes_
         == 1
     )
     assert telemetry.job_outcomes.value(stage="fixing") == 0
+
+
+def test_a_failed_job_a_restarted_kernel_sees_again_is_counted_once() -> None:
+    ledger = FakeLedger()
+    connect: Any = ledger
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    ledger.stages[3] = "building"
+    jobs = FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
+    first, restarted = KernelTelemetry(), KernelTelemetry()
+    for kernel in (first, restarted):
+        counted = kernel.jobs(jobs)  # type: ignore[arg-type]
+        kernel._owner("worker-observer", lambda s, c=counted: c.status(name), connect)(stay)
+        assert kernel.settled(5)
+    assert first.job_outcomes.value(**WHERE, outcome="failed") == 1
+    # The Job is still there, read again by the kernel that came after: counted by neither.
+    assert restarted.job_outcomes.value(outcome="failed") == 0
+    assert ledger.jobs_counted == {("ws-a", name)}
 
 
 def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is_unread() -> None:

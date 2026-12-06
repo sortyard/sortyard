@@ -110,6 +110,13 @@ _UNCOUNTED = (
     " ORDER BY r.workspace_id, r.item_id, r.sequence LIMIT %s"
 )
 _UNCOUNTED_READ = 1_000  # transitions recounted from the ledger per sweep, at most
+# A Job seen to end, claimed for counting once across restarts; old claims pruned on the way.
+_JOB_CLAIM = (
+    "WITH pruned AS (DELETE FROM sortyard.job_counted"
+    " WHERE counted_at < now() - interval '30 days')"
+    " INSERT INTO sortyard.job_counted (workspace_id, job_name) VALUES (%s, %s)"
+    " ON CONFLICT DO NOTHING RETURNING job_name"
+)
 _STAGE = (
     "SELECT state FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
     " AND dispatch = %s ORDER BY sequence LIMIT 1"
@@ -677,6 +684,8 @@ class KernelTelemetry:
     def _count_ended(
         self, name: str, status: JobStatus, stay: Payload | None, read: bool = True
     ) -> None:
+        if read and stay is not None and not self._job_claimed(name, stay):
+            return  # counted already, by this kernel or one before it restarted
         where, stage = self._job_labels(name, stay, read)
         self.job_outcomes.inc(
             project=where.project,
@@ -685,6 +694,17 @@ class KernelTelemetry:
             outcome=status.phase.lower(),
             reason=status.reason or UNKNOWN,
         )
+
+    def _job_claimed(self, name: str, stay: Payload) -> bool:
+        """Claim the ended Job `name` in the database: false when it was counted already. One
+        that cannot be claimed (the database unreachable) is counted: a count is not lost."""
+        try:
+            with stay["_connect"]() as conn:
+                row = conn.execute(_JOB_CLAIM, (str(stay["tenant"]), name)).fetchone()
+        except Exception:
+            log.debug("no claim of the Job %s", name, exc_info=True)
+            return True
+        return row is not None
 
 
 class _CountedJobs:
