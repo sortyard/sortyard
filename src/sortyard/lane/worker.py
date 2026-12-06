@@ -60,7 +60,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
+from sortyard.kernel.item import VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -532,17 +532,10 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
-        if isinstance(detail["new"], list):  # a blocking one joins the record its verdicts name
-            unmarked = result.get(REDACTED) is not True
-            if unmarked and detail["new"] and not _summarized(detail["new"]):
-                # An older image's: the agent's keys and text, unredacted, would join the record
-                # (a blocking one) or be noticed on the stay; withheld as the worker withholds.
-                # None new is nothing to withhold: the report stays as it said, no notice made.
-                hidden = sum(_blocking(f) for f in detail["new"])
-                _, detail["new"], _ = _withheld(detail["new"], 0)
-                if hidden:  # withheld blocking findings are not the record: the next is full,
-                    # and they join those the worker already could not carry, counted apart
-                    detail["dropped"] = _count(detail["dropped"]) + hidden
+        if isinstance(detail["new"], list):  # each marked as its result was (`_named`)
+            # An older image's (unmarked) new findings are kept as it reported them, as before
+            # this change: a blocking one joins the record its fixer and verify round work from.
+            # No API shows their key or text, and no verdict is kept from such a result.
             detail["new"] = _marked(detail["new"], result)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
@@ -554,9 +547,9 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         dropped = result.get("dropped", 0)
-        unmarked = result.get(REDACTED) is not True  # an older image's: the text, unredacted
-        if unmarked and not _summarized(findings):  # one the worker withheld is counted already
-            key, findings, dropped = _withheld(findings, dropped)
+        # An older image's (unmarked) findings are kept as it reported them, so its fixer is
+        # briefed with them and the record a verify round answers stays whole; no verdict is
+        # kept from such a result, and no API shows a finding's key or text from the detail.
         findings = _marked(findings, result)
         detail.update(finding=key, findings=findings, dropped=dropped)
         if result.get(REDACTED) is True:
@@ -576,71 +569,6 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 KEY_WITHHELD = "withheld (its worker redacted nothing)"
 
 
-# What a full review's findings say when its worker did not mark its result redacted (`_withheld`),
-# as the worker itself says them (sortyard.services.worker.WITHHELD_TEXT).
-FINDINGS_WITHHELD = "withheld"
-FINDINGS_WITHHELD_TEXT = (
-    "{n} finding(s) withheld: a secret may not have been redacted from the answer, so they are "
-    "not reported or recorded, and the next review is a full one"
-)
-
-
-def _withheld(findings: list[Any], dropped: Any) -> tuple[str, list[Any], int]:
-    """A full review's `findings` from a worker that did not mark its result redacted (a lane
-    pinned to an image from before redaction), as the stay keeps them: each key and text is what
-    the agent wrote, unredacted, and would reach the fix brief, the item's history and the
-    record a verify round is briefed with, so they are withheld as a redacting worker withholds
-    them: one finding saying how many blocking ones there were (with the first one's kind), one
-    for the others. All are counted `dropped`, so the item keeps none as its record and its next
-    review is a full one. The outcome, findings, stands."""
-    blocking = [f for f in findings if _blocking(f)]
-    ordinary = len(findings) - len(blocking)
-    summary: list[Any] = []
-    if blocking:
-        text = FINDINGS_WITHHELD_TEXT.format(n=len(blocking))
-        summary.append({"key": FINDINGS_WITHHELD, "text": text, "kind": blocking[0]["kind"]})
-    if ordinary or not findings:
-        text = FINDINGS_WITHHELD_TEXT.format(n=ordinary)
-        summary.append({"key": FINDINGS_WITHHELD, "text": text})
-    return FINDINGS_WITHHELD, summary, _count(dropped) + len(findings)
-
-
-def _blocking(finding: Any) -> bool:
-    return isinstance(finding, Mapping) and finding.get("kind") in BLOCKING
-
-
-def _count(dropped: Any) -> int:
-    """`dropped` as a count: a non-negative int, else none."""
-    return max(dropped, 0) if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
-
-
-_SUMMARY_TEXT = re.compile(re.escape(FINDINGS_WITHHELD_TEXT).replace(r"\{n\}", "[0-9]+"))
-_SUMMARY_KEYS = {FINDINGS_WITHHELD, "more-blocking-findings"}
-
-
-def _summarized(findings: list[Any]) -> bool:
-    """Whether `findings` are already what a worker that withholds them reports in their place
-    (`_withheld`, done by the worker when the inventory was not whole): each one a summary that
-    says only how many there were, which shows no secret and was counted `dropped` by that worker,
-    so it is kept as it is and not counted again. Findings that only look so say nothing either."""
-
-    def summary(f: Any) -> bool:
-        if not isinstance(f, Mapping) or set(f) - {"key", "text", "kind"}:
-            return False
-        if f.get("kind", BLOCKING[0]) not in BLOCKING:
-            return False
-        key, text = f.get("key"), f.get("text")
-        if key == "more-blocking-findings":
-            return isinstance(text, str) and bool(
-                re.fullmatch(r"[0-9]+ more security or data-loss findings did not fit", text)
-            )
-        return (
-            key in _SUMMARY_KEYS and isinstance(text, str) and bool(_SUMMARY_TEXT.fullmatch(text))
-        )
-
-    return bool(findings) and all(summary(f) for f in findings)
-
-
 def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
     """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
     gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
@@ -657,25 +585,38 @@ def _named(found: Any) -> Any:
     return KEY_WITHHELD
 
 
-def _bounded(entries: Any) -> list[Any]:
+def _bounded(entries: Any, lost: dict[str, int] | None = None) -> list[Any]:
     """A list of the worker's answer as the item keeps it: at most `VERDICT_ENTRIES` entries,
     each string in it cut to `VERDICT_TEXT` characters (a finding's key and text too), with no
-    NUL (PostgreSQL's JSONB cannot hold one: the transition carrying it could not be recorded)."""
+    NUL (PostgreSQL's JSONB cannot hold one: the transition carrying it could not be recorded).
+    `lost` counts what is not kept whole: the entries left out (`dropped`) and those cut (`cut`),
+    so the verdict never shows a shortened list or entry as all there was."""
     if not isinstance(entries, list):
         return []
+    tally = lost if lost is not None else {}
 
     def text(value: Any) -> str:
         # A lone surrogate (escaped JSON can give one) is no UTF-8: the record could not hold it.
-        kept = str(value).replace("\x00", "")[:VERDICT_TEXT]
-        return re.sub("[\ud800-\udfff]", "\ufffd", kept)
+        said = str(value).replace("\x00", "")
+        kept = re.sub("[\ud800-\udfff]", "\ufffd", said[:VERDICT_TEXT])
+        shortened[0] |= len(said) > VERDICT_TEXT
+        return kept
 
     kept: list[Any] = []
     for entry in entries[:VERDICT_ENTRIES]:
+        shortened = [False]
         if isinstance(entry, Mapping):
             kept.append({text(k): text(v) for k, v in entry.items()})
         else:
             kept.append(text(entry))
+        tally["cut"] = tally.get("cut", 0) + shortened[0]
+    tally["dropped"] = tally.get("dropped", 0) + max(len(entries) - VERDICT_ENTRIES, 0)
     return kept
+
+
+def _count(value: Any) -> int:
+    """`value` as a count: a non-negative int (no bool), else none."""
+    return max(value, 0) if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def review_verdict(result: Mapping[str, Any], recorded: Sequence[Any] = ()) -> dict[str, Any]:
@@ -686,11 +627,13 @@ def review_verdict(result: Mapping[str, Any], recorded: Sequence[Any] = ()) -> d
     marked as the worker's output (what an agent wrote, not something Sortyard checked). The
     worker redacts only the secrets it was named, so credential-shaped text left in it (one the
     agent came by as it ran) is masked here too, before the item, its Event or an API keeps it."""
+    lost: dict[str, int] = {}  # what the item could not keep whole, counted with the worker's
     if "fixed" in result:  # a verify round's: its evidence and its new findings
+        heard: dict[str, int] = {}
         said: dict[str, Any] = {
             "verdict": "verify",
-            "evidence": _bounded(result.get("evidence")),
-            "findings": _bounded(result.get("new")),
+            "evidence": _bounded(result.get("evidence"), heard),
+            "findings": _bounded(result.get("new"), lost),
         }
         # its decision on each recorded finding, one "1" (fixed) or "0" per finding as the
         # worker gives them, and how many findings it noticed it could not carry
@@ -703,17 +646,20 @@ def review_verdict(result: Mapping[str, Any], recorded: Sequence[Any] = ()) -> d
             {"key": key, "fixed": bits[n : n + 1] or "0"}
             for n, key in enumerate(_bounded(list(recorded)))
         ]
-        if isinstance(result.get("evidence_dropped"), int) and result["evidence_dropped"]:
-            said["evidence_dropped"] = result["evidence_dropped"]
+        if evidence_dropped := _count(result.get("evidence_dropped")) + heard["dropped"]:
+            said["evidence_dropped"] = evidence_dropped
+        lost["cut"] = lost.get("cut", 0) + heard["cut"]
         noticed = result.get("noticed_dropped")
         if isinstance(noticed, int) and not isinstance(noticed, bool) and noticed:
             said["noticed_dropped"] = noticed
     elif result.get("outcome") == "approved":
-        said = {"verdict": "approve", **{k: _bounded(result.get(k)) for k in VERDICT_PARTS}}
+        said = {"verdict": "approve", **{k: _bounded(result.get(k), lost) for k in VERDICT_PARTS}}
     else:
-        said = {"verdict": "findings", "findings": _bounded(result.get("findings"))}
-    if isinstance(result.get("dropped"), int) and result["dropped"]:
-        said["dropped"] = result["dropped"]
+        said = {"verdict": "findings", "findings": _bounded(result.get("findings"), lost)}
+    if dropped := _count(result.get("dropped")) + lost.get("dropped", 0):
+        said["dropped"] = dropped
+    if cut := _count(result.get("cut")) + lost.get("cut", 0):
+        said["cut"] = cut
     return {**masked(said), "source": WORKER_OUTPUT}
 
 
@@ -892,6 +838,15 @@ class Launcher:
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
+        if reply is not None and isinstance(verdict := reply["detail"].get("verdict"), Mapping):
+            # The reviewer is the one the Job that answered was made to run (its annotation),
+            # never a choice held in memory or recorded when the stay opened: a restart before
+            # the Job was made can run it on another provider or model.
+            held = self._jobs.get(name)
+            kept = _kept(held) if held else {}
+            named = {k: kept[k] for k in ("provider", "model") if isinstance(kept.get(k), str)}
+            if named:
+                reply["detail"]["verdict"] = {**verdict, "reviewer": named}
         return reply
 
     def _current(self, first: str) -> str:

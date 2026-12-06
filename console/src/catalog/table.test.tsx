@@ -161,25 +161,33 @@ describe("Table columns within a row's nested object", () => {
       facts: { verdict: { verdict: "approved", checked: ["tests", "diff"], evidence: ["ci green"], reviewer: { provider: "anthropic", model: "m" } } },
     },
     { seq: 3, transition: "odd", facts: { verdict: "not an object" } },
+    {
+      seq: 4,
+      transition: { from: "reviewing", to: "fixing" },
+      facts: { verdict: { verdict: "findings", findings: [{ key: "sqli", kind: "security", text: "raw SQL" }, { key: "nit", text: "typo" }] } },
+    },
   ];
   const NESTED = [
     { key: "to", within: ["transition"], header: "Entered", kind: "state" },
     { key: "verdict", within: ["facts", "verdict"], header: "Verdict", kind: "text" },
     { key: "model", within: ["facts", "verdict", "reviewer"], header: "Model", kind: "text" },
     { key: "checked", within: ["facts", "verdict"], header: "Checked", kind: "text" },
+    { key: "findings", within: ["facts", "verdict"], header: "Findings", kind: "text" },
   ];
 
   test("a timeline event's facts.verdict is shown, a list one per line, a missing step as absent", () => {
     const { container } = table({ columns: NESTED }, { rows: EVENTS });
-    expect(col(container, 0)).toEqual(["building", "merging", ""]);
-    expect(col(container, 1)).toEqual(["", "approved", ""]);
-    expect(col(container, 2)).toEqual(["", "m", ""]);
-    expect(col(container, 3)).toEqual(["", "tests\ndiff", ""]);
+    expect(col(container, 0)).toEqual(["building", "merging", "", "fixing"]);
+    expect(col(container, 1)).toEqual(["", "approved", "", "findings"]);
+    expect(col(container, 2)).toEqual(["", "m", "", ""]);
+    expect(col(container, 3)).toEqual(["", "tests\ndiff", "", ""]);
+    // An earlier review's findings stay readable on its own transition, one per line.
+    expect(col(container, 4)).toEqual(["", "", "", "sqli: security: raw SQL\nnit: typo"]);
   });
 
   test("sorts by a nested column", () => {
     const { container } = table({ columns: NESTED }, { rows: EVENTS });
     fireEvent.click(container.querySelectorAll("th button")[1] as HTMLElement);
-    expect(col(container, 1)).toEqual(["", "", "approved"]);
+    expect(col(container, 1)).toEqual(["", "", "approved", "findings"]);
   });
 });

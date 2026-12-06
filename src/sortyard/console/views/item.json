@@ -55,7 +55,8 @@
                 {"key": "provider", "within": ["facts", "verdict", "reviewer"], "header": "Reviewer provider", "kind": "text"},
                 {"key": "model", "within": ["facts", "verdict", "reviewer"], "header": "Reviewer model", "kind": "text"},
                 {"key": "checked", "within": ["facts", "verdict"], "header": "Checked", "kind": "text"},
-                {"key": "evidence", "within": ["facts", "verdict"], "header": "Evidence", "kind": "text"}
+                {"key": "evidence", "within": ["facts", "verdict"], "header": "Evidence", "kind": "text"},
+                {"key": "findings", "within": ["facts", "verdict"], "header": "Findings", "kind": "text"}
               ],
               "empty": "No transitions yet"
             }

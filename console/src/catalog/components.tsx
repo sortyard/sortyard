@@ -611,8 +611,12 @@ function at(row: Row, c: Col): unknown {
   let o: unknown = row;
   for (const step of Array.isArray(c.within) ? c.within : []) o = isRow(o) && typeof step === "string" ? own(o, step) : undefined;
   const v = isRow(o) ? own(o, c.key) : undefined;
-  // A list of strings (a review's checked or evidence) is shown one per line.
-  return Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string") ? v.join("\n") : v;
+  // A list of strings (a review's checked or evidence) is shown one per line, and so is a list of
+  // objects (a review's findings), each as its string fields in order joined by ": ".
+  if (!Array.isArray(v) || v.length === 0) return v;
+  if (v.every((x) => typeof x === "string")) return v.join("\n");
+  if (v.every(isRow)) return v.map((x) => Object.values(x).filter((f) => typeof f === "string").join(": ")).join("\n");
+  return v;
 }
 const scalar = (v: unknown) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : "");
 

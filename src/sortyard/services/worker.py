@@ -166,6 +166,10 @@ SECRET_NAMES_ENV, SECRET_FILES_ENV, SECRET_SHORTEST = (
 REDACTED = "redacted"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# An approve's checked and evidence entries are cut only at the bound the item keeps them to
+# (sortyard.lane.worker.VERDICT_TEXT), or where the result would not fit its budget; how many
+# were cut is said (`cut`), so a shortened entry is never shown as whole.
+APPROVAL_TEXT = 2000
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
 # and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
@@ -1352,8 +1356,9 @@ def _verdict(
 
 def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> dict[str, Any]:
     """An approve's result: what the reviewer checked and its evidence go with it, so the item
-    keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `TEXT_LIMIT` characters, and
-    trailing entries are dropped (counted in `dropped`) until the result fits its budget. Only
+    keeps them (SY-REVIEW-VERDICT-RECORDED). Each entry is cut to `APPROVAL_TEXT` characters, and
+    trailing entries are dropped (counted in `dropped`) until the result fits its budget; how many
+    entries it holds shorter than they were written is `cut`. Only
     when `redacted`: otherwise the answer may still hold a secret, and the result is printed and
     written to the termination message, so it carries the outcome alone (fail closed). Text shaped
     like a credential (one the agent came by as it ran, so it was never named to be redacted) is
@@ -1364,11 +1369,13 @@ def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> 
     said = {
         # A NUL is dropped: PostgreSQL's JSONB cannot hold one, so the item could not record it.
         part: [
-            _no_surrogates(masked(str(entry).replace("\x00", "")).strip()[:TEXT_LIMIT])
+            _no_surrogates(masked(str(entry).replace("\x00", "")).strip())
             for entry in verdict[part]
         ]
         for part in APPROVAL_EVIDENCE
     }
+    whole = {part: list(said[part]) for part in APPROVAL_EVIDENCE}
+    said = {part: [entry[:APPROVAL_TEXT] for entry in said[part]] for part in APPROVAL_EVIDENCE}
     result: dict[str, Any] = {"outcome": "approved", "head": head, **said, REDACTED: True}
     total = sum(len(entries) for entries in said.values())
     # The result's size is kept as a sum, so dropping an entry costs as little as the entry:
@@ -1396,9 +1403,19 @@ def _approval(verdict: Mapping[str, Any], head: str, redacted: bool = False) -> 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
+    def cut() -> int:  # the entries kept shorter than the agent wrote them
+        return sum(
+            entry != whole[part][n]
+            for part in APPROVAL_EVIDENCE
+            for n, entry in enumerate(result[part])
+        )
+
+    if cut():
+        result["cut"] = cut()
     while not fits():  # one entry each: cut the longer one further
         longer = max(APPROVAL_EVIDENCE, key=lambda part: len(result[part][0]))
         result[longer][0] = result[longer][0][: len(result[longer][0]) * 9 // 10]
+        result["cut"] = cut()
     return result
 
 

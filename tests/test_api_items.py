@@ -100,11 +100,12 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     enter(ledger, "R", 4, "reviewing", "fixing", at[3], detail=named)
     # getItem has no verdict until a review closed with one; then the last one's.
     assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] == found_shown
-    closed = {"verdict": approve}
+    # The verdict names the reviewer the Job that answered ran (the launcher names it from the
+    # Job's own record), not what the stay's run recorded when it opened.
+    reviewed = {**approve, "reviewer": {"provider": "codex", "model": "gpt"}}
+    closed = {"verdict": reviewed}
     enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
 
-    # The verdict names the reviewer its stay's run recorded (provider and model).
-    reviewed = {**approve, "reviewer": {"provider": "claude", "model": "opus"}}
     # Credential-shaped text in what the reviewer wrote is masked where the API returns it.
     masked = ["pytest tests/test_query.py: 12 passed", "api_key=***"]
     reviewed_shown = {**reviewed, "evidence": masked}
@@ -139,8 +140,8 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     assert item.status == 200, item.body
     assert item.body["review_verdict"] == reviewed_shown and "verdict" not in item.body["detail"]
     # The closing transition recorded again once the item has moved on (its workflow retrying
-    # a step that committed) names the same reviewer: the run it left, not the current one.
-    other = {"head": HEAD, "provider": "codex", "model": "gpt"}
+    # a step that committed) names the same reviewer: the one its verdict carries.
+    other = {"head": HEAD, "provider": "claude", "model": "sonnet"}
     enter(ledger, "R", 6, "reviewing", "merging", at[5], detail=other)
     enter(ledger, "R", 5, "merging", "reviewing", at[4], outcome="approved", left_detail=closed)
     again = api.ws("GET", "/items/R/timeline", "viewer").body["items"]
