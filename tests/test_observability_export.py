@@ -704,9 +704,55 @@ def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster
     jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
     now[0] += 61
     look(elsewhere)  # the sweep reads it, as of the stay that launched it
+    telemetry.swept(5)
     del jobs.jobs[name]  # then the cluster's ttlSecondsAfterFinished removes it
     now[0] += 61
     look(elsewhere)
+    telemetry.swept(5)
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_look_does_not_wait_on_the_sweep_of_the_open_jobs() -> None:
+    now = [0.0]
+    telemetry, ledger = KernelTelemetry(clock=lambda: now[0]), FakeLedger()
+    connect: Any = ledger
+    reading, release = threading.Event(), threading.Event()
+    held: list[bool] = []  # whether the sweep was let go (not timed out) while a look waited
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+
+    class Slow(FakeJobs):
+        def status(self, job: str) -> JobStatus | None:
+            if job == name and now[0] > 0:
+                reading.set()
+                held.append(release.wait(5))
+            return super().status(job)
+
+    jobs = Slow()
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    telemetry._owner("worker-launcher", _launching(counted, {"metadata": {"name": name}}), connect)(
+        stay
+    )
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    now[0] += 61
+    deleted: list[str] = []
+
+    def secret_deleted(s: Any) -> None:
+        deleted.append("secret")
+
+    look = telemetry._owner("look:worker", secret_deleted, connect)
+    look({"tenant": "ws-b", "item": "OTHER", "state": "building"})
+    assert reading.wait(5)  # the sweep is reading the open Job, and is held there
+    look({"tenant": "ws-b", "item": "OTHER", "state": "building"})  # the next look still runs
+    assert deleted == ["secret", "secret"]
+    release.set()
+    telemetry.swept(5)
+    assert held == [True]  # the looks ran and returned while the sweep was held
     assert (
         telemetry.job_outcomes.value(
             **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"

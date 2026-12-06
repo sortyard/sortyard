@@ -26,8 +26,9 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read before the kernel
       deletes it, so one that ended unobserved (its stay timed out first) is counted too;
       and every Job launched and not yet seen to end is read again at most every
-      `SWEEP_SECONDS`, after an owner call or a look, so one the cluster removes itself
-      (`ttlSecondsAfterFinished`) before any delete is counted before it goes.
+      `SWEEP_SECONDS`, on a thread of its own started after an owner call or a look (which
+      never waits on it), so one the cluster removes itself (`ttlSecondsAfterFinished`) before
+      any delete is counted before it goes.
 
 These counts are the process's own (as every Prometheus counter is): a step another process
 ran before this one started is counted by that one.
@@ -135,6 +136,7 @@ class KernelTelemetry:
         self._counted_jobs: _CountedJobs | None = None
         self._clock, self._swept_at = clock, clock()
         self._sweeping = threading.Lock()
+        self._sweeper: threading.Thread | None = None
         self._lock = threading.Lock()
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
@@ -193,7 +195,7 @@ class KernelTelemetry:
                 _STAY.reset(token)
                 self._ended_after(held)
                 self._count_call(name, stay, result, connect)
-                self.sweep()
+                self._sweep_beside()
 
         return wrapped
 
@@ -287,6 +289,25 @@ class KernelTelemetry:
     def jobs(self, jobs: JobsPort) -> JobsPort:
         self._counted_jobs = _CountedJobs(jobs, self)
         return self._counted_jobs
+
+    def _sweep_beside(self) -> None:
+        """Start the sweep, when it is due, on its own thread: a call never waits on it, so the
+        next look or owner call (one that deletes an ended Job's per-job Secret) is not held
+        behind the reads of every open Job. One sweep at a time."""
+        if self._counted_jobs is None or self._clock() - self._swept_at < SWEEP_SECONDS:
+            return
+        with self._lock:
+            if self._sweeper is not None and self._sweeper.is_alive():
+                return
+            self._sweeper = threading.Thread(target=self.sweep, name="job-sweep", daemon=True)
+            self._sweeper.start()
+
+    def swept(self, timeout: float | None = None) -> None:
+        """Wait for the sweep running beside the calls, if any, to end."""
+        with self._lock:
+            sweeper = self._sweeper
+        if sweeper is not None:
+            sweeper.join(timeout)
 
     def sweep(self, force: bool = False) -> None:
         """Read again each Job launched and not yet seen to end (at most every SWEEP_SECONDS),
