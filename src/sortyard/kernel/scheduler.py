@@ -34,7 +34,7 @@ from collections.abc import Mapping
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
-from sortyard.kernel.store import Connect
+from sortyard.kernel.store import Connect, pins_ready
 
 SCHEDULER_OWNER = "scheduler"
 DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
@@ -44,24 +44,29 @@ DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
 # two tries cover one that timed out. Past that the item is taken as stuck (no workflow, or a
 # dead one), so it cannot hold its lane: it no longer counts until it records.
 FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
+
+
 # The lane's queued items that hold no grant and whose blockers are all merged, oldest first;
 # an admitted item that has not recorded its first state within the window counts as queued.
-_READY = (
-    "SELECT i.workspace_id, i.id FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
-    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
-    "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
-    "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
-    "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
-    "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
-    "                   LEFT JOIN sortyard.item_spec AS bs"
-    "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
-    "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
-    "                     AND NOT COALESCE("
-    "                       b.state = ANY(COALESCE(bs.merged_states, %(merged)s)), false))"
-    " ORDER BY i.position LIMIT %(free)s"
-)
+def _ready(pinned: bool) -> str:
+    merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
+    return (
+        "SELECT i.workspace_id, i.id FROM sortyard.item AS i JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE s.lane = %(lane)s AND (i.state_kind = 'queue'"
+        "        OR i.state IS NULL AND i.created_at > now() - %(window)s)"
+        "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_slot AS g"
+        "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
+        "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
+        "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+        "                   LEFT JOIN sortyard.item_spec AS bs"
+        "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
+        "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
+        f"                     AND NOT COALESCE(b.state = ANY({merged}), false))"
+        " ORDER BY i.position LIMIT %(free)s"
+    )
+
+
 # Grants whose item has not ended: a merged item and a withdrawn one both free their slot.
 _HELD = (
     "SELECT count(*) FROM sortyard.item_slot AS g JOIN sortyard.item AS i"
@@ -98,7 +103,8 @@ class Scheduler:
             held = conn.execute(_HELD, values).fetchone()
             assert held is not None
             free = max(0, lane.slots - int(held[0]))
-            if (tenant, item) not in conn.execute(_READY, {**values, "free": free}).fetchall():
+            ready = _ready(pins_ready(conn))
+            if (tenant, item) not in conn.execute(ready, {**values, "free": free}).fetchall():
                 return None
             conn.execute(
                 "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"

@@ -207,9 +207,11 @@ def record(connect: Connect, item: str, state: str, table: states.StateTable) ->
 
 @requires_postgres
 def test_a_blocker_is_merged_in_its_own_tables_merged_state(connect: Connect) -> None:
-    errors, checked = d.check(d.STATE_TABLE, LANDED)
-    assert errors == [] and checked is not None
-    landed = states.from_record(checked)
+    # The registry refuses such a table for now (a rollback to a release before pinning would
+    # not know `landed`); the kernel's own reading of a blocker's merged states is shown here.
+    errors, _ = d.check(d.STATE_TABLE, LANDED)
+    assert any("'landed'" in error for error in errors), errors
+    landed = states.load(LANDED)
     assert states.merged_states(landed) == ["landed"]
     with connect() as conn:
         other = {**project("proj-c"), "workspace_id": WS}
@@ -400,3 +402,28 @@ def test_a_database_not_yet_migrated_answers_from_the_deployment_policy() -> Non
     )
     question = {"tenant": WS, "item": "X", "state": "checking", "cause": "limit"}
     assert built.decide(question) == {"answer": "wait", "reverse": "r"}
+
+
+@requires_postgres
+def test_before_migration_0021_admission_and_the_item_reads_run_as_the_release_before(
+    api: Api, starts: FakeStarts
+) -> None:
+    """An upgrade starts the new pods before its migration Job: until 0021 is applied the item
+    pins nothing, and its reads, the queue and the scheduler answer as before."""
+    from sortyard.kernel import store
+
+    with api.db() as conn:
+        conn.execute("DROP TABLE sortyard.item_pin")
+        conn.execute(
+            "ALTER TABLE sortyard.item_spec DROP COLUMN definitions, DROP COLUMN merged_states,"
+            " DROP COLUMN decision_policy"
+        )
+    store._PINS_READY = False
+    try:
+        admit_ok(api, "ITEM-1")
+        assert api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"] is None
+        assert api.ws("GET", "/items/ITEM-1/timeline", "viewer").body["definitions"] is None
+        assert api.ws("GET", "/projects/proj-a/queue", "viewer").status == 200
+        assert states.to_record(starts.tables["ITEM-1"]) == states.to_record(states.shipped())
+    finally:
+        store._PINS_READY = False  # the next test's database has 0021

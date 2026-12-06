@@ -168,6 +168,15 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
                 f"state {name!r}: the {owner} works in the mode its state's name gives; a "
                 f"state it owns is named one of {named}"
             )
+    # A release before pinning (SY-DEC-040 entry 3) knows only the state named merged as the one
+    # that clears a link: a table that merges in another would leave the items it blocks queued
+    # after a rollback to such a release. Until none can be rolled back to, it is refused.
+    for name, state in body.items():
+        if isinstance(state, Mapping) and state.get("lifecycle") == "merged" and name != "merged":
+            errors.append(
+                f"state {name!r}: a merged change ends in a state named 'merged' (a release "
+                "before pinning, which a rollback may run, clears links on no other)"
+            )
     # The running workflow judges a verify round itself and reports approved or findings
     # (SY-DEC-024): reviewing must handle both, wherever they lead.
     reviewing = body.get("reviewing")
