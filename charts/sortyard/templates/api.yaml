@@ -88,6 +88,12 @@ spec:
             # Admission checks an item against the lane capability files the kernel reads.
             - name: SORTYARD_LANES_DIR
               value: /etc/sortyard/lanes
+            {{- if .Values.kernel.decisionPolicy }}
+            # The deployment's decision policy: the default an item pins when its project and
+            # workspace adopted none (SY-DEC-040), the same file the kernel reads.
+            - name: SORTYARD_DECISION_POLICY
+              value: /etc/sortyard/kernel/decision-policy.toml
+            {{- end }}
             {{- with .Values.kernel.worker.providers }}
             # The providers with a worker template: getProviderConfig reports them applied.
             - name: SORTYARD_WORKER_PROVIDERS
@@ -194,10 +200,23 @@ spec:
             - name: lanes
               mountPath: /etc/sortyard/lanes
               readOnly: true
+            {{- if .Values.kernel.decisionPolicy }}
+            - name: kernel-files
+              mountPath: /etc/sortyard/kernel
+              readOnly: true
+            {{- end }}
       volumes:
         - name: lanes
           configMap:
             name: {{ include "sortyard.lanes.fullname" . }}
+        {{- if .Values.kernel.decisionPolicy }}
+        - name: kernel-files
+          configMap:
+            name: {{ include "sortyard.kernel.fullname" . }}
+            items:
+              - key: decision-policy.toml
+                path: decision-policy.toml
+        {{- end }}
           {{- end }}
 {{- if $credentials }}
 ---
