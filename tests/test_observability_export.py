@@ -341,6 +341,8 @@ class FakeLedger:
 
     def __init__(self) -> None:
         self.runs: dict[tuple[str, int], datetime] = {}
+        # What each run row holds (state, from_state, cause), when not a withdrawal.
+        self.held: dict[tuple[str, int], tuple[str, str | None, str]] = {}
         self.stages: dict[int, str] = {}
 
     def __call__(self) -> FakeLedger:
@@ -359,7 +361,9 @@ class FakeLedger:
         elif "r.sequence - 1" in sql:
             _, item, sequence = params
             if (item, sequence) in self.runs:
-                self._row = (sequence, self.runs.get((item, sequence - 1)))
+                held = self.held.get((item, sequence), ("withdrawn", "building", "decision"))
+                entered, since = self.runs[(item, sequence)], self.runs.get((item, sequence - 1))
+                self._row = (*held, entered, since)
         elif "dispatch = %s" in sql:
             stage = self.stages.get(params[2])
             self._row = None if stage is None else (stage,)
@@ -449,6 +453,30 @@ def test_a_transition_is_counted_once_when_its_record_step_fails_after_it_landed
     with pytest.raises(RuntimeError):
         telemetry._record(refused, connect)(_transition(6, start, state="merged"))
     assert telemetry.transitions.value(state="merged") == 0
+
+
+def test_of_overlapping_attempts_at_one_sequence_the_one_the_ledger_holds_is_counted() -> None:
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 4)] = start
+    ledger.runs[("ITEM-9", 5)] = start + timedelta(seconds=30)
+    ledger.held[("ITEM-9", 5)] = ("fixing", "building", "outcome")  # the other attempt's
+
+    def lost(transition: Any) -> None:  # this attempt's write is refused: 5 is recorded
+        raise RuntimeError("transition 5 of ITEM-9 is already recorded")
+
+    with pytest.raises(RuntimeError):
+        telemetry._record(lost, connect)(
+            _transition(5, start + timedelta(seconds=90), outcome="withdrew")
+        )
+    assert telemetry.transitions.value(state="withdrawn") == 0
+    assert telemetry.transitions.value(**WHERE, from_state="building", state="fixing") == 1
+    assert telemetry.time_in_state.sum(**WHERE, state="building") == 30
+    (span,) = telemetry.tracer.spans()
+    attributes = {a["key"]: a["value"] for a in span["attributes"]}
+    assert attributes["sortyard.next_state"] == {"stringValue": "fixing"}
+    assert attributes.get("sortyard.outcome") != {"stringValue": "withdrew"}
 
 
 def test_a_dispatch_whose_first_launch_failed_after_creating_the_job_is_counted_on_retry() -> None:
@@ -601,6 +629,38 @@ def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
         )
         == 1
     )
+
+
+def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    first, second, third = (f"sy-{label}-{n}" for n in (1, 2, 3))
+
+    class Refusing(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            if name == first:
+                raise JobsError("GET pods answered 503")
+            return super().status(name)
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            raise JobsError("GET job answered 503")
+
+        def delete_secret(self, name: str) -> None:
+            if name == first:
+                raise JobsError("DELETE secrets answered 503")
+            super().delete_secret(name)
+
+        def delete(self, name: str) -> None:
+            if name == second:
+                raise JobsError("DELETE jobs answered 503")
+            super().delete(name)
+
+    jobs = Refusing()
+    for name in (first, second, third):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+    with pytest.raises(JobsError):
+        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert list(jobs.jobs) == [first, second]  # the third went all the same
 
 
 def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (

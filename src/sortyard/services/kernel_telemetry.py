@@ -9,7 +9,10 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
   sortyard_item_transitions_total{project,lane,from_state,state,cause}
       every recorded transition, counted once: counted when the ledger holds it (its run row),
       whether or not the record step then failed (a withdrawal's Job cleanup), and claimed by
-      (workspace, item, sequence) first, so a retried or overlapping step counts nothing more;
+      (workspace, item, sequence) first, so a retried or overlapping step counts nothing more.
+      Its labels, its time in state and its span are the committed run row's (and the row
+      before it), never the attempt's payload: of overlapping attempts at one sequence, the
+      one counted is the one the ledger holds, whichever attempt saw it first;
   sortyard_item_state_seconds{project,lane,state}
       time in state: how long the item stayed in the state it left, observed at the transition;
   sortyard_owner_calls_total{project,lane,state,owner,result}
@@ -65,7 +68,8 @@ SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are 
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
 _LANDED = (
-    "SELECT r.sequence, p.entered_at FROM sortyard.item_run AS r"
+    "SELECT r.state, r.from_state, r.cause, r.entered_at, p.entered_at"
+    " FROM sortyard.item_run AS r"
     " LEFT JOIN sortyard.item_run AS p ON (p.workspace_id, p.item_id, p.sequence)"
     "   = (r.workspace_id, r.item_id, r.sequence - 1)"
     " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
@@ -220,7 +224,8 @@ class KernelTelemetry:
         return wrapped
 
     def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> None:
-        """Count the transition when the ledger holds it, the first time it is seen there."""
+        """Count the transition when the ledger holds it, the first time it is seen there, as
+        the ledger holds it."""
         tenant, item = str(transition["tenant"]), str(transition["item"])
         sequence = int(transition["sequence"])
         try:
@@ -228,7 +233,13 @@ class KernelTelemetry:
                 landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
             if landed is None or not self._claim(self._recorded, (tenant, item, sequence)):
                 return  # not recorded (the step failed first), or counted already
-            self._transition(transition, landed[1], self.where(connect, tenant, item))
+            state, left, cause, entered, since = landed
+            row = {"state": state, "from_state": left, "cause": cause}
+            # The attempt's own facts (its outcome, its default) only when it is the one held.
+            ours = all(transition.get(key) == value for key, value in row.items())
+            stored = {**(transition if ours else {}), "tenant": tenant, "item": item}
+            stored |= {"sequence": sequence, **row, "entered_at": entered}
+            self._transition(stored, since, self.where(connect, tenant, item))
         except Exception:  # telemetry never fails the step it watches
             log.exception("telemetry of %s %s", tenant, item)
 
@@ -243,7 +254,9 @@ class KernelTelemetry:
         )
         if left is None or since is None:
             return
-        entered = datetime.fromisoformat(str(transition["entered_at"]))
+        entered = transition["entered_at"]
+        if not isinstance(entered, datetime):
+            entered = datetime.fromisoformat(str(entered))
         seconds = max(0.0, (entered - since).total_seconds())
         self.time_in_state.observe(seconds, project=where.project, lane=where.lane, state=left)
         tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
@@ -407,16 +420,23 @@ class _CountedJobs:
         out before its end was seen).
 
         One whose end cannot be read loses its per-job secret now, so the token never waits on
-        telemetry, but the Job itself is kept: the others are deleted, then the cleanup fails as
-        a delete the cluster refused does, and is retried, so no terminal Job goes uncounted."""
-        unread = [name for name in names if self.settle(name) == "unread"]
-        for name in unread:
-            self._inner.delete_secret(name)
+        telemetry, but the Job itself is kept. Each Job is handled on its own: no unread Job and
+        no refused delete keeps another Job's secret or delete waiting. Then the cleanup fails
+        as a delete the cluster refused does, and is retried, so no terminal Job goes uncounted."""
+        unread = {name for name in names if self.settle(name) == "unread"}
+        first: Exception | None = None
         for name in names:
-            if name not in unread:
-                self._inner.delete(name)
+            try:
+                if name in unread:
+                    self._inner.delete_secret(name)
+                else:
+                    self._inner.delete(name)
+            except Exception as error:
+                first = first or error
+        if first is not None:
+            raise first
         if unread:
-            raise JobsError(f"cannot read {', '.join(unread)} before deleting it")
+            raise JobsError(f"cannot read {', '.join(sorted(unread))} before deleting it")
 
     def delete(self, name: str) -> None:
         self._delete_read([name])
