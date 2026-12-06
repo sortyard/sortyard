@@ -25,6 +25,9 @@ TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_wri
 # with amounts no larger than a float holds, a total of them is then kept exactly in
 # `record.EXACT_DIGITS` digits. An amount needing a smaller exponent is not one this port reads.
 SMALLEST_EXPONENT = -9000
+# The largest exponent a reported amount may have: past a float's range is read (the record
+# keeps the exact text), and a total of amounts between the two is still kept exactly.
+LARGEST_EXPONENT = 9000
 
 
 def exponent(value: Decimal) -> int:

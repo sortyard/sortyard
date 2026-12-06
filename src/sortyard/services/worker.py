@@ -768,6 +768,13 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     if mode in ("review", "fix"):
         said = _answered(answer, verdict=mode == "review")
     try:
+        if mode == "fix" and "history" in brief and _codex_stream(answer) and not _stuck(said):
+            # Codex can drop its final agent message from this stream without a warning: the
+            # dropped one may be the stuck answer, and a push would publish commits it held.
+            raise WorkerError(
+                "Codex's exec --json stream can drop its final agent message unannounced: a "
+                "fix whose stuck answer may be the one dropped is not pushed"
+            )
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
         result = {"outcome": FAILED, "reason": _reason(error)}
@@ -783,6 +790,18 @@ def _reason(error: BaseException) -> str:
     return scrub(f"{type(error).__name__}: {error}", token)[:500]
 
 
+def _codex_stream(answer: str) -> bool:
+    """Whether the command printed Codex's `exec --json` events (its last line one of them)."""
+    lines = [line for line in answer.split("\n") if line.strip()]
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(last, Mapping) and str(last.get("type") or "").startswith(
+        ("turn.", "item.", "thread.")
+    )
+
+
 def _answered(answer: str, verdict: bool = True) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
@@ -794,7 +813,8 @@ def _answered(answer: str, verdict: bool = True) -> str:
     0.172.0 can drop an agent message from that stream, with or without a warning that it
     lagged, so the last visible message may not be the answer, and nothing in the stream
     proves it is. A fix's stuck line is still read from the last visible message, since a
-    stuck answer seen is not one to push past (stuck commits nothing)."""
+    stuck answer seen is not one to push past (stuck commits nothing); a fix of that stream
+    with no stuck line seen is not pushed (`push`): the dropped message may have been one."""
     lines = [line for line in answer.split("\n") if line.strip()]
     try:
         last = json.loads(lines[-1]) if lines else None

@@ -173,8 +173,8 @@ def _add(into: dict[str, Decimal], money: Any) -> None:
 
 
 # The most digits a total is kept to exactly: more than any sum of amounts the parsers and the
-# price table give needs (no larger than a float holds, or a count of 4300 digits at a rate
-# of 1e308, and no digit past `SMALLEST_EXPONENT`). Past this (a record not made here, with an
+# price table give needs (no larger than `LARGEST_EXPONENT`, or a count of 4300 digits at a
+# rate of 1e308, and no digit past `SMALLEST_EXPONENT`). Past this (a record not made here, with an
 # absurd exponent), the sum is rounded to these digits rather than made as long as the span.
 EXACT_DIGITS = 20_000
 

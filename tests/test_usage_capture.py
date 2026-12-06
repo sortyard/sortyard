@@ -218,23 +218,21 @@ def test_claude_code_output_is_read_from_its_result_object() -> None:
     assert one is not None and one.model == "claude-opus-4-5-20251101"
 
 
-def test_codex_output_is_read_in_both_shapes() -> None:
-    now = CodexParser().parse("codex", fixture("codex/exec-0.172.0.jsonl"), 0)
-    assert now is not None and now.model is None and now.reported_cost is None
-    assert (now.input_tokens, now.cache_read_tokens, now.output_tokens) == (
-        184220 + 20110 - 150016 - 19840,
-        150016 + 19840,
-        7311 + 212,
-    )
+def test_codex_output_is_read_in_the_earlier_shape_and_exec_json_usage_is_unreadable() -> None:
+    # Codex can drop a usage update from its exec --json stream without a warning: the last
+    # usage seen may be short of the stay's, so it is never recorded as the stay's.
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", fixture("codex/exec-0.172.0.jsonl"), 0)
+    assert capture("codex", fixture("codex/exec-0.172.0.jsonl"), 0) is None
     earlier = CodexParser().parse("codex", fixture("codex/token-count-earlier.jsonl"), 0)
-    assert earlier is not None
+    assert earlier is not None and earlier.model is None and earlier.reported_cost is None
     assert (earlier.input_tokens, earlier.cache_read_tokens, earlier.output_tokens) == (
         9200,
         21000,
         1900,
     )
     # The model the launcher chose names the stay when the output does not.
-    usage = capture("codex", fixture("codex/exec-0.172.0.jsonl"), 0, model="gpt-5-codex")
+    usage = capture("codex", fixture("codex/token-count-earlier.jsonl"), 0, model="gpt-5-codex")
     assert usage is not None and usage["model"] == "gpt-5-codex"
     assert usage["cost"]["basis"] == "computed" and usage["price_version"]
 
@@ -315,13 +313,8 @@ def test_codex_cache_writes_are_kept_and_its_default_zero_usage_is_none() -> Non
         '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":600,'
         '"cache_write_input_tokens":300,"output_tokens":50}}'
     )
-    found = CodexParser().parse("codex", turn, 0)
-    assert found is not None
-    assert (found.input_tokens, found.cache_read_tokens, found.cache_write_tokens) == (
-        100,
-        600,
-        300,
-    )
+    with pytest.raises(UsageUnreadable):  # measured exec --json usage: a drop is unseen
+        CodexParser().parse("codex", turn, 0)
     zero = (
         '{"type":"thread.started","thread_id":"t"}\n'
         '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,'
@@ -373,13 +366,13 @@ def _sealed_stay(tmp_path: pathlib.Path, status: str, answer: str) -> tuple[Any,
 def test_a_failed_command_keeps_its_usage_and_the_worker_measures_wall_time(
     tmp_path: pathlib.Path,
 ) -> None:
-    output = fixture("codex/exec-0.172.0.jsonl")
+    output = fixture("codex/token-count-earlier.jsonl")
     work, state = _sealed_stay(tmp_path, "1", output)
     brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
     result = worker.push(brief, work, state)
     assert result["outcome"] == worker.FAILED
     assert result["reason"] == "WorkerError: the agent command exited 1"
-    assert result["usage"]["output_tokens"] == 7311 + 212
+    assert result["usage"]["output_tokens"] == 1900
     # Codex gives no duration: the worker's own measure is the stay's wall time.
     seconds = result["usage"]["wall_seconds"]
     assert isinstance(seconds, float) and 0 <= seconds < 60
@@ -442,7 +435,6 @@ def test_codex_turns_cut_from_the_start_of_the_output_are_no_usage_not_a_part_of
     with pytest.raises(UsageUnreadable):
         CodexParser().parse("codex", cut, 0)
     assert capture("codex", cut, 0) is None
-    assert capture("codex", whole, 0) is not None
 
 
 def test_a_line_nested_too_deep_neither_loses_usage_nor_fails_a_build(
@@ -510,7 +502,7 @@ def test_an_agents_command_running_a_cli_a_parser_reads_has_its_usage() -> None:
     built = {"outcome": "built", "head": HEAD}
     brief = {"agent": ["/usr/local/bin/claude", "-p", "--output-format", "stream-json"]}
     assert worker._with_usage(built, brief, "0", output)["usage"]["provider"] == "anthropic"
-    codex = fixture("codex/exec-0.172.0.jsonl")
+    codex = fixture("codex/token-count-earlier.jsonl")
     assert "usage" in worker._with_usage(built, {"agent": ["codex", "exec"]}, "0", codex)
     assert "usage" not in worker._with_usage(built, {"agent": ["agent", "--build"]}, "0", output)
 
@@ -634,9 +626,10 @@ def test_codex_a_measured_turn_beside_a_default_zero_turn_is_unreadable() -> Non
     assert capture("codex", output, 0) is None
 
 
-def test_codex_turn_usage_is_the_running_total_so_the_last_is_the_stays_not_a_sum() -> None:
-    """0.172.0 fills each `turn.completed` usage from the thread's cumulative token usage: two
-    turns of 100 and then 1000 input tokens in all are 1000, not 1100."""
+def test_codex_exec_json_usage_is_unreadable_since_its_last_update_may_be_dropped() -> None:
+    """0.172.0 fills each `turn.completed` usage from the token usage updates it saw: two turns
+    of 100 and then 1000 input tokens in all may be short of the stay's, when the update after
+    1000 was dropped with no warning (nothing here differs from a stream that dropped none)."""
     lines = [
         {"type": "thread.started"},
         {
@@ -658,14 +651,9 @@ def test_codex_turn_usage_is_the_running_total_so_the_last_is_the_stays_not_a_su
             },
         },
     ]
-    found = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
-    assert found is not None
-    assert (
-        found.input_tokens,
-        found.cache_read_tokens,
-        found.cache_write_tokens,
-        found.output_tokens,
-    ) == (1000 - 600 - 50, 600, 50, 7)
+    with pytest.raises(UsageUnreadable, match="without a warning"):
+        CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
+    assert capture("codex", "\n".join(json.dumps(line) for line in lines), 0) is None
 
 
 def test_claude_one_cost_only_model_takes_the_usage_counts_and_siblings_keep_theirs() -> None:
@@ -1218,7 +1206,7 @@ def test_an_amount_with_digits_past_the_smallest_exponent_is_not_read() -> None:
         _table("1e309")
 
 
-@pytest.mark.parametrize("shape", ["current", "earlier"])
+@pytest.mark.parametrize("shape", ["earlier"])  # exec --json usage is unreadable (above)
 def test_codex_cache_writes_fit_inside_uncached_input_turn_by_turn(shape: str) -> None:
     """Turn 1: 50 input, 100 cache writes counted apart (they do not fit in 50). Turn 2: 200
     input of which 10 are cache writes. Read from the running total (250 input, 110 writes),
@@ -1311,7 +1299,7 @@ def test_a_codex_review_stream_with_no_lag_warning_still_gives_no_verdict(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Codex can drop an agent message without a warning: a stale approval visible last is
-    never read as the review's verdict; the review fails, its usage kept."""
+    never read as the review's verdict; the review fails (its exec --json usage unreadable)."""
     work, state = _sealed_stay(tmp_path, "0", "\n".join(
         [json.dumps({"type": "thread.started", "thread_id": "t"}),
          json.dumps({"type": "turn.started"}), CODEX_REVIEW]))  # fmt: skip
@@ -1319,7 +1307,7 @@ def test_a_codex_review_stream_with_no_lag_warning_still_gives_no_verdict(
     brief = {"mode": "review", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
     result = worker.push(brief, work, state)
     assert result["outcome"] == worker.FAILED
-    assert result["usage"]["output_tokens"] == 20
+    assert "usage" not in result
 
 
 def test_an_earlier_shape_codex_stream_not_opening_with_its_task_start_is_unreadable() -> None:
@@ -1387,3 +1375,86 @@ def test_claude_sole_model_cache_counts_contradicting_usages_are_unreadable(part
     result["modelUsage"]["claude-sonnet-4-5"]["cacheReadInputTokens"] = 11  # type: ignore[index]
     got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
     assert got is not None and got.cache_read_tokens == 11
+
+
+def test_a_codex_fix_with_no_stuck_line_seen_pushes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex can drop its final agent message without a warning: when that was the stuck line,
+    the visible answer says nothing of it, so a fix of that stream is not pushed."""
+    output = "\n".join(
+        json.dumps(line)
+        for line in [
+            {"type": "thread.started", "thread_id": "t"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Fixed."}},
+            {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}},
+        ]
+    )
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED and "not pushed" in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        {"id": "0", "msg": {"type": "model_reroute", "from_model": "a", "to_model": "b"}},
+        {"id": "0", "msg": {"type": "warning", "message": "this request was routed to b"}},
+        {"type": "item.completed", "item": {"type": "error", "message": "model rerouted: a -> b"}},
+    ],
+)
+def test_a_codex_stream_rerouted_to_another_model_is_unreadable(notice: dict[str, Any]) -> None:
+    """Codex moved the session to another model: its tokens are not all the model named's,
+    and pricing them at the requested model would misprice them."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    output = "\n".join([lines[0], json.dumps(notice), *lines[1:]])
+    with pytest.raises(UsageUnreadable, match="rerouted"):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0, model="gpt-5-codex") is None
+    # An agent message that says the words is not a notice.
+    said = {"id": "0", "msg": {"type": "agent_message", "message": "routed to b, rerouted"}}
+    assert CodexParser().parse("codex", "\n".join([lines[0], json.dumps(said), *lines[1:]]), 0)
+
+
+def test_claude_init_model_contradicting_usage_gives_no_other_model_its_cache_counts() -> None:
+    """The init event names Sonnet, whose 3 cache reads contradict `usage`'s 11: Haiku, whose
+    input and output match `usage`'s, does not take the 11 (14 recorded): unreadable."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7},
+        },
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", output, 0)
+    assert capture("claude", output, 0) is None
+
+
+def test_a_reported_cost_past_a_floats_range_keeps_its_record() -> None:
+    result = {
+        "type": "result",
+        "total_cost_usd": Decimal("1e309"),
+        "usage": {"input_tokens": 5, "output_tokens": 7},
+    }
+    output = json.dumps(result, default=str).replace('"1E+309"', "1e309")
+    found = ClaudeCodeParser().parse("claude", output, 0)
+    assert found is not None and found.input_tokens == 5
+    assert found.reported_cost == Money(Decimal("1e309"), "USD")
+    usage = capture("claude", output, 0)
+    assert usage is not None and Decimal(usage["cost"]["exact"]) == Decimal("1e309")
+    assert totals([usage])["unclassified"]["USD"] == Decimal("1e309")
+    assert money("1e9000") == Decimal("1e9000")
+    with pytest.raises(UsageUnreadable):
+        money("1e9001")

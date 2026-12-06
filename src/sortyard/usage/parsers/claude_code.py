@@ -97,9 +97,14 @@ def _caches(usage: Any) -> dict[str, int]:
     }
 
 
-def _main(matching: list[str], init: str | None) -> list[str]:
+def _main(matching: list[str], init: str | None, names: list[str]) -> list[str]:
     """The models whose counts are `usage`'s: the init event's model alone when it is one of
-    more than one (stream-json names the session's main model, which `usage` counts)."""
+    more than one (stream-json names the session's main model, which `usage` counts), and none
+    when the init event's model is one of `names` (those compared) whose counts are not
+    `usage`'s: `usage` is that model's and contradicts it, so no other model takes `usage`'s
+    cache counts for it (a model omitting them then leaves them in none: unreadable)."""
+    if init in names and init not in matching:
+        return []
     return [init] if len(matching) > 1 and init in matching else matching
 
 
@@ -126,7 +131,7 @@ def _with_usage(
         for name, given in giving
         if all(aggregate[mine] == value for mine, value in given.items() if mine in aggregate)
     ]
-    matching = _main(matching, init)
+    matching = _main(matching, init, [name for name, _ in giving])
     short = [name for name, given in named if (name, given) not in giving]
     if len(short) == 1 and short[0] == init and init not in matching:
         matching = []  # the init event names the model lacking a count: it is `usage`'s
@@ -189,7 +194,7 @@ def _with_partial(
         for name, given in named
         if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
     ]
-    matching = _main(matching, init)
+    matching = _main(matching, init, [name for name, _ in named])
     found = []
     for name, given in named:
         main = name in matching or len(named) == 1
@@ -256,7 +261,7 @@ def _complemented(
         for name, given in named
         if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
     ]
-    agreeing = _main(agreeing, init)
+    agreeing = _main(agreeing, init, [name for name, _ in named])
     name = lacking[0]
     given = dict(named)[name]
     if name not in agreeing or any(

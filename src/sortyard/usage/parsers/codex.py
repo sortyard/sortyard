@@ -4,8 +4,11 @@ Two shapes are read:
 
 - current (`thread.started`, `turn.completed`, ...): each `{"type":"turn.completed","usage":
   {"input_tokens":..., "cached_input_tokens":..., "output_tokens":...}}` is the thread's
-  running total at that turn's end (0.172.0 fills it from its cumulative token usage), so the
-  last completed turn's is the stay's: summing them would count each earlier turn again. The
+  running total at that turn's end (0.172.0 fills it from the token usage updates it saw), so
+  the last completed turn's would be the stay's; but Codex can drop a usage update from this
+  stream without a warning, leaving that total short of the stay's with nothing to show it:
+  measured usage in this shape is unreadable, never recorded (Codex's default all-zero usage
+  is still no usage, and the checks below still say why a stream is unreadable). The
   worker keeps only the end of a long output: the turns are all there only when
   `thread.started`, Codex's first event, is. Turns without it are a cut
   output, whose usage may be a part of the stay's: unreadable, not recorded as the whole,
@@ -27,9 +30,11 @@ when it fits there (kept apart otherwise), decided turn by turn on each turn's o
 running total less the one before), never on the sum. When Codex dropped events (its `error`
 warning that its event stream "lagged"), the stay is unreadable: a dropped usage update leaves
 the last usage seen short of the stay's, and a missing turn's counts merged into the next one's
-cannot have their cache writes placed turn by turn. In the earlier shape the output must open
-with its first task's start (`task_started`): the worker keeps only the end of a long output,
-and a cut one's first count holds turns that are not there. A usage
+cannot have their cache writes placed turn by turn. When Codex rerouted the session to
+another model (its `model_reroute` event or a notice that the request was routed to a fallback),
+the stay is unreadable too: its tokens are not all the model named's. In the earlier shape
+the output must open with its first task's start (`task_started`): the worker keeps only the
+end of a long output, and a cut one's first count holds turns that are not there. A usage
 object of all zeros is Codex's default when it has no token usage data: it is no usage, not a
 stay of zero tokens; a stay where some turns give it and others measured usage is unreadable, as
 a stay where some turns give no usage is. Codex writes no model in these events (None: the
@@ -106,10 +111,43 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _whole(totals: list[list[int]], lagged: bool) -> list[int]:
-    """`_stay`, refusing a lagged stream: a dropped event may be a usage update (the last
-    usage seen then short of the stay's) or a turn whose writes are merged into the next."""
-    if lagged:
+def _rerouted(events: list[dict[str, Any]]) -> bool:
+    """Whether Codex said it moved the session to another model (its `model_reroute` event,
+    or a notice that the request "was routed to" or "rerouted" to a fallback model): some
+    tokens are then another model's than the one named, priced at neither alone."""
+    for event in events:
+        item, error, msg = event.get("item"), event.get("error"), event.get("msg")
+        kinds = [
+            event.get("type"),
+            item.get("type") if isinstance(item, dict) else None,
+            msg.get("type") if isinstance(msg, dict) else None,
+        ]
+        if any(isinstance(kind, str) and "reroute" in kind for kind in kinds):
+            return True
+        said = [  # notices, never an agent's own message
+            event.get("message"),
+            item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
+            error.get("message") if isinstance(error, dict) else None,
+            msg.get("message")
+            if isinstance(msg, dict) and msg.get("type") in ("error", "warning", "stream_error")
+            else None,
+        ]
+        if any(
+            isinstance(text, str) and ("rerouted" in text or "routed to" in text) for text in said
+        ):
+            return True
+    return False
+
+
+def _whole(totals: list[list[int]], events: list[dict[str, Any]]) -> list[int]:
+    """`_stay`, refusing a lagged stream (a dropped event may be a usage update, the last
+    usage seen then short of the stay's, or a turn whose writes are merged into the next) and
+    a rerouted one (its tokens are not all the model named's)."""
+    if _rerouted(events):
+        raise UsageUnreadable(
+            "Codex rerouted the session to another model: which model's the tokens are is not there"
+        )
+    if _lagged(events):
         raise UsageUnreadable(
             "Codex dropped events: the last usage seen may be short of the stay's, and a "
             "missing turn's cache writes cannot be placed turn by turn"
@@ -165,10 +203,14 @@ class CodexParser:
                     "a completed turn has Codex's default usage (no data): the measured "
                     "turns' sum is not the stay's"
                 )
-            # Each turn's usage is the thread's running total (0.172.0 fills it from the
-            # cumulative token usage): the last turn's is the stay's, never a sum of them;
-            # whether cache writes fit in uncached input is decided on each turn's own counts.
-            return _parsed(_whole(measured, _lagged(events)), model)
+            # Each turn's usage is the thread's running total, which 0.172.0 fills from the
+            # token usage updates it saw: one it dropped, with or without a warning that it
+            # lagged, leaves the last usage short of the stay's, and nothing shows it did.
+            _whole(measured, events)  # a lag warning or reroute notice says more, first
+            raise UsageUnreadable(
+                "Codex can drop a usage update from its exec --json stream without a warning: "
+                "the last usage seen may be short of the stay's"
+            )
         msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
@@ -209,4 +251,4 @@ class CodexParser:
         if not any(running[-1]):
             return None
         running = [total for total in running if any(total)]  # Codex's default: no data
-        return _parsed(_whole(running, _lagged(events)), model)
+        return _parsed(_whole(running, events), model)
