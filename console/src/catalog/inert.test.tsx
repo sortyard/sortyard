@@ -62,6 +62,14 @@ function build(node: Json, path: string[] | null, leaf: unknown, top = true): un
     if (!branches.length) continue;
     // The branch that holds the selected path (the first one off the path).
     const pick = path === null ? branches[0] : (branches.find((b) => textPaths(b).some((p) => same(p, path))) ?? branches[0]);
+    // Branches beside an object's own properties constrain it (which props are required); they are
+    // not alternative shapes: the object is built with the picked branch's required props added.
+    if (node.properties) {
+      const { [key]: _branches, ...rest } = node;
+      const holding = path === null ? branches : branches.filter((b) => !path.length || (b.required ?? []).includes(path[0]));
+      const chosen = holding[0] ?? branches[0];
+      return build({ ...rest, required: [...(node.required ?? []), ...(chosen.required ?? [])] }, path, leaf, top);
+    }
     return build(pick, path, leaf, top);
   }
   if (node.type === "array") return path === null || path.length === 0 ? [] : [build(node.items, path.slice(1), leaf, false)];

@@ -1460,9 +1460,14 @@
      ],
      "type": "object"
     },
+    "RowField": {
+     "description": "A row field: a key, or dot-separated keys into nested objects (detail.pull_request).",
+     "minLength": 1,
+     "type": "string"
+    },
     "RowRoute": {
-     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment.",
-     "pattern": "^/(overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*$",
+     "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment. `/items/{name}` is the item destination.",
+     "pattern": "^/(?:(?:overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|items/\\{[A-Za-z][A-Za-z0-9_]*\\})$",
      "type": "string"
     },
     "Stat": {
@@ -1614,7 +1619,44 @@
     },
     "Timeline": {
      "additionalProperties": false,
-     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+     "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure. Or one line per element of a bound list: `rows` is a path to a list of objects and `entry` names the row fields (RowField) each line shows; its status is the row's `status` field when that is a status, else done when the line has ended and running when not. `events` (a path to another list) adds to the body of each line the elements whose `at` time falls in the line's [started_at, ended_at) window, each as its `text` fields joined by spaces.",
+     "oneOf": [
+      {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "rows"
+          ]
+         },
+         {
+          "required": [
+           "entry"
+          ]
+         },
+         {
+          "required": [
+           "events"
+          ]
+         }
+        ]
+       },
+       "required": [
+        "entries"
+       ]
+      },
+      {
+       "not": {
+        "required": [
+         "entries"
+        ]
+       },
+       "required": [
+        "rows",
+        "entry"
+       ]
+      }
+     ],
      "properties": {
       "component": {
        "const": "Timeline"
@@ -1713,14 +1755,86 @@
        },
        "type": "array"
       },
+      "entry": {
+       "additionalProperties": false,
+       "properties": {
+        "body": {
+         "$ref": "#/$defs/RowField"
+        },
+        "ended_at": {
+         "$ref": "#/$defs/RowField"
+        },
+        "events": {
+         "additionalProperties": false,
+         "description": "How a line shows the Timeline's `events`: their `at` field places them, their `text` fields are joined by spaces.",
+         "properties": {
+          "at": {
+           "$ref": "#/$defs/RowField"
+          },
+          "text": {
+           "items": {
+            "$ref": "#/$defs/RowField"
+           },
+           "minItems": 1,
+           "type": "array"
+          }
+         },
+         "required": [
+          "at",
+          "text"
+         ],
+         "type": "object"
+        },
+        "fields": {
+         "items": {
+          "additionalProperties": false,
+          "description": "A labelled value from the row field `field` (a Url when it is http/https), or the literal `value` when `field` is absent or not recorded in the row.",
+          "properties": {
+           "field": {
+            "$ref": "#/$defs/RowField"
+           },
+           "label": {
+            "type": "string"
+           },
+           "value": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "label"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "started_at": {
+         "$ref": "#/$defs/RowField"
+        },
+        "status": {
+         "$ref": "#/$defs/RowField"
+        },
+        "title": {
+         "$ref": "#/$defs/RowField"
+        }
+       },
+       "required": [
+        "title"
+       ],
+       "type": "object"
+      },
+      "events": {
+       "$ref": "#/$defs/PathBinding"
+      },
       "id": {
        "$ref": "#/$defs/ComponentId"
+      },
+      "rows": {
+       "$ref": "#/$defs/PathBinding"
       }
      },
      "required": [
       "id",
-      "component",
-      "entries"
+      "component"
      ],
      "type": "object"
     },
