@@ -15,15 +15,16 @@ def objects(stdout: str) -> Iterator[dict[str, Any]]:
     end at a newline only (JSON lines): a JSON string may hold any other line separator
     (U+2028, U+0085, a form feed) as it is, which `str.splitlines` would split it at. A line
     nested too deep to decode (`RecursionError`) is skipped like any other line that is not
-    JSON: it does not lose the usage the other lines give. A number with a fraction or an
-    exponent is a `Decimal`, as written: a reported amount is never cut to a float's digits."""
+    JSON: it does not lose the usage the other lines give, nor does one holding a number past
+    `Decimal`'s exponent range (`InvalidOperation`). A number with a fraction or an exponent is
+    a `Decimal`, as written: a reported amount is never cut to a float's digits."""
     for line in stdout.split("\n"):
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             found = json.loads(line, parse_float=Decimal)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, InvalidOperation):
             continue
         if isinstance(found, dict):
             yield found

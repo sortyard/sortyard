@@ -511,6 +511,15 @@ def test_a_line_nested_too_deep_neither_loses_usage_nor_fails_a_build(
     assert result["usage"]["output_tokens"]
 
 
+def test_a_line_with_a_number_past_decimals_range_loses_no_later_usage() -> None:
+    """A log line holding a number `Decimal` cannot hold (`InvalidOperation`) is skipped like
+    any other line that is not JSON: the usage the lines after it give is still read."""
+    huge = '{"log":"x","n":1e99999999999999999999}'
+    output = huge + "\n" + fixture("claude/api-key-2.1.331.jsonl")
+    assert ClaudeCodeParser().parse("claude", output, 0) is not None
+    assert capture("claude", output, 0) is not None
+
+
 def test_a_review_whose_verdict_cannot_be_read_fails_keeping_its_usage(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
