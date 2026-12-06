@@ -14,8 +14,8 @@ requires-python = ">=3.11"
 # jsonschema: the API validates every document against its full §3 JSON Schema before storing.
 # temporalio: the durable workflow engine SDK, imported only by src/sortyard/engine
 # (docs/decisions/workflow-engine.md).
-# cryptography: signs the GitHub App token (RS256), imported only by src/sortyard/lane/github.py
-# (DECISIONS.md SY-DEC-008).
+# cryptography: signs the GitHub App token (RS256) in src/sortyard/lane/github.py (DECISIONS.md
+# SY-DEC-008), and verifies signed bearer tokens in src/sortyard/auth/jws.py (SY-DEC-028).
 # pyyaml: sortyard-backlog reads YAML entry files and shows an entry as YAML (SORTYARD-275).
 dependencies = [
     "cryptography>=42",
@@ -63,11 +63,18 @@ sortyard-backlog = "sortyard.services.backlog:main"
 [project.entry-points."sortyard.credential_stores"]
 kubernetes = "sortyard.secrets.kubernetes:KubernetesCredentialStore"
 
+# Auth provider adapters (sortyard.auth, SY-DEC-028 (1)): SORTYARD_AUTH_PROVIDER names one of
+# these (default `oidc`); a deployer adds its own under the same group. The fake adapter of the
+# tests is deliberately not here.
+[project.entry-points."sortyard.auth_providers"]
+oidc = "sortyard.auth.oidc:from_environ"
+token = "sortyard.auth.token:from_settings"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*"]
+sortyard = ["py.typed", "models/schemas.json", "kernel/item_states.toml", "kernel/lane_example.toml", "kernel/decision_policy.toml", "console/static/**/*", "console/schemas.json", "console/views/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

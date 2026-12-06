@@ -31,7 +31,7 @@ import pathlib
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +61,7 @@ OTHER_PEM = OTHER_KEY.private_bytes(
 )
 FRAGMENT = pathlib.Path(__file__).parent / "contracts" / "github" / "fragment.json"
 DOCS = "https://docs.github.com/rest"
+API = "https://api.github.com"
 WHEN = "2026-01-01T00:00:00Z"
 LEVELS = {"read": 1, "write": 2}
 # Statuses GitHub gives on any endpoint (bad credentials, no access, not found), which the
@@ -94,6 +95,7 @@ NEEDS = {
     "actions/list-repo-workflows": ("actions", "read"),
     "actions/list-workflow-runs": ("actions", "read"),
     "actions/download-job-logs-for-workflow-run": ("actions", "read"),
+    "actions/get-job-for-workflow-run": ("actions", "read"),
 }
 # What GitHub asks of a token beyond the reference's note, as it answers in practice: it
 # refuses to open a pull request for a token that cannot read the repository's contents, with
@@ -423,10 +425,11 @@ class FakeGitHub:
         listed_first: bool = False,
         output: Mapping[str, str | None] | None = None,
         log: bytes | None = None,
+        steps: Sequence[tuple[str, str | None]] = (),
     ) -> None:
         """A check run reports on a commit; with no conclusion it is still in progress.
-        `output` is the run's output (title, summary), `log` the log of its job; the run's
-        `id` is the job id the log is read by.
+        `output` is the run's output (title, summary), `log` the log of its job, `steps` its
+        job's steps (name, conclusion); the run's `id` is the job id they are read by.
 
         It replaces the runs of that name unless `again`: then it is a later run beside them,
         listed after them, or before them when `listed_first`.
@@ -436,6 +439,7 @@ class FakeGitHub:
             "id": 5000 + self._count,
             "output": output,
             "log": log,
+            "steps": list(steps),
             "name": name,
             "status": "in_progress" if conclusion is None else "completed",
             "conclusion": conclusion,
@@ -969,6 +973,30 @@ class FakeGitHub:
         if not any(run["log"] is not None and str(run["id"]) == params["job_id"] for run in runs):
             raise Refused(404, "Not Found")
         return 302, None
+
+    def _actions_get_job_for_workflow_run(
+        self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any
+    ) -> Any:
+        """The job a check run's id names, with its steps, as GitHub documents it."""
+        runs = [run for each in repo.runs.values() for run in each]
+        found = [r for r in runs if r["log"] is not None and str(r["id"]) == params["job_id"]]
+        if not found:
+            raise Refused(404, "Not Found")
+        run, url = found[0], f"{API}/repos/{repo.full_name}/actions"
+        steps = [
+            {"name": name, "number": at + 1, "status": "completed", "conclusion": conclusion}
+            for at, (name, conclusion) in enumerate(run["steps"])
+        ]
+        return 200, {
+            **{"id": run["id"], "node_id": f"J_{run['id']}", "run_id": 9000, "name": run["name"]},
+            **{"run_url": f"{url}/runs/9000", "url": f"{url}/jobs/{run['id']}", "html_url": None},
+            **{"head_sha": "0" * 40, "workflow_name": "CI", "head_branch": None, "labels": []},
+            **{"status": run["status"], "conclusion": run["conclusion"], "steps": steps},
+            **{"started_at": run["at"], "completed_at": run["at"], "created_at": run["at"]},
+            "check_run_url": f"{API}/repos/{repo.full_name}/check-runs/{run['id']}",
+            **{"runner_id": None, "runner_name": None},
+            **{"runner_group_id": None, "runner_group_name": None},
+        }
 
     def _git_list_matching_refs(
         self, repo: FakeRepo, params: Mapping[str, str], query: Any, body: Any

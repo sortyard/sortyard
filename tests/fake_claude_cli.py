@@ -1,7 +1,8 @@
 """A stand-in for `claude setup-token`, run under the sign-in Job's pseudo-terminal in tests.
 
-It prints what the real CLI prints, with its colour codes: a banner, the authorize URL (all of
-the parameters the sign-in checks for) and a prompt; reads one line from the terminal; and
+It prints what the CLI printed up to 2.1.x, with its colour codes: a banner, the authorize
+URL (all of the OAuth parameters; 2.1.331 prints one opaque token instead — the sign-in
+reads both shapes) and a prompt; reads one line from the terminal; and
 prints a long-lived token for the code `good-code`, or Claude's OAuth error for any other code
 (quoting the code back, which the sign-in must never pass on). It refuses to run with a
 credential in its environment the sign-in must have removed. With FAKE_CLAUDE_SPLIT=1 it writes

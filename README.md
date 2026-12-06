@@ -145,7 +145,7 @@ Every call carries `Authorization: Bearer <token>`. Tokens are stored only as SH
   A `filer` binding is for an agent that files ad-hoc work: its token creates backlog entries
   and reads backlog entries, items and timelines (in its project, if the binding is
   project-scoped), nothing else. It renews itself with `POST /v1/session/renew` (`renewSession`):
-  a fresh token of the same binding, the presented one revoked.
+  a fresh token of the same binding; the presented one is not revoked and stays valid until its own expiry (SY-DEC-035), because copies of one token are shared through the credential store.
 
 Every mutation writes an AuditLog entry and a ledger event.
 
@@ -221,6 +221,49 @@ What the command does:
   `system/bootstrap`.
 
 [`replica/bootstrap.toml`](replica/bootstrap.toml) is the file the local replica uses.
+
+### Signing in to the console
+
+People sign in through the installation's identity provider (`src/sortyard/api/signin.py`,
+SY-DEC-028 (1)): the console's "Sign in with <provider>" posts to `/v1/auth/start`, the API
+runs the authorization-code flow with PKCE through the configured auth adapter, requires a
+second factor asserted for that sign-in, and keeps the session as an HttpOnly, SameSite=Strict
+cookie. The person must be a member of the workspace (`sortyard.principals`); an owner or admin
+acts as `admin`, `role=member` as `operator`, a viewer as `viewer`. Pasting an operator token
+stays, behind the console's break-glass link, for machines and break-glass.
+
+Turn it on with the chart's `kernel.auth` values (the API's `SORTYARD_AUTH_*` settings):
+
+```yaml
+kernel:
+  auth:
+    publicUrl: https://sortyard.example.com   # the redirect URI is this + /v1/auth/callback
+    workspace: ws-acme
+    oidc:
+      issuer: https://accounts.google.com
+      existingSecret: sortyard-auth-oidc      # keys client-id and client-secret
+      evidence: '{"rule": "amr_mfa", "provider": "google", "source": "https://developers.google.com/identity/siwg/security-bundle"}'
+      claims: '{"id_token": {"amr": {"essential": true}}}'
+```
+
+There is no default evidence rule, and none that accepts a sign-in without a second factor.
+Google sends `amr` only when "Authentication strength claims" is enabled for the client (Google
+Auth Platform, Settings, Advanced; the app must be in production and verified) and requested
+(`claims` above); `amr` must contain `mfa`. While the Secret is missing the API runs with
+browser sign-in off; a configuration that is present but wrong stops the API.
+
+The first owner of a workspace (it has none yet) is declared by the operator and claims it by
+signing in:
+
+```sh
+kubectl exec deployment/sortyard-api -- sortyard-api --declare-owner ws-acme \
+  --issuer https://accounts.google.com --email owner@example.com   # or --subject
+```
+
+It prints a single-use claim code (24 hours by default, `--claim-ttl`, at most 7 days). The
+owner chooses "I have an owner claim code" on the sign-in screen, enters it and signs in; the
+sign-in must be from that issuer and carry that email as verified (or be that subject). Five
+presentations by another account spend the code. Further people join by invite.
 
 ### Backlog
 
@@ -408,13 +451,20 @@ credential of those kinds is out of quota, until the first one is back. Writing 
 again ends that wait at once. Settings › API keys shows which keys are out of quota and until
 when. With no credential stored, Jobs run on the lane secrets as before.
 
-The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
-`limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job
-was launched for (a longer tier gives a longer figure), or the configured deadline
-(`kernel.worker.deadlineSeconds`, default 7200) when the stay has none. It counts from the
-start of the Job, the clone before the agent and the push after it included. An agent that
-commits its work and exits before then has that work pushed and reported as usual; one that
-ignores the figure is stopped with the Job, and nothing it did is pushed.
+The agent is told how long it has. The Job's deadline (`limit_seconds` in the brief) is the
+limit of the stay the Job was launched for (a longer tier gives a longer figure), or the
+configured deadline (`kernel.worker.deadlineSeconds`, default 7200) when the stay has none.
+The agent is given 5 minutes less (half the deadline, when that is shorter):
+`SORTYARD_LIMIT_SECONDS` in its environment, `agent_seconds` in the brief. An agent that
+commits its work and exits before then has that work pushed and reported as usual. One still
+running then is stopped (SIGTERM, then up to a minute to commit what it has and exit, then
+SIGKILL; the seconds count from the clone's start),
+and an agent that stops itself at its limit exits 124 (as `timeout` does). Exit 124, then or
+when told to stop, says its work is committed and its own checks passed: only then is what it
+committed pushed to the work branch before the Job's deadline (any other exit, or SIGKILL,
+pushes nothing), and the Job reports a failed result naming the pushed head: the stay's limit and default apply as before. The item's next
+build starts from that branch instead of the base, and is told it is continuing earlier work;
+a build that then adds nothing reports that work as built (DECISIONS.md SY-DEC-037).
 
 An agent whose model account is out of capacity says so, and the item waits for the account
 instead of failing (SORTYARD-258, SY-V3-MODEL-CAPACITY-WAIT): it exits 75 (EX_TEMPFAIL) with
@@ -426,6 +476,25 @@ given, never more than 7 days), then goes back to preflight and is dispatched ag
 decision. The first such wait of a lane's episode writes one escalation event naming the reset.
 Items admitted before the release that brings this keep their old table, and so the old path.
 Exit 75 without that line, or the line with another status, is what it was: a failed result.
+
+A fix round counts no rounds (owner intent I102, DECISIONS.md SY-DEC-034, state table version
+7): nothing sends an item to a decision for how many fixes it had. Instead each fix's brief
+lists the item's earlier build and fix rounds, oldest first: how each ended and what failed
+after it (the finding and the failing check's output, or the review's findings), and after the
+brief what each changed on the branch (its commit subjects and diffstat, read by the Job from
+its clone), all bounded and marked as data. A fix agent that cannot make progress, or whose fix
+needs something outside the item (a spec change, a person, room in a line budget), commits
+nothing and ends its answer with `{"outcome":"stuck","reason":"<why>"}` as the last line its own
+process writes. The worker pushes nothing and reports `stuck`; the item goes to a decision with
+that reason in the question, which the table never answers itself, so a person is asked. A
+round that changes nothing (`no-change`) is not a stop on version 7: the next round sees it.
+From state table version 8 (SY-DEC-034, amended 2026-12-05) a round that changed nothing stops
+the item: checking still runs after a `no-change` (so a head behind its base is brought up to
+date), but an outcome that would send the item to a fix on a head a fix left unchanged, or to
+fixing or reviewing on a head (and finding) it already went there with since its last decision,
+goes to a decision with the cause `no-progress` and the reason instead, and a person is asked
+whatever the policy says. No round is counted. Time limits on hung work stay: checking's,
+fixing's by risk tier, and an escalation nobody answers.
 
 What an agent command may rely on, and what it must not:
 

@@ -6,12 +6,12 @@ import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { Input } from "../components/ui/input";
 import type { Session } from "../shell/session";
 import {
-  NAME,
   credentialState,
   quotaText,
   loadCredentials,
   removeCredential,
   setCredential,
+  slugifyCredentialName,
   subscribe,
   who,
   type Credential,
@@ -117,7 +117,7 @@ function KeyRow({
         {credential.status && <Badge>{credential.status}</Badge>}
         {quotaText(credential) && <Badge variant="destructive">{quotaText(credential)}</Badge>}
         {credential.updated_at && (
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-slate-500 dark:text-slate-400">
             Updated by {who(credential.updated_by)} at {when(credential.updated_at)}
           </span>
         )}
@@ -130,7 +130,7 @@ function KeyRow({
           <Button ref={removeButton} size="sm" variant="outline" disabled={pending} onClick={() => setMode("remove")}>
             Remove {name}
           </Button>
-          {pending && <span className="text-sm text-slate-500">Saving…</span>}
+          {pending && <span className="text-sm text-slate-500 dark:text-slate-400">Saving…</span>}
         </div>
       )}
       {canEdit && mode === "rotate" && (
@@ -208,10 +208,11 @@ function KindCard({
   const taken = new Set(kind.credentials.map((c) => c.name));
   const [name, setName] = useState(kind.credentials.length ? "" : "default");
   const [value, setValue] = useState("");
-  const nameOk = NAME.test(name);
-  const exists = taken.has(name);
+  const slug = slugifyCredentialName(name);
+  const nameOk = slug !== "";
+  const exists = taken.has(slug);
   // A write for this name still in flight: nothing more is sent for it until it settles.
-  const busy = pending.has(`${kind.kind}/${name}`);
+  const busy = pending.has(`${kind.kind}/${slug}`);
 
   function add(ev: FormEvent) {
     ev.preventDefault();
@@ -219,7 +220,7 @@ function KindCard({
     const sent = value;
     setValue(""); // cleared at once: the value lives only in the request
     setName("");
-    void setCredential(workspaceId, kind.kind, name, { [file]: sent });
+    void setCredential(workspaceId, kind.kind, slug, { [file]: sent });
   }
 
   return (
@@ -267,10 +268,13 @@ function KindCard({
               <KeyField id={`${ids}-key`} label={`${title} API key`} value={value} onChange={setValue} disabled={false} />
             </div>
             {name && !nameOk && (
-              <p className="text-sm text-red-600">A name is 1-40 lower-case letters, digits or inner dashes.</p>
+              <p className="text-sm text-red-600 dark:text-red-400">That name has no letters or digits — type a name with at least one.</p>
             )}
-            {exists && <p className="text-sm text-red-600">{name} is set already: use Rotate {name}.</p>}
-            {busy && <p className="text-sm text-slate-500">{name} is being saved.</p>}
+            {slug !== "" && slug !== name && (
+              <p className="text-sm text-slate-500 dark:text-slate-400">Will be stored as: {slug}</p>
+            )}
+            {exists && <p className="text-sm text-red-600 dark:text-red-400">{slug} is set already: use Rotate {slug}.</p>}
+            {busy && <p className="text-sm text-slate-500 dark:text-slate-400">{slug} is being saved.</p>}
             <div>
               <Button type="submit" size="sm" disabled={!nameOk || exists || busy || !value}>
                 Add {title} key
@@ -317,7 +321,7 @@ export function ApiKeys({ session }: { session: Session }) {
           </Button>
         </Alert>
       )}
-      {!kinds && !error && <p className="text-sm text-slate-500">Loading…</p>}
+      {!kinds && !error && <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>}
       {kinds && (
         <div className="grid gap-4 lg:grid-cols-2">
           {kinds.map((k) => (

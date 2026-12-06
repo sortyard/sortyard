@@ -39,6 +39,7 @@ import subprocess
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from sortyard.lane.jobs import MERGE_PATCH, METADATA_ONLY, JobsError, KubeJobs
 from sortyard.secrets import CredentialStoreError
@@ -53,6 +54,7 @@ KIND = "byos/claude"
 # A token counts only as a whole line the CLI finished printing (the newline after it).
 TOKEN = re.compile(r"(sk-ant-oat01-[A-Za-z0-9_-]+)[ \t]*\n")
 URL = re.compile(r"https://[^\s\"']*oauth/authorize[^\s\"']*")
+# The parameters the authorize URL carried up to Claude Code 2.1.x.
 URL_PARAMS = ("code=", "client_id=", "redirect_uri=", "code_challenge=", "state=")
 REFUSED = re.compile(r"OAuth error|Invalid code")
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-B]")
@@ -215,8 +217,30 @@ class ApiChannel:
 
 
 def clean(raw: bytes) -> str:
-    text = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-    return ANSI.sub("", text)
+    # The CLI's frame ends its lines \r\r\n: one line break, not a blank line.
+    text = raw.decode("utf-8", "replace").replace("\r\r\n", "\n")
+    return ANSI.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _legacy(url: str) -> bool:
+    """The pre-2.1.331 shape, whole: every named parameter present with a
+    value (`state=` alone, or `not_state=`, does not count)."""
+    try:
+        pairs = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
+    except ValueError:
+        return False
+    return all(pairs.get(param.removesuffix("=")) for param in URL_PARAMS)
+
+
+def _complete(url: str) -> bool:
+    """The whole authorize URL, not a prefix of it. The CLI printed the OAuth
+    parameters (URL_PARAMS) up to 2.1.x; 2.1.331 prints one opaque query token
+    instead — no parameters, no `&`, no `=` — so either shape counts, whole,
+    and a prefix of either does not."""
+    if _legacy(url):
+        return True
+    query = url.partition("?")[2]
+    return bool(query) and "&" not in query and "=" not in query
 
 
 def authorize_url(text: str) -> str | None:
@@ -229,9 +253,14 @@ def authorize_url(text: str) -> str | None:
     ended = "\n\n" in text[found.start() :] or (
         found.end() < len(text) and text[found.end()] in " \t\"'"
     )
-    if not ended:
-        return None
-    if all(p in found.group(0) for p in URL_PARAMS):
+    # A match the terminal wrapped continues on the next line; only an
+    # unwrapped match can be taken as it stands.
+    wrapped = (
+        found.end() < len(text)
+        and text[found.end()] == "\n"
+        and text[found.end() + 1 : found.end() + 2] not in ("", "\n")
+    )
+    if ended and not wrapped and _complete(found.group(0)):
         return found.group(0)
     joined, i = [], found.start()
     while i < len(text) and text[i] not in " \t\"'":
@@ -242,7 +271,10 @@ def authorize_url(text: str) -> str | None:
             joined.append(text[i])
         i += 1
     url = "".join(joined)
-    return url if all(p in url for p in URL_PARAMS) else None
+    # The end counts where the rejoined URL ends: a space or a quote after
+    # its last line ends it as surely as one after its first.
+    ended = ended or (i < len(text) and text[i] in " \t\"'")
+    return url if ended and _complete(url) else None
 
 
 class Terminal:

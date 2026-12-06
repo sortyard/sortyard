@@ -70,6 +70,33 @@ export function subscribe(fn: () => void): () => void {
 }
 
 export const NAME = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
+
+/**
+ * The stored form of a credential name a person typed — the console mirror of
+ * slots.slugify in the API: trimmed and lower-cased, spaces and underscores become
+ * dashes, any other character is dropped, dashes are collapsed and trimmed, and the
+ * result is cut to 40 characters on a dash boundary where one is in reach. "" when
+ * nothing usable remains. A typed name is normalized, never refused for its shape.
+ */
+export function slugifyCredentialName(typed: string): string {
+  if (NAME.test(typed)) return typed; // a stored name, addressed unchanged
+  let slug = typed
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (slug.length > 40) {
+    let cut = slug.slice(0, 40);
+    if (slug[40] !== "-" && cut.includes("-")) {
+      const head = cut.slice(0, cut.lastIndexOf("-"));
+      if (head) cut = head;
+    }
+    slug = cut.replace(/-+$/, "");
+  }
+  return slug;
+}
 const base = (workspaceId: string) => `/v1/workspaces/${encodeURIComponent(workspaceId)}/credentials`;
 const path = (workspaceId: string, kind: string, name: string) =>
   `${base(workspaceId)}/${kind.split("/").map(encodeURIComponent).join("/")}/${encodeURIComponent(name)}`;

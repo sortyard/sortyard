@@ -199,5 +199,53 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
 - `model` (`updateProviderConfig`): the model the provider is asked for, a token of letters, digits and `. _ : / -` (at most 128 characters, no whitespace).
 - `effort` (`updateProviderConfig`): the reasoning effort, `low`, `medium` or `high`, or null to leave it to the provider.
 - `files` (`setCredential`): a named credential's files, file name to value, exactly the file names of its kind (`CLAUDE_CODE_OAUTH_TOKEN`, `auth.json`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`). The value goes to the credential store (`sortyard.secrets`) only and is never read back or stored by the API.
-- `name` (`startCodexSignIn`, `startClaudeSignIn`): the named credential a sign-in writes, `byos/codex/<name>` or `byos/claude/<name>` in the credential store (owner intent I106: a kind holds any number of named credentials); 1-40 lower-case letters, digits or inner dashes, default `default`. Credentials live in the credential store, not in a §3 object.
+- `name` (`startCodexSignIn`, `startClaudeSignIn`): the named credential a sign-in writes, `byos/codex/<name>` or `byos/claude/<name>` in the credential store (owner intent I106: a kind holds any number of named credentials); the name as typed is stored as a slug (lower-cased, spaces and underscores become dashes, other characters dropped, at most 40 characters), and a name with no letters or digits is refused; default `default`. Credentials live in the credential store, not in a §3 object.
 - `code` (`submitClaudeSignIn`): the authorize code Claude shows once the person signed in at the sign-in's `authorize_url`. It is handed to the sign-in Job and is neither stored nor answered.
+- `role` (`changeMemberRole`, `createInvite`): a workspace role, `owner`, `admin`, `member` or
+  `viewer` (SY-DEC-028 (2).2). Roles bind to principals through their membership of a workspace
+  (`sortyard.workspace_member`, migration 0017); they are not the RoleBinding's operator roles,
+  which stay for tokens, so the field is not RoleBinding's `role`.
+- `ttl_seconds` (`createInvite`): how long an invite lives, at most 30 days; 7 days when absent.
+- `code` (`createInvite`'s answer, `acceptInvite`): the single-use code, given once. Only its
+  SHA-256 is stored (`sortyard.workspace_invite`). The invitee redeeming it holds no RoleBinding
+  yet, so `acceptInvite` uses its own security scheme, `inviteeAssertion`, with the one role
+  `invitee`. That is a sign-in assertion from the auth adapter, carrying a verified second
+  factor, and the code is the invitee's other credential. `sortyard.principals.accept_invite(conn,
+  workspace_id, code, assertion)` does the redemption, bound to the workspace named.
+- `kind`, `name`, `rights` (`createActingIdentity`): what an acting identity is (`twin`,
+  `agent`, ...; open), its name among its principal's identities, and the rights it may use, a
+  subset of its principal's (SY-DEC-028 (2).2). Acting identities have no §3 schema: they are
+  `sortyard.acting_identity` rows (migration 0017).
+
+## Idempotency of `POST` operations (`x-sortyard-idempotency`)
+
+Every `POST` operation states what a replayed request does (SY-DEC-036 API-first rule 5),
+as `x-sortyard-idempotency: {replay, key, status}`; `spec/test_openapi.py` refuses a `POST`
+without it, and `tests/test_api_contract.py` replays every implemented one and holds it to
+what it states. `key` is what makes two requests the same request; `status` is the status
+the replay answers, one the operation declares (409 for `refused`, a 2xx for the others).
+An operation whose replay depends on the body's `state` adds `by_state: {<state>: {replay,
+status}}` for the states that differ (`advanceTask`: a replayed advance into `in_progress`
+is a stage step and converges, one into `in_review`, `merging` or `done` is refused).
+`replay` is one of:
+
+- `returns-existing`: the ledger pattern. The same key changes nothing and answers `status`
+  (200) with what is stored under it; `key` says what is compared. `admitItem` answers the
+  item as admitted and refuses another body (409, `different_item`); `createBacklogEntry`
+  answers the entry as it now stands, after any update or rank (the contract test replays
+  it after both), and refuses another create body (409, `different`); `admitBacklogEntry` answers an admitted entry's item as admitted,
+  whatever overrides the body names.
+- `refused`: the Job-launch pattern. The first request's effect is keyed (a client-supplied
+  `id`, a state the path's object moves out of, one flow in flight); a replay finds it and is
+  refused (409) with nothing changed, so a client that lost the first response reads the
+  object rather than retrying.
+- `converges`: the request sets an outcome rather than stepping towards one. A replay is
+  accepted (`status`) and recorded as a request of its own (an `event` or `audit_log` row;
+  `updated_at` moves), and leaves every stored row's other fields as the first request left
+  them; `tests/test_api_contract.py` holds the store to that, not only the answer: the replay
+  adds as many `event`/`audit_log` rows as the first request did and nothing else, and moves
+  `updated_at` only on rows the first request wrote.
+- `repeats`: no key (`key: null`). Every request is a new effect (a token, a request to an
+  item's workflow, a landing instruction, a run); a client retries only what it is willing to have twice.
+  The contract test holds a replay to adding as many rows to each table as the first request
+  did (and, for `requestItemChange`, to signalling the item's workflow once more).

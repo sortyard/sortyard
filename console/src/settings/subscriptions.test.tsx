@@ -402,17 +402,23 @@ test("a pending sign-in is picked up again, can be cancelled, and a refused star
   expect(claudeStart).toBe(0);
 });
 
-test("another subscription is added under a new name, and a taken or malformed name is refused", async () => {
+test("another subscription is added under the slug of the typed name, and a taken name is refused", async () => {
   fakeApi("admin");
   const { claude } = await openSubscriptions();
   fireEvent.click(claude.getByRole("button", { name: "Add another subscription" }));
   const name = claude.getByLabelText("Name of the new subscription");
-  fireEvent.change(name, { target: { value: "old" } });
-  expect((claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement).disabled).toBe(true);
+  const signIn = () => claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement;
+  fireEvent.change(name, { target: { value: "Old" } });
+  expect(signIn().disabled).toBe(true);
+  expect(claude.getByText("A subscription named old already exists — pick another name.")).toBeTruthy();
+  expect(claude.getByText("Will be stored as: old")).toBeTruthy();
+  fireEvent.change(name, { target: { value: "!!!" } });
+  expect(signIn().disabled).toBe(true);
+  expect(claude.getByText("That name has no letters or digits — type a name with at least one.")).toBeTruthy();
   fireEvent.change(name, { target: { value: "Team_B" } });
-  expect((claude.getByRole("button", { name: "Sign in" }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.change(name, { target: { value: "team-b" } });
-  fireEvent.click(claude.getByRole("button", { name: "Sign in" }));
+  expect(signIn().disabled).toBe(false);
+  expect(claude.getByText("Will be stored as: team-b")).toBeTruthy();
+  fireEvent.click(signIn());
   expect(await claude.findByText("Writes the credential team-b.", { exact: false })).toBeTruthy();
   expect(flows["claude-1"].name).toBe("team-b");
 });

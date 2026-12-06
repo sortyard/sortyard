@@ -142,6 +142,11 @@ test("an admin adds and rotates a key: the field clears, is never pre-filled, an
   fireEvent.change(c.getByLabelText("Name"), { target: { value: "spare" } });
   expect(c.getByText(/spare is set already/)).toBeTruthy();
   expect((c.getByRole("button", { name: "Add Anthropic key" }) as HTMLButtonElement).disabled).toBe(true);
+  // The same name typed with a capital is the same name: its slug is what collides.
+  fireEvent.change(c.getByLabelText("Name"), { target: { value: "Spare" } });
+  expect(c.getByText(/spare is set already/)).toBeTruthy();
+  expect(c.getByText("Will be stored as: spare")).toBeTruthy();
+  expect((c.getByRole("button", { name: "Add Anthropic key" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("remove asks first, and only a confirmed remove is sent", async () => {
