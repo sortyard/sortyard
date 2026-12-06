@@ -1275,8 +1275,23 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(4)
+    server.settimeout(0.05)  # the accept loop looks at `done` between waits
     port = server.getsockname()[1]
     done = threading.Event()
+    seen: list[str] = []  # the path of each request, in the order they came
+    held: list[socket.socket] = []  # every connection accepted, shut at the end
+    threads: list[threading.Thread] = []
+
+    def request_path(connection: socket.socket) -> str:
+        """The path of the request on `connection`, read up to the end of its head."""
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            head += chunk
+        line = head.split(b"\r\n", 1)[0].decode(errors="replace").split(" ")
+        return line[1] if len(line) == 3 and line[0] == "GET" else f"unreadable: {line}"
 
     def redirect(connection: socket.socket) -> None:
         # Sent from its own thread: a client that rightly leaves the body unread lets the
@@ -1291,24 +1306,29 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
             )
 
     def answer() -> None:
-        held = []
-        for _ in range(2):
-            connection, _ = server.accept()
-            request = connection.recv(65536)
-            if b"GET /first" in request:
-                threading.Thread(target=redirect, args=(connection,), daemon=True).start()
-                held.append(connection)  # the rest of the body never comes
-            else:
-                body = b'{"keys": []}'
-                connection.sendall(
-                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
-                )
-                connection.close()
-        done.wait(15)
-        for connection in held:
+        while not done.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return  # the listening socket was closed
+            connection.settimeout(None)
+            held.append(connection)
             with contextlib.suppress(OSError):
-                connection.shutdown(socket.SHUT_RDWR)
-            connection.close()
+                path = request_path(connection)
+                seen.append(path)
+                if path == "/first":
+                    sender = threading.Thread(target=redirect, args=(connection,), daemon=True)
+                    threads.append(sender)
+                    sender.start()  # the rest of the body never comes
+                elif path == "/second":
+                    body = b'{"keys": []}'
+                    connection.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                    )
+                else:
+                    connection.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -1317,7 +1337,16 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
     thread.start()
     try:
         assert oidc._http_json(f"http://127.0.0.1:{port}/first") == {"keys": []}
+        assert seen == ["/first", "/second"]  # the redirect was followed, once
     finally:
         done.set()
         thread.join(5)
+        for connection in held:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
+        for sender in threads:
+            sender.join(5)
         server.close()
+    # Nothing of the fake outlives the test, whatever the fetch did.
+    assert not thread.is_alive() and not any(sender.is_alive() for sender in threads)
