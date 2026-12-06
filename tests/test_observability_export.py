@@ -957,7 +957,7 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     # The unread third went all the same; the first, whose Secret could not be deleted, stays
     # (as the refused second does), so the retry lists it and deletes its Secret then.
     assert sorted(jobs.jobs) == [first, second]
-    assert jobs.secrets_deleted == [second, third]  # the third's not again: it stayed gone
+    assert sorted(jobs.secrets_deleted) == [second, third]  # the third's not again: it stayed gone
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert first in jobs.earlier(label, 4)
@@ -1077,9 +1077,12 @@ def test_an_unread_jobs_secret_goes_before_the_next_job_is_read() -> None:
     label = item_label("ws-a", "ITEM-9")
     first, second = (f"sy-{label}-{n}" for n in (1, 2))
     calls: list[tuple[str, str]] = []
+    revoked = threading.Event()
 
     class Away(FakeJobs):
         def status(self, name: str) -> JobStatus | None:
+            if name == second:  # a read that waits: the first's Secret goes all the same
+                revoked.wait(1)
             calls.append(("read", name))
             if name == first:
                 raise JobsError("GET pods answered 503")
@@ -1091,6 +1094,8 @@ def test_an_unread_jobs_secret_goes_before_the_next_job_is_read() -> None:
         def delete_secret(self, name: str) -> None:
             calls.append(("secret", name))
             super().delete_secret(name)
+            if name == first:
+                revoked.set()
 
     jobs = Away()
     for name in (first, second):
@@ -1106,15 +1111,19 @@ def test_every_secret_of_a_cleanup_goes_before_any_job_is_read_or_labelled() -> 
     label = item_label("ws-a", "ITEM-9")
     first, second = (f"sy-{label}-{n}" for n in (1, 2))
     calls: list[tuple[str, str]] = []
+    revoked = threading.Event()
 
     class Slow(FakeJobs):
         def status(self, name: str) -> JobStatus | None:
+            revoked.wait(1)  # a read that waits: every Secret goes all the same
             calls.append(("read", name))
             return super().status(name)
 
         def delete_secret(self, name: str) -> None:
             calls.append(("secret", name))
             super().delete_secret(name)
+            if not self.secrets & {first, second} and len(self.secrets_deleted) >= 2:
+                revoked.set()
 
     jobs = Slow()
     jobs.jobs[first] = JobStatus(FAILED, reason="DeadlineExceeded")
@@ -1124,7 +1133,7 @@ def test_every_secret_of_a_cleanup_goes_before_any_job_is_read_or_labelled() -> 
     owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
     owner(stay)
     assert telemetry.settled(5)
-    assert calls[:2] == [("secret", first), ("secret", second)]
+    assert sorted(calls[:2]) == [("secret", first), ("secret", second)]
     assert not jobs.jobs
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
@@ -1665,4 +1674,53 @@ def test_a_stalled_owed_secret_delete_holds_no_other_items_job(
         release.set()
     jobs.stall = jobs.refuse = False
     counted.delete_earlier(other_label, 5)  # the retry: the owed Secret goes
+    assert not jobs.secrets
+
+
+def test_a_stalled_secret_delete_holds_no_other_jobs_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cleanup's Secret deletes run side by side: one that stalls holds neither another
+    Secret's delete nor another Job's; its own Job goes at the deadline all the same (a
+    cancelled worker never runs on), its Secret owed, and the cleanup fails so it is retried."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.3)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    first, second = (f"sy-{label}-{n}" for n in (1, 2))
+    release = threading.Event()
+    gone: dict[str, float] = {}
+
+    class Stalling(FakeJobs):
+        stall = True
+
+        def delete_secret(self, name: str) -> None:
+            if name == first and self.stall:
+                release.wait(10)
+            super().delete_secret(name)
+
+        def delete_job(self, name: str) -> None:
+            gone[name] = time.monotonic()
+            super().delete_job(name)
+
+    jobs = Stalling()
+    for name in (first, second):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            counted.delete_earlier(label, 4)
+        assert time.monotonic() - start < 2
+        assert gone[second] - start < 0.2  # not held by the first's stalled Secret delete
+        assert second not in jobs.secrets
+        assert first in gone  # its own Job went at the deadline all the same
+        assert not jobs.jobs
+    finally:
+        release.set()
+    jobs.stall = False
+    jobs.secrets.add(first)  # still there for the retry, which deletes it
+    counted.delete_earlier(label, 4)
     assert not jobs.secrets
