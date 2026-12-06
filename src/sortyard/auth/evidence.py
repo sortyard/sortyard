@@ -34,6 +34,17 @@ row refuses (SY-DEC-028 (1).4, (1).5):
   A token carrying WorkOS's own ids (`sub`, `sid` or `org_id` a WorkOS object id) is refused
   so under every provider label: a WorkOS issuer behind a custom domain is still WorkOS.
 
+A rule may also carry `accept_without_second_factor`: the deployer's stated reason (owner intent
+I114: Google sends `amr` only once the app's brand is verified) for accepting a sign-in whose
+token evidences no second factor. Off unless set; the default stays strict. With it, a token the
+rule (or the provider's refusals) would refuse as `second_factor_missing` or
+`second_factor_insufficient` answers `SecondFactor(asserted=False, waived=<reason>)` instead,
+never a second factor; a token that does evidence one is still recorded as asserted. The
+waiver covers evidence that is absent or short, not a token a provider refusal names as
+untrustworthy: the WorkOS refusal and Entra's Temporary Access Pass shape still refuse, as does
+a malformed `amr`. Every other check (signature, issuer, audience, nonce, membership) is
+unchanged.
+
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
 choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
 names another provider, whether its host shows it (`sortyard.auth.oidc.issuer_profile`) or
@@ -123,8 +134,14 @@ class EvidenceRule:
     source: str | None = None
     values: tuple[str, ...] = ()
     claim: str | None = None
+    without_second_factor: str | None = None
 
     def __post_init__(self) -> None:
+        if self.without_second_factor is not None and not self.without_second_factor.strip():
+            raise AuthConfigError(
+                "evidence rule accept_without_second_factor must state the reason the "
+                "second factor is waived"
+            )
         if self.kind not in KINDS:
             raise AuthConfigError(
                 f"second-factor evidence rule {self.kind!r} is unknown; one of {', '.join(KINDS)}"
@@ -169,13 +186,26 @@ class EvidenceRule:
             raise AuthConfigError(f"second-factor evidence rule is not JSON: {error}") from None
         if not isinstance(raw, dict):
             raise AuthConfigError("second-factor evidence rule must be a JSON object")
-        unknown = set(raw) - {"rule", "provider", "source", "values", "claim"}
+        unknown = set(raw) - {
+            "rule",
+            "provider",
+            "source",
+            "values",
+            "claim",
+            "accept_without_second_factor",
+        }
         if unknown:
             raise AuthConfigError(f"evidence rule has unknown keys: {', '.join(sorted(unknown))}")
         values = raw.get("values") or []
         if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
             raise AuthConfigError("evidence rule values must be a list of non-empty strings")
+        waiver = raw.get("accept_without_second_factor")
+        if waiver is not None and not isinstance(waiver, str):
+            raise AuthConfigError(
+                "evidence rule accept_without_second_factor must be a string: the reason"
+            )
         return cls(
+            without_second_factor=waiver,
             kind=str(raw.get("rule") or ""),
             provider=str(raw.get("provider") or "generic"),
             source=raw.get("source"),
@@ -206,7 +236,16 @@ class EvidenceRule:
                 INSUFFICIENT,
                 f"amr {_methods(amr)} does not contain mfa, which {self.provider} requires",
             )
-        if self.provider == "entra" and not ENTRA_FIRST_FACTOR & set(amr):
+        self._pass_refusal(amr)
+
+    def _pass_refusal(self, amr: list[str] | None) -> None:
+        """Entra: `mfa` with no first-factor method of its own (the Temporary Access Pass)."""
+        if (
+            self.provider == "entra"
+            and amr is not None
+            and "mfa" in amr
+            and not ENTRA_FIRST_FACTOR & set(amr)
+        ):
             raise AuthRefused(
                 INSUFFICIENT,
                 f"amr {_methods(amr)} has mfa with no first-factor method of its own "
@@ -214,7 +253,22 @@ class EvidenceRule:
             )
 
     def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
-        """The second factor this sign-in's verified claims assert, or `AuthRefused`."""
+        """The second factor this sign-in's verified claims assert, or `AuthRefused`; with
+        the deployer's waiver, no second factor (`asserted=False`, `waived`) instead of a
+        missing or insufficient refusal. The refusals of a token that is not to be trusted
+        (WorkOS, the Temporary Access Pass shape, a malformed `amr`) are never waived."""
+        self._workos_refusal(claims)
+        self._pass_refusal(_amr(claims))
+        try:
+            return self._evaluate(claims)
+        except AuthRefused as refused:
+            if self.without_second_factor is None or refused.code not in (MISSING, INSUFFICIENT):
+                raise
+            return SecondFactor(
+                False, None, _auth_time(claims), "claim", waived=self.without_second_factor
+            )
+
+    def _evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
         self._workos_refusal(claims)
         amr = _amr(claims)
         acr = claims.get("acr")

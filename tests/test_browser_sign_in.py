@@ -475,6 +475,69 @@ def test_oidc_without_mfa_gets_no_session(oidc_api: Api, issuer: Issuer) -> None
     assert done.cookie(signin.SESSION_COOKIE) is None
 
 
+GOOGLE_RULE = {"rule": "amr_mfa", "provider": "google", "source": "https://issuer.example/amr"}
+WAIVER = "I114: until the app brand is verified"
+
+
+def google_api(issuer: Issuer, waiver: str | None) -> Iterator[Api]:
+    rule = dict(GOOGLE_RULE)
+    if waiver is not None:
+        rule["accept_without_second_factor"] = waiver
+    provider = OidcProvider(
+        issuer=issuer.url, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule)
+    )
+    yield from running_api(sign_in=SignIn(SignInConfig(PUBLIC, WS, "Google"), provider))
+
+
+@pytest.fixture
+def strict(issuer: Issuer) -> Iterator[Api]:
+    yield from google_api(issuer, None)
+
+
+@pytest.fixture
+def relaxed(issuer: Issuer) -> Iterator[Api]:
+    yield from google_api(issuer, WAIVER)
+
+
+def session_factor(api: Api) -> list[tuple[bool, str | None]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT second_factor_asserted, second_factor_waiver FROM sortyard.principal_session"
+            " ORDER BY created_at"
+        ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+@requires_postgres
+def test_google_without_amr_gets_no_session_by_default(strict: Api, issuer: Issuer) -> None:
+    member(strict, "user-1", "member", issuer=issuer.url)
+    done = oidc_sign_in(strict, issuer, {})
+    assert done.error == "second_factor_missing", done.location
+    assert done.cookie(signin.SESSION_COOKIE) is None
+    assert session_factor(strict) == []
+
+
+@requires_postgres
+def test_the_i114_waiver_signs_google_in_without_amr_recorded_as_no_second_factor(
+    relaxed: Api, issuer: Issuer
+) -> None:
+    """Owner intent I114: with the evidence rule's waiver, a Google sign-in with no `amr`
+    ends in a session recorded as no second factor, and claims the first owner; a sign-in
+    that evidences one is still recorded as asserted; membership and the claim still hold."""
+    assert oidc_sign_in(relaxed, issuer, {}).error == "not_a_member"
+    claim = declare(relaxed, issuer=issuer.url, email="joe@example.com")
+    unverified = {"email": "joe@example.com", "email_verified": False}
+    assert oidc_sign_in(relaxed, issuer, unverified, claim.code).error == "claim_mismatch"
+    good = {"email": "joe@example.com", "email_verified": True}
+    done = oidc_sign_in(relaxed, issuer, good, claim.code)
+    assert done.location == "/console/", done.location
+    assert len(owners(relaxed)) == 1
+    assert relaxed.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
+    again = oidc_sign_in(relaxed, issuer, {"amr": ["pwd", "mfa"]})
+    assert again.location == "/console/", again.location
+    assert session_factor(relaxed) == [(False, WAIVER), (True, None)]
+
+
 # --- the first owner --------------------------------------------------------------------------
 
 

@@ -477,6 +477,66 @@ def test_oidc_named_provider_refusals_hold_under_every_rule(issuer: Issuer) -> N
     assert flow(adapter(issuer, entra_claim), issuer, claims).second_factor.asserted
 
 
+GOOGLE = {"rule": "amr_mfa", "provider": "google", "source": DOCS}
+WAIVER = "I114: until the app brand is verified"
+
+
+def test_google_without_amr_is_refused_by_default(issuer: Issuer) -> None:
+    assert refused(adapter(issuer, GOOGLE), issuer, {}).code == "second_factor_missing"
+    error = refused(adapter(issuer, GOOGLE), issuer, {"amr": ["pwd"]})
+    assert error.code == "second_factor_insufficient"
+
+
+def test_the_deployer_waiver_accepts_google_without_amr_as_no_second_factor(
+    issuer: Issuer,
+) -> None:
+    """Owner intent I114: with `accept_without_second_factor` set, a Google token with no
+    `amr` signs in, recorded as no second factor (never as one); a token that evidences one is
+    still recorded as asserted; the token's other checks still hold."""
+    waived = adapter(issuer, {**GOOGLE, "accept_without_second_factor": WAIVER})
+    for claims in ({}, {"amr": ["pwd"]}):
+        factor = flow(waived, issuer, claims).second_factor
+        assert factor == SecondFactor(False, None, factor.at, "claim", waived=WAIVER)
+    factor = flow(waived, issuer, {"amr": ["pwd", "mfa"]}).second_factor
+    assert factor.asserted and factor.waived is None and factor.method == "pwd+mfa"
+    assert refused(waived, issuer, {"nonce": "another"}).code == "nonce_mismatch"
+    assert refused(waived, issuer, {"aud": "another-client"}).code == "audience_mismatch"
+    # The waiver covers absent evidence, not a token a provider refusal distrusts.
+    entra = adapter(issuer, {**MFA, "provider": "entra", "accept_without_second_factor": WAIVER})
+    assert refused(entra, issuer, {"amr": ["otp", "mfa"]}).code == "second_factor_insufficient"
+    assert not flow(entra, issuer, {}).second_factor.asserted
+    workos = {"sub": "user_01HZ3Q8V9K2M4N6P8R0T2V4X6Y"}
+    assert refused(waived, issuer, workos).code == "second_factor_missing"
+    assert refused(waived, issuer, {"amr": "mfa"}).code == "second_factor_insufficient"
+
+
+def test_core_takes_no_second_factor_only_with_the_configured_waiver() -> None:
+    """An adapter cannot waive the factor itself: core accepts an assertion of no second
+    factor only when the caller passes the deployer's waiver and the reasons match."""
+    reasoned = SecondFactor(False, None, None, "claim", waived=WAIVER)
+    bare = an_assertion(False)
+    waived = dataclasses.replace(bare, second_factor=reasoned)
+    blank = dataclasses.replace(bare, second_factor=dataclasses.replace(reasoned, waived=" "))
+    for assertion, waiver in (
+        (waived, None),
+        (waived, "another reason"),
+        (bare, WAIVER),
+        (blank, " "),
+    ):
+        with pytest.raises(AuthRefused) as caught:
+            accept(assertion, waiver=waiver)
+        assert caught.value.code == "second_factor_missing"
+    assert accept(waived, waiver=WAIVER).second_factor == reasoned
+    with pytest.raises(AuthRefused):  # a lax adapter's say-so is not the deployer's waiver
+        sign_in(LaxAdapter(waived), "token")
+
+
+@pytest.mark.parametrize("waiver", ["", "  ", True, 1])
+def test_the_waiver_must_state_its_reason(waiver: Any) -> None:
+    with pytest.raises(AuthConfigError, match="accept_without_second_factor"):
+        EvidenceRule.parse({**GOOGLE, "accept_without_second_factor": waiver})
+
+
 # The adapter verifies the token itself.
 
 
