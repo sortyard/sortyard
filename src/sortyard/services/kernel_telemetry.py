@@ -85,6 +85,9 @@ SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
 OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed rows
+# How long a count deferred to an owed-row write (a claim that failed) waits for it, at most:
+# a write not committing by then is abandoned (it rolls back) and the Job is counted here.
+OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed", "_owing")  # what a call holds of its own, never kept past it
@@ -802,6 +805,8 @@ class KernelTelemetry:
                         conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
                         for row in rows:
                             conn.execute(_JOB_OWE, row)
+                        if not owing.committing():
+                            raise _Abandoned  # counted here meanwhile: rolled back
                     done = True
                     written.set()
                 except Exception:
@@ -916,6 +921,7 @@ class KernelTelemetry:
                 self._remember_unclaimed(name)
         if isinstance(owing, _Owing):
             owing.then(lambda w: self._settle_unclaimed(labels, w, False, name))
+            owing.bound()  # a write that stalls is abandoned by its deadline: counted here
         else:
             self.job_outcomes.inc(1.0, **labels)
 
@@ -940,18 +946,61 @@ class KernelTelemetry:
             self.job_outcomes.inc(1.0, **labels)
 
 
+class _Abandoned(Exception):
+    """An owed-row write past its deadline: rolled back, never committed."""
+
+
 class _Owing:
     """The write of a cleanup's owed rows, not done when the cleanup stopped waiting for it:
-    what is to follow from whether it committed runs once it ends (at once if it has)."""
+    what is to follow from whether it committed runs once it ends (at once if it has).
+
+    A count deferred to it waits `OWE_DEADLINE_SECONDS` from the write's start at most: a
+    write that has not reached its commit by then (a connection that stalls, say) is abandoned,
+    settles as not written, and rolls back when it resumes, so the deferred count is made here
+    and the ledger holds no owed row to count it again."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._written: bool | None = None
+        self._committing = False
+        self._bounded = False
+        self._deadline = time.monotonic() + OWE_DEADLINE_SECONDS
         self._then: list[Callable[[bool], None]] = []
+
+    def committing(self) -> bool:
+        """Whether the write may commit: not once abandoned; once true, never abandoned."""
+        with self._lock:
+            if self._written is not None:
+                return False
+            self._committing = True
+            return True
+
+    def bound(self) -> None:
+        """Abandon the write by its deadline unless it has reached its commit by then."""
+        with self._lock:
+            if self._bounded or self._written is not None:
+                return
+            self._bounded = True
+        timer = threading.Timer(max(0.0, self._deadline - time.monotonic()), self._abandon)
+        timer.name, timer.daemon = "job-owe-deadline", True
+        timer.start()
+
+    def _abandon(self) -> None:
+        with self._lock:
+            if self._committing or self._written is not None:
+                return
+            self._written, then, self._then = False, self._then, []
+        self._follow(then, False)
 
     def settle(self, written: bool) -> None:
         with self._lock:
+            if self._written is not None:
+                return  # abandoned: settled already, as not written
             self._written, then, self._then = written, self._then, []
+        self._follow(then, written)
+
+    @staticmethod
+    def _follow(then: list[Callable[[bool], None]], written: bool) -> None:
         for follow in then:
             try:
                 follow(written)

@@ -2331,3 +2331,65 @@ def test_a_job_counted_after_its_poll_claim_failed_is_not_owed_by_a_later_cleanu
     restarted.recount_jobs(connect)
     assert telemetry.job_outcomes.value(outcome="failed") == 1
     assert restarted.job_outcomes.value(outcome="failed") == 0
+
+
+class _StalledConnectLedger(_SlowClaimlessLedger):
+    """Its owed-row write's connection stalls until released; that write is a transaction,
+    committed only when its block ends without error. Its Job claims fail."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending = threading.local()
+
+    def __enter__(self) -> FakeLedger:
+        if threading.current_thread().name == "job-owe":
+            self.release.wait(10)
+            self._pending.rows = []
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        rows = getattr(self._pending, "rows", None)
+        self._pending.rows = None
+        if rows is not None and exc[0] is None:
+            for sql, params in rows:
+                FakeLedger.execute(self, sql, params)
+
+    def execute(self, sql: str, params: Any = ()) -> _Row:
+        rows = getattr(self._pending, "rows", None)
+        if rows is not None and "job_counted" in sql and "counted)" in sql:
+            rows.append((sql, params))
+            return _Row(None)
+        return super().execute(sql, params)
+
+
+def test_a_count_deferred_to_a_stalled_owed_write_is_made_by_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cleanup's owed write stalls on its connection; the Job's claim fails, so its count
+    waits on that write. By the write's deadline the Job is counted here, and the write, once
+    it resumes, rolls back: no owed row is left for a sweep to count again."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.05)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.3)
+    ledger = _StalledConnectLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    deadline = time.monotonic() + 5
+    while telemetry.job_outcomes.value(outcome="failed") == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+    ledger.release.set()  # the stalled write resumes, past its deadline
+    assert _owe_writers_done()
+    assert not ledger.jobs_owed
+    ledger.outage = False
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    assert restarted.job_outcomes.value(outcome="failed") == 0
+    assert telemetry.job_outcomes.value(outcome="failed") == 1
