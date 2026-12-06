@@ -383,9 +383,9 @@ def load(text: str) -> StateTable:
         str(name): _state_at(version, str(name), body, reasons) for name, body in states_raw.items()
     }
     history = None
-    if "history" in raw:
-        if version < RULES_IN_TABLE:
-            raise StateTableError(f"[history] is a rules level {RULES_IN_TABLE} key")
+    # Below level 9 a top-level [history] is ignored, as the releases before level 9 ignored
+    # every top-level key they do not read: a stored level 8 table that has one still loads.
+    if "history" in raw and version >= RULES_IN_TABLE:
         history = _history(raw["history"])
     if any(state.history for state in states.values()) and history is None:
         raise StateTableError("a state carries history = true, and the table has no [history]")
