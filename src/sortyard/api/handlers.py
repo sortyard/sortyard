@@ -1381,8 +1381,6 @@ PRINTED = frozenset({"output", "reason", "said"})
 # whatever such a key holds that is not a list.
 FOUND = frozenset({"findings", "new", "noticed", "recorded"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
-# A finding kind a stored level 9 table may block on, shown as it is (`_blocker`).
-KIND_WORD = re.compile(r"[a-z][a-z0-9-]{0,39}")
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
 # checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
 # key, or text a service or worker returned, and is withheld.
@@ -1406,44 +1404,64 @@ def _kept(key: str, inner: Any) -> bool:
     return True
 
 
-def _shown(value: Any) -> Any:
+def _shown(value: Any, kinds: frozenset[str] = BLOCKING) -> Any:
     """`value` (a stored detail) without what a check printed or a worker wrote, at any depth:
-    `PRINTED`, all but a blocking kind of each finding under `FOUND`, a `finding` not in a form
-    the CI adapter writes, and verify counts not in the worker's shapes."""
+    `PRINTED`, all but a blocking kind (one of `kinds`) of each finding under `FOUND`, a
+    `finding` not in a form the CI adapter writes, and verify counts not in the worker's shapes."""
     if isinstance(value, dict):
         return {
-            key: _found(inner)
+            key: _found(inner, kinds)
             if key in FOUND
             else _finding(inner)
             if key == "finding"
-            else _shown(inner)
+            else _shown(inner, kinds)
             for key, inner in value.items()
             if _kept(key, inner)
         }
     if isinstance(value, list):
-        return [_shown(inner) for inner in value]
+        return [_shown(inner, kinds) for inner in value]
     return value
 
 
-def _found(value: Any) -> Any:
-    """A list of findings as each one's blocking `kind`. Anything else is what the worker wrote
-    in place of the list (a verify report's `new` is taken as it came): withheld, as `[]`."""
+def _found(value: Any, kinds: frozenset[str] = BLOCKING) -> Any:
+    """A list of findings as each one's blocking `kind`, where it is one of `kinds`. Anything
+    else is what the worker wrote in place of the list (a verify report's `new` is taken as it
+    came): withheld, as `[]`."""
     if not isinstance(value, list):
         return []
     return [
-        {"kind": found["kind"]} if _blocker(found.get("kind")) else {}
+        {"kind": found["kind"]} if _blocker(found.get("kind"), kinds) else {}
         for found in value
         if isinstance(found, dict)
     ]
 
 
-def _blocker(kind: Any) -> bool:
-    """Whether `kind` is shown: one of SY-DEC-024's blocking kinds, or a word a level 9 table can
-    block on (a stored table's own, which the worker keeps only when the table names it; the
-    stay does not say which), never the ordinary `other` nor free text."""
-    if not isinstance(kind, str) or kind == "other":
-        return False
-    return kind in BLOCKING or KIND_WORD.fullmatch(kind) is not None
+def _blocker(kind: Any, kinds: frozenset[str] = BLOCKING) -> bool:
+    """Whether `kind` is shown: one of `kinds`, the kinds that block for the item (SY-DEC-024's
+    and those its pinned level 9 table names, `_table_kinds`), never the ordinary `other`. A
+    worker writes a finding's kind, so any other string, word-shaped or not, is withheld."""
+    return isinstance(kind, str) and kind != "other" and kind in kinds
+
+
+def _table_kinds(req: Request, item_id: str) -> frozenset[str]:
+    """SY-DEC-024's blocking kinds and every kind the item's pinned table blocks on (a level 9
+    table's `review.blocking`, as `sortyard.kernel.states.to_record` keeps it). An item with no
+    pin (admitted before migration 0021) or an older table's has only SY-DEC-024's."""
+    if not pins_ready(req.conn):
+        return BLOCKING
+    row = req.conn.execute(
+        "SELECT table_record FROM sortyard.item_pin WHERE workspace_id = %s AND item_id = %s",
+        (req.workspace_id, item_id),
+    ).fetchone()
+    record = row[0] if row is not None else None
+    found = set(BLOCKING)
+    table = record.get("states") if isinstance(record, dict) else None
+    for state in (table or {}).values() if isinstance(table, dict) else ():
+        rules = state.get("rules") if isinstance(state, dict) else None
+        review = rules.get("review") if isinstance(rules, dict) else None
+        if isinstance(review, list):
+            found.update(kind for kind in review if isinstance(kind, str))
+    return frozenset(found)
 
 
 def _finding(value: Any) -> Any:
@@ -1491,13 +1509,14 @@ def list_item_runs(req: Request) -> Reply:
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_ITEM_RUNS, (req.workspace_id, item_id)).fetchall()
+    kinds = _table_kinds(req, item_id)
     runs = [
         {
             **row,
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(_unreviewed(row["detail"] or {})))),
+            "detail": _masked(_named(_shown(_unreviewed(row["detail"] or {}), kinds))),
         }
         for row in rows
     ]
