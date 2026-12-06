@@ -996,6 +996,47 @@ def test_a_stalled_delete_of_one_job_holds_no_other_jobs_secret_or_cancellation(
     assert not jobs.jobs and not jobs.secrets
 
 
+@pytest.mark.parametrize("starts", [None, 0, 1])
+def test_a_cleanup_of_many_jobs_starts_bounded_threads_and_survives_none_to_start(
+    monkeypatch: pytest.MonkeyPatch, starts: int | None
+) -> None:
+    """A cleanup listing many Jobs deletes them on a bounded number of threads, never one per
+    Job; one whose threads cannot start (a resource limit) still deletes every Job and Secret
+    on those that did start and on its own."""
+    from sortyard.services import kernel_telemetry
+
+    label = item_label("ws-a", "ITEM-9")
+    jobs = FakeJobs()
+    names = [f"sy-{label}-{n}" for n in range(1, 101)]
+    for name in names:
+        jobs.jobs[name] = JobStatus(RUNNING)
+        jobs.secrets.add(name)
+    started: list[str] = []
+    peak = [0]
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "job-delete":
+            if starts is not None and len(started) >= starts:
+                raise RuntimeError("can't start new thread")
+            started.append(thread.name)
+        real_start(thread)
+
+    delete_secret = jobs.delete_secret
+
+    def counting_delete_secret(name: str) -> None:
+        peak[0] = max(peak[0], threading.active_count())
+        delete_secret(name)
+
+    jobs.delete_secret = counting_delete_secret  # type: ignore[method-assign]
+    monkeypatch.setattr(threading.Thread, "start", start)
+    before = threading.active_count()
+    KernelTelemetry().jobs(jobs).delete_earlier(label, 200)  # type: ignore[arg-type]
+    assert not jobs.jobs and not jobs.secrets
+    assert len(started) < kernel_telemetry._DELETERS
+    assert peak[0] <= before + kernel_telemetry._DELETERS + 1  # the labeller at most beside
+
+
 def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:
     """A launch retry that puts a Job's Secret back after the cleanup revoked it (while the
     ended Jobs' outcomes are written, here) leaves no Secret behind: each Job's Secret is

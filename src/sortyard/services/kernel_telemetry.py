@@ -90,6 +90,7 @@ OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed
 # a write not committing by then is abandoned (it rolls back) and the Job is counted here.
 OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
+_DELETERS = 8  # threads deleting a cleanup's Jobs at once, at most (the calling one included)
 _RECLAIMERS = 4  # threads claiming again Jobs whose owed write did not commit, at most
 # Reclaiming threads alive at all, at most, those a deadline released while stalled in the
 # ledger included: past it, Jobs waiting wait until one of those returns from the ledger.
@@ -1328,18 +1329,35 @@ class _Owing:
 
 
 def _each_at_once(calls: list[Callable[[], None]]) -> None:
-    """Run every call, each on a thread of its own (one alone runs here), and return once all
-    have returned: none waits on another's start or end. The calls catch their own errors."""
-    if len(calls) <= 1:
-        for call in calls:
+    """Run every call, at most `_DELETERS` at once (the calling thread one of them), and return
+    once all have returned. Each worker takes the next call not yet taken, so no call waits on
+    another's unless every worker is busy; a cleanup listing many Jobs starts a bounded number
+    of threads, never one per Job. A thread that cannot start (a resource limit) is no error:
+    the calls run on the workers already started and on this thread. The calls catch their
+    own errors."""
+    pending = iter(calls)
+    lock = threading.Lock()
+
+    def work() -> None:
+        while True:
+            with lock:
+                call = next(pending, None)
+            if call is None:
+                return
             call()
-        return
-    threads = [
-        threading.Thread(target=contextvars.copy_context().run, args=(call,), daemon=True)
-        for call in calls
-    ]
-    for thread in threads:
-        thread.start()
+
+    threads: list[threading.Thread] = []
+    for _ in range(min(len(calls), _DELETERS) - 1):
+        thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(work,), name="job-delete", daemon=True
+        )
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: the calls run on those that started
+            log.warning("cleanup runs its deletes on %d threads", len(threads) + 1)
+            break
+        threads.append(thread)
+    work()
     for thread in threads:
         thread.join()
 
@@ -1438,13 +1456,15 @@ class _CountedJobs:
         shows ended (its stay timed out before any look saw it) is counted from the listing's
         own conditions, outcome and reason.
 
-        Each Job is taken on a thread of its own, all at once: its Secret deleted and, when
-        it runs, the Job deleted right after it. So no Job's delete waits on another's: a
-        Secret delete that stalls holds no other Job's cancellation, and a Job delete (or its
-        ConfigMap's) that stalls holds no other Job's Secret revocation. Once all have been
+        The Jobs are taken on up to `_DELETERS` threads at once, each Job whole on one: its
+        Secret deleted and, when it runs, the Job deleted right after it. So a Secret delete
+        that stalls holds no other Job's cancellation, and a Job delete (or its ConfigMap's)
+        that stalls holds no other Job's Secret revocation, unless as many stall as there are
+        threads; a cleanup never starts a thread per Job, and one that cannot start a thread
+        runs its deletes on those it has. Once all have been
         tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited
         for a bounded time), and only then are those Jobs, which run nothing, deleted (again
-        each on its own thread): a kernel that stops before counting them leaves them to the
+        on those threads): a kernel that stops before counting them leaves them to the
         next sweep, never lost with the deleted Jobs. No ledger write ever holds a running
         Job's delete. Their labels are read only after the calling step returns, as for every
         Job seen to end.
