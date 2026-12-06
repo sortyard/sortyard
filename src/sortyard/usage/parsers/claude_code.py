@@ -9,8 +9,10 @@ Fields: tokens from `modelUsage`, each model's share kept apart (a stay that use
 model for small tasks has that model's tokens, priced at its own price), read even when `usage`
 is absent (a cache count a model omits is then 0); `usage` counts the main model alone (input
 tokens there exclude cache reads and writes, as the record's do), so a model whose counts are
-`usage`'s takes the cache counts it omits from there, and when one model in `modelUsage` gives
-no input or output count (a cost only, say), it takes `usage`'s and the others keep theirs, if
+`usage`'s takes the cache counts it omits from there (unless another model's counts are
+`usage`'s too: which model `usage`'s cache counts are is then not there, unreadable), and
+when one model in `modelUsage` gives no input or output count (a cost only, say), it takes
+`usage`'s and the others keep theirs, if
 the counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is
 that model's, and the one omitting counts a side model whose tokens are not there: unreadable,
 not a part recorded as the whole, as when more than one model gives no counts); without
@@ -77,11 +79,26 @@ def _with_usage(
     `usage`'s (then `usage` is that model's, and the one omitting counts a side model): otherwise
     tokens used are not in the output, and the others' sum is not the stay's."""
     found, lacking = [], []
+    giving = [
+        (name, given)
+        for name, given in named
+        if "input_tokens" in given and "output_tokens" in given
+    ]
+    matching = [
+        name
+        for name, given in giving
+        if all(aggregate[mine] == value for mine, value in given.items())
+    ]
     for name, given in named:
         if "input_tokens" not in given or "output_tokens" not in given:
             lacking.append((name, given))
             continue
-        main = all(aggregate[mine] == value for mine, value in given.items())
+        main = name in matching
+        if main and len(given) < len(aggregate) and len(matching) > 1:
+            raise UsageUnreadable(
+                f"model {name[:80]!r} omits cache counts and more than one model's counts are "
+                "`usage`'s: which one `usage`'s cache counts are is not there"
+            )
         filled = {mine: given.get(mine, aggregate[mine] if main else 0) for mine in aggregate}
         found.append(ModelTokens(model=name, **filled))
     if not lacking:

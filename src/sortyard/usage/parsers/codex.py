@@ -11,7 +11,9 @@ Two shapes are read:
   failed (`turn.failed`) or was started (`turn.started`) and never completed: that turn's
   tokens were used but are in no `turn.completed`;
 - earlier (`{"id":..., "msg":{"type":"token_count","info":{"total_token_usage":{...}}}}`): the
-  running total, of which the last is read.
+  running total, of which the last is read, when the last task event is `task_complete`: a
+  command killed before it (no `task_complete`, or a `task_started` after the last one) used
+  tokens its last token count does not hold, so that count is unreadable, not the stay's total.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
@@ -112,13 +114,19 @@ class CodexParser:
                 )
             totals = [sum(column) for column in zip(*measured, strict=True)]
             return _parsed(totals, model)
-        counts = [
-            e["msg"]
-            for e in events
-            if isinstance(e.get("msg"), dict) and e["msg"].get("type") == "token_count"
-        ]
+        msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
+        counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
             return None
+        tasks = [
+            msg["type"] for msg in msgs if msg.get("type") in ("task_started", "task_complete")
+        ]
+        if not tasks or tasks[-1] != "task_complete":
+            if counts[-1].get("info") is None:
+                return None  # a token count before any turn: nothing used yet
+            raise UsageUnreadable(
+                "the task never completed: its last token count is not the stay's total"
+            )
         info = counts[-1].get("info")
         if info is None:
             return None  # a token count before any turn: nothing used yet

@@ -779,3 +779,39 @@ def test_claude_the_only_model_omitting_its_cache_counts_takes_the_usage_ones() 
         13,
         "claude-sonnet-4-5",
     )
+
+
+@pytest.mark.parametrize("cut", ["no-task-complete", "task-started-after"])
+def test_codex_earlier_shape_killed_before_task_complete_is_no_total(cut: str) -> None:
+    """The earlier shape's last token count is the stay's total only once its task completed:
+    a command killed before `task_complete` used tokens that count does not hold."""
+    lines = fixture("codex/token-count-earlier.jsonl").splitlines()
+    if cut == "no-task-complete":
+        lines = [line for line in lines if "task_complete" not in line]
+    else:
+        lines.append('{"id":"1","msg":{"type":"task_started"}}')
+    output = "\n".join(lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0) is None
+
+
+def test_claude_two_models_matching_usage_do_not_both_take_its_cache_counts() -> None:
+    """Two models whose input and output counts are both `usage`'s, omitting their cache
+    counts: which one `usage`'s cache counts are is not there, so they are not given to both."""
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert capture("claude", json.dumps(line), 0) is None
