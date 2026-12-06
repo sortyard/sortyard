@@ -25,8 +25,9 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       launch that created the Job and then failed counts when its retry completes it;
   sortyard_job_outcomes_total{project,lane,stage,outcome,reason}
       each worker Job seen to end, once: `succeeded` or `failed`, with the reason the cluster
-      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read before the kernel
-      deletes it, so one that ended unobserved (its stay timed out first) is counted too;
+      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read as the kernel
+      deletes it, so one that ended unobserved (its stay timed out first) is counted too
+      (the delete waits at most `READ_SECONDS` for that read, and never for one that fails);
       and every Job launched and not yet seen to end is read again at most every
       `SWEEP_SECONDS`, on a thread of its own started after an owner call or a look (which
       never waits on it), so one the cluster removes itself (`ttlSecondsAfterFinished`) before
@@ -61,7 +62,7 @@ from typing import Any
 from sortyard.kernel.item import Owner, Payload, Record
 from sortyard.kernel.observer import Look
 from sortyard.kernel.store import Conn
-from sortyard.lane.jobs import RUNNING, JobsError, JobStatus, job_phase
+from sortyard.lane.jobs import RUNNING, JobStatus, job_phase
 from sortyard.lane.jobs import Jobs as JobsPort
 from sortyard.lane.runtime import Runtime
 from sortyard.lane.worker import item_label
@@ -72,6 +73,7 @@ log = logging.getLogger(__name__)
 UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
+READ_SECONDS = 2.0  # the longest a Job's delete waits for the read that counts its end
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
@@ -513,59 +515,93 @@ class _CountedJobs:
         """Read the Job `name`, counting it when it has ended: `running`, `ended`, `gone` (no
         such Job) or `unread`.
 
+        Inside an owner call, a look or a record step, an ended Job is counted (its labels
+        read) only after that call returns, so no label read comes before what the call does
+        next. Telemetry never fails the call it watches."""
+        verdict, status = self._read(name)
+        if status is not None:
+            self._telemetry.seen_ended(name, status)
+        return verdict
+
+    def _read(self, name: str) -> tuple[str, JobStatus | None]:
+        """The Job `name` read: its verdict (as `settle` gives it) and, when it ended, how.
+
         Its full status reads its pods too; when that read fails, the Job's own conditions
-        still say how it ended and why. Inside an owner call, a look or a record step, an ended
-        Job is counted (its labels read) only after that call returns, so no label read comes
-        before the delete of this Job or of the next one in a cleanup. Telemetry never fails
-        the call it watches."""
+        still say how it ended and why."""
         try:
             status = self._inner.status(name)
-            if status is not None and status.phase != RUNNING:
-                self._telemetry.seen_ended(name, status)
-            return "gone" if status is None else "running" if status.phase == RUNNING else "ended"
+            if status is None:
+                return "gone", None
+            return ("running", None) if status.phase == RUNNING else ("ended", status)
         except Exception:
             log.debug("status of %s", name, exc_info=True)
         try:
             job = self._inner.get(name)
             if job is None:
-                return "gone"
+                return "gone", None
             phase, reason = job_phase(job)
             if phase == RUNNING:
-                return "running"
-            self._telemetry.seen_ended(name, JobStatus(phase, reason=reason))
-            return "ended"
+                return "running", None
+            return "ended", JobStatus(phase, reason=reason)
         except Exception:
             log.debug("conditions of %s", name, exc_info=True)
-            return "unread"
+            return "unread", None
 
     def _delete_read(self, names: list[str]) -> None:
-        """Delete the Jobs `names`, each counted first when it ended unobserved (its stay timed
-        out before its end was seen).
+        """Delete the Jobs `names`, each counted when it ended unobserved (its stay timed out
+        before its end was seen).
 
         Every per-job secret goes first, before any Job is read or labelled, so no token's
-        revocation waits on telemetry. Then each Job is read and deleted on its own; one whose
-        end cannot be read is kept, and no unread Job and no refused delete keeps another
-        waiting. Then the cleanup fails as a delete the cluster refused does, and is retried,
-        so no terminal Job goes uncounted."""
-        unread: set[str] = set()
+        revocation waits on telemetry. Then every Job is read at once, each on a thread of its
+        own, and the Jobs are deleted once every read is back or `READ_SECONDS` have passed,
+        whichever comes first: a stalled or failed read never keeps a Job (a cancelled worker)
+        running, nor holds the delete of another. A read back later still counts the Job; one
+        that fails leaves it uncounted, never undeleted. Then the cleanup fails as a delete the
+        cluster refused does, and is retried."""
         first: Exception | None = None
         for name in names:
             try:
                 self._inner.delete_secret(name)
             except Exception as error:
                 first = first or error
+        stay = _STAY.get()
+        read: dict[str, tuple[str, JobStatus | None]] = {}
+        back = threading.Condition()
+        cut = False
+
+        def reading(name: str) -> None:
+            got = self._read(name)
+            with back:
+                if not cut:
+                    read[name] = got
+                    back.notify_all()
+                    return
+            if got[1] is not None:  # back after the deletes: counted here, on its own
+                try:
+                    self._telemetry.ended(name, got[1], stay)
+                except Exception:  # telemetry never fails the call it watches
+                    log.exception("telemetry of the Job %s", name)
+
         for name in names:
+            threading.Thread(target=reading, args=(name,), name="job-read", daemon=True).start()
+        deadline = time.monotonic() + READ_SECONDS
+        with back:
+            back.wait_for(lambda: len(read) == len(names), max(0.0, deadline - time.monotonic()))
+            cut, got = True, dict(read)
+        for name in names:
+            verdict, status = got.get(name, ("unread", None))
+            if status is not None:
+                self._telemetry.seen_ended(name, status)
+            elif verdict == "unread" and name not in got:
+                log.warning("deleting the Job %s before its read came back", name)
+            elif verdict == "unread":
+                log.warning("deleting the Job %s unread: its end goes uncounted", name)
             try:
-                if self.settle(name) == "unread":
-                    unread.add(name)
-                else:
-                    self._inner.delete(name)
+                self._inner.delete(name)
             except Exception as error:
                 first = first or error
         if first is not None:
             raise first
-        if unread:
-            raise JobsError(f"cannot read {', '.join(sorted(unread))} before deleting it")
 
     def delete(self, name: str) -> None:
         self._delete_read([name])

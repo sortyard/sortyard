@@ -632,50 +632,68 @@ def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is
     )
 
 
-def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
-    telemetry, ledger = KernelTelemetry(), FakeLedger()
-    connect: Any = ledger
+def test_a_job_whose_end_cannot_be_read_is_deleted_all_the_same() -> None:
+    """Both reads of a Job's end fail: the Job (a cancelled worker) goes anyway, uncounted."""
+    telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
-    name = f"sy-{label}-3"
-    ledger.stages[3] = "building"
+    name, readable = f"sy-{label}-3", f"sy-{label}-2"
 
     class ReadsAway(FakeJobs):
         """The cluster lists the item's Jobs but answers no read of one."""
 
-        away = True
-
         def status(self, name: str) -> JobStatus | None:
-            if self.away:
-                raise JobsError("GET pods answered 503")
-            return super().status(name)
+            if name == readable:
+                return super().status(name)
+            raise JobsError("GET pods answered 503")
 
         def get(self, name: str) -> dict[str, Any] | None:
-            if name == readable:
-                return None if name not in self.jobs else {"metadata": {"name": name}}
             raise JobsError("GET job answered 503")
 
-    readable = f"sy-{label}-2"
     jobs = ReadsAway()
     jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
     jobs.jobs[readable] = JobStatus(SUCCEEDED)
-    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
-    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
-    owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
-    with pytest.raises(JobsError):
-        owner(stay)  # the timed-out stay's cleanup is retried, its Job kept
-    # Its per-job token Secret goes now all the same, and the batch's other Jobs with it.
-    assert list(jobs.jobs) == [name]
-    assert name in jobs.secrets_deleted
-    jobs.away = False
-    owner(stay)  # the retry reads it, then deletes it
-    assert telemetry.settled(5)
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert not jobs.jobs
-    assert (
-        telemetry.job_outcomes.value(
-            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
-        )
-        == 1
-    )
+    assert name in jobs.secrets_deleted
+    assert telemetry.job_outcomes.value(outcome="succeeded", reason="unknown") == 1
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 0
+
+
+def test_a_stalled_read_holds_no_job_of_a_cleanup_past_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read of one Job's end stalls: every Job of the cleanup is deleted once the read
+    deadline passes, and the stalled one is counted when its read comes back."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.2)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    stalled, other = f"sy-{label}-1", f"sy-{label}-2"
+    release = threading.Event()
+
+    class Stalled(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            status = super().status(name)
+            if name == stalled:
+                release.wait(10)
+            return status
+
+    jobs = Stalled()
+    jobs.jobs[stalled] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.jobs[other] = JobStatus(SUCCEEDED)
+    began = time.monotonic()
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert time.monotonic() - began < 5
+    assert not jobs.jobs  # both deleted while the read was still stalled
+    assert telemetry.job_outcomes.value(outcome="succeeded", reason="unknown") == 1
+    release.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimitExceeded") == 1:
+            break
+        time.sleep(0.01)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimitExceeded") == 1
 
 
 def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
@@ -707,7 +725,7 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
         jobs.jobs[name] = JobStatus(SUCCEEDED)
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    assert list(jobs.jobs) == [first, second]  # the third went all the same
+    assert list(jobs.jobs) == [second]  # the unread first and the third went all the same
 
 
 def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (
@@ -842,9 +860,9 @@ def test_an_unread_jobs_secret_goes_before_the_next_job_is_read() -> None:
     jobs = Away()
     for name in (first, second):
         jobs.jobs[name] = JobStatus(SUCCEEDED)
-    with pytest.raises(JobsError):
-        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert calls.index(("secret", first)) < calls.index(("read", second))
+    assert not jobs.jobs
 
 
 def test_every_secret_of_a_cleanup_goes_before_any_job_is_read_or_labelled() -> None:
