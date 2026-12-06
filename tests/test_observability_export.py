@@ -2697,12 +2697,15 @@ def test_jobs_waiting_on_stalled_reclaim_threads_at_shutdown_are_written_owed(
     assert telemetry.reclaimed(5)
 
 
-def test_a_reclaim_thread_returning_during_the_shutdown_write_claims_the_jobs_waiting(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("fail_owe", [False, True])
+def test_a_reclaim_thread_returning_during_the_shutdown_write_never_claims_the_jobs_written(
+    monkeypatch: pytest.MonkeyPatch, fail_owe: bool
 ) -> None:
-    """At drain, a Job being written owed stays waiting while it is written: a stalled
-    reclaiming thread returning during the write finds it and claims it, so a write that then
-    fails never strands it in a queue no thread serves."""
+    """At drain, a Job being written owed is out of the queue while it is written: a stalled
+    reclaiming thread returning during the write never claims it (a failed claim counted here
+    beside an owed row would count it twice; a claim holding its row would fail the write).
+    Written, it is left to the sweep; a write that fails puts it back, and a thread started
+    then claims it, so it is never stranded."""
     from sortyard.services import kernel_telemetry
 
     monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
@@ -2713,6 +2716,7 @@ def test_a_reclaim_thread_returning_during_the_shutdown_write_claims_the_jobs_wa
     stalled = ledger.gates["sy-e-1"] = threading.Event()
     queued = ledger.gates["sy-e-2"] = threading.Event()
     inner_call = ledger.__call__
+    during: list[bool] = []
 
     class Ledger:
         def __call__(self) -> Any:
@@ -2721,13 +2725,17 @@ def test_a_reclaim_thread_returning_during_the_shutdown_write_claims_the_jobs_wa
 
             def owe(sql: str, params: Any = ()) -> Any:
                 if params and len(params) == 7:
-                    # The stalled thread returns during the write; the write then fails.
+                    # The stalled thread returns during the write.
                     stalled.set()
                     queued.set()
                     deadline = time.monotonic() + 2
-                    while "sy-e-2" not in ledger.claimed and time.monotonic() < deadline:
+                    while telemetry._reclaim_threads and time.monotonic() < deadline:
                         time.sleep(0.01)
-                    raise RuntimeError("ledger unreachable")
+                    during.append("sy-e-2" in ledger.claimed)
+                    if fail_owe:
+                        raise RuntimeError("ledger unreachable")
+                    ledger.owed.append(tuple(params))
+                    return None
                 return execute(sql, params)
 
             conn.execute = owe
@@ -2742,5 +2750,32 @@ def test_a_reclaim_thread_returning_during_the_shutdown_write_claims_the_jobs_wa
         stalled.set()
         queued.set()
     assert telemetry.reclaimed(5)
-    assert "sy-e-2" in ledger.claimed
-    assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+    assert during == [False]
+    if fail_owe:
+        assert "sy-e-2" in ledger.claimed
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+    else:
+        assert "sy-e-2" not in ledger.claimed
+        assert [row[1] for row in ledger.owed] == ["sy-e-2"]
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 0
+
+
+def test_the_shutdown_write_skips_a_job_whose_claim_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Job whose claim is in flight on a reclaiming thread (its row perhaps locked) is not
+    written owed at drain: it stays waiting, so the write is never held by that row."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    ledger, telemetry = _OwingGatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    with telemetry._reclaimed:
+        telemetry._claiming["sy-f-1"] = 1
+        telemetry._reclaims.append(("sy-f-1", _reclaim_labels("Busy"), stay))
+        telemetry._reclaims.append(("sy-f-2", _reclaim_labels("Free"), stay))
+        telemetry._reclaiming = telemetry._reclaim_threads = 1  # no thread is started
+    assert telemetry._owe_waiting(2.0) is True
+    assert [row[1] for row in ledger.owed] == ["sy-f-2"]
+    assert [entry[0] for entry in telemetry._reclaims] == ["sy-f-1"]
