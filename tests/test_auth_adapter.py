@@ -11,6 +11,7 @@ refuses a session with no asserted second factor and an adapter that cannot asse
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -1277,19 +1278,25 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
     port = server.getsockname()[1]
     done = threading.Event()
 
+    def redirect(connection: socket.socket) -> None:
+        # Sent from its own thread: a client that rightly leaves the body unread lets the
+        # socket buffers fill, and this send then blocks until the connection is shut.
+        with contextlib.suppress(OSError):
+            connection.sendall(
+                (
+                    f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
+                    f"Content-Length: {100 * oidc.MAX_BODY}\r\n\r\n"
+                ).encode()
+                + b"x" * (oidc.MAX_BODY + 1)
+            )
+
     def answer() -> None:
         held = []
         for _ in range(2):
             connection, _ = server.accept()
             request = connection.recv(65536)
             if b"GET /first" in request:
-                connection.sendall(
-                    (
-                        f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
-                        f"Content-Length: {100 * oidc.MAX_BODY}\r\n\r\n"
-                    ).encode()
-                    + b"x" * (oidc.MAX_BODY + 1)
-                )
+                threading.Thread(target=redirect, args=(connection,), daemon=True).start()
                 held.append(connection)  # the rest of the body never comes
             else:
                 body = b'{"keys": []}'
@@ -1299,6 +1306,8 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
                 connection.close()
         done.wait(15)
         for connection in held:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
             connection.close()
 
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
