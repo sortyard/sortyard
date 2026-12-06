@@ -89,7 +89,9 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
         jobs.delete_secret("sy-one-1")
         assert jobs.launch(job("sy-two-1"), brief="{}", token=mint, stamp="100") is True
         cluster.fail("sy-two-1")
-        assert jobs.status("sy-two-1") == JobStatus(FAILED)
+        assert jobs.status("sy-two-1") == JobStatus(
+            FAILED, reason="DeadlineExceeded"
+        )  # the cluster's reason
         jobs.delete("sy-two-1")
         assert jobs.status("sy-two-1") is None
         exchanges = list(cluster.exchanges)
@@ -262,6 +264,59 @@ def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_c
         assert sorted(name.rsplit("-", 1)[0] for name in cluster.names("pod")) == left
         jobs.delete_earlier("three", 10)  # an item with no Jobs: nothing to do
         assert cluster.names("job") == left and cluster.violations == []
+
+
+def test_the_earlier_dispatches_are_listed_with_how_each_ended_from_its_own_conditions() -> None:
+    """One listing names each earlier Job and, from its conditions, how it ended: a failed
+    Job's reason, a running Job none."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        for name in ("sy-one-1", "sy-one-2", "sy-one-3"):
+            jobs.launch(job(name), brief="{}", token=mint, stamp="100")
+        cluster.fail("sy-one-1", "BackoffLimitExceeded")
+        listed = dict(jobs.earlier_listed("one", 3))
+        assert sorted(listed) == ["sy-one-1", "sy-one-2"] == sorted(jobs.earlier("one", 3))
+        assert listed["sy-one-1"] == JobStatus(FAILED, reason="BackoffLimitExceeded")
+        assert listed["sy-one-2"] is None
+        # Its failure decided while its pod still ends: listed failed, though still running
+        # to `status` and to a launch.
+        cluster.failing("sy-one-2", "DeadlineExceeded")
+        listed = dict(jobs.earlier_listed("one", 3))
+        assert listed["sy-one-2"] == JobStatus(FAILED, reason="DeadlineExceeded")
+        assert jobs.status("sy-one-2") == JobStatus(RUNNING)
+        assert cluster.violations == []
+
+
+def test_a_job_deleted_while_its_failure_is_decided_is_counted_failed_with_its_reason() -> None:
+    """A cleanup that deletes a Job whose failure is decided (FailureTarget) but whose Failed
+    condition has not come counts it failed, with the cluster's reason: deleted, it never
+    gets one, and no later read would see it."""
+    from sortyard.services.kernel_telemetry import KernelTelemetry
+
+    with cluster_with_lane_secrets() as cluster:
+        telemetry = KernelTelemetry()
+        jobs = telemetry.jobs(client(cluster))
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
+        cluster.failing("sy-one-1", "DeadlineExceeded")
+        jobs.delete_earlier("one", 2)
+        assert telemetry.settled(5)
+        assert cluster.names("job") == [] and cluster.violations == []
+        assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+def test_a_per_job_secret_is_owned_by_its_job_so_the_cluster_deletes_one_left_behind() -> None:
+    """A per-job Secret names its Job as its owner, so one whose delete failed once its Job
+    was gone goes with the Job by the cluster's garbage collector: no Secret need be listed
+    (the kernel cannot list Secrets) and no restart of the kernel leaves one behind."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
+        uid = cluster.get("job", "sy-one-1")["metadata"]["uid"]
+        owners = cluster.get("secret", "sy-one-1")["metadata"]["ownerReferences"]
+        assert [(o["kind"], o["name"], o["uid"]) for o in owners] == [("Job", "sy-one-1", uid)]
+        jobs.delete_job("sy-one-1")  # the Job goes, its Secret not deleted by name
+        assert "sy-one-1" not in cluster.names("secret")
+        assert cluster.violations == [] and cluster.secret_data_reads == 0
 
 
 def test_the_in_cluster_client_reads_the_service_account_files(tmp_path: pathlib.Path) -> None:

@@ -39,7 +39,8 @@ FIRST = ["installation", "workspace"]
 # stage (migration 0009), subscription sign-in flows and credential status (migration 0012),
 # which stored credentials are out of capacity (migration 0014), each failed check run's
 # read (migration 0016), and principals, their memberships, acting identities, invites and
-# sessions (migration 0017), and browser sign-ins and first-owner claims (migration 0018).
+# sessions (migration 0017), browser sign-ins and first-owner claims (migration 0018), and the
+# transitions the kernel has exported (migration 0020).
 INFRASTRUCTURE = {
     "api_token",
     "item",
@@ -65,6 +66,8 @@ INFRASTRUCTURE = {
     "principal_session",
     "browser_sign_in",
     "owner_claim",
+    "transition_counted",
+    "job_counted",
 }
 
 

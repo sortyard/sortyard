@@ -183,6 +183,11 @@ spec:
           image: {{ include "sortyard.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sortyard-kernel"]
+          {{- if and $k.metricsPort .Values.observability.metricsToken.existingSecret }}
+          ports:
+            - name: metrics
+              containerPort: {{ $k.metricsPort }}
+          {{- end }}
           env:
             - name: SORTYARD_ENGINE_TARGET
               value: {{ include "sortyard.engine.target" . | quote }}
@@ -212,6 +217,11 @@ spec:
             {{- end }}
             - name: SORTYARD_OBSERVER_INTERVAL_SECONDS
               value: {{ $k.observerIntervalSeconds | quote }}
+            {{- if and $k.metricsPort .Values.observability.metricsToken.existingSecret }}
+            - name: SORTYARD_METRICS_PORT
+              value: {{ $k.metricsPort | quote }}
+            {{- end }}
+            {{- include "sortyard.observability.env" $ | nindent 12 }}
             - name: SORTYARD_GITHUB_APP_ID
               value: {{ $appId | quote }}
             - name: SORTYARD_GITHUB_APP_KEY_FILE

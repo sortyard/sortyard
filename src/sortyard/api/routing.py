@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import parse_qsl, unquote
 
@@ -37,6 +37,9 @@ class Answer:
     status: int
     body: Any = None
     content_type: str = JSON
+    # Whether the caller was let through: authenticated, permitted the operation and in the
+    # path's workspace. Telemetry reads a request's project only for such an answer.
+    authorized: bool = False
 
 
 def match(method: str, path: str) -> tuple[permissions.Operation, dict[str, str]] | None:
@@ -204,8 +207,13 @@ def _authorized(
         with conn.transaction():
             reply = handlers.HANDLERS[op.operation_id](request)
     except ApiError as error:
-        return problem(error)
-    return Answer(reply.status, reply.body, JSON)
+        # A handler's own refusal (a project outside the token's scope) is no admission: the
+        # request is labelled by no project, so its series do not say which project it was.
+        # Nor is any error of a project-confined token: it may have been raised (a malformed
+        # body, a failed validation) before the handler checked the token's project scope.
+        admitted = error.status not in (401, 403) and principal.project_id is None
+        return replace(problem(error), authorized=admitted)
+    return Answer(reply.status, reply.body, JSON, authorized=True)
 
 
 # The largest body an operation reads, where it is capped: the service refuses a longer one

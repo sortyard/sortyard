@@ -1782,3 +1782,42 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     assert "SORTYARD_SIGN_IN_IMAGE" not in env_of(
         container_of(off[("Deployment", "sy-sortyard-kernel")], "kernel")
     )
+
+
+def test_the_observability_export_is_wired_into_the_api_and_the_kernel(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The kernel serves its metrics only behind the scrape token, so by default it opens no
+    metrics port; the OTLP endpoint and the scrape token reach the API and the kernel when set
+    (SY-DEC-036 item 13)."""
+    docs = render(*kernel_values(tmp_path))
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    api = containers(component(docs, "Deployment", "api"))["api"]
+    assert "SORTYARD_METRICS_PORT" not in env_of(kernel) and "ports" not in kernel
+    for container in (kernel, api):
+        assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env_of(container)
+        assert "SORTYARD_METRICS_TOKEN" not in env_of(container)
+
+    docs = render(
+        *kernel_values(tmp_path), "--set", "observability.metricsToken.existingSecret=scrape"
+    )
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    assert env_of(kernel)["SORTYARD_METRICS_PORT"]["value"] == "9464"
+    assert {"name": "metrics", "containerPort": 9464} in kernel["ports"]
+
+    docs = render(
+        *kernel_values(tmp_path, metricsPort=0),
+        "--set",
+        "observability.otlpEndpoint=http://collector.obs:4318",
+        "--set",
+        "observability.metricsToken.existingSecret=scrape",
+    )
+    kernel = containers(component(docs, "Deployment", "kernel"))["kernel"]
+    api = containers(component(docs, "Deployment", "api"))["api"]
+    assert "SORTYARD_METRICS_PORT" not in env_of(kernel) and "ports" not in kernel
+    for container in (kernel, api):
+        env = env_of(container)
+        assert env["OTEL_EXPORTER_OTLP_ENDPOINT"]["value"] == "http://collector.obs:4318"
+        assert env["SORTYARD_METRICS_TOKEN"]["valueFrom"] == {
+            "secretKeyRef": {"name": "scrape", "key": "token"}
+        }

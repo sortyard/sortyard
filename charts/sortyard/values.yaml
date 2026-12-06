@@ -24,6 +24,20 @@ api:
     limits:
       memory: 256Mi
 
+# Metrics and traces of the API and the kernel (src/sortyard/telemetry.py).
+observability:
+  # The OTLP/HTTP collector both send their spans to (OTEL_EXPORTER_OTLP_ENDPOINT; the spans go
+  # to <endpoint>/v1/traces), e.g. http://otel-collector.observability:4318. Empty: no spans
+  # are sent.
+  otlpEndpoint: ""
+  # The bearer token a scrape of /metrics must carry, on the API and the kernel
+  # (SORTYARD_METRICS_TOKEN): the key `key` of an existing Secret in the release namespace.
+  # Empty: neither serves /metrics (their series name projects), and the kernel opens no
+  # metrics port.
+  metricsToken:
+    existingSecret: ""
+    key: token
+
 postgres:
   # true: the chart runs Postgres as a StatefulSet. false: point at an existing server
   # with postgres.external.* and postgres.auth.existingSecret.
@@ -202,6 +216,10 @@ kernel:
       scopes: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
+  # The port the kernel serves its Prometheus metrics on, at /metrics (SORTYARD_METRICS_PORT;
+  # the container port `metrics`), only behind observability.metricsToken: with no token Secret
+  # set, no port is opened. 0: no metrics are served.
+  metricsPort: 9464
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
   engineWaitSeconds: 300
   # The lane capability files, by file name without `.toml`: each value is the file's text

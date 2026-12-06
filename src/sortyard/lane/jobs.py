@@ -60,10 +60,12 @@ class JobsError(Exception):
 
 @dataclass(frozen=True)
 class JobStatus:
-    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`) and its result container's message."""
+    """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message and the
+    reason the cluster gave for the phase (`DeadlineExceeded`, say), when it gave one."""
 
     phase: str
     message: str = ""
+    reason: str = ""
 
 
 class Jobs(Protocol):
@@ -90,8 +92,19 @@ class Jobs(Protocol):
     def delete(self, name: str) -> None:
         """Delete the Job with its pods, brief and per-job secret."""
 
+    def delete_job(self, name: str) -> None:
+        """Delete the Job with its pods and brief, not its per-job secret (deleted already)."""
+
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        """The names of the Jobs `delete_earlier` deletes."""
+
+    def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
+        """The Jobs `delete_earlier` deletes, each with how its listing says it ended (None
+        while it runs, a decided failure as failed), from that one listing: a cleanup counts
+        a Job that ended unobserved from it before deleting the Job."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
@@ -101,11 +114,31 @@ class Jobs(Protocol):
         """Replace the token of the per-job secret, if the secret exists."""
 
 
-def _phase(job: Mapping[str, Any]) -> str:
+def job_phase(job: Mapping[str, Any]) -> tuple[str, str]:
+    """The phase of a Job manifest and the reason the cluster gave, from its conditions."""
     for condition in (job.get("status") or {}).get("conditions") or ():
         if condition.get("status") == "True" and condition.get("type") in ("Complete", "Failed"):
-            return SUCCEEDED if condition["type"] == "Complete" else FAILED
-    return RUNNING
+            phase = SUCCEEDED if condition["type"] == "Complete" else FAILED
+            return phase, str(condition.get("reason") or "")
+    return RUNNING, ""
+
+
+# Set (Kubernetes 1.31 and later) once a Job's outcome is decided, while its pods still end:
+# its Failed or Complete condition comes only after them.
+_DECIDED = {"FailureTarget": FAILED, "SuccessCriteriaMet": SUCCEEDED}
+
+
+def decided_phase(job: Mapping[str, Any]) -> tuple[str, str]:
+    """As `job_phase`, but a Job whose outcome is decided while its pods still end (its
+    `FailureTarget` or `SuccessCriteriaMet` condition) has that outcome already: what a
+    Job deleted in that window would have ended as."""
+    phase, reason = job_phase(job)
+    if phase != RUNNING:
+        return phase, reason
+    for condition in (job.get("status") or {}).get("conditions") or ():
+        if condition.get("status") == "True" and condition.get("type") in _DECIDED:
+            return _DECIDED[condition["type"]], str(condition.get("reason") or "")
+    return RUNNING, ""
 
 
 class KubeJobs:
@@ -194,7 +227,7 @@ class KubeJobs:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
         current = created or self.get(name)
-        if current is None or _phase(current) != RUNNING:
+        if current is None or job_phase(current)[0] != RUNNING:
             return created is not None  # ended (or gone again): nothing is put back
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
@@ -221,15 +254,15 @@ class KubeJobs:
         job = self.get(name)
         if job is None:
             return None
-        phase = _phase(job)
+        phase, reason = job_phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
         for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:
-                    return JobStatus(phase, str(terminated.get("message") or ""))
-        return JobStatus(phase)
+                    return JobStatus(phase, str(terminated.get("message") or ""), reason)
+        return JobStatus(phase, reason=reason)
 
     def _delete(self, path: str) -> None:
         self._call("DELETE", path, {"propagationPolicy": "Background"}, absent=404)
@@ -241,14 +274,32 @@ class KubeJobs:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
+        self.delete_job(name)
+
+    def delete_job(self, name: str) -> None:
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
+        for name in self.earlier(item, dispatch):
+            self.delete(name)
+
+    def earlier(self, item: str, dispatch: int) -> list[str]:
+        return [name for name, _ in self.earlier_listed(item, dispatch)]
+
+    def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
+        """The Jobs `delete_earlier` deletes, each with how it ended as the listing's own
+        conditions say (None while it runs): one listing, no further read. A Job whose failure
+        is decided while its pods still end is listed as failed: deleted now, it never gets
+        its Failed condition."""
+        listed: list[tuple[str, JobStatus | None]] = []
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                self.delete(job["metadata"]["name"])
+                phase, reason = decided_phase(job)
+                ended = None if phase == RUNNING else JobStatus(phase, reason=reason)
+                listed.append((str(job["metadata"]["name"]), ended))
+        return listed
 
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)

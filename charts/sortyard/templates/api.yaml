@@ -171,6 +171,7 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- include "sortyard.observability.env" . | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /readyz
