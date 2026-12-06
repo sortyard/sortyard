@@ -151,8 +151,46 @@
 # record incomplete: the next reviewing stay is a full review again. A review reads the commit
 # checking found green; when the branch has moved past it by the time the review ends, the
 # outcome is moved, and the item goes back to checking for the new head (no verdict is used).
+# Version 9 (SY-DEC-040, amended 2026-12-06: owner intent I112, "not crazy about all this
+# hard coded crap") is version 8 with every rule the workflow held in code written here as a
+# key, so a workspace or a project can change it in its own table (the definition registry):
+#
+#   review = { blocking = [..] }   on a state: its first verdict is the full review, every later
+#                                  stay a verify round the workflow judges; these finding kinds
+#                                  block a verify round (version 8: reviewing; security,
+#                                  data-loss). A verify round reports only what the commits
+#                                  since the last review introduced (SY-DEC-041, the worker's)
+#   probe = true                   at the limit the owner is asked once for a status before the
+#                                  default (version 8: checking)
+#   history = true                 the owner's call carries the item's rounds, as [history]
+#                                  says (version 8: fixing; built, fixed, no-change and stuck end
+#                                  a round, 20 kept, 1000 characters of what each said)
+#   progress = { unchanged-by = [..] }
+#                                  an outcome that would send the item here on work it was sent
+#                                  here with since its last decision (same head and finding), or
+#                                  on a head an unchanged-by outcome left unchanged, goes to the
+#                                  decision with the cause no-progress (version 8: fixing, with
+#                                  no-change; reviewing)
+#   slot = "release"               entering gives the lane slot back; work after it goes through
+#                                  the queue (version 8: a person's state, escalated)
+#   not-by-table = { outcomes = [..], causes = [..] }
+#                                  on the decision state: questions the table never answers
+#                                  itself; they get the on-repeat answer (version 8: stuck,
+#                                  no-progress)
+#   always-person = { causes = [..] }
+#                                  on the decision state: a person answers these, whatever
+#                                  answers first (version 8: no-progress)
+#
+# A table at version 9 without a key has no such rule: a project that leaves progress off
+# reviewing, say, has no no-progress stop there. The definition registry checks a table before
+# it is adopted (src/sortyard/definitions.py).
 # An item keeps the rules of the version it started on.
-version = 8
+version = 9
+
+[history]
+rounds = ["built", "fixed", "no-change", "stuck"]
+keep = 20
+said = 1000
 
 [reasons]
 queued = "Admitted with a complete spec and its links done; waiting for a lane slot."
@@ -193,6 +231,7 @@ next = { built = "checking", no-change = "decision", capacity = "waiting", unrun
 
 [states.checking]
 owner = "ci-adapter"
+probe = true
 limit = "10m"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
@@ -200,6 +239,8 @@ next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting"
 
 [states.reviewing]
 owner = "reviewer"
+review = { blocking = ["security", "data-loss"] }
+progress = {}
 limit = "30m"
 default = { retry = 2, then = "decision", action = "review-failed" }
 reason = "review-in-progress"
@@ -207,6 +248,8 @@ next = { approved = "merging", findings = "fixing", capacity = "waiting", moved 
 
 [states.fixing]
 owner = "executor"
+history = true
+progress = { unchanged-by = ["no-change"] }
 limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
 default = { to = "decision", action = "narrow-or-split" }
 reason = "fix-in-progress"
@@ -229,6 +272,8 @@ next = { closed = "preflight", operational = "checking" }
 [states.decision]
 decision = true
 owner = "decision-service"
+not-by-table = { outcomes = ["stuck"], causes = ["no-progress"] }
+always-person = { causes = ["no-progress"] }
 limit = "same-pass"
 default = { answer = "resume", reverse = "Send the item a decision request with a different answer.", on-repeat = "escalate" }
 reason = "decision-required"
@@ -236,6 +281,7 @@ next = { resume = "@origin", rebuild = "building", recheck = "checking", wait = 
 
 [states.escalated]
 owner = "person"
+slot = "release"
 limit = { by = "need", otherwise = "24h" }
 default = { to = "decision", action = "unanswered" }
 reason = "person-must-answer"
