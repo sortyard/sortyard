@@ -3,7 +3,7 @@
   "$id": "https://sortyard.ai/spec/console-catalog.schema.json",
   "title": "ConsoleCatalog",
   "description": "Sortyard's own A2UI v1.0 component catalog, the only catalog the console registers (SY-DEC-023). Every component is declared here and registered in console/src/catalog/registry.ts. Every model-written string is the Text type and is rendered only as a React text node (console/src/catalog/text.tsx): no markdown, no HTML. A URL is the Url type: a link only for http/https, anything else is shown as text. The A2UI basic catalog is never registered because its Text renders markdown.",
-  "x-sortyard-design-ref": "\u00a76",
+  "x-sortyard-design-ref": "§6",
   "x-sortyard-store": "config",
   "oneOf": [
     {
@@ -324,9 +324,9 @@
       ]
     },
     "RowRoute": {
-      "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment.",
+      "description": "A Table row-link route template: a Route view followed by any number of {name} placeholders, each filled from a row field (linkFields) as one percent-encoded path segment. `/items/{name}` is the item destination.",
       "type": "string",
-      "pattern": "^/(overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*$"
+      "pattern": "^/(?:(?:overview|settings)(/\\{[A-Za-z][A-Za-z0-9_]*\\})*|items/\\{[A-Za-z][A-Za-z0-9_]*\\})$"
     },
     "RouteValue": {
       "description": "The Link route: a known route template, or a data-model path. A path that resolves to anything else renders as text.",
@@ -341,11 +341,10 @@
     },
     "Timeline": {
       "type": "object",
-      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure.",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure. Or one line per element of a bound list: `rows` is a path to a list of objects and `entry` names the row fields (RowField) each line shows; its status is the row's `status` field when that is a status, else done when the line has ended and running when not. `events` (a path to another list) adds to the body of each line the elements whose `at` time falls in the line's [started_at, ended_at) window, each as its `text` fields joined by spaces.",
       "required": [
         "id",
-        "component",
-        "entries"
+        "component"
       ],
       "additionalProperties": false,
       "properties": {
@@ -448,8 +447,118 @@
               }
             }
           }
+        },
+        "rows": {
+          "$ref": "#/$defs/PathBinding"
+        },
+        "entry": {
+          "type": "object",
+          "required": [
+            "title"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "title": {
+              "$ref": "#/$defs/RowField"
+            },
+            "status": {
+              "$ref": "#/$defs/RowField"
+            },
+            "started_at": {
+              "$ref": "#/$defs/RowField"
+            },
+            "ended_at": {
+              "$ref": "#/$defs/RowField"
+            },
+            "body": {
+              "$ref": "#/$defs/RowField"
+            },
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "label"
+                ],
+                "additionalProperties": false,
+                "description": "A labelled value from the row field `field` (a Url when it is http/https), or the literal `value` when `field` is absent or not recorded in the row.",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "field": {
+                    "$ref": "#/$defs/RowField"
+                  },
+                  "value": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "events": {
+              "type": "object",
+              "required": [
+                "at",
+                "text"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "$ref": "#/$defs/RowField"
+                },
+                "text": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "$ref": "#/$defs/RowField"
+                  }
+                }
+              },
+              "description": "How a line shows the Timeline's `events`: their `at` field places them, their `text` fields are joined by spaces."
+            }
+          }
+        },
+        "events": {
+          "$ref": "#/$defs/PathBinding"
         }
-      }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "entries"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "rows"
+                ]
+              },
+              {
+                "required": [
+                  "entry"
+                ]
+              },
+              {
+                "required": [
+                  "events"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "rows",
+            "entry"
+          ],
+          "not": {
+            "required": [
+              "entries"
+            ]
+          }
+        }
+      ]
     },
     "Table": {
       "type": "object",
@@ -747,6 +856,11 @@
       "not": {
         "const": "__proto__"
       }
+    },
+    "RowField": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A row field: a key, or dot-separated keys into nested objects (detail.pull_request)."
     }
   },
   "examples": [

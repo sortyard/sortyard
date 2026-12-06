@@ -76,6 +76,20 @@ const Entry = z
   })
   .strict();
 
+// A Timeline bound to a list: each line's values are row fields (RowField: dotted keys).
+const RowField = z.string().min(1);
+const RowEntry = z
+  .object({
+    title: RowField,
+    status: RowField.optional(),
+    started_at: RowField.optional(),
+    ended_at: RowField.optional(),
+    body: RowField.optional(),
+    fields: z.array(z.object({ label: z.string(), field: RowField.optional(), value: z.string().optional() }).strict()).optional(),
+    events: z.object({ at: RowField, text: z.array(RowField).min(1) }).strict().optional(),
+  })
+  .strict();
+
 /** The full validators: every constraint of the schema, on the raw component as sent. */
 const VALID: Record<string, z.ZodTypeAny> = {
   Column: strict({ children: z.array(ChildId) }),
@@ -85,7 +99,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
-  Timeline: strict({ entries: z.array(Entry) }),
+  Timeline: z.union([strict({ entries: z.array(Entry) }), strict({ rows: path, entry: RowEntry, events: path.optional() })]),
   Chart: strict({
     kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
@@ -569,12 +583,60 @@ const ENTRY_BIND = z.object({
   body: Absent(Text),
 });
 
+// A row field's value: dotted keys into nested objects, own keys only; anything else is absent.
+function rowValue(row: unknown, field: unknown): unknown {
+  if (typeof field !== "string") return undefined;
+  let v: unknown = row;
+  for (const k of field.split(".")) {
+    if (typeof v !== "object" || v === null || Array.isArray(v) || !Object.hasOwn(v, k)) return undefined;
+    v = (v as Resolved)[k];
+  }
+  return v;
+}
+// A scalar as text; a list of scalars or objects (checks, findings) as compact JSON text.
+const shown = (v: unknown): string | null =>
+  v === undefined || v === null || v === "" ? null : typeof v === "object" ? JSON.stringify(v) : String(v);
+
+/** The entries of a list-bound Timeline: one per row, its events grouped by time into its body. */
+function rowEntries(rows: unknown, tpl: Resolved, events: unknown): Resolved[] {
+  if (!Array.isArray(rows)) return [];
+  const evs = Array.isArray(events) ? events : [];
+  const ev = asObject(tpl.events);
+  return rows.map((row) => {
+    const started = shown(rowValue(row, tpl.started_at));
+    const ended = shown(rowValue(row, tpl.ended_at));
+    const raw = shown(rowValue(row, tpl.status));
+    const status = raw !== null && STATUSES.includes(raw) ? raw : ended !== null ? "done" : "running";
+    const fields = (Array.isArray(tpl.fields) ? tpl.fields : []).map(asObject).map((f) => ({
+      label: f.label,
+      value: shown(rowValue(row, f.field)) ?? (typeof f.value === "string" ? f.value : null),
+    }));
+    const lines: string[] = [];
+    const from = started === null ? NaN : Date.parse(started);
+    const to = ended === null ? Infinity : Date.parse(ended);
+    for (const e of evs) {
+      const at = Date.parse(shown(rowValue(e, ev.at)) ?? "");
+      if (Number.isNaN(at) || Number.isNaN(from) || at < from || !(at < to)) continue;
+      lines.push((Array.isArray(ev.text) ? ev.text : []).map((t) => shown(rowValue(e, t)) ?? "").join(" ").trim());
+    }
+    const own = shown(rowValue(row, tpl.body));
+    const body = [own, ...lines].filter((l) => l !== null && l !== "").join("\n");
+    return { title: shown(rowValue(row, tpl.title)) ?? "", status, started_at: started, ended_at: ended, fields, body: body || null };
+  });
+}
+
 export const Timeline = define(
   "Timeline",
   // Entries are checked against the schema in isValidComponent; binding never rejects.
-  { entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional() },
+  {
+    entries: z.array(ENTRY_BIND.catch({} as never)).catch([]).optional(),
+    rows: z.union([z.array(z.unknown()), path]).catch([]).optional(),
+    entry: z.unknown().optional(),
+    events: z.union([z.array(z.unknown()), path]).catch([]).optional(),
+  },
   (p) => {
-    const entries = Array.isArray(p.entries) ? p.entries.map(asObject) : [];
+    const tpl = asObject(p.entry);
+    const entries = p.rows !== undefined ? rowEntries(p.rows, tpl, p.events) : Array.isArray(p.entries) ? p.entries.map(asObject) : [];
     if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
     return (
       <Trace>
