@@ -103,12 +103,22 @@ def _stay(totals: list[list[int]]) -> list[int]:
     return stay
 
 
+def _msg(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The `msg` of an earlier-shape Codex event: an object holding only its submission `id`
+    and a `msg` object whose `type` is a string. A JSON log line with an object-valued `msg`
+    and fields of its own (a level, a time) is no Codex event: None."""
+    msg = event.get("msg")
+    if not set(event) <= {"id", "msg"} or not isinstance(msg, dict):
+        return None
+    return msg if isinstance(msg.get("type"), str) else None
+
+
 def _lagged(events: list[dict[str, Any]]) -> bool:
     """Whether Codex warned that it dropped events (an `error` event or `error` item whose
     message says its event stream lagged, or such a notice in the earlier shape's `msg`
     envelope): a turn's events may be missing."""
     for event in events:
-        item, error, msg = event.get("item"), event.get("error"), event.get("msg")
+        item, error, msg = event.get("item"), event.get("error"), _msg(event)
         said = [  # notices, never an agent's own message (which may say "lagged" itself)
             event.get("message") if event.get("type") in NOTICES else None,
             item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
@@ -125,7 +135,7 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
     or a notice that the request "was routed to" or "rerouted" to a fallback model): some
     tokens are then another model's than the one named, priced at neither alone."""
     for event in events:
-        item, error, msg = event.get("item"), event.get("error"), event.get("msg")
+        item, error, msg = event.get("item"), event.get("error"), _msg(event)
         kinds = [
             event.get("type"),
             item.get("type") if isinstance(item, dict) else None,
@@ -248,7 +258,8 @@ class CodexParser:
                 "Codex can drop a usage update from its exec --json stream without a warning: "
                 "the last usage seen may be short of the stay's"
             )
-        msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
+        legacy = [e for e in events if _msg(e) is not None]  # a log's own `msg` object is none
+        msgs = [e["msg"] for e in legacy]
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
             return None
@@ -270,7 +281,7 @@ class CodexParser:
             raise UsageUnreadable(
                 "the task never completed: its last token count is not the stay's total"
             )
-        first = next(e for e in events if isinstance(e.get("msg"), dict))
+        first = legacy[0]
         if msgs[0].get("type") != "task_started" or first.get("id") != "0":
             # The worker keeps only the end of a long output: a stream not opening with its
             # first task's start (the first submission's, id "0") was cut, its first count
@@ -280,10 +291,8 @@ class CodexParser:
         own = False  # whether the open task gave a measured token count of its own
         last: list[int] = []  # the last measured running total a task gave
         task: Any = None  # the submission id of the open task's start
-        for event in events:
-            msg = event.get("msg")
-            if not isinstance(msg, dict):
-                continue
+        for event in legacy:
+            msg = event["msg"]
             kind = msg.get("type")
             if kind in ("task_started", "task_complete", "token_count") and not _named(event):
                 # An empty, missing or non-string submission id names no submission: nothing

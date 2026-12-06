@@ -1665,7 +1665,78 @@ def test_claude_init_model_names_the_record_over_a_side_model_with_more_output()
     got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
     assert got is not None and got.model == "claude-sonnet-4-5"
     alone = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
-    assert alone is not None and alone.model == "claude-haiku-4-5"  # no init: most output
+    # No init: `usage` counts the main model, and Sonnet's counts alone are `usage`'s.
+    assert alone is not None and alone.model == "claude-sonnet-4-5"
+    tied = {**result, "usage": {"input_tokens": 1, "output_tokens": 1}}
+    tied["modelUsage"] = {  # no model's counts are `usage`'s alone: by output, as before
+        "claude-sonnet-4-5": {"inputTokens": 1, "outputTokens": 1},
+        "claude-haiku-4-5": {"inputTokens": 1, "outputTokens": 2},
+    }
+    tied["usage"] = {"input_tokens": 1}  # a partial usage: neither model's counts alone
+    either = ClaudeCodeParser().parse("claude", json.dumps(tied), 0)
+    assert either is not None and either.model == "claude-haiku-4-5"
+
+
+def test_claude_without_init_the_model_with_usages_counts_names_the_record() -> None:
+    """A single result, no init event: `usage` counts the main model, so the one model whose
+    counts are all `usage`'s names the record, though a side model wrote more output."""
+    result = {
+        **RESULT,
+        "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 3},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3},
+            "claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 900},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    assert (got.input_tokens, got.output_tokens) == (55, 907)
+
+
+@pytest.mark.parametrize("mode", ["review", "fix"])
+def test_a_claude_error_result_gives_no_verdict(mode: str) -> None:
+    """A Claude result marked `is_error` (exit status 0 all the same) is no completed review:
+    the approval its `result` holds is no verdict. A fix's stuck line in one is still read."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    stuck = '{"outcome":"stuck","reason":"why"}'
+    said = approve if mode == "review" else stuck
+    error = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": said}
+    for result in (error, {**error, "subtype": "success"}):
+        output = json.dumps(result)
+        if mode == "review":
+            assert worker._answered(output) == ""
+            with pytest.raises(worker.WorkerError):
+                worker._verdict(worker._answered(output), HEAD)
+        else:
+            assert worker._stuck(worker._answered(output, verdict=False)) == "why"
+
+
+def test_a_codex_cleanup_log_with_a_msg_object_drops_no_earlier_shape_usage() -> None:
+    """A structured cleanup log with an object `msg` of its own (a level, a time) after the
+    earlier-shape events is no Codex event: the stay's usage is still read."""
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1)]
+    stream += [{"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}}]
+    want = CodexParser().parse("codex", _legacy(stream), 0)
+    assert want is not None
+    for log in (
+        {"level": "info", "msg": {"type": "task_started", "text": "cleanup"}},
+        {"level": "info", "msg": {"type": "token_count", "info": None}},
+        {"level": "info", "msg": {"event": "cleanup"}},
+    ):
+        assert CodexParser().parse("codex", _legacy([*stream, log]), 0) == want
+        assert CodexParser().parse("codex", _legacy([log, *stream]), 0) == want
+
+
+@pytest.mark.parametrize("amount", ["1E-9001", "1E+9001", "1." + "1" * 9001])
+def test_an_extension_parsers_charge_no_total_keeps_exactly_is_unreadable(amount: str) -> None:
+    """Any parser's reported cost (an extension's, not read by the built-in parsers' reader)
+    whose digits reach past what a total keeps exactly is unreadable, not rounded away."""
+    with pytest.raises(UsageUnreadable):
+        ParsedUsage(
+            provider="x", model="m", input_tokens=1, output_tokens=1, cache_read_tokens=0,
+            cache_write_tokens=0, wall_seconds=None, reported_cost=Money(Decimal(amount), "USD"),
+            billing="api",
+        )  # fmt: skip
 
 
 @pytest.mark.parametrize("partial", [False, True])

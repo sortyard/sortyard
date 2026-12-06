@@ -460,6 +460,7 @@ class ClaudeCodeParser:
         named = _by_model(result)
         init = _same_model(_init_model(read[:last]), named)
         sole: str | None = None
+        aggregate: dict[str, int] = {}  # `usage`'s counts, when it gives them all
         partial = isinstance(usage, dict) and not (
             "input_tokens" in usage and "output_tokens" in usage
         )
@@ -470,7 +471,8 @@ class ClaudeCodeParser:
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
             found = _with_partial(named, usage, init)
         else:
-            found, sole = _with_usage(named, _counts(usage), init)
+            aggregate = _counts(usage)
+            found, sole = _with_usage(named, aggregate, init)
         models = tuple(sorted(found, key=lambda each: -each.output_tokens))
         model: str | None
         if models:
@@ -478,7 +480,19 @@ class ClaudeCodeParser:
             # The stream's init event names the session's main model; when it is one of the
             # models, it is the stay's, whatever a side model's output count.
             names = [m.model for m in models]
-            model = init if init in names else models[0].model
+            # Without it, `usage` counts the main model: the one model whose counts are all
+            # `usage`'s is the stay's, not the one with the most output (a side model's).
+            main = [
+                m.model
+                for m in models
+                if aggregate and all(getattr(m, mine) == n for mine, n in aggregate.items())
+            ]
+            if init in names:
+                model = init
+            elif len(main) == 1:
+                model = main[0]
+            else:
+                model = models[0].model
         else:
             assert isinstance(usage, dict)
             counts = _aggregate(usage)  # `usage` is the stay's: the one model's, or unnamed

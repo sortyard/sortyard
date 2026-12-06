@@ -110,6 +110,13 @@ class ParsedUsage:
             self.reported_cost.amount.is_finite() and self.reported_cost.amount >= 0
         ):
             raise UsageUnreadable(f"reported cost {self.reported_cost.amount} is not an amount")
+        amount = self.reported_cost.amount if self.reported_cost is not None else Decimal(0)
+        # Any parser's amount (an extension's too, not only one read by `_json.money`): digits
+        # past these no total keeps exactly, so a sum would round the charge away.
+        if amount and amount.adjusted() > LARGEST_EXPONENT:
+            raise UsageUnreadable(f"reported cost {amount} has digits past 1e{LARGEST_EXPONENT}")
+        if amount and exponent(amount) < SMALLEST_EXPONENT:
+            raise UsageUnreadable(f"reported cost {amount} has digits past 1e{SMALLEST_EXPONENT}")
 
 
 class UsageParser(Protocol):
