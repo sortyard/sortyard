@@ -3283,3 +3283,37 @@ def test_a_codex_error_item_started_or_updated_hides_no_stuck_answer() -> None:
         error = {"type": kind, "item": {"type": "error", "message": "stream lagged"}}
         output = "\n".join(json.dumps(event) for event in [*turn, error])
         assert worker._stuck(worker._answered(output, verdict=False)) == "needs a person"
+
+
+def test_a_fix_with_a_verdict_keyed_log_after_a_later_claude_session_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup log with a `verdict` key after a later Claude session that gave no result is a
+    log line in a fix's output: it hides not that session, so the fix never reaches git."""
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise worker.WorkerError("git reached")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    result = json.dumps({**RESULT, "session_id": "s1", "result": "done"})
+    later = json.dumps({"type": "system", "subtype": "init", "session_id": "s2", "model": "m"})
+    log = json.dumps({"verdict": "approve", "msg": "cleanup"})
+    assert worker._claude_unfinished("\n".join([result, later, log]))
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    work, state = _sealed_stay(tmp_path, "0", "\n".join([result, later, log]))
+    reason = worker.push(brief, work, state)["reason"]
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+
+
+def test_an_earlier_shape_repeated_total_with_another_last_usage_is_unreadable() -> None:
+    """A count repeating the running total while its last usage is not the count's before is
+    no repeat: the request it measured is in no total, so the stay is unreadable."""
+    start = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete"}}
+    other = _legacy_total(1)
+    other["msg"]["info"]["last_token_usage"] = {**ONE_REQUEST, "output_tokens": 9}
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy([start, _legacy_total(1), other, done]), 0)
+    same = [start, _legacy_total(1), _legacy_total(1), done]
+    assert CodexParser().parse("codex", _legacy(same), 0) is not None

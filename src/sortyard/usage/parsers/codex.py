@@ -347,6 +347,7 @@ class CodexParser:
         own = False  # whether the open task gave a measured token count of its own
         last: list[int] = []  # the last measured running total a task gave
         task: Any = None  # the submission id of the open task's start
+        prior: Any = None  # the last usage the last measured count gave
         for event in legacy:
             msg = event["msg"]
             kind = msg.get("type")
@@ -397,14 +398,23 @@ class CodexParser:
                         "a token count of another submission than the open task's: the task "
                         "gave no token count of its own"
                     )
+                own_last = found.get("last_token_usage") if isinstance(found, dict) else None
                 if open_task and total == last:
                     # The running total unmoved: a repeat of the count before (Codex repeats a
-                    # count, its `last_token_usage` too), no measurement of this task's own.
+                    # count, its `last_token_usage` too), no measurement of this task's own. One
+                    # whose last usage is not the count's before is no repeat: a request it
+                    # measured is not in the total, or the two contradict. Unreadable.
+                    if isinstance(own_last, dict) and (
+                        not isinstance(prior, dict) or _counts(own_last) != _counts(prior)
+                    ):
+                        raise UsageUnreadable(
+                            "a token count repeats the running total with another last usage: "
+                            "the two contradict"
+                        )
                     continue
                 if open_task:
-                    own_last = found.get("last_token_usage") if isinstance(found, dict) else None
                     _covered(total, last, own_last)
-                    own, last = True, total
+                    own, last, prior = True, total, own_last
                 elif total != last:
                     # A count outside every task that moves the running total: its tokens are
                     # no task's, and taking them (or not) changes the stay's.

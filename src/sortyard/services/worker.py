@@ -1124,7 +1124,7 @@ def _trailer(event: object) -> bool:
     )
 
 
-def _events(answer: str, verdict: bool) -> list[str]:
+def _events(answer: str, verdict: bool, sessions: bool | None = None) -> list[str]:
     """The non-blank lines of what the command printed, without the Codex events that end it
     and carry no answer (`_trailer`): a warning that its stream lagged written after its final
     `turn.completed`, an earlier-shape token count repeated after its `task_complete` - and
@@ -1140,7 +1140,11 @@ def _events(answer: str, verdict: bool) -> list[str]:
     Only the answer of the round's own shape is one (`verdict`: a review's verdict, else a
     fix's stuck line): an object of the other shape is a log line, trimmed, and ends no scan.
     The lines as they are when no Codex event, Claude result or answer of the agent's own is
-    left."""
+    left. A Claude session's own event ends the scan for a review (`sessions`, by default
+    `verdict`); a fix's scan for an unfinished session (`_claude_unfinished`) ends there too,
+    its answer still of the fix's shape (an object with a `verdict` key is a log line there)."""
+    if sessions is None:
+        sessions = verdict
     lines = [line for line in answer.split("\n") if line.strip()]
     for end in range(len(lines), 0, -1):
         try:
@@ -1151,9 +1155,9 @@ def _events(answer: str, verdict: bool) -> list[str]:
             return lines[:end]  # the fix's own stuck line, standalone: the last line read
         if verdict and _verdict_object(event):
             return lines  # the review's own verdict: last only when nothing follows it
-        if verdict and _claude_telemetry(event, lines[: end - 1]):
+        if sessions and _claude_telemetry(event, lines[: end - 1]):
             continue  # the result's own session's telemetry after it: no answer, no boundary
-        if verdict and _claude_session_event(event):
+        if sessions and _claude_session_event(event):
             # A Claude session's own event (a later session's init, its messages) after an
             # earlier result: that session never gave its result, so the earlier one is not
             # the review's answer. The scan ends here, on no result (`_answered`: no verdict).
@@ -1377,9 +1381,11 @@ def _codex_stream(answer: str) -> bool:
 
 def _claude_unfinished(answer: str) -> bool:
     """Whether the command's output ends (after the lines that carry no answer, read as a
-    review's are: `_events`) with a Claude session's own event after its last result, or with
-    no result at all: that session gave no result, so its answer is not in the output."""
-    lines = _events(answer, verdict=True)
+    fix's are but ending at a Claude session's own event: `_events`) with a Claude session's
+    own event after its last result, or with no result at all: that session gave no result,
+    so its answer is not in the output. A review-shaped object (a cleanup log with a `verdict`
+    key) is a log line, ending no scan."""
+    lines = _events(answer, verdict=False, sessions=True)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
