@@ -358,6 +358,7 @@ class CodexParser:
         task: Any = None  # the submission id of the open task's start
         prior: Any = None  # the last usage the last measured count gave
         shut = False  # whether the session shut down (`shutdown_complete`)
+        used: set[Any] = set()  # the submission ids the tasks started with
         for event in legacy:
             msg = event["msg"]
             kind = msg.get("type")
@@ -402,6 +403,14 @@ class CodexParser:
                 )
             if kind == "task_started":
                 task = event.get("id")
+                if task in used:
+                    # A start reusing a submission id a task already started with: a later
+                    # count or completion with that id ties to neither task alone.
+                    raise UsageUnreadable(
+                        "a task started with a submission id already used: its counts cannot "
+                        "be placed in one task"
+                    )
+                used.add(task)
                 if open_task:
                     # A task that never completed before the next started: its tokens may
                     # be short in its counts, and a later total does not place them.

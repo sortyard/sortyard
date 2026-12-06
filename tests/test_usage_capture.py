@@ -3671,3 +3671,73 @@ def test_a_codex_warning_that_a_replica_lagged_leaves_the_verdict() -> None:
     warning = {"id": "0", "msg": {"type": "warning", "message": "read replica lagged by 3s"}}
     assert worker._answered(_legacy([started, done, warning])) == approve
     assert not worker._legacy_unfinished(_legacy([started, done, warning]))
+
+
+def test_an_abort_naming_another_submission_ties_no_later_completion() -> None:
+    """Task 0 open, an abort naming submission 1, then task 1 started and completed: what was
+    aborted is not the open task, so the history is untied and gives no verdict. The open
+    task's own abort still leaves a later task's completion its verdict."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    start = [{"id": str(n), "msg": {"type": "task_started"}} for n in range(2)]
+    abort = [
+        {"id": str(n), "msg": {"type": "turn_aborted", "reason": "interrupted"}} for n in range(2)
+    ]
+    done = {"id": "1", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    wrong = _legacy([start[0], abort[1], start[1], done])
+    assert worker._answered(wrong) == ""
+    assert worker._legacy_unfinished(wrong)
+    assert worker._answered(_legacy([abort[0], start[1], done])) == ""
+    assert worker._answered(_legacy([start[0], abort[0], start[1], done])) == approve
+
+
+def test_a_current_format_turn_inside_an_earlier_shape_task_is_no_verdict() -> None:
+    """A current-format turn between the task's start and its completion: that turn is no
+    earlier-shape task's, so the completion is not proven the started task's answer."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    start = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    turn: list[dict[str, Any]] = [
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 1}},
+    ]
+    mixed = _legacy([start, *turn, done])
+    assert worker._answered(mixed) == ""
+    assert worker._legacy_unfinished(mixed)
+    assert worker._answered(_legacy([start, done])) == approve
+
+
+def test_an_earlier_shape_task_reusing_a_submission_id_is_unreadable() -> None:
+    """A second task started with submission id 0 again: a later count with that id ties to
+    neither task alone, so the stay's usage is unreadable rather than inflated."""
+    start = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete"}}
+    once = _legacy([start, _legacy_total(1), done])
+    assert CodexParser().parse("codex", once, 0) is not None
+    again = _legacy([start, _legacy_total(1), done, start, _legacy_total(2, "0"), done])
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", again, 0)
+
+
+def test_an_extension_fix_ending_in_a_plain_turn_completed_log_is_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An extension agent's fix whose output ends with a log typed `turn.completed` (no usage,
+    or a provider other than Codex selected) is no Codex stream: it reaches git."""
+    monkeypatch.setattr(worker, "git", lambda *a, **k: (_ for _ in ()).throw(
+        worker.WorkerError("git reached")))  # fmt: skip
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    log = '{"type":"turn.completed"}'
+    assert not worker._codex_stream("done\n" + log)
+    used = '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+    for name, provider, output, pushed in [
+        ("a", None, "done\n" + log, True),
+        ("b", "extension", "done\n" + used, True),
+        ("c", "codex", "done\n" + used, False),
+    ]:
+        (tmp_path / name).mkdir()
+        work, state = _sealed_stay(tmp_path / name, "0", output)
+        brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+        if provider:
+            brief["provider"] = provider
+        reason = str(worker.push(brief, work, state)["reason"])
+        assert (reason == "WorkerError: git reached") is pushed, reason

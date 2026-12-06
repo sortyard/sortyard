@@ -999,6 +999,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         codex_fix = (
             mode == "fix"
             and "history" in brief
+            and _maybe_codex(brief)
             and (_codex_stream(answer) or _legacy_unfinished(answer, clipped))
         )
         if codex_fix and not stopped and not _stuck(said):
@@ -1032,6 +1033,21 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
         result = {"outcome": FAILED, "reason": _reason(error)}
     return _with_usage(result, brief, status, answer, seconds, clipped)
+
+
+def _maybe_codex(brief: Mapping[str, Any]) -> bool:
+    """Whether the agent the brief runs may be Codex: its provider (or, with none, the CLI its
+    `agents` command runs, when a parser is named so) is `codex`, or nothing names one. Another
+    agent's output (an extension's log line typed `turn.completed`, say) is no Codex stream."""
+    provider, agents = brief.get("provider"), brief.get("agent")
+    if not provider and isinstance(agents, list):
+        from sortyard.usage.discovery import named_by
+
+        try:
+            provider = named_by([str(part) for part in agents])
+        except Exception:  # malformed entry points name nothing: it may be Codex
+            provider = None
+    return not isinstance(provider, str) or not provider or provider == "codex"
 
 
 def _reason(error: BaseException) -> str:
@@ -1351,7 +1367,16 @@ def _own_completion(lines: Sequence[str]) -> bool:
         elif kind == "shutdown_complete":
             task, shut = None, True  # the session ended: a completion after it is no answer
         elif kind == "turn_aborted":
+            if task is None or event.get("id") != task:
+                # An abort naming another submission (or none, or with no task open) leaves
+                # the open task's history untied: what it aborted is not the open task.
+                broken = True
             task = None  # the open task was aborted: a later completion is no answer of its
+        elif _exec_event(event):
+            # A current-format event within the session (a turn started, completed or
+            # failed): its turn is no earlier-shape task's, so no completion after it is
+            # proven the started task's own answer.
+            broken = True
         elif kind == "task_started":
             started = event.get("id")
             if (
@@ -1439,6 +1464,10 @@ def _codex_stream(answer: str) -> bool:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
         return False
+    if isinstance(last, Mapping) and last.get("type") == "turn.completed":
+        # Codex's own completion always carries its turn's usage: a plain log line typed
+        # `turn.completed` (another agent's, say) is no event of Codex's.
+        return isinstance(last.get("usage"), Mapping)
     return _exec_event(last)
 
 
