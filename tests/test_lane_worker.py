@@ -45,6 +45,8 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
+    MIN_RUN,
+    PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -55,6 +57,7 @@ from sortyard.lane.worker import (
     Work,
     WorkerConfig,
     _kept,
+    agent_seconds,
     capacity_back,
     item_label,
     job_name,
@@ -285,9 +288,10 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_launched_for() -> (
     None
 ):
-    """the brief and the agent container carry the limit of the stay the Job was launched for:
-    the same figure as the Job's deadline, on every tier, and the configured deadline when the
-    call names no limit."""
+    """the brief carries the limit of the stay the Job was launched for: the same figure as the
+    Job's deadline, on every tier, and the configured deadline when the call names no limit.
+    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-037), so that what it committed when
+    it is stopped is pushed before the Job's deadline ends the pod."""
     with world(WorkerConfig(agents=AGENTS, deadline=5400)) as w:
         launcher = w.launcher()
         launched = {
@@ -310,11 +314,17 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
             told = {v["name"]: v.get("value") for v in agent["env"]}
             assert job["spec"]["activeDeadlineSeconds"] == seconds, item
             assert brief["limit_seconds"] == seconds, item
-            assert told[LIMIT_ENV] == str(seconds), item
-            assert str(seconds) in brief["text"] and LIMIT_ENV in brief["text"]
+            given = seconds - PUSH_MARGIN
+            assert brief["agent_seconds"] == given == agent_seconds(seconds), item
+            assert told[LIMIT_ENV] == str(given), item
+            assert str(given) in brief["text"] and LIMIT_ENV in brief["text"]
+            # Only a build or a fix is told its commits are pushed: a review changes nothing.
+            assert ("next build continues" in brief["text"]) == (_state != "reviewing"), item
             # Only the agent is told: clone and push are bounded by the Job alone.
             assert LIMIT_ENV not in {v["name"] for v in clone["env"] + push["env"]}
         assert w.cluster.unstartable(job_name(TENANT, "ONE-HOUR", 2)) == []
+    # A deadline too short for the margin gives the agent half of it, and never nothing.
+    assert [agent_seconds(d) for d in (600, 400, 1, 2)] == [300, 200, 1, 1]
 
 
 def test_a_job_that_ends_unobserved_leaves_nothing_once_the_next_dispatch_launches() -> None:
@@ -1470,6 +1480,26 @@ def _slot_of(w: World, name: str) -> str:
 
 def _iso(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).isoformat()
+
+
+@requires_postgres
+def test_no_failover_job_is_launched_with_too_little_of_the_stay_left(capacity_db: Any) -> None:
+    """With under MIN_RUN seconds of the stay left, the dispatch is not handed to the next
+    credential: its agent would have no time to work and push in (SY-DEC-037). The capacity
+    outcome stands, and the item waits as it would with no other credential."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        w.now += 3600 - MIN_RUN + 1
+        reply = w.launcher().observe(stay)
+        assert reply is not None and reply["outcome"] == "capacity"
+        assert ("job", f"{first}-f1") not in w.cluster.objects
 
 
 @requires_postgres

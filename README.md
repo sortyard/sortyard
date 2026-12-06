@@ -451,13 +451,20 @@ credential of those kinds is out of quota, until the first one is back. Writing 
 again ends that wait at once. Settings › API keys shows which keys are out of quota and until
 when. With no credential stored, Jobs run on the lane secrets as before.
 
-The agent is told how long it has. `SORTYARD_LIMIT_SECONDS` in its environment (and
-`limit_seconds` in the brief) is the Job's deadline in seconds: the limit of the stay the Job
-was launched for (a longer tier gives a longer figure), or the configured deadline
-(`kernel.worker.deadlineSeconds`, default 7200) when the stay has none. It counts from the
-start of the Job, the clone before the agent and the push after it included. An agent that
-commits its work and exits before then has that work pushed and reported as usual; one that
-ignores the figure is stopped with the Job, and nothing it did is pushed.
+The agent is told how long it has. The Job's deadline (`limit_seconds` in the brief) is the
+limit of the stay the Job was launched for (a longer tier gives a longer figure), or the
+configured deadline (`kernel.worker.deadlineSeconds`, default 7200) when the stay has none.
+The agent is given 5 minutes less (half the deadline, when that is shorter):
+`SORTYARD_LIMIT_SECONDS` in its environment, `agent_seconds` in the brief. An agent that
+commits its work and exits before then has that work pushed and reported as usual. One still
+running then is stopped (SIGTERM, then up to a minute to commit what it has and exit, then
+SIGKILL; the seconds count from the clone's start),
+and an agent that stops itself at its limit exits 124 (as `timeout` does). Exit 124, then or
+when told to stop, says its work is committed and its own checks passed: only then is what it
+committed pushed to the work branch before the Job's deadline (any other exit, or SIGKILL,
+pushes nothing), and the Job reports a failed result naming the pushed head: the stay's limit and default apply as before. The item's next
+build starts from that branch instead of the base, and is told it is continuing earlier work;
+a build that then adds nothing reports that work as built (DECISIONS.md SY-DEC-037).
 
 An agent whose model account is out of capacity says so, and the item waits for the account
 instead of failing (SORTYARD-258, SY-V3-MODEL-CAPACITY-WAIT): it exits 75 (EX_TEMPFAIL) with
