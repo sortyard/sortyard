@@ -61,12 +61,23 @@ export function routeFromHash(): Route {
 // A path with a fragment (`/console/#/v/...`) keeps the query before its fragment.
 function clearRoute(path?: string, screen?: string) {
   const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
-  const [base, fragment] = (path ?? root).split(/#(.*)/s, 2);
-  history.pushState(screen === undefined ? null : { screen }, "", base + window.location.search + (fragment === undefined ? "" : `#${fragment}`));
+  history.pushState(screen === undefined ? null : { screen }, "", withQuery(path ?? root));
 }
 // A segment the API refuses in a /console/ path once decoded (api.py console_file).
 export const refusedInPath = (segment: string) =>
   /[%\\\0]/.test(segment) || segment.split("/").includes("..");
+// The URL of a view with its route parameters: a path (`/console/v/<view>/<param>...`) unless the
+// API would refuse that path once decoded, then the fragment route (`/console/#/v/...`), which the
+// API never sees, so reloading or sharing it opens the same view.
+export function viewUrl(viewId: string, params: string[]): string {
+  const tail = ["v", viewId, ...params].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  return [viewId, ...params].some(refusedInPath) ? `/console/#/${tail}` : `/console/${tail}`;
+}
+// A console URL with the page's query kept before its fragment (`/console/?q#/v/...`).
+export function withQuery(url: string): string {
+  const [base, fragment] = url.split(/#(.*)/s, 2);
+  return base + window.location.search + (fragment === undefined ? "" : `#${fragment}`);
+}
 // An item destination belongs to the Overview in the navigation.
 const viewOf = (r: Route) =>
   r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
@@ -180,8 +191,7 @@ export function Shell({
   // which the API never sees, so reloading or sharing it opens the same board.
   const boardPath = (id: string) => {
     const board = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id ?? "board";
-    const tail = ["v", board, id].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
-    return [board, id].some(refusedInPath) ? `/console/#/${tail}` : `/console/${tail}`;
+    return viewUrl(board, [id]);
   };
 
   // Leaving a view that reads one project (its board) for the Overview, as the navigation does.
@@ -225,7 +235,7 @@ export function Shell({
     const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
     const known: Record<string, string> = project ? { project_id: project } : {};
     if (!names.every((n) => Object.hasOwn(known, n))) return null;
-    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+    return viewUrl(v.id, names.map((n) => known[n]));
   };
   // The project the open view reads (its route's project_id), else undefined. The picker follows
   // it, so Back and Forward between two boards never leave the picker naming the other project.
@@ -255,7 +265,7 @@ export function Shell({
     const kept = sessionStorage.getItem(PROJECT_KEY);
     if (!kept || r.bad || r.path !== "" || r.screen !== undefined) return;
     homeRestoredRef.current = kept;
-    history.replaceState(null, "", boardPath(kept) + window.location.search);
+    history.replaceState(null, "", withQuery(boardPath(kept)));
     setRoute(routeFromHash());
   }, [viewsSettled]);
 

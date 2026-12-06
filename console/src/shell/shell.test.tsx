@@ -125,6 +125,44 @@ test("a project id the API refuses in a path opens its board as the fragment rou
   expect(sessionStorage.getItem("sortyard.project")).toBe("team/../project");
 });
 
+function mockRefusedProject() {
+  const board = { id: "board", title: "Board", builtin: true, spec: { route: "/board/{project_id}", messages: [], bindings: [] } };
+  const fn = vi.fn(async (url: string) => {
+    if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+    if (url.endsWith("/item-projects"))
+      return new Response(JSON.stringify({ items: [{ project_id: "team/../project", counts: {} }] }), { status: 200 });
+    if (url.endsWith("/views")) return new Response(JSON.stringify({ items: [board] }), { status: 200 });
+    return new Response("{}", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
+test("the remembered board of a refused-in-path project keeps the query before its fragment", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  sessionStorage.setItem("sortyard.project", "team/../project");
+  history.replaceState(null, "", "/console/?source=link");
+  mockRefusedProject();
+  render(<App />);
+  await waitFor(() => expect(window.location.hash).toBe("#/v/board/team%2F..%2Fproject"));
+  expect(window.location.pathname).toBe("/console/");
+  expect(window.location.search).toBe("?source=link");
+  expect(sessionStorage.getItem("sortyard.project")).toBe("team/../project");
+  expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("team/../project");
+});
+
+test("the sidebar Board of a refused-in-path project is the fragment route", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  mockRefusedProject();
+  render(<App />);
+  await screen.findByText("team/../project");
+  fireEvent.change(screen.getByLabelText("Project"), { target: { value: "team/../project" } });
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Board" }));
+  expect(window.location.pathname).toBe("/console/");
+  expect(window.location.hash).toBe("#/v/board/team%2F..%2Fproject");
+});
+
 test("returning to the console root with a project picked opens its board", async () => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   sessionStorage.setItem("sortyard.project", "p1");

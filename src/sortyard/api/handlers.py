@@ -72,6 +72,9 @@ class Request:
     #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
     #: service runs without one.
     credentials: CredentialAccess | None = None
+    #: The query parameters given with an empty value (`?project_id=`), which `query` leaves out:
+    #: a handler for which an empty filter differs from no filter tells the two apart here.
+    blank_query: frozenset[str] = frozenset()
 
     @property
     def actor(self) -> Doc:
@@ -1261,6 +1264,9 @@ def list_item_projects(req: Request) -> Reply:
     console page about one project reads its counts so), listed with zero counts when it has no
     items."""
     only = req.principal.project_id
+    if "project_id" in req.blank_query and "project_id" not in req.query:
+        # An empty filter names no project; read as omitted it would count every project.
+        raise ApiError(400, "Bad Request", "project_id is empty", "malformed")
     asked = req.query.get("project_id")
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(

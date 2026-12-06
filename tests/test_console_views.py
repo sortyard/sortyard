@@ -139,3 +139,7 @@ def test_the_project_counts_read_keeps_only_the_asked_project(api: Api) -> None:
     # A project-confined token asking for another project sees none.
     confined = api.ws("GET", "/item-projects?project_id=proj-b", "grooming-agent")
     assert confined.status == 200 and confined.body == {"items": []}
+    # An empty filter names no project: refused, not read as omitted (which counts every project,
+    # so a board URL with an empty project segment would show another project's counts).
+    blank = api.ws("GET", "/item-projects?project_id=", "viewer")
+    assert blank.status == 400

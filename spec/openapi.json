@@ -16221,9 +16221,10 @@
             "name": "project_id",
             "in": "query",
             "required": false,
-            "description": "Count only this project's items: a console page about one project reads its counts with it. A project with no items is listed with every count 0; one outside the token's project lists none.",
+            "description": "Count only this project's items: a console page about one project reads its counts with it. A project with no items is listed with every count 0; one outside the token's project lists none. An empty value names no project and is refused (400) rather than read as omitted.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           }
         ],
@@ -16292,6 +16293,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
