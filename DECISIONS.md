@@ -715,7 +715,9 @@ provenance; where they conflict, the amendment wins.
 - **Its cost, accepted (build lead, 2026-11-28; capacity episodes are rare):** a fix or a review
   that meets the limit returns to preflight like a build, as the ticket says, and preflight's
   `ready` leads to building. The item is built again from its base branch: the work of the fix
-  round is lost and the pull request's branch is replaced by the new build. **Follow-up option:**
+  round is lost and the pull request's branch is replaced by the new build. (Superseded by
+  SY-DEC-037: a build whose branch holds commits beyond the base continues from that branch, so
+  that work is kept.) **Follow-up option:**
   a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
   would have to allow (today only a decision state may name `@origin`).
 - **Review of sortyard/sortyard#59 (2026-11-28):**
@@ -2634,3 +2636,47 @@ the entry's existing spec that this record requires before it is admitted.
 - **To reverse:** supersede this record with a new SY-DEC that names the framing it restores
   and re-sequences MILESTONES.md; the subsystem dispositions and the API-first rules stand
   until then.
+
+<a id="sy-dec-037"></a>
+
+## SY-DEC-037 — A build stopped at its limit keeps its work: pushed, and the next build continues it (2026-12-06)
+
+- **Decision:** the agent of a worker Job is given `PUSH_MARGIN` (300) seconds fewer than the
+  Job's deadline (half the deadline when that is shorter): `agent_seconds` in the brief,
+  `SORTYARD_LIMIT_SECONDS` in its environment. The entry point stops a command still running
+  then (SIGTERM, `STOP_GRACE` 60 s to commit and exit, SIGKILL). Its status is 124 only when the
+  command itself exits 124 (told to stop, or stopping itself at its limit): that says its work
+  is committed and its own guards passed (estate-agent's branch and credential checks, after
+  which it holds off any further stop); any other exit, or SIGKILL, pushes nothing. A build or a
+  fix stopped so has its commits pushed to `sortyard/<item id>` as any other, under the same lease, and then
+  reports a failed result naming the pushed head: no outcome, so the state's limit and default
+  apply unchanged (no state table version; the time limits stay, and no round or attempt cap
+  is added: I102). A build whose branch is on the remote with commits beyond the base starts
+  from that branch's head instead of the base, and is told after the brief that it continues
+  earlier work (those commits' subjects and diffstat, as data); one that adds nothing reports
+  that work as `built` at its head. A review stopped at its limit is a failed result, as before.
+- **Why:** origin: the delivery lead's evidence of 2026-12-06 from the kernel ledger on pegasus.
+  In four days eight Sortyard items had building stays end on the limit; sy-credential-precedence
+  ran four one-hour Opus builds (2026-12-05 09:45–13:45 UTC) and no branch was ever pushed.
+  Nothing could have been: the estate agent command stops Claude Code at its own limit and
+  exits 124 without committing, `push` refused every non-zero exit status, an agent that ran to
+  the Job's deadline died with the push container (the deadline and the agent's limit were the
+  same figure), and a retried build started over at the base and replaced the branch.
+- **Amends:** the worker's "a build starts the work branch at the base branch's head" and "a
+  build may replace what an earlier dispatch pushed", README's "one that ignores the figure is
+  stopped with the Job, and nothing it did is pushed", and SY-DEC-017's cost "the item is built
+  again from its base branch" (a build after a capacity wait continues the branch too).
+- **Budget:** the agent's seconds count from the start of `clone` (it leaves the time in the
+  workspace, `CLOCK`), so the clone does not eat the margin; the grace after SIGTERM is at most
+  a fifth of the margin (`STOP_GRACE` 60 s on a margin of 300), so stop, reap and push fit in
+  what is left even for a short failover Job, and a failover with under `MIN_RUN` (120) seconds
+  of the stay left is not launched: the stay's capacity outcome stands, as for no credential.
+- **Checks:** `tests/test_worker_entry.py`: a build that exits 124, and one the entry point
+  stops at `agent_seconds` that commits and exits 124, have their commits pushed and report
+  failed with the head; one that dies of the stop, or is killed after its grace, pushes nothing
+  it committed; one stopped with nothing committed pushes nothing; the next build starts from the pushed head,
+  is told so, and builds on it; a continued build adding nothing is `built` at the earlier
+  head; a fix stopped at its limit pushes too; a review does not. `tests/test_lane_worker.py`:
+  the Job's deadline is the stay's limit and the agent is told `PUSH_MARGIN` seconds fewer.
+- **To reverse:** give the agent the Job's deadline again (`agent_seconds`), drop the
+  `LIMIT_STATUS` branch of `push` and start every build at the base.
