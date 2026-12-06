@@ -127,6 +127,13 @@ elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action == "fail":
     sys.exit(3)
+elif action.startswith("hang:"):
+    # Commits, then runs on past any limit, as an agent that ignores it would.
+    commit(action.split(":", 1)[1])
+    sys.stdout.flush()
+    import time
+    while True:
+        time.sleep(3600)
 elif action.startswith("exit:"):
     # exit:<status>:<last line>: work committed, then the line, then that exit status.
     _, status, line = action.split(":", 2)

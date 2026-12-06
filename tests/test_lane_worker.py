@@ -45,6 +45,7 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
+    PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -55,6 +56,7 @@ from sortyard.lane.worker import (
     Work,
     WorkerConfig,
     _kept,
+    agent_seconds,
     capacity_back,
     item_label,
     job_name,
@@ -285,9 +287,10 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_launched_for() -> (
     None
 ):
-    """the brief and the agent container carry the limit of the stay the Job was launched for:
-    the same figure as the Job's deadline, on every tier, and the configured deadline when the
-    call names no limit."""
+    """the brief carries the limit of the stay the Job was launched for: the same figure as the
+    Job's deadline, on every tier, and the configured deadline when the call names no limit.
+    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-036), so that what it committed when
+    it is stopped is pushed before the Job's deadline ends the pod."""
     with world(WorkerConfig(agents=AGENTS, deadline=5400)) as w:
         launcher = w.launcher()
         launched = {
@@ -310,11 +313,16 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
             told = {v["name"]: v.get("value") for v in agent["env"]}
             assert job["spec"]["activeDeadlineSeconds"] == seconds, item
             assert brief["limit_seconds"] == seconds, item
-            assert told[LIMIT_ENV] == str(seconds), item
-            assert str(seconds) in brief["text"] and LIMIT_ENV in brief["text"]
+            given = seconds - PUSH_MARGIN
+            assert brief["agent_seconds"] == given == agent_seconds(seconds), item
+            assert told[LIMIT_ENV] == str(given), item
+            assert str(given) in brief["text"] and LIMIT_ENV in brief["text"]
+            assert "next build continues" in brief["text"]
             # Only the agent is told: clone and push are bounded by the Job alone.
             assert LIMIT_ENV not in {v["name"] for v in clone["env"] + push["env"]}
         assert w.cluster.unstartable(job_name(TENANT, "ONE-HOUR", 2)) == []
+    # A deadline too short for the margin gives the agent half of it, and never nothing.
+    assert [agent_seconds(d) for d in (600, 400, 1, 2)] == [300, 200, 1, 1]
 
 
 def test_a_job_that_ends_unobserved_leaves_nothing_once_the_next_dispatch_launches() -> None:

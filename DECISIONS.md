@@ -2423,3 +2423,36 @@ the entry's existing spec that this record requires before it is admitted.
   `tests/test_api_contract.py` and `spec/test_openapi.py` hold the operation to the spec.
 - **To reverse:** restore the `revoked_at` update in `renew_filer_token` — and accept
   that any holder renewing strands every other holder of the same token.
+
+## SY-DEC-036 — A build stopped at its limit keeps its work: pushed, and the next build continues it (2026-12-06)
+
+- **Decision:** the agent of a worker Job is given `PUSH_MARGIN` (300) seconds fewer than the
+  Job's deadline (half the deadline when that is shorter): `agent_seconds` in the brief,
+  `SORTYARD_LIMIT_SECONDS` in its environment. The entry point stops a command still running
+  then (SIGTERM, `STOP_GRACE` 60 s to commit and exit, SIGKILL), and its status is 124, as it is
+  for a command that stops itself at its limit and exits 124. A build or a fix stopped so has
+  its commits pushed to `sortyard/<item id>` as any other, under the same lease, and then
+  reports a failed result naming the pushed head: no outcome, so the state's limit and default
+  apply unchanged (no state table version; the time limits stay, and no round or attempt cap
+  is added: I102). A build whose branch is on the remote with commits beyond the base starts
+  from that branch's head instead of the base, and is told after the brief that it continues
+  earlier work (those commits' subjects and diffstat, as data); one that adds nothing reports
+  that work as `built` at its head. A review stopped at its limit is a failed result, as before.
+- **Why:** origin: the delivery lead's evidence of 2026-12-06 from the kernel ledger on pegasus.
+  In four days eight Sortyard items had building stays end on the limit; sy-credential-precedence
+  ran four one-hour Opus builds (2026-12-05 09:45–13:45 UTC) and no branch was ever pushed.
+  Nothing could have been: the estate agent command stops Claude Code at its own limit and
+  exits 124 without committing, `push` refused every non-zero exit status, an agent that ran to
+  the Job's deadline died with the push container (the deadline and the agent's limit were the
+  same figure), and a retried build started over at the base and replaced the branch.
+- **Amends:** the worker's "a build starts the work branch at the base branch's head" and "a
+  build may replace what an earlier dispatch pushed", and README's "one that ignores the
+  figure is stopped with the Job, and nothing it did is pushed".
+- **Checks:** `tests/test_worker_entry.py`: a build that exits 124, and one the entry point
+  stops at `agent_seconds`, have their commits pushed and report failed with the head; one
+  stopped with nothing committed pushes nothing; the next build starts from the pushed head,
+  is told so, and builds on it; a continued build adding nothing is `built` at the earlier
+  head; a fix stopped at its limit pushes too; a review does not. `tests/test_lane_worker.py`:
+  the Job's deadline is the stay's limit and the agent is told `PUSH_MARGIN` seconds fewer.
+- **To reverse:** give the agent the Job's deadline again (`agent_seconds`), drop the
+  `LIMIT_STATUS` branch of `push` and start every build at the base.
