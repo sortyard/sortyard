@@ -491,6 +491,15 @@ class FakeCluster:
             }
             assert self.objects[("job", job)]["metadata"]["uid"] == uid
 
+    def failing(self, job: str, reason: str = "DeadlineExceeded") -> None:
+        """The Job's failure is decided (its FailureTarget condition) while its pod still
+        ends: no Failed condition yet."""
+        with self._lock:
+            self.objects[("job", job)]["status"] = {
+                "active": 1,
+                "conditions": [{"type": "FailureTarget", "status": "True", "reason": reason}],
+            }
+
     def vanish(self, job: str) -> None:
         """The Job is gone with its pods (a node was lost, someone deleted it), but what it
         owned by reference is still there: the garbage collector has not come yet."""

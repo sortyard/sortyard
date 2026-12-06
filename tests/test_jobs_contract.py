@@ -278,7 +278,30 @@ def test_the_earlier_dispatches_are_listed_with_how_each_ended_from_its_own_cond
         assert sorted(listed) == ["sy-one-1", "sy-one-2"] == sorted(jobs.earlier("one", 3))
         assert listed["sy-one-1"] == JobStatus(FAILED, reason="BackoffLimitExceeded")
         assert listed["sy-one-2"] is None
+        # Its failure decided while its pod still ends: listed failed, though still running
+        # to `status` and to a launch.
+        cluster.failing("sy-one-2", "DeadlineExceeded")
+        listed = dict(jobs.earlier_listed("one", 3))
+        assert listed["sy-one-2"] == JobStatus(FAILED, reason="DeadlineExceeded")
+        assert jobs.status("sy-one-2") == JobStatus(RUNNING)
         assert cluster.violations == []
+
+
+def test_a_job_deleted_while_its_failure_is_decided_is_counted_failed_with_its_reason() -> None:
+    """A cleanup that deletes a Job whose failure is decided (FailureTarget) but whose Failed
+    condition has not come counts it failed, with the cluster's reason: deleted, it never
+    gets one, and no later read would see it."""
+    from sortyard.services.kernel_telemetry import KernelTelemetry
+
+    with cluster_with_lane_secrets() as cluster:
+        telemetry = KernelTelemetry()
+        jobs = telemetry.jobs(client(cluster))
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
+        cluster.failing("sy-one-1", "DeadlineExceeded")
+        jobs.delete_earlier("one", 2)
+        assert telemetry.settled(5)
+        assert cluster.names("job") == [] and cluster.violations == []
+        assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
 
 def test_a_per_job_secret_is_owned_by_its_job_so_the_cluster_deletes_one_left_behind() -> None:

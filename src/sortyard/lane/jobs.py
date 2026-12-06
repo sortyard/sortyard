@@ -118,6 +118,24 @@ def job_phase(job: Mapping[str, Any]) -> tuple[str, str]:
     return RUNNING, ""
 
 
+# Set (Kubernetes 1.31 and later) once a Job's outcome is decided, while its pods still end:
+# its Failed or Complete condition comes only after them.
+_DECIDED = {"FailureTarget": FAILED, "SuccessCriteriaMet": SUCCEEDED}
+
+
+def decided_phase(job: Mapping[str, Any]) -> tuple[str, str]:
+    """As `job_phase`, but a Job whose outcome is decided while its pods still end (its
+    `FailureTarget` or `SuccessCriteriaMet` condition) has that outcome already: what a
+    Job deleted in that window would have ended as."""
+    phase, reason = job_phase(job)
+    if phase != RUNNING:
+        return phase, reason
+    for condition in (job.get("status") or {}).get("conditions") or ():
+        if condition.get("status") == "True" and condition.get("type") in _DECIDED:
+            return _DECIDED[condition["type"]], str(condition.get("reason") or "")
+    return RUNNING, ""
+
+
 class KubeJobs:
     """`Jobs` over the Kubernetes HTTP API of one namespace.
 
@@ -266,12 +284,14 @@ class KubeJobs:
 
     def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
         """The Jobs `delete_earlier` deletes, each with how it ended as the listing's own
-        conditions say (None while it runs): one listing, no further read."""
+        conditions say (None while it runs): one listing, no further read. A Job whose failure
+        is decided while its pods still end is listed as failed: deleted now, it never gets
+        its Failed condition."""
         listed: list[tuple[str, JobStatus | None]] = []
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                phase, reason = job_phase(job)
+                phase, reason = decided_phase(job)
                 ended = None if phase == RUNNING else JobStatus(phase, reason=reason)
                 listed.append((str(job["metadata"]["name"]), ended))
         return listed
