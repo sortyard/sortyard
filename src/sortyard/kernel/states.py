@@ -34,6 +34,13 @@ _DEFAULT_KEYS = frozenset(
 )
 
 
+#: The first rules level whose rules are all in the table (SY-DEC-040, amended 2026-12-06).
+RULES_IN_TABLE = 9
+_RULE_KEYS = frozenset(
+    {"review", "probe", "history", "progress", "slot", "not-by-table", "always-person"}
+)
+
+
 class StateTableError(ValueError):
     """The table breaks a rule. The message names the state and the rule."""
 
@@ -101,6 +108,23 @@ class State:
     terminal: bool = False
     #: The lifecycle kind recorded when an item enters the state, when the table names one.
     lifecycle: str | None = None
+    #: Rules level 9 (SY-DEC-040, amended 2026-12-06): the rules the workflow held in code up
+    #: to level 8, set by the table. `review`: the finding kinds that block a verify round
+    #: (None: not a review state); `probe`: at the limit the owner is asked once for a status
+    #: before the default; `history`: the owner's call carries the item's rounds; `progress`:
+    #: entering again on work already done since the last decision is no progress, and
+    #: `unchanged_by` names the outcomes whose head may not come back here; `release`: entering
+    #: gives the lane slot back; on a decision state, `not_by_table` (outcomes and causes the
+    #: table never answers itself) and `always_person` (causes a person answers, whatever else
+    #: does).
+    review: tuple[str, ...] | None = None
+    probe: bool = False
+    history: bool = False
+    progress: bool = False
+    unchanged_by: tuple[str, ...] = ()
+    release: bool = False
+    not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    always_person: tuple[str, ...] = ()
 
     @property
     def kind(self) -> str:
@@ -117,6 +141,9 @@ class StateTable:
     states: Mapping[str, State]
     initial: str
     text: str
+    #: Rules level 9: `[history]`, the outcomes that end a round (`rounds`), how many rounds
+    #: are kept (`keep`) and the characters kept of what a round said (`said`). None: none.
+    history: Mapping[str, Any] | None = None
 
     def state(self, name: str) -> State:
         return self.states[name]
@@ -269,6 +296,66 @@ def _state(name: str, raw: Any, reasons: Mapping[str, str]) -> State:
     )
 
 
+def _words(name: str, key: str, raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list) or not all(isinstance(w, str) and w for w in raw):
+        raise _fail(name, f"{key} is a list of words")
+    return tuple(raw)
+
+
+def _rules(name: str, raw: Mapping[str, Any], state: State) -> State:
+    """The level 9 rule keys of a state, on the state the other keys made."""
+    rules: dict[str, Any] = {}
+    if "review" in raw:
+        review = raw["review"]
+        if not isinstance(review, Mapping) or set(review) != {"blocking"}:
+            raise _fail(name, 'review is { blocking = ["<finding kind>", ...] }')
+        rules["review"] = _words(name, "review.blocking", review["blocking"])
+    for flag in ("probe", "history"):
+        if flag in raw:
+            if not isinstance(raw[flag], bool):
+                raise _fail(name, f"{flag} must be true or false")
+            rules[flag] = raw[flag]
+    if "progress" in raw:
+        progress = raw["progress"]
+        if not isinstance(progress, Mapping) or set(progress) - {"unchanged-by"}:
+            raise _fail(name, 'progress is {} or { unchanged-by = ["<outcome>", ...] }')
+        rules["progress"] = True
+        rules["unchanged_by"] = _words(name, "unchanged-by", progress.get("unchanged-by", []))
+    if "slot" in raw:
+        if raw["slot"] != "release":
+            raise _fail(name, 'slot = "release" is the one slot rule')
+        rules["release"] = True
+    if "not-by-table" in raw:
+        never = raw["not-by-table"]
+        if not isinstance(never, Mapping) or set(never) - {"outcomes", "causes"}:
+            raise _fail(name, "not-by-table is { outcomes = [...], causes = [...] }")
+        rules["not_by_table"] = {k: _words(name, f"not-by-table.{k}", v) for k, v in never.items()}
+    if "always-person" in raw:
+        always = raw["always-person"]
+        if not isinstance(always, Mapping) or set(always) != {"causes"}:
+            raise _fail(name, "always-person is { causes = [...] }")
+        rules["always_person"] = _words(name, "always-person.causes", always["causes"])
+    decides = {"not_by_table", "always_person"} & set(rules)
+    if decides and not state.decision:
+        raise _fail(name, "not-by-table and always-person are a decision state's rules")
+    if state.terminal and rules:
+        raise _fail(name, "a terminal state has no rules")
+    if state.decision and set(rules) - decides:
+        raise _fail(name, "a decision state takes only not-by-table and always-person")
+    return replace(state, **rules)
+
+
+def _history(raw: Any) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping) or set(raw) != {"rounds", "keep", "said"}:
+        raise StateTableError("[history] is { rounds = [...], keep = <n>, said = <n> }")
+    rounds = _words("[history]", "rounds", raw["rounds"])
+    for key in ("keep", "said"):
+        value = raw[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise StateTableError(f"[history] {key} is a whole number of at least 1")
+    return {"rounds": list(rounds), "keep": raw["keep"], "said": raw["said"]}
+
+
 def _targets(state: State) -> set[str]:
     targets = set(state.next.values())
     if state.default is not None and state.default.to is not None:
@@ -292,7 +379,25 @@ def load(text: str) -> StateTable:
     states_raw = raw.get("states")
     if not isinstance(states_raw, Mapping) or not states_raw:
         raise StateTableError("the table declares no states")
-    states = {str(name): _state(str(name), body, reasons) for name, body in states_raw.items()}
+    states = {
+        str(name): _state_at(version, str(name), body, reasons) for name, body in states_raw.items()
+    }
+    history = None
+    if "history" in raw:
+        if version < RULES_IN_TABLE:
+            raise StateTableError(f"[history] is a rules level {RULES_IN_TABLE} key")
+        history = _history(raw["history"])
+    if any(state.history for state in states.values()) and history is None:
+        raise StateTableError("a state carries history = true, and the table has no [history]")
+    deciding = [state.name for state in states.values() if state.decision]
+    for state in states.values():
+        # A round of no progress goes to the decision: there must be one to go to.
+        if state.progress and not deciding:
+            raise _fail(state.name, "progress sends a round to the decision; the table has none")
+        # A stay that gave its slot back holds none: it may only lead to a decision, which
+        # sends work after it through the queue (the scheduler grants a slot again).
+        if state.release and not all(states[t].decision for t in _targets(state) if t in states):
+            raise _fail(state.name, 'a slot = "release" state leads only to a decision')
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:
@@ -335,7 +440,18 @@ def load(text: str) -> StateTable:
         for name in states:
             if name not in seen:
                 raise _fail(name, why)
-    return StateTable(version, reasons, states, initial[0], text)
+    return StateTable(version, reasons, states, initial[0], text, history)
+
+
+def _state_at(version: int, name: str, raw: Any, reasons: Mapping[str, str]) -> State:
+    """A state as `_state` reads it, with its rule keys when the table is at level 9."""
+    if not isinstance(raw, Mapping):
+        return _state(name, raw, reasons)
+    keys = _RULE_KEYS & set(raw)
+    if keys and version < RULES_IN_TABLE:
+        raise _fail(name, f"{sorted(keys)}: rules level {RULES_IN_TABLE} keys (version = 9)")
+    state = _state(name, {k: v for k, v in raw.items() if k not in _RULE_KEYS}, reasons)
+    return _rules(name, raw, state) if keys else state
 
 
 def errors(text: str) -> list[str]:
@@ -357,7 +473,8 @@ def errors(text: str) -> list[str]:
     found = [first]
     for name, body in states_raw.items():
         try:
-            _state(str(name), body, reasons)
+            level = raw.get("version")
+            _state_at(level if isinstance(level, int) else 0, str(name), body, reasons)
         except StateTableError as error:
             if str(error) not in found:
                 found.append(str(error))
@@ -393,8 +510,39 @@ def to_record(table: StateTable) -> dict[str, Any]:
             },
             "default": default and asdict(default),  # read back as `Default(**default)`
         }
+        if table.version >= RULES_IN_TABLE:  # an older record is exactly what it always was
+            states[state.name]["rules"] = {
+                "review": list(state.review) if state.review is not None else None,
+                "probe": state.probe,
+                "history": state.history,
+                "progress": state.progress,
+                "unchanged_by": list(state.unchanged_by),
+                "release": state.release,
+                "not_by_table": {k: list(v) for k, v in state.not_by_table.items()},
+                "always_person": list(state.always_person),
+            }
     reasons, initial = dict(table.reasons), table.initial
-    return {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
+    record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
+    if table.version >= RULES_IN_TABLE:
+        record["history"] = dict(table.history) if table.history is not None else None
+    return record
+
+
+def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """A level 9 state's rules from its record; none for an older one."""
+    if not raw:
+        return {}
+    review = raw.get("review")
+    return {
+        "review": tuple(review) if review is not None else None,
+        "probe": bool(raw.get("probe")),
+        "history": bool(raw.get("history")),
+        "progress": bool(raw.get("progress")),
+        "unchanged_by": tuple(raw.get("unchanged_by") or ()),
+        "release": bool(raw.get("release")),
+        "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
+        "always_person": tuple(raw.get("always_person") or ()),
+    }
 
 
 def from_record(record: Mapping[str, Any]) -> StateTable:
@@ -410,8 +558,16 @@ def from_record(record: Mapping[str, Any]) -> StateTable:
             and Limit(**{**limit, "duration": _duration(limit["duration"]), "by_tier": by_tier}),
             default=default and Default(**default),
             lifecycle=raw.get("lifecycle"),
+            **_rules_of(raw.get("rules")),
         )
-    return StateTable(record["version"], record["reasons"], states, record["initial"], "")
+    return StateTable(
+        record["version"],
+        record["reasons"],
+        states,
+        record["initial"],
+        "",
+        record.get("history"),
+    )
 
 
 def shipped_text() -> str:

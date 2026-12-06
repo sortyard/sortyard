@@ -271,10 +271,14 @@ def build(
                 transition = {**transition, "detail": {**transition["detail"], **named}}
         if transition["state_kind"] != "terminal" or transition.get("lifecycle") == "merged":
             ledger.record(transition)
-            if transition["owner"] == PERSON_OWNER and not transition["resumed"]:  # once a stay
-                if transition.get("table_version", 1) > 2:
-                    with connect() as conn:
-                        conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
+            person = transition["owner"] == PERSON_OWNER
+            # The table says (level 9) whether this stay gives the slot back; up to level 8 a
+            # person's stay did, from version 3.
+            releases = transition.get("releases", person and transition.get("table_version", 1) > 2)
+            if releases and not transition["resumed"]:  # once a stay
+                with connect() as conn:
+                    conn.execute(_FREE_SLOT, [transition["tenant"], transition["item"]])
+            if person and not transition["resumed"]:  # the person owner: asked by an Event
                 ledger.escalate(transition, {**transition["detail"], "person_must_answer": True})
             wait = transition["detail"] if transition["state_kind"] == "need" else {}
             if wait.get("need") == CAPACITY_NEED:  # once per lane and reset (or hour it ends)

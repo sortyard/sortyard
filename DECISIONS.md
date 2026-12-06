@@ -4020,6 +4020,587 @@ carries it, without building it in this slice:
   table. An item pins the whole record it was admitted under, so a planning stage added by a
   later version reaches new items only, as every other change does.
 
+### Amended 2026-12-06: rules level 9, every path rule of `item.py` a table key
+
+Built as owner-directed in "Amended 2026-12-06: the rules in code move into the table" above.
+The item workflow reads its rules from the table from rules level 9 (`sortyard.kernel.item.Rules`,
+`rules_of`); up to level 8 `rules_of` gives exactly the rules the code held, each from the
+version that brought it, so running items replay unchanged. The shipped table is level 9:
+version 8 with those rules written as keys (`review`, `probe`, `history` and `[history]`,
+`progress`, `slot = "release"`, and on the decision state `not-by-table` and `always-person`;
+`src/sortyard/kernel/item_states.toml` says what each does). Proved equal: the version 8 table
+and the level 9 table give the same rules (the round budget's cause aside, which no table from
+version 7 can raise), the whole item-workflow suite runs on level 9 unchanged, and the #178,
+#170, red-unchanged, stuck, blocking-verify and probe traces give the same stays, calls,
+decisions and causes on both (`tests/test_rules_in_table.py`). The registry adopts tables at
+level 8 or 9; at either, `checking`, `reviewing` and `fixing` stay, with their owners (the slice
+limit, which the I117 amendment keeps).
+
+**Rolled out in two steps, for rollback replay.** An item started on a level 9 table whose rules
+differ from version 8's would not replay on a release that reads the table as version 8 (the
+estate follower checks rollback replay). So until no such release can be rolled back to, the
+registry adopts a level 9 table only with the image table's rule values: its states, limits,
+defaults and transitions are the project's, its rule keys are as shipped. The step that lifts
+this also has the worker pack a verify report by the item's own blocking kinds (today it marks
+an overflow as `security`), and is its own pull request. The loader already refuses, at level 9,
+a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
+with no decision state; each decision state's `not-by-table` and `always-person` apply to that
+state only, and an `unchanged-by` outcome spends a head only for the state that names it.
+
+What still decides an item's path in code only, and why it stays:
+
+- **The interpreter's zero-stall invariants:** an outcome the state does not know is not acted
+  on (the item waits out the limit); a decision that comes straight back to the same answer
+  gives the on-repeat answer; the table answers one question once; a request is put to the
+  decision and keeps the stay it interrupted; a question from the wait on a different answer
+  is never answered by the table. They are what makes any table that passes the validator
+  unable to loop without a timer between rounds. A definition that could switch them off could
+  run the 1,525-round loop again, so they are the interpreter's, not the table's (section 2:
+  "the generic semantics only").
+- **The verify-round judgement** (`_verified`: approved only when every recorded finding is
+  reported fixed, a new finding of a blocking kind blocks and joins the record): SY-DEC-036
+  rule 8 and SY-DEC-024 keep the judging in Sortyard's code, not the agent's. The kinds that
+  block are the table's (`review.blocking`); which findings a verify round reports is
+  SY-DEC-041's (the worker's brief).
+- **Owner adapters that read a state's name:** the executor and the reviewer work in the mode
+  of their state's name (`building`, `fixing`, `reviewing`: `sortyard.lane.worker.MODES`, which
+  the registry enforces); a lane's check-limit replaces the limit of `checking`
+  (`with_checking_limit`); a closed capability gap signals the item's `waiting` state (a table
+  that renames it gets no such signal there, and the stay's limit still ends it); the `person`
+  owner's stay raises the escalation Event. These are owners, code by design (section 2: "how
+  work is done and how its result is read"); owner manifests, the next entry of this record,
+  replace the names with what each owner declares.
+- **Owners' outcome vocabularies** (`approved`, `findings`, `moved` from the reviewer; `built`,
+  `fixed`, `no-change`, `stuck` from the executor): what an owner can report is the owner's;
+  where each leads is the table's.
+- **The level 8 branches of `rules_of`**, for items started on tables before level 9; they go
+  when none is running (migration step 4 above).
+
+### Amended 2026-12-06: workflow preventions (I117)
+
+Design only. Origin: owner intents I117 (find the agent-only oddities and design workflow
+answers ahead of time), I116 (dependency and blocker planning as an upfront, per-project stage)
+and I115 (how Sortyard ships comes first). Evidence: the 7-day catalog
+[`operations/sortyard-oddities-2026-12-06.md`](https://github.com/noncelogic/meta-harness/blob/main/operations/sortyard-oddities-2026-12-06.md)
+(18 behaviours, `#1` to `#18` below, and the root causes of the 74 escalations). Read against
+sortyard/sortyard main at `a72e257`.
+
+**Where this lands.** The job model above merged as **SY-DEC-040**, not 038 (main had taken 038
+and 039). Its header says a later pass adds the preventions as an amendment; this section is
+that amendment's text. Its reversal rule is SY-DEC-040's: a dated owner amendment only.
+
+**What a prevention is here.** Each one is a key of the job type (or of a definition the job
+pins) with a shipped default in `sortyard/change`. Each removes the *path* to the behaviour:
+the transition does not exist, or cannot be taken without the input a person would have had.
+None is a detector that escalates after the fact. The `progress` guard of section 2 stays as
+the validator's cycle rule, and after these keys it should never fire: a firing is a defect in
+the definition, to be reported as one.
+
+**The slice limit holds.** A definition cannot drop `checking`, `reviewing` or `fixing`, and
+none of the keys below can empty them: every path from `building` to `merging` passes through
+`checking` and `reviewing`, and `fixing` is reachable from both. A finding is closed without a
+fix only by a recorded answer of an acting identity (P5), one finding at a time, never by a
+standing setting.
+
+**New forms.** These keys are one new `schema` level (section 2: a new guard is a new level,
+which is code once and data afterwards). The closed set grows by: `requires` on a transition,
+`enter` on a state, `limit.by = "check-history"`, `answers` on the fixing and decision states,
+`ask` on a person-owned state, and the registry kinds `checks` and `dependency-set`. Still no
+expressions.
+
+#### Ranked by expected effect on time per merged item
+
+Counts are the catalog's, 7 days to 2026-12-06. One item on table version 7
+(sy-tracker-model-rule) accounts for 506 of each of `#1` to `#4`; version 8 already ends that
+loop, by escalating. The figures in brackets leave that item out, and are what the prevention
+removes on today's table. Effect on hours is inference from these counts: stay durations per
+behaviour were not measured.
+
+| Rank | Prevention | Oddities removed | Share of the 74 escalations | What goes away (7 d) | Steps |
+|---|---|---|---|---|---|
+| 1 | **P1. A fix round ends with a commit or an answer per finding** | #1, #2, #8 | review loop, 30 (with P2, P3) | 678 fix rounds with no commit [172 of 782, 22%]; 727 repeat sends of the same finding [222] | removes the `no-change` outcome |
+| 2 | **P2. A stage is entered only on input it has not seen** | #3, #4 | review loop, 30 (with P1, P3) | 661 reviews of a reviewed head [155]; 917 check reads of an unchanged head [411]; the `no-progress` escalations of version 8 | removes two transitions |
+| 3 | **P3. Findings are records with a lifecycle; a verify round sees only the open ones and the diff since the last review** | #5, #6, #8 | review loop, 30 (with P1, P2) | 265 fixed-then-reopened findings; recorded sets of 131 to 193 findings; 15 rounds restarted by one new finding | narrows the verify brief |
+| 4 | **P4. Every ask has an addressee, and what holds the most work is asked and dispatched first** | #15, #17 | all 74 wait here | median 2.4 h in `escalated`, longest about 10 h; 67.7 h of 168 h with a free slot and a queued item (24 queued items behind 2 escalated ones) | none added |
+| 5 | **P5. A person answers with a real option; a queued job is amended in place** | #13, #14 | 50 escalated items withdrawn by a person; 11 at the 24 h limit | 420 withdraw-and-re-admit of queued items (404 of 490 ids carry `-N`); 12 rebuilds after a decision | removes withdraw-and-re-admit |
+| 6 | **P6. The checking limit comes from the CI's own history, and a running check is not late** | #11 | CI slower than the limit, 13 | 44 passed limits | none added |
+| 7 | **P7. A red check enters fixing only with its failure output** | #9 | red CI with no output, 19 (output fixed in code 12-06) | every fix stay of those 19 items; stops the next recurrence (the 64 KB tail was the second) | none added |
+| 8 | **P8. A red check is compared with the base, and an unrelated failure is not a fix** | #10 | flaky or unrelated CI, 4 | 4 items sent to fix code that was not at fault | one re-run, on a named test |
+| 9 | **P9. Planning is the first stage: needs and prerequisite jobs are resolved and probed before the queue** | #18, part of #15 | missing runner dependency, 1 confirmed (at most 20 counted generously) | builds dispatched into a sandbox that cannot finish them | replaces `preflight`; one short agent read by default |
+| 10 | **P10. The job's scope is an input the reviewer and fixer are handed** | #7 | inside the review loop | 61 fix rounds on one item for another repository's file | none added |
+| 11 | **P11. One writer per stay, and work survives a limit or a decision** | #12, #16 | build lost at its limit, 7 (fixed 12-05, SY-DEC-037) | 39 discarded reviews (one item); 16 build limits; 12 rebuilds | none added |
+
+P1 to P3 are one design in three keys and should ship together: P1 alone still lets a verify
+round re-open what it closed, and P3 alone still lets a fix round say nothing. Together they
+address the largest class (30 of 74, 41%). P6 to P8 address 36 of 74 (49%), of which 19 are
+already fixed in code. P4 and P5 shorten every escalation that remains and remove the
+withdrawals.
+
+#### P1. A fix round ends with a commit or an answer per finding
+
+A person asked to fix a review either pushes a fix or replies to the comment. The fixer today
+may do neither and report `no-change`. The outcome is removed, and the fixer must answer each
+thing it was handed.
+
+```toml
+[states.fixing]
+owner = "executor"
+next = { fixed = "checking", replied = "reviewing", needs-decision = "decision", missing-dependency = "waiting", unrelated-failure = "checking", capacity = "waiting", unrunnable = "decision" }
+# no `no-change`, no bare `stuck`
+
+[states.fixing.requires]
+fixed = { changed = "head" }              # the outcome is taken only if the head differs from the stay's entry head
+replied = { answered = "all" }            # every finding handed in carries an answer
+
+[states.fixing.answers]                   # the closed set a fixer may give per finding
+fixed = { carries = ["commit"] }
+already-fixed = { carries = ["commit", "quote"] }      # where the current head already does it
+outside-scope = { carries = ["reason"] }               # another repository, or outside the spec (P10)
+disagree = { carries = ["reason"] }
+needs-decision = { carries = ["question", "options"] } # a spec gap or a design choice: at least two options
+cannot = { carries = ["reason", "tried"] }
+```
+
+- `fixed` with an unchanged head is not `fixed`. The interpreter treats it as an unreadable
+  result: the state's default applies (dispatch once more, then a decision that names the
+  owner's fault, not the item's).
+- A round where some findings are fixed and others answered goes to `checking` with the
+  answers kept (`[keep] replies`); the verify round reads them (P3).
+- A round with answers and no commit goes to `reviewing` as `replied`. That is the only way to
+  reach review without a new commit, and it is new input (P2).
+- `needs-decision` and `cannot` go to the decision with the fixer's options (P5). A missing
+  tool or credential goes to the wait on that need (P9), not to a person.
+- For a red check, `unrelated-failure` names the failing test and goes to P8.
+- **Replaces:** `no-change = "checking"`, `stuck = "decision"`, and the red-fixed-on-base
+  detour through a no-change fix (SY-V3-RED-FIXED-ON-BASE), which P8's base comparison does
+  before fixing is entered.
+
+#### P2. A stage is entered only on input it has not seen
+
+```toml
+[states.checking.enter]
+new = ["head"]                            # or a re-run the adapter actually requested (P8)
+
+[states.reviewing.enter]
+new = ["head", "replies"]                 # commits since the last verdict, or answers to open findings
+
+[states.fixing.enter]
+new = ["finding", "failure", "direction"] # an open finding, a failure output, or a person's direction (P5)
+```
+
+- **Validator, at adoption:** every transition into a state with `enter.new` must come from an
+  outcome whose manifest carries one of those keys with a `requires` that makes it new. A table
+  with `fixing → checking` on an outcome that may leave the head unchanged gets no version, and
+  the refusal names the transition. Version 8 of the item table fails this (`no-change =
+  "checking"`); that is the transition behind `#4`.
+- **At run time** nothing is counted or compared after the fact: the transition that would
+  repeat a stage does not exist. `checking` records one verdict per head; a second read of a
+  head happens only as a re-run the CI provider was asked for.
+- `recheck` as a person's answer becomes `update-from-base` (a new head) or `rerun-checks` (a
+  requested re-run); a bare re-read is not an answer.
+
+#### P3. Findings are records with a lifecycle; a verify round is scoped
+
+A reviewer on a human team resolves a comment thread and does not open it again unless the
+code under it changes. Today every round re-judges every stored text.
+
+```toml
+[keep.findings]
+store = "full"                            # the whole text; today's 180-byte clip goes
+anchor = "quote"                          # file and quoted code, re-located on each head; no line numbers
+states = ["open", "fixed", "closed", "contested", "out-of-scope", "waived", "deferred"]
+
+[states.reviewing.with]
+first = "full"                            # SY-DEC-024: one full review per job
+then = "verify"
+verify = { judge = "open", diff = "since-last-review", replies = true }   # SY-DEC-041's `since`
+blocking = ["security", "data-loss"]      # SY-DEC-024, unchanged
+reopen = "anchor-changed"                 # a closed finding is judged again only if the diff since touches its anchor
+noticed = "record"                        # a new finding outside the diff: kept on the run, not blocking (SY-DEC-041)
+raise = { carries = ["quote-at-head"] }   # an open or re-raised finding must quote the current head
+
+[states.reviewing.contest]
+after = 1                                 # a finding answered by the fixer and raised again once is contested
+to = "decision"                           # with the finding, both texts and the options of P5
+```
+
+- The verify brief lists only `open` findings, each with the fixer's answer beside it. `fixed`
+  findings are pinned to the commit that fixed them and are not in the brief.
+- A re-raise without a quote from the current head is not accepted as a finding (the reviewer's
+  manifest requires it), which is what stops a stale text being re-sent (`#8`).
+- `contest` is not a round cap (SY-DEC-034 stands: nothing counts rounds). It records that two
+  parties disagree about one finding, which is the evidence SY-DEC-034 asks for, and it sends
+  that one finding to a decision while the rest of the job continues.
+- The recorded set can only grow by what the commits since the last review introduced
+  (SY-DEC-041), and it shrinks as findings close and stay closed.
+
+#### P4. Every ask has an addressee, and what holds the most work goes first
+
+```toml
+[states.escalated.ask]
+to = ["role:operator", "role:admin"]      # the route, in order; SY-DEC-028 roles
+reroute = "2h"                            # unanswered: the next in the route is asked as well
+carries = ["question", "options", "recommendation", "held"]   # `held`: the jobs waiting behind this one
+rank = "by-held"
+
+[states.admitted]
+order = "held-first"                      # among dispatchable jobs, the one most others wait on goes first
+```
+
+- **Validator:** a person-owned state with no `ask.to`, or an `ask = "person"` transition that
+  leads to one, gets no version. An ask with nobody to receive it cannot be adopted.
+- `held` is read from the `after` edges, transitively. The 24 queued items on 12-06 all sat
+  behind two escalated ones; those two asks would have carried "holds 24" and ranked first.
+- Delivery is the workspace's notification channel. Its design item (sy-notify-design) is
+  itself one of the escalated items; until it ships, the ask is the console's ranked list.
+- An unanswered ask keeps today's limit and default. What the default should be per cause is
+  an open question below.
+
+#### P5. A person answers with a real option; a queued job is amended in place
+
+Today the answers are `resume`, `rebuild`, `recheck`, `wait` and `withdraw`, and the shipped
+policy honours two from an operator. Every other decision is made by withdrawing.
+
+```toml
+[states.decision.answers.accept-out-of-scope]
+takes = ["findings", "reason"]
+does = ["finding.close:out-of-scope"]
+follow-up = "optional"                    # admit a job for it in the project that owns the code
+to = "@continue"
+
+[states.decision.answers.waive]
+takes = ["findings", "reason"]
+does = ["finding.close:waived"]
+to = "@continue"
+
+[states.decision.answers.defer]
+takes = ["findings"]
+does = ["finding.close:deferred"]
+follow-up = "required"                    # the finding becomes its own job, linked to this one
+to = "@continue"
+
+[states.decision.answers.choose]
+takes = ["option"]                        # one of the options the asker listed
+does = ["direction.set"]
+to = "@origin"
+
+[states.decision.answers.direct]
+takes = ["instruction"]                   # when none of the listed options is right
+does = ["direction.set"]
+to = "@origin"
+
+[states.decision.answers.change-spec]
+takes = ["spec"]
+does = ["inputs.amend:spec"]
+review = "verify"                         # or "full": the project chooses whether a changed spec is reviewed whole
+to = "@work"                              # fixing when a branch exists, building otherwise; the branch is kept
+
+[states.decision.answers.re-scope]
+takes = ["scope"]
+does = ["inputs.amend:scope"]
+to = "@work"
+
+[states.decision.answers.relink]
+takes = ["edges"]
+does = ["edges.amend"]                    # refused if the graph would cycle
+to = "@origin"
+
+[states.decision.answers.restart]
+takes = ["reason"]                        # today's `rebuild`: the only answer that discards the branch
+to = "building"
+
+[states.decision.causes]                  # which options each question offers; the asker may recommend one
+contested-finding = ["accept-out-of-scope", "waive", "defer", "direct", "change-spec"]
+needs-decision = ["choose", "direct", "change-spec", "re-scope"]
+unknown-need = ["direct", "re-scope", "relink"]
+limit = ["continue", "direct", "re-scope", "restart"]
+
+[states.admitted.accepts]                 # requests applied in place to a queued job, with no decision
+amend = ["spec", "scope", "edges", "priority"]
+```
+
+- `does` is a closed set of effects (close a finding, amend an input, amend edges, set a
+  direction). `@continue` means the job goes where it would have gone had the finding not been
+  open: to `merging` if none remain open, else `fixing`. `withdraw`, `wait` and `continue`
+  (today's `resume`) stay.
+- Every answer is one event with its acting identity, its reason and the previous value
+  (SY-DEC-028). Who may give which answer is the decision policy's, as today: a rule per answer
+  and role. The shipped policy lets an operator give all of them except `waive` on a blocking
+  kind, which takes an admin.
+- **This amends section 1:** inputs are no longer fixed for life. They are fixed at admission
+  and changed only by an `amend`, which writes a new input version and keeps the old one. A
+  job in the queue has done no work, so `amend` applies at once and planning (P9) runs again
+  if the spec or scope changed. A job in flight takes an amendment only as a decision answer.
+- Withdraw-and-re-admit remains possible and is no longer needed for a changed spec, a changed
+  link or a re-scope, which is what the 420 withdrawals and the `-N` ids were.
+
+#### P6. The checking limit comes from the CI's own history
+
+```toml
+[states.checking.limit]
+by = "check-history"
+of = "required"                           # the required checks of the job's repository (the `checks` definition)
+quantile = 0.95
+over = 20                                 # the last 20 finished runs on this repository
+times = 1.5
+floor = "10m"                             # today's limit; used when there is too little history
+ceiling = "60m"
+start = "5m"                              # no run seen started for the head by then: the provider-status probe
+running = "not-late"                      # a run the provider reports in progress is waited for, up to the ceiling
+```
+
+- The adapter already reads each run; its duration is recorded with the verdict and the limit
+  is resolved from those rows when the stay begins. A project with a 12-minute or a 30-minute
+  suite needs no setting.
+- Two different waits were one limit: "CI has not started" (minutes, and a platform fault) and
+  "CI is still running" (the suite's real length, and not a fault). They get `start` and the
+  history-based limit.
+- **Replaces:** `limit = "10m"`, the lane's `check-limit`, and `with_checking_limit` in Python.
+
+#### P7. A red check enters fixing only with its failure output
+
+```toml
+[states.checking.requires]
+red = { carries = ["failure"] }           # failure = { check, failed-tests, output }
+
+[states.checking]
+next = { green = "reviewing", red = "fixing", red-on-base = "waiting", output-unavailable = "decision" }
+
+[checks.output]
+keep = "failed-tests-and-context"         # located by the test report, not by a tail of the log
+```
+
+A red verdict the adapter cannot attach output to is not `red`. The adapter is asked again
+(the state's retry), and a verdict that still has no output goes to a decision addressed to
+the lane's resolver with the cause `output-unavailable`. The fixer is never dispatched blind,
+and the fault is charged to the pipeline, not to the change.
+
+#### P8. A red check is compared with the base; an unrelated failure is not a fix
+
+```toml
+kind = "checks"                           # a definition per project, pinned like the table
+[repositories."owner/name"]
+required = ["test"]                       # today in the lane capability file
+quarantined = []                          # test ids whose failure does not make a head red; each names its maintenance job
+
+[on-red]
+compare-base = true                       # red on the base head as well: `red-on-base`, a wait on the need `base-green`,
+                                          # then update from the base (a new head) and check again
+
+[unrelated]                               # the fixer answered `unrelated-failure` and named the test
+rerun = 1                                 # the adapter asks the CI provider for one re-run of that check
+record = "flake-candidate"                # green on the re-run: a maintenance job is admitted for the test
+then = "decision"                         # red again: a decision with the two outputs
+```
+
+- A re-run happens only on a named test and at most once, and a green re-run always files the
+  test. The repository rule "never rerun just to seek a green result" (meta-harness AGENTS.md,
+  testing model) is why the default is one and why it is tied to a filed flake; a project sets
+  `rerun = 0` to forbid it. Whether one is acceptable is an open question below.
+- The CI adapter must be able to request a re-run. Today it writes nothing to GitHub; that is
+  one new adapter call (code, once).
+
+#### P9. Planning is the first stage (I116)
+
+SY-DEC-040's I116 amendment fixed the shape: the stage is a state of the project's table and
+the dependency set is a registry kind. This is its content.
+
+**What it resolves.** Two things, before the job takes a slot:
+
+1. the job's **needs**: tools, services, credentials, data, repositories, the worker image and
+   runner pool;
+2. its **prerequisite jobs**: work that must merge first.
+
+**Where the per-project set lives.** A registry definition of kind `dependency-set`, adopted
+per workspace or project, versioned and pinned at admission like the table. It replaces the
+lane capability file's `defaults`, `repositories`, `secrets` and `services` (the
+`sortyard-lanes` ConfigMap).
+
+```toml
+kind = "dependency-set"
+name = "default"
+extends = "workspace/default@3"
+resolver = "platform"                     # who is handed a gap
+gap-limit = "2h"
+
+[always]                                  # probed for every job of the project
+needs = ["worker-image", "runner-pool", "repository:owner/name", "tool:git"]
+
+[needs."tool:docker"]
+in = "worker"                             # probed inside a pod of the lane's worker image, with the stay's credentials
+[needs."service:postgres"]
+in = "worker"
+[needs."credential:deploy-key"]
+in = "worker"
+[needs."data:demo-frames"]
+in = "worker"
+
+[groups.deploy]                           # a named bundle a spec or the planner can cite
+needs = ["tool:docker", "tool:ssh", "credential:deploy-key", "service:cluster-api"]
+```
+
+Kinds today are worker-image, runner-pool, repository, secret and service. `tool`,
+`credential` and `data` are added, each a probe adapter (code, once). The change that matters
+for `#18` is `in = "worker"`: the probe runs in the sandbox the build will run in, so "the
+image has no ssh client" is found by the probe and not by the agent an hour in.
+
+**The stage.**
+
+```toml
+[states.planning]
+initial = true
+owner = "dependency-planner"
+slot = "none"                             # runs before the queue and holds no lane slot
+with = { set = "dependency-set", resolve = ["always", "declared", "spec"], prerequisites = true }
+limit = "10m"
+default = { to = "decision", action = "plan-failed" }
+reason = "planning-dependencies"
+next = { ready = "admitted", gap = "waiting", prerequisite = "admitted", unknown-need = "decision" }
+
+[states.admitted]
+recheck = { needs = "on-dispatch", older-than = "1h" }   # probes only, no agent
+next = { dispatched = "building", gap = "waiting" }
+
+[states.waiting]
+next = { closed = "planning", operational = "checking" }
+```
+
+- `resolve` names where needs come from: `always` (the set), `declared` (the job's `needs`
+  input, checked against the set at admission), and `spec` (one read-only agent read of the
+  spec that names needs and groups from the set, and jobs this one must follow). A project
+  that wants no agent in planning drops `spec`.
+- `planning` replaces `preflight`: one stage resolves and probes. The job is not dispatched to
+  a builder until it is `ready`.
+
+**What holds a job, each with its reason on the job:**
+
+| Hold | Where the job waits | Who ends it | Limit |
+|---|---|---|---|
+| a need whose probe failed | `waiting` on that named need; a gap item for the set's `resolver` (today's mechanism) | the gap item closing, which sends the job back to `planning` | the set's `gap-limit`, then a decision |
+| a prerequisite job | the queue, behind an `after` edge the planner wrote (`on = "merged"`) | the edge event (section 3); the edge's `otherwise` if the prerequisite ends otherwise | none of its own: it is the prerequisite's, and P4 ranks that job first |
+| a need the set does not know | a decision, cause `unknown-need`, with P5's options | a person or the policy: add it to the set (a new set version), re-scope, or direct the job to proceed without it | the ask's |
+
+- A need found only during the work is the same wait: `missing-dependency` from building or
+  fixing (P1) names the need, the job waits on it, and the gap item names the set so the fix is
+  a new set version that reaches every later job.
+- **Measured share (I116's open item):** 1 of 74 escalations is a confirmed missing runner
+  dependency; at most 20 if the 19 no-output items are counted as input gaps, and those are
+  P7's. The stage is ranked ninth on that evidence. It is in the design because the owner
+  asked for it by name and because its cost is one stay that holds no slot.
+
+#### P10. The job's scope is an input
+
+```toml
+[inputs]
+scope = { repositories = "required", paths = "optional" }   # fixed at admission, amended only by P5
+
+[states.reviewing.with]
+scope = true                              # the brief names what this job may change
+outside = "noticed"                       # a finding anchored outside the scope does not block; it is kept on the run
+[states.fixing.with]
+scope = true
+```
+
+A finding outside the scope can be turned into work by P5's `defer` or by a project trigger
+(section 3) that admits a job in the owning project; it is never a fix round here.
+
+#### P11. One writer per stay; work survives a limit or a decision
+
+```toml
+[states.building]
+writes = "branch"
+at-limit = "push-work"                    # SY-DEC-037, landed: the next build continues from what was pushed
+[states.fixing]
+writes = "branch"
+[states.merging]
+writes = "branch"                         # update from the base
+[states.reviewing]
+writes = "none"
+```
+
+- The right to push to the job's branch belongs to the current stay of a state that says
+  `writes = "branch"`. It is issued when the stay opens and ends when it closes, so a worker
+  pod from an earlier stay cannot move the branch under a review. The event envelope already
+  drops a late *report* by its `stay` number; this does the same for a late *push*.
+- After a decision, the answer `continue` keeps the branch and `restart` is the only answer
+  that discards it (P5), so a rebuild is always someone's stated choice.
+- The cause of the 39 discarded reviews (which actor pushed during review) is not in the
+  catalog; this key assumes it was a pod of an earlier stay. See the open questions.
+
+#### Each oddity, and what removes it
+
+| # | Behaviour | Prevention |
+|---|---|---|
+| 1 | fix round with no commit | P1 |
+| 2 | same finding sent to fixing again | P1, P3 (`contest`) |
+| 3 | review of an already reviewed head | P2 |
+| 4 | checks read again on an unchanged head | P2, P1 |
+| 5 | finding fixed, then open again | P3 (`reopen`) |
+| 6 | blocking set grows without end | P3, SY-DEC-041 |
+| 7 | work asked for outside the repository | P10 |
+| 8 | stale finding text re-raised | P3 (`raise`, replies), P1 |
+| 9 | red CI fix with no failure output | P7 |
+| 10 | fix of a flaky or unrelated failure | P8 |
+| 11 | CI slower than the checking limit | P6 |
+| 12 | build lost at its limit | P11 (SY-DEC-037) |
+| 13 | rebuild after a decision | P5 (`continue`, `restart`), P11 |
+| 14 | withdrawn and re-admitted under a new id | P5 |
+| 15 | items waiting while a slot is free | P4, P9 |
+| 16 | review discarded because the branch moved | P11 |
+| 17 | escalation nobody is asked | P4 |
+| 18 | sandbox lacks what the item needs | P9 |
+
+#### Order of work
+
+P1, P2 and P3 first, as one definition version of `sortyard/change`, since they depend on the
+format's step two (owner manifests, `requires`) and on each other. P6 and P7 are independent of
+those and of each other. P5's answers need the interpreter's decision step; `amend` on a queued
+job needs only the API. P4 needs the route and `held`, both readable today. P9 needs the
+`dependency-set` kind and the three probe kinds. P8 needs the adapter's re-run call. P10 and
+P11 are keys on existing behaviour.
+
+#### Open questions the records do not settle
+
+1. **What an unanswered ask defaults to.** Today it is withdraw at 24 h (11 items this week).
+   A default per cause (for a contested non-blocking finding, `defer`) would remove those, but
+   no owner word or policy sets it. Kept as today.
+2. **Re-running a check.** AGENTS.md's testing model says a flaky check is re-run only after an
+   observed flake fix. P8's default is one re-run of a named test that also files the flake.
+   If that is not acceptable the default is `rerun = 0` and an unrelated failure goes straight
+   to a decision.
+3. **Who moved the branch in the 39 discarded reviews.** The catalog gives the count, not the
+   actor. If it was not a pod of an earlier stay, P11's `writes` key does not remove `#16`.
+4. **Hours per behaviour.** The ranking rests on counts and escalation classes. Stay durations
+   per behaviour, and what share of the 20.5 lane-hours per merge each takes, were not
+   measured.
+5. **The ask's roles.** SY-DEC-028 gives `operator` and `admin`; whether a project has a
+   narrower role that should be asked first is not recorded.
+6. **`ceiling = "60m"` and `floor = "10m"`** for the checking limit, the planning limit of 10
+   minutes, and `reroute = "2h"` are this design's defaults and carry no owner decision.
+7. **The agent read in planning** is on by default because I116 says the step "works out" what
+   the job depends on. On the measured share (1 of 74) a project may reasonably turn it off;
+   whether the shipped default should be off is the owner's.
+
+#### Decisions on the open questions (harness, 2026-12-06)
+
+Recorded by the harness that coordinates Sortyard, under I115 (shipping first), I116 and I117;
+each is a default a project may change in its own definition, and the numbers are to be
+revisited with ledger data.
+
+1. **Q1, an unanswered ask:** today's default stays (withdraw at 24 h).
+2. **Q2, re-running a check:** P8 defaults to `rerun = 0`, per the standing rule that a flaky
+   check is re-run only after an observed flake fix; a project may set `rerun = 1`.
+3. **Q3, who moved the branch in the 39 discarded reviews:** P11's actor assumption is checked
+   against the records when P11 is built.
+4. **Q5, the ask's roles:** read from SY-DEC-028's role list when P4 is built.
+5. **Q6, the numbers** (`floor`, `ceiling`, the planning limit and the others proposed above):
+   the proposed values are the defaults, harness defaults to be revisited with ledger data.
+6. **Q7, planning:** the probes are on by default; the agent read of the spec is off by default
+   (`resolve` without `spec`), and a project turns it on.
+
+**Order of build (harness, under I115):** after the registry store, API and pinning, P1 to P3
+together, as definition keys with these defaults, before the other preventions.
+
 ## SY-DEC-041 — A verify round blocks only on what the commits since the last review introduced (2026-12-06)
 
 - **Context:** SY-DEC-024 made every review after the first a verify round, and let any new

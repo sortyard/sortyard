@@ -34,6 +34,7 @@ from sortyard.kernel import admission, ledger, states
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
+from sortyard.kernel.store import pins_ready
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1284,10 +1285,14 @@ def load_item(req: Request) -> str:
 @handles("getItemTimeline")
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
-    pinned = req.conn.execute(
-        "SELECT definitions FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
-        (req.workspace_id, item_id),
-    ).fetchone()
+    pinned = (
+        req.conn.execute(
+            "SELECT definitions FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+            (req.workspace_id, item_id),
+        ).fetchone()
+        if pins_ready(req.conn)
+        else None
+    )
     return Reply(
         200,
         {
@@ -1479,7 +1484,7 @@ def list_item_runs(req: Request) -> Reply:
 
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
-    "       s.base, s.needs, s.spec, s.definitions, i.state, i.state_kind, i.owner,"
+    "       s.base, s.needs, s.spec, {definitions} AS definitions, i.state, i.state_kind, i.owner,"
     "       i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
@@ -1649,7 +1654,9 @@ def get_item(req: Request) -> Reply:
     """One item as it was admitted (enough to file it again elsewhere) and where it is now."""
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        found = cursor.execute(_ITEM, (req.workspace_id, item_id)).fetchone()
+        # Before migration 0021 an item has no pinned definitions to show.
+        query = _ITEM.format(definitions="s.definitions" if pins_ready(req.conn) else "NULL::jsonb")
+        found = cursor.execute(query, (req.workspace_id, item_id)).fetchone()
     assert found is not None
     entered = found["entered_at"]
     return Reply(
@@ -1770,13 +1777,16 @@ def pin_for(
     )
     known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
     admitted = req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None
-    earlier = req.conn.execute(_PIN, (asked.tenant, asked.item)).fetchone()
+    ready = pins_ready(req.conn)  # before migration 0021 nothing is pinned or read back
+    earlier = req.conn.execute(_PIN, (asked.tenant, asked.item)).fetchone() if ready else None
     if earlier is not None:
         refs, record, merged, rules = earlier
         pinned = admission.Pinned(refs, tuple(merged), rules)
         return states.from_record(record), pinned, False
     if admitted:  # admitted before items were pinned: it keeps the table it started on
         return None, None, False
+    if not ready:  # before migration 0021: as the release before, the image's table
+        return legacy_table(req, asked), None, False
     found = {
         kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
         for kind in definitions.KINDS
@@ -1804,6 +1814,14 @@ def pin_for(
     return table, pinned, True
 
 
+def legacy_table(req: Request, asked: admission.Admission) -> StateTable:
+    """What an item starts on with nothing pinned, as before the registry: the image's table, a
+    lane's check-limit applied (and the deployment's decision policy answers it)."""
+    assert req.kernel is not None
+    lane = req.kernel.lanes.get(asked.lane)
+    return with_checking_limit(shipped(), lane.check_limit if lane is not None else None)
+
+
 def keep_pin(
     req: Request, asked: admission.Admission, table: StateTable | None, pinned: Any
 ) -> None:
@@ -1826,6 +1844,28 @@ def keep_pin(
                 Jsonb(dict(pinned.decision_policy or {})),
             ),
         )
+
+
+def admit_under(
+    req: Request,
+    asked: admission.Admission,
+    table: StateTable | None,
+    pinned: admission.Pinned | None,
+) -> bool:
+    """The kernel's admission, its refusals as the API answers them."""
+    assert req.kernel is not None
+    try:
+        return admission.admit(req.conn, req.kernel.lanes, asked, table, pinned)
+    except admission.Different as different:
+        raise conflict(str(different), "different_item") from None
+    except admission.Refused as refused:
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            str(refused),
+            "admission",
+            {"reasons": refused.reasons},
+        ) from None
 
 
 def admit(
@@ -1872,18 +1912,11 @@ def admit(
         replaces=text["replaces"],
     )
     table, pinned, fresh = pin_for(req, asked)
-    try:
-        created = admission.admit(req.conn, req.kernel.lanes, asked, table, pinned)
-    except admission.Different as different:
-        raise conflict(str(different), "different_item") from None
-    except admission.Refused as refused:
-        raise ApiError(
-            422,
-            "Unprocessable Content",
-            str(refused),
-            "admission",
-            {"reasons": refused.reasons},
-        ) from None
+    # Pinned, an item is admitted under a savepoint: if its workflow turns out to have been
+    # started already by an attempt that pinned nothing (before migration 0021, its answer
+    # lost), the item is admitted again as that attempt started it.
+    req.conn.execute("SAVEPOINT admission")
+    created = admit_under(req, asked, table, pinned)
     if created and fresh:
         keep_pin(req, asked, table, pinned)
     # Inside the transaction: an engine that does not take the start leaves no item behind.
@@ -1891,8 +1924,15 @@ def admit(
         # An item admitted before pins starts again (only if its workflow is gone) as it was.
         started_on = table if table is not None else shipped()
         req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
-    except ValueError:
-        pass  # started by an earlier admission of the same item
+    except ValueError:  # started by an earlier admission of the same item
+        if created and fresh:  # one that pinned nothing: it runs on what the release before gave
+            req.conn.execute("ROLLBACK TO SAVEPOINT admission")
+            legacy = admission.Pinned(
+                {kind: definitions.default(kind).ref() for kind in definitions.KINDS},
+                tuple(merged_states()),
+                None,
+            )
+            created = admit_under(req, asked, legacy_table(req, asked), legacy)
     except (EngineUnavailable, TimeoutError):
         raise ApiError(
             503, "Service Unavailable", "the workflow engine did not answer", "engine"
