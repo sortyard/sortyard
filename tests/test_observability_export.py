@@ -280,8 +280,10 @@ def test_a_collector_redirect_carries_no_otlp_header_elsewhere() -> None:
 
 
 def test_an_oversized_collector_reply_is_read_no_further_than_its_cap() -> None:
-    """A collector answering with an endless body has at most REPLY_BYTES of it read: the
-    export counts, and the process's memory holds no more of the reply than that."""
+    """A collector answering with an endless body has at most REPLY_BYTES of it read (and one
+    byte past, to see it goes on): the process's memory holds no more of the reply than that,
+    and the batch, its reply unread whole (a rejection could be past the cap), is counted
+    unconfirmed, never exported."""
     from sortyard import telemetry as module
 
     sent: list[int] = []
@@ -322,8 +324,9 @@ def test_an_oversized_collector_reply_is_read_no_further_than_its_cap() -> None:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(http.client.HTTPResponse, "read", counting)
             tracer.flush()
-        assert tracer.exported.value() == 1
-        assert sum(read) <= module.REPLY_BYTES
+        assert tracer.exported.value() == 0
+        assert tracer.dropped.value(why="unconfirmed") == 1
+        assert sum(read) <= module.REPLY_BYTES + 1
     finally:
         collector.shutdown()
         collector.server_close()
@@ -403,6 +406,14 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
             content_type="text/plain",
         )
         assert 400 <= unreadable.status < 500 and unreadable.status not in (401, 403)
+        # An unauthenticated caller's trace context is not honoured: its span joins no trace.
+        anonymous = urllib.request.Request(
+            api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
+            headers={"traceparent": caller},
+        )
+        with pytest.raises(urllib.error.HTTPError) as unauthenticated:
+            urllib.request.urlopen(anonymous, timeout=5)
+        assert unauthenticated.value.code == 401
         request = urllib.request.Request(
             api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
             headers={"Authorization": f"Bearer {api.tokens['viewer']}", "traceparent": caller},
@@ -417,7 +428,7 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
             text = reply.read().decode()
         series = 'operation="getProjectQueue",project="proj-a"'
         assert f'sortyard_api_requests_total{{{series},status="200"}} 2' in text
-        assert 'operation="getProjectQueue",project="",status="401"} 4' in text
+        assert 'operation="getProjectQueue",project="",status="401"} 5' in text
         assert f"sortyard_api_request_duration_seconds_count{{{series}}} 2" in text
         assert "made-up" not in text and "invented" not in text
         assert "stored-only" not in text
@@ -434,7 +445,8 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         # One span per request; the caller's trace context is carried.
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
-        assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 10
+        assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 11
+        assert sum(1 for s in spans if s["traceId"] == "1" * 32) == 1
         assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 6
         stored = {"key": "sortyard.project", "value": {"stringValue": "stored-only"}}
         assert all(stored not in s["attributes"] for s in spans)
@@ -1319,7 +1331,7 @@ def test_a_failed_label_read_leaves_its_transition_unclaimed_for_the_retry() -> 
     assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 1
 
 
-def test_a_reply_cut_short_after_a_2xx_counts_the_batch_and_keeps_the_exporter() -> None:
+def test_a_reply_cut_short_after_a_2xx_is_unconfirmed_and_keeps_the_exporter() -> None:
     class Collector(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
@@ -1343,7 +1355,8 @@ def test_a_reply_cut_short_after_a_2xx_counts_the_batch_and_keeps_the_exporter()
             span = f"{n:016x}"
             tracer.span("x", trace="a" * 32, span=span, start=start, end=start, attributes={})
             tracer.flush()  # raises nothing
-        assert tracer.exported.value() == 2
+        assert tracer.exported.value() == 0
+        assert tracer.dropped.value(why="unconfirmed") == 2
         assert tracer.dropped.value(why="export_failed") == 0
     finally:
         collector.shutdown()
@@ -1452,3 +1465,130 @@ def test_spans_an_otlp_partial_success_rejects_are_counted_dropped() -> None:
     finally:
         collector.shutdown()
         collector.server_close()
+
+
+def test_a_malformed_endpoint_fails_its_batch_counted_and_keeps_the_exporter() -> None:
+    tracer = Tracer("sortyard-kernel", Registry(), None)
+    tracer.endpoint = "collector:4318/v1/traces"  # no scheme: urllib cannot build the request
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    for n in range(2):
+        tracer.span("x", trace="a" * 32, span=f"{n:016x}", start=start, end=start, attributes={})
+        tracer.flush()  # raises nothing
+    assert tracer.dropped.value(why="export_failed") == 2
+    assert tracer.spans() == []
+
+
+def test_a_collector_trickling_its_reply_holds_the_export_no_longer_than_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sortyard import telemetry as module
+
+    monkeypatch.setattr(module, "EXPORT_SECONDS", 1.0)
+    stop = threading.Event()
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            try:
+                while not stop.wait(0.2):  # a byte at a time, within the socket timeout
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        tracer = Tracer("sortyard-kernel", Registry(), None)
+        tracer.endpoint = f"http://127.0.0.1:{collector.server_address[1]}/v1/traces"
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        tracer.span("x", trace="a" * 32, span="b" * 16, start=start, end=start, attributes={})
+        began = time.monotonic()
+        tracer.flush()
+        assert time.monotonic() - began < 5
+        assert tracer.dropped.value(why="unconfirmed") == 1
+        assert tracer.exported.value() == 0
+    finally:
+        stop.set()
+        collector.shutdown()
+        collector.server_close()
+
+
+def test_close_sends_the_spans_still_buffered() -> None:
+    got: list[int] = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            got.append(len(body["resourceSpans"][0]["scopeSpans"][0]["spans"]))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        tracer = Tracer("sortyard-kernel", Registry(), None)
+        tracer.endpoint = f"http://127.0.0.1:{collector.server_address[1]}/v1/traces"
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        tracer.span("x", trace="a" * 32, span="b" * 16, start=start, end=start, attributes={})
+        tracer.close(5)
+        assert got == [1] and tracer.exported.value() == 1
+    finally:
+        collector.shutdown()
+        collector.server_close()
+
+
+def test_a_transition_whose_count_failed_is_counted_before_the_next_of_its_item() -> None:
+    """A transient database error after the ledger write: the transition is owed, and counted
+    (first, in order) when the next transition of the item is recorded; neither is lost."""
+    down = [True]
+
+    class Flaky(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if down[0]:
+                raise OSError("connection reset")
+            return super().execute(sql, params)
+
+    telemetry, ledger = KernelTelemetry(), Flaky()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 5)] = start
+    ledger.runs[("ITEM-9", 6)] = start + timedelta(seconds=30)
+    record = telemetry._record(lambda t: None, connect)
+    record(_transition(5, start))
+    assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 0
+    down[0] = False
+    record(_transition(6, start + timedelta(seconds=30)))
+    assert ledger.counted == {"ITEM-9": 6}
+    assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 2
+
+
+def test_a_transition_whose_count_failed_is_retried_though_no_other_comes() -> None:
+    down = [True]
+
+    class Flaky(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if down[0]:
+                raise OSError("connection reset")
+            return super().execute(sql, params)
+
+    telemetry, ledger = KernelTelemetry(), Flaky()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 5)] = start
+    telemetry._record(lambda t: None, connect)(_transition(5, start))
+    down[0] = False
+    telemetry.retry_owed()  # what the sweep timer does
+    assert ledger.counted == {"ITEM-9": 5}
+    assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 1

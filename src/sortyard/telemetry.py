@@ -25,12 +25,14 @@ import collections
 import contextlib
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import math
 import os
 import socket
 import threading
+import time
 import urllib.request
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -49,6 +51,8 @@ BATCH = 256
 # Of a collector's reply, at most this much is read (its body says nothing the export needs):
 # an oversized reply never fills the process's memory.
 REPLY_BYTES = 64 * 1024
+# Seconds an export (connect, request, the collector's whole reply) may take, in all.
+EXPORT_SECONDS = 30.0
 
 
 def _escape(value: str) -> str:
@@ -307,7 +311,8 @@ class Tracer:
         self._lock = threading.Lock()
         self.dropped = registry.counter(
             "sortyard_telemetry_spans_dropped_total",
-            "Spans not delivered to the collector: the outbox was full, or it refused them.",
+            "Spans not delivered to the collector: the outbox was full, it refused them, or its"
+            " reply to them was not read whole (unconfirmed).",
             ("service", "why"),
         )
         self.exported = registry.counter(
@@ -384,21 +389,39 @@ class Tracer:
             ]
         }
 
-    def flush(self) -> None:
+    def flush(self, deadline: float | None = None) -> None:
+        """Send what the outbox holds, a batch at a time (until the monotonic `deadline`, when
+        given). Raises nothing: a batch that fails is counted dropped, by why."""
         if not self.endpoint:
             return
-        while True:
+        while deadline is None or time.monotonic() < deadline:
             with self._lock:
                 batch = [self.outbox.popleft() for _ in range(min(BATCH, len(self.outbox)))]
             if not batch:
                 return
-            body = json.dumps(self.payload(batch)).encode()
+            self._export(batch)
+
+    def close(self, timeout: float = EXPORT_SECONDS) -> None:
+        """Send what is buffered before the process stops (within `timeout` seconds)."""
+        self.flush(time.monotonic() + timeout)
+
+    def _export(self, batch: list[dict[str, Any]]) -> None:
+        # The request is built inside the handler: an endpoint urllib cannot use (no scheme,
+        # say) fails the batch, counted, and stops no exporter.
+        try:
             request = urllib.request.Request(
-                self.endpoint,
-                data=body,
+                self.endpoint or "",
+                data=json.dumps(self.payload(batch)).encode(),
                 method="POST",
                 headers={"Content-Type": "application/json", **self.headers},
             )
+        except Exception as error:
+            log.warning("trace export to %s failed: %s", self.endpoint, error)
+            self.dropped.inc(len(batch), service=self.service, why="export_failed")
+            return
+        # The whole export (connect, headers, body) within EXPORT_SECONDS: past it, its socket
+        # is shut, so a collector trickling its answer holds the exporter no longer.
+        with _Deadline(EXPORT_SECONDS) as deadline:
             try:
                 reply = _OPENER.open(request, timeout=10)
             except Exception as error:  # refused or unreachable (OSError, HTTPException, ...)
@@ -407,25 +430,33 @@ class Tracer:
                 return
             # Answered 2xx: the collector took the batch, but for the spans its reply's
             # partial success says it rejected (OTLP `partialSuccess.rejectedSpans`), counted
-            # dropped. A reply cut short or unreadable (http.client.IncompleteRead, say) reports
-            # no rejection, and the exporter goes on.
-            body = b""
+            # dropped. A reply unread whole (cut short, past REPLY_BYTES, or past the deadline)
+            # may hold a rejection unseen: its spans are counted unconfirmed, never exported.
+            body, whole = b"", False
             try:
                 with reply:
                     body = reply.read(REPLY_BYTES)
+                    whole = reply.read(1) == b""
             except Exception as error:
                 log.debug("trace export reply from %s unread: %s", self.endpoint, error)
-            rejected = min(len(batch), _rejected(body))
-            if rejected:
-                log.warning(
-                    "trace export to %s: %d spans rejected: %s",
-                    self.endpoint,
-                    rejected,
-                    _rejection_message(body),
-                )
-                self.dropped.inc(rejected, service=self.service, why="rejected")
-            if len(batch) > rejected:
-                self.exported.inc(len(batch) - rejected, service=self.service)
+            whole = whole and not deadline.expired
+        if not whole:
+            log.warning(
+                "trace export to %s: reply unread, %d spans unconfirmed", self.endpoint, len(batch)
+            )
+            self.dropped.inc(len(batch), service=self.service, why="unconfirmed")
+            return
+        rejected = min(len(batch), _rejected(body))
+        if rejected:
+            log.warning(
+                "trace export to %s: %d spans rejected: %s",
+                self.endpoint,
+                rejected,
+                _rejection_message(body),
+            )
+            self.dropped.inc(rejected, service=self.service, why="rejected")
+        if len(batch) > rejected:
+            self.exported.inc(len(batch) - rejected, service=self.service)
 
     def _run(self, interval: float) -> None:
         event = threading.Event()
@@ -467,8 +498,76 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# The OTLP sender: urllib's handlers with redirects refused.
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# The sockets the current thread's export opened, shut when its deadline passes.
+_EXPORTING = threading.local()
+
+
+class _Deadline:
+    """An export's total deadline: when `seconds` pass before it ends, every socket it opened
+    is shut down, so a read blocked on it (a trickled header or body) ends at once."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds, self.expired = seconds, False
+        self._sockets: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+
+    def add(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sockets.append(sock)
+            expired = self.expired
+        if expired:
+            _shut(sock)
+
+    def _expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            sockets = list(self._sockets)
+        for sock in sockets:
+            _shut(sock)
+
+    def __enter__(self) -> _Deadline:
+        _EXPORTING.deadline = self
+        self._timer.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._timer.cancel()
+        _EXPORTING.deadline = None
+
+
+def _shut(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+def _watched(base: type[http.client.HTTPConnection]) -> type[http.client.HTTPConnection]:
+    class Watched(base):  # type: ignore[valid-type,misc]
+        def connect(self) -> None:
+            super().connect()
+            deadline = getattr(_EXPORTING, "deadline", None)
+            if deadline is not None and self.sock is not None:
+                deadline.add(self.sock)
+
+    return Watched
+
+
+_HTTP, _HTTPS = _watched(http.client.HTTPConnection), _watched(http.client.HTTPSConnection)
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTP, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HTTPS, req, context=self._context)  # type: ignore[attr-defined]
+
+
+# The OTLP sender: urllib's handlers with redirects refused, its sockets under the deadline.
+_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 
 
 def _version() -> str:

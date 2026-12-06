@@ -341,6 +341,7 @@ class Server(ThreadingHTTPServer):
         super().server_close()
         if self._engine is not None:
             self._engine.close()
+        self.tracer.close()  # the spans still buffered go out before the process stops
 
     def project_label(self, operation: str, params: Mapping[str, str], raw: bytes) -> str:
         """The project a request was about, when the workspace has a project record of it (a
@@ -619,8 +620,11 @@ class Handler(BaseHTTPRequestHandler):
             labels = {"operation": operation, "project": project}
             self.server.requests.inc(1, **labels, status=str(int(status)))
             self.server.request_seconds.observe(seconds, **labels)
+            # A caller's trace context only when it was let through: an unauthenticated one
+            # never places a span in a trace (an item's trace id is derived, so guessable).
+            authorized = answer is not None and answer.authorized
             self.server.request_span(
-                self.headers.get("traceparent"),
+                self.headers.get("traceparent") if authorized else None,
                 operation,
                 method,
                 project,

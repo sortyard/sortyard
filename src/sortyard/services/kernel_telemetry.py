@@ -81,6 +81,7 @@ UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
+_OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
@@ -167,6 +168,12 @@ class KernelTelemetry:
         self._backlog: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_BACKLOG)
         self._labeller: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Transitions recorded whose count failed, by item, in order: retried before the
+        # item's next and by the sweep timer.
+        self._owed: OrderedDict[tuple[str, str], list[tuple[Payload, Callable[[], Conn]]]] = (
+            OrderedDict()
+        )
+        self._retrying = threading.RLock()
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
         """True the first time `key` is claimed (of the last `_REMEMBERED`)."""
@@ -294,6 +301,16 @@ class KernelTelemetry:
         with done:
             return done.wait_for(lambda: self._backlog.unfinished_tasks == 0, timeout)
 
+    def drain(self, timeout: float = 30.0) -> None:
+        """At shutdown: the counts waiting for labels counted and the spans buffered sent,
+        within about `timeout` seconds."""
+        deadline = time.monotonic() + timeout
+        try:
+            self.settled(max(0.0, deadline - time.monotonic()))
+            self.tracer.close(max(0.0, deadline - time.monotonic()))
+        except Exception:  # telemetry never fails what it watches
+            log.exception("telemetry drain")
+
     def _count_call(
         self,
         name: str,
@@ -327,17 +344,60 @@ class KernelTelemetry:
                 ended = self._claim_ended(held)
                 # Labelled on the labelling thread: no later step waits on these reads.
                 self._later(lambda read=True: self._ended_after(held, ended, read))
-                self._recorded_once(transition, connect)
+                self._count_owed(transition, connect)
 
         return wrapped
 
-    def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> None:
+    def _count_owed(self, transition: Payload, connect: Callable[[], Conn]) -> None:
+        """Count `transition` after any of its item's transitions whose count failed (a
+        transient database error after the ledger write): those are retried first, in order,
+        since a claim keeps only the highest sequence counted and a later one claimed first
+        would leave them uncountable. One that fails again holds the later ones owed behind
+        it; the sweep timer retries what is owed though no later transition comes."""
+        key = (str(transition["tenant"]), str(transition["item"]))
+        with self._lock:
+            owed = self._owed.setdefault(key, [])
+            owed.append((dict(transition), connect))
+            del owed[:-_OWED_PER_ITEM]  # a database down for good keeps no item's list growing
+            self._owed.move_to_end(key)
+            while len(self._owed) > _REMEMBERED:
+                self._owed.popitem(last=False)
+        self._retry_owed(key)
+        with self._lock:
+            pending = bool(self._owed)
+        if pending:
+            self._tick_beside()
+
+    def _retry_owed(self, key: tuple[str, str]) -> None:
+        with self._retrying:
+            while True:
+                with self._lock:
+                    owed = self._owed.get(key)
+                    if not owed:
+                        self._owed.pop(key, None)
+                        return
+                    transition, connect = owed[0]
+                if not self._recorded_once(transition, connect):
+                    return  # owed still: retried with the next of its item, or by the timer
+                with self._lock:
+                    if owed and owed[0][0] is transition:
+                        owed.pop(0)
+
+    def retry_owed(self) -> None:
+        """Retry every count owed (a transition whose count failed)."""
+        with self._lock:
+            keys = list(self._owed)
+        for key in keys:
+            self._retry_owed(key)
+
+    def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> bool:
         """Count the transition when the ledger holds it, as the ledger holds it, once: the run
         row is read, the transition claimed and counted in one transaction, before it commits.
         A row lock serializes overlapping claims, so of attempts at one sequence (retried,
         overlapping, or in a restarted kernel) exactly one finds it unclaimed. A process that
         stops before the commit leaves it unclaimed (its counts and span gone with it), so the
-        next attempt counts it; a commit that fails takes back what was counted."""
+        next attempt counts it; a commit that fails takes back what was counted. False when it
+        failed so (it is owed, and retried)."""
         tenant, item = str(transition["tenant"]), str(transition["item"])
         sequence = int(transition["sequence"])
         undo: list[Callable[[], None]] = []
@@ -345,13 +405,13 @@ class KernelTelemetry:
             with connect() as conn:
                 landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
                 if landed is None:
-                    return  # not recorded: the step failed first, and its retry counts it
+                    return True  # not recorded: the step failed first, and its retry counts it
                 # Its labels before its claim, in the claim's transaction: a failed label read
                 # rolls the claim back (its retry counts it).
                 where = self._where_in(conn, tenant, item)
                 claimed = conn.execute(_CLAIM, (tenant, item, sequence)).fetchone()
                 if claimed is None:
-                    return  # counted already
+                    return True  # counted already
                 state, left, cause, entered, since = landed
                 row = {"state": state, "from_state": left, "cause": cause}
                 # The attempt's own facts (its outcome, its default) only when it is the one held.
@@ -364,7 +424,9 @@ class KernelTelemetry:
         except Exception:  # telemetry never fails the step it watches
             for take_back in reversed(undo):
                 take_back()
-            log.exception("telemetry of %s %s", tenant, item)
+            log.exception("telemetry of %s %s (retried)", tenant, item)
+            return False
+        return True
 
     def _transition(
         self,
@@ -446,6 +508,10 @@ class KernelTelemetry:
     def _tick(self) -> None:
         while True:
             time.sleep(SWEEP_SECONDS)
+            try:
+                self.retry_owed()
+            except Exception:  # telemetry never fails what it watches
+                log.exception("telemetry retry")
             self.sweep()
 
     def swept(self, timeout: float | None = None) -> None:

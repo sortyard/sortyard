@@ -417,6 +417,8 @@ async def serve(
         for task in (*tasks, stopping):
             task.cancel()
         await asyncio.gather(*tasks, stopping, return_exceptions=True)
+        # The counts waiting for labels, then the buffered spans, out before the process stops.
+        await asyncio.to_thread(telemetry.drain)
         if scrape is not None:
             scrape.shutdown()
             scrape.server_close()
