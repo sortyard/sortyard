@@ -85,16 +85,21 @@ SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
 OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed rows
+_OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed")  # what a call holds of its own, never kept past it
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
 _LANDED = (
-    "SELECT r.state, r.from_state, r.cause, r.entered_at, p.entered_at"
+    "SELECT r.state, r.from_state, r.cause, r.entered_at, p.entered_at,"
+    " e.doc -> 'facts' ->> 'outcome', e.doc -> 'facts' ->> 'default'"
     " FROM sortyard.item_run AS r"
     " LEFT JOIN sortyard.item_run AS p ON (p.workspace_id, p.item_id, p.sequence)"
     "   = (r.workspace_id, r.item_id, r.sequence - 1)"
+    # The transition's Event (its outcome and its default, as the ledger holds them): a span
+    # recounted from the ledger alone (after a restart) carries what a live one does.
+    " LEFT JOIN sortyard.event AS e ON e.id = r.event_id"
     " WHERE r.workspace_id = %s AND r.item_id = %s AND r.sequence = %s"
 )
 # The transition claimed for counting: an item's transitions land in order, so the highest
@@ -203,6 +208,7 @@ class KernelTelemetry:
         self._sweeping = threading.Lock()
         self._sweeper: threading.Thread | None = None
         self._ticker: threading.Thread | None = None
+        self._recovery: threading.Thread | None = None
         # Counts waiting for their labels (database reads), labelled on a thread of their own.
         self._backlog: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_BACKLOG)
         self._labeller: threading.Thread | None = None
@@ -214,6 +220,9 @@ class KernelTelemetry:
             OrderedDict()
         )
         self._retrying = threading.RLock()
+        # The owed-row writers alive (`owe_ended`): a cleanup finding none free writes no
+        # owed row (its Jobs are counted in this process), so stalled writers never pile up.
+        self._writers = threading.BoundedSemaphore(_OWE_WRITERS)
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
         """True the first time `key` is claimed (of the last `_REMEMBERED`)."""
@@ -489,12 +498,14 @@ class KernelTelemetry:
                 claimed = conn.execute(_CLAIM, (tenant, item, sequence)).fetchone()
                 if claimed is None:
                     return True  # counted already
-                state, left, cause, entered, since = landed
+                state, left, cause, entered, since, outcome, default = landed
                 row = {"state": state, "from_state": left, "cause": cause}
-                # The attempt's own facts (its outcome, its default) only when it is the one held.
+                # The attempt's own facts only when it is the one held; its outcome and its
+                # default always the ledger's Event's, so a recounted span carries them too.
                 ours = all(transition.get(key) == value for key, value in row.items())
                 stored = {**(transition if ours else {}), "tenant": tenant, "item": item}
                 stored |= {"sequence": sequence, **row, "entered_at": entered}
+                stored |= {"outcome": outcome, "default": default}
                 # Counted and its span queued before the claim commits: no claim outlives a
                 # count it was never published as.
                 self._transition(stored, since, where, undo)
@@ -574,22 +585,30 @@ class KernelTelemetry:
             self._sweeper.start()
 
     def _tick_beside(self) -> None:
-        """Start, once, the thread that sweeps every SWEEP_SECONDS on its own: a Job whose stay
-        timed out is read again though no owner call or look ever comes after it."""
+        """Start, once each, the threads that run every SWEEP_SECONDS on their own: the Job
+        sweep (a Job whose stay timed out is read again though no owner call or look ever
+        comes after it) and the ledger's recovery (the counts owed). Each on a thread of its
+        own: a stalled telemetry database read never holds the reads of the cluster's Jobs,
+        which one the cluster removes (`ttlSecondsAfterFinished`) is not waited for."""
         with self._lock:
-            if self._ticker is not None and self._ticker.is_alive():
-                return
-            self._ticker = threading.Thread(target=self._tick, name="job-sweep-timer", daemon=True)
-            self._ticker.start()
+            if self._ticker is None or not self._ticker.is_alive():
+                self._ticker = threading.Thread(
+                    target=self._tick, args=(self.sweep,), name="job-sweep-timer", daemon=True
+                )
+                self._ticker.start()
+            if self._recovery is None or not self._recovery.is_alive():
+                self._recovery = threading.Thread(
+                    target=self._tick, args=(self.retry_owed,), name="ledger-retry", daemon=True
+                )
+                self._recovery.start()
 
-    def _tick(self) -> None:
+    def _tick(self, work: Callable[[], None]) -> None:
         while True:
             time.sleep(SWEEP_SECONDS)
             try:
-                self.retry_owed()
+                work()
             except Exception:  # telemetry never fails what it watches
-                log.exception("telemetry retry")
-            self.sweep()
+                log.exception("telemetry %s", getattr(work, "__name__", "timer"))
 
     def swept(self, timeout: float | None = None) -> None:
         """Wait for the sweep running beside the calls, if any, to end."""
@@ -641,14 +660,20 @@ class KernelTelemetry:
         if stage is not None:
             return where, stage
         named = _JOB_NAME.fullmatch(name)
-        if read and named is not None and named.group(1) == item_label(tenant, item):
+        if named is not None and named.group(1) == item_label(tenant, item):
+            # A dispatch of this item: its stage is the state that dispatch was made in, which
+            # the stay running now (a cleanup's, a later stay's) need not be. Unread (no read,
+            # or the read failed), it is `unknown`, never the running stay's state.
+            if not read:
+                return where, UNKNOWN
             try:
                 with connect() as conn:
                     row = conn.execute(_STAGE, (tenant, item, int(named.group(2)))).fetchone()
-                if row is not None:
-                    return where, str(row[0])
             except Exception:
                 log.debug("no stage for %s", name, exc_info=True)
+                return where, UNKNOWN
+            if row is not None:
+                return where, str(row[0])
         return where, str(stay.get("state") or UNKNOWN)
 
     def launched(self, name: str) -> None:
@@ -713,9 +738,12 @@ class KernelTelemetry:
         The write runs on a thread of its own and is waited for `OWE_SECONDS` at most: a slow
         or unreachable database never holds a cleanup's deletes longer (and only ended Jobs'
         deletes wait at all: a running Job is deleted before it). A write not done in time,
-        or failed, holds nothing: each count is still made in this process."""
+        or failed, holds nothing: each count is still made in this process. At most
+        `_OWE_WRITERS` writers are alive at once: while that many are stalled (a database that
+        neither answers nor refuses), a cleanup starts none and waits for none, so no thread
+        is left behind per cleanup."""
         stay = _STAY.get()
-        if ended and stay is not None and "_connect" in stay:
+        if ended and stay is not None and "_connect" in stay and self._writers.acquire(False):
             connect, written = stay["_connect"], threading.Event()
             rows = [
                 (
@@ -738,8 +766,14 @@ class KernelTelemetry:
                     written.set()
                 except Exception:
                     log.debug("no owed rows for the Jobs of %s", stay["item"], exc_info=True)
+                finally:
+                    self._writers.release()
 
-            threading.Thread(target=write, name="job-owe", daemon=True).start()
+            try:
+                threading.Thread(target=write, name="job-owe", daemon=True).start()
+            except Exception:
+                self._writers.release()
+                raise
             owed = stay.get("_owed")
             if written.wait(OWE_SECONDS) and isinstance(owed, set):
                 owed.update(name for name, _ in ended)

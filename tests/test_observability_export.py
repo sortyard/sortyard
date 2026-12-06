@@ -14,6 +14,7 @@ import asyncio
 import http.client
 import itertools
 import json
+import logging
 import pathlib
 import re
 import socket
@@ -484,6 +485,8 @@ class FakeLedger:
         # What each run row holds (state, from_state, cause), when not a withdrawal.
         self.held: dict[tuple[str, int], tuple[str, str | None, str]] = {}
         self.stages: dict[int, str] = {}
+        # The outcome and default each run row's Event holds, when any.
+        self.facts: dict[tuple[str, int], tuple[str | None, str | None]] = {}
         # sortyard.transition_counted: the highest sequence of each item claimed for counting.
         self.counted: dict[str, int] = {}
         # sortyard.job_counted: the Jobs claimed as counted ended.
@@ -510,7 +513,7 @@ class FakeLedger:
             if (item, sequence) in self.runs:
                 held = self.held.get((item, sequence), ("withdrawn", "building", "decision"))
                 entered, since = self.runs[(item, sequence)], self.runs.get((item, sequence - 1))
-                row = (*held, entered, since)
+                row = (*held, entered, since, *self.facts.get((item, sequence), (None, None)))
         elif "coalesce(c.sequence" in sql:  # the transitions not yet counted
             pending = [
                 ("ws-a", item, sequence)
@@ -1886,7 +1889,6 @@ def test_a_project_no_record_of_the_workspace_has_is_no_kernel_label() -> None:
 def test_a_malformed_rejection_count_is_none(rejected: str) -> None:
     body = b'{"partialSuccess": {"rejectedSpans": ' + rejected.encode() + b"}}"
     assert telemetry._rejected(body) is None
-    assert telemetry._rejected(b"[" * 100_000) == 0
     assert telemetry._rejected(b"") == 0
     assert telemetry._rejected(b'{"partialSuccess": {"rejectedSpans": "2"}}') == 2
 
@@ -1923,9 +1925,55 @@ def test_a_malformed_rejection_count_leaves_the_batch_unconfirmed() -> None:
         collector.shutdown()
 
 
-def test_a_collector_message_is_logged_as_one_printable_line() -> None:
-    body = b'{"partialSuccess": {"rejectedSpans": 1, "errorMessage": "a\\nFAKE b\\u001b[2Jc"}}'
-    assert telemetry._rejection_message(body) == "a?FAKE b?[2Jc"
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html>502 Bad Gateway</html>",  # an error page a gateway answers 200 with
+        b"[" * 100_000,  # nested past the parser's depth
+        b"[]",
+        b'"ok"',
+        b'{"partialSuccess": "none"}',
+        b'{"partialSuccess": [1]}',
+    ],
+)
+def test_a_reply_that_is_no_acknowledgement_is_unconfirmed(body: bytes) -> None:
+    assert telemetry._rejected(body) is None
+
+
+def test_an_acknowledgement_without_a_rejection_confirms_the_batch() -> None:
+    assert telemetry._rejected(b"{}") == 0
+    assert telemetry._rejected(b" \n") == 0
+    assert telemetry._rejected(b'{"partialSuccess": null}') == 0
+    assert telemetry._rejected(b'{"partialSuccess": {}}') == 0
+
+
+def test_a_collector_message_is_never_logged(caplog: pytest.LogCaptureFixture) -> None:
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"partialSuccess":{"rejectedSpans":1,"errorMessage":"Bearer s3cret"}}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        tracer = Tracer(
+            "sortyard-kernel", Registry(), f"http://127.0.0.1:{collector.server_address[1]}"
+        )
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        tracer.span("x", trace="a" * 32, span="0" * 16, start=start, end=start, attributes={})
+        with caplog.at_level(logging.DEBUG):
+            tracer.flush()
+        assert tracer.dropped.value(why="rejected") == 1
+        assert "s3cret" not in caplog.text
+    finally:
+        collector.shutdown()
 
 
 def test_an_endpoint_is_logged_without_its_credentials() -> None:
@@ -1934,3 +1982,81 @@ def test_an_endpoint_is_logged_without_its_credentials() -> None:
     assert "s3cret" not in shown and "pw" not in shown
     shown = telemetry._shown("https://collector.example/t/s3cret/v1/traces")
     assert shown == "https://collector.example"
+
+
+def test_a_transition_recounted_from_the_ledger_keeps_its_outcome_and_default() -> None:
+    """A restarted kernel counts a transition the one before it never did: its span carries
+    the outcome and default the ledger's Event holds, as a live span does."""
+    ledger = FakeLedger()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 4)] = start
+    ledger.runs[("ITEM-9", 5)] = start + timedelta(seconds=30)
+    ledger.held[("ITEM-9", 5)] = ("fixing", "building", "default")
+    ledger.facts[("ITEM-9", 5)] = ("stuck", "fix it")
+    ledger.counted["ITEM-9"] = 4
+    restarted = KernelTelemetry()
+    restarted.recount_ledger(connect)
+    (span,) = restarted.tracer.spans()
+    attributes = {a["key"]: a["value"] for a in span["attributes"]}
+    assert attributes["sortyard.outcome"] == {"stringValue": "stuck"}
+    assert attributes["sortyard.default"] == {"stringValue": "fix it"}
+
+
+def test_a_failed_stage_read_labels_a_job_unknown_never_the_cleanups_state() -> None:
+    class NoStage(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if "dispatch = %s" in sql:
+                raise OSError("connection reset")
+            return super().execute(sql, params)
+
+    ledger = NoStage()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(stage="fixing") == 0
+    assert telemetry.job_outcomes.value(stage="unknown", reason="DeadlineExceeded") == 1
+
+
+def test_stalled_owed_writers_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every cleanup with an ended Job finds the owed write stalled: no more than
+    `_OWE_WRITERS` writer threads are ever alive, and each cleanup still ends promptly."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.05)
+    ledger = _SlowLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 50}
+    try:
+        for n in range(10):
+            jobs.jobs[f"sy-{label}-{n}"] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+            telemetry._owner("w", lambda s: counted.delete_earlier(label, 50), connect)(stay)
+            writers = [t for t in threading.enumerate() if t.name == "job-owe"]
+            assert len(writers) <= kernel_telemetry._OWE_WRITERS
+    finally:
+        ledger.release.set()
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed") == 10
+
+
+def test_a_stalled_ledger_recovery_holds_no_job_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "SWEEP_SECONDS", 0.05)
+    telemetry = KernelTelemetry()
+    stalled, swept = threading.Event(), threading.Event()
+    telemetry.retry_owed = lambda: stalled.wait(10)  # type: ignore[method-assign,assignment]
+    telemetry.sweep = lambda force=False: swept.set()  # type: ignore[method-assign]
+    try:
+        telemetry._tick_beside()
+        assert swept.wait(5)
+    finally:
+        stalled.set()

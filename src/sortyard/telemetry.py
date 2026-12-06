@@ -463,9 +463,9 @@ class Tracer:
             self.dropped.inc(len(batch), service=self.service, why="unconfirmed")
             return
         count = _rejected(body)
-        if count is None:  # a partial success whose count is no count: none is confirmed
+        if count is None:  # no acknowledgement, or a count that is no count: none confirmed
             log.warning(
-                "trace export to %s: rejection count unreadable, %d spans unconfirmed",
+                "trace export to %s: reply no acknowledgement, %d spans unconfirmed",
                 self._shown,
                 len(batch),
             )
@@ -473,12 +473,9 @@ class Tracer:
             return
         rejected = min(len(batch), count)
         if rejected:
-            log.warning(
-                "trace export to %s: %d spans rejected: %s",
-                self._shown,
-                rejected,
-                _rejection_message(body),
-            )
+            # Its count only: the collector's message is never logged, since a collector or a
+            # gateway may echo what it was sent (an Authorization header) into it.
+            log.warning("trace export to %s: %d spans rejected", self._shown, rejected)
             self.dropped.inc(rejected, service=self.service, why="rejected")
         if len(batch) > rejected:
             self.exported.inc(len(batch) - rejected, service=self.service)
@@ -492,13 +489,23 @@ class Tracer:
                 log.exception("trace export")
 
 
-def _partial_success(body: bytes) -> Mapping[str, Any]:
+def _partial_success(body: bytes) -> Mapping[str, Any] | None:
+    """The reply's partial success: {} when it reports none (an empty body, or an
+    ExportTraceServiceResponse without one), None when the reply is no acknowledgement (not
+    JSON, as an error page a gateway answers 200 with is not; JSON but no object; or a
+    `partialSuccess` that is no object): what the collector took is then unknown."""
+    if not body.strip():
+        return {}
     try:
         reply = json.loads(body)
     except (ValueError, RecursionError):  # malformed, or nested past the parser's depth
+        return None
+    if not isinstance(reply, dict):
+        return None
+    partial = reply.get("partialSuccess")
+    if partial is None:
         return {}
-    partial = reply.get("partialSuccess") if isinstance(reply, dict) else None
-    return partial if isinstance(partial, dict) else {}
+    return partial if isinstance(partial, dict) else None
 
 
 def _shown(endpoint: str | None) -> str:
@@ -521,10 +528,14 @@ def _kind(error: BaseException) -> str:
 
 def _rejected(body: bytes) -> int | None:
     """The spans an OTLP reply's partial success reports rejected (an int64, which the JSON
-    encoding may give as a string): 0 when it reports none (or the reply is no JSON object,
-    as a collector's empty success is), None when it gives a count that is no count (a
-    negative, a fraction, a list, `1e999`): what it rejected is then unknown."""
-    value = _partial_success(body).get("rejectedSpans")
+    encoding may give as a string): 0 when it reports none (an empty body, as a collector's
+    empty success is, or a response without one), None when the reply is no acknowledgement
+    (`_partial_success`) or gives a count that is no count (a negative, a fraction, a list,
+    `1e999`): what it rejected is then unknown."""
+    partial = _partial_success(body)
+    if partial is None:
+        return None
+    value = partial.get("rejectedSpans")
     if value is None or value == "":
         return 0
     if isinstance(value, bool) or not isinstance(value, (int, str)):
@@ -534,13 +545,6 @@ def _rejected(body: bytes) -> int | None:
     except (ValueError, OverflowError):
         return None
     return count if count >= 0 else None
-
-
-def _rejection_message(body: bytes) -> str:
-    """The collector's message, as logged: one line of printable characters (any other, a
-    newline or a terminal escape, shown as `?`), 200 at most."""
-    message = str(_partial_success(body).get("errorMessage") or "")[:200]
-    return "".join(c if c.isprintable() else "?" for c in message)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
