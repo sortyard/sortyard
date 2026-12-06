@@ -359,6 +359,16 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         # another project its body names.
         swapped = api.ws("GET", f"/items/{ITEM}", "viewer", {"project_id": "proj-b"})
         assert swapped.status == 200
+        # A project an item merely stores, with no project record of the workspace, is no
+        # label: neither on a request about the item nor on one naming it in the path.
+        with api.db() as conn:
+            conn.execute(
+                "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier)"
+                " VALUES (%s, 'STORED-1', 'stored-only', 't', 'low')",
+                [WS],
+            )
+        api.ws("GET", "/items/STORED-1", "viewer")
+        api.ws("GET", "/projects/stored-only/queue", "viewer")
         # Nor is a request about no one project labelled with a project its body names.
         unrelated = api.ws("GET", "/item-projects", "viewer", {"project_id": "proj-b"})
         assert unrelated.status == 200
@@ -411,6 +421,7 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert 'operation="getProjectQueue",project="",status="401"} 4' in text
         assert f"sortyard_api_request_duration_seconds_count{{{series}}} 2" in text
         assert "made-up" not in text and "invented" not in text
+        assert "stored-only" not in text
         assert 'operation="getItem",project="proj-a",status="200"} 2' in text
         assert 'operation="getItem",project="proj-b"' not in text
         assert 'operation="listItemProjects",project="",status="200"} 1' in text
@@ -424,8 +435,10 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         # One span per request; the caller's trace context is carried.
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
-        assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 9
-        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 5
+        assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 10
+        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 6
+        stored = {"key": "sortyard.project", "value": {"stringValue": "stored-only"}}
+        assert all(stored not in s["attributes"] for s in spans)
         proj_b = {"key": "sortyard.project", "value": {"stringValue": "proj-b"}}
         assert all(proj_b not in s["attributes"] for s in spans)
         refusals = [

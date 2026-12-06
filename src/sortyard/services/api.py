@@ -9,8 +9,9 @@ Endpoints:
                  carries the bearer token SORTYARD_METRICS_TOKEN; with none set, nothing is
                  served (404), as this port is every caller's. The project
                  label is the path's, the path item's stored one or the admission body's, and
-                 only one the database holds, read once the caller was let through (empty on a
-                 401). Each request is also one span sent to the OTLP collector named by
+                 only a project record of the workspace (never a string an item merely
+                 stores), read once the caller was let through (empty on a 401). Each
+                 request is also one span sent to the OTLP collector named by
                  OTEL_EXPORTER_OTLP_ENDPOINT, in the caller's trace when it sent `traceparent`.
   /v1/workspaces/{workspace_id}/...   the Phase 1 REST surface of spec/openapi.json — tasks,
                  lanes, policy read paths, the DecisionLog, decisions, a build worker's stage-run
@@ -342,7 +343,8 @@ class Server(ThreadingHTTPServer):
             self._engine.close()
 
     def project_label(self, operation: str, params: Mapping[str, str], raw: bytes) -> str:
-        """The project a request was about, when the database holds it; else empty.
+        """The project a request was about, when the workspace has a project record of it (a
+        project an item merely stores is not one); else empty.
 
         The project is the path's, else the stored item's of the path's item, else, for an
         admission only (`_BODY_NAMES_PROJECT`), the body's `project_id`: another operation's
@@ -365,7 +367,7 @@ class Server(ThreadingHTTPServer):
                         return named
             with self.connect() as conn:
                 if named is not None:
-                    row = conn.execute(_KNOWN_PROJECT, [named, workspace, named, workspace, named])
+                    row = conn.execute(_KNOWN_PROJECT, [workspace, named])
                 elif params.get("item_id"):
                     row = conn.execute(_ITEM_PROJECT, [workspace, params["item_id"]])
                 else:
@@ -419,12 +421,15 @@ _PROJECTS_KEPT = 10_000
 # The operations whose body's `project_id` is the project the request admits into: an item and
 # a backlog entry. No other operation's body is read for the project label.
 _BODY_NAMES_PROJECT = frozenset({"admitItem", "createBacklogEntry"})
-_KNOWN_PROJECT = (
-    "SELECT %s::text WHERE EXISTS (SELECT 1 FROM sortyard.project"
-    "   WHERE workspace_id = %s AND id = %s)"
-    " OR EXISTS (SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND project_id = %s)"
+# A label is only ever a project of the workspace's project records, which only those let
+# create projects write: never a string an item stores (an item's project is checked at its
+# admission only, and the record may be gone since), so no caller widens the label's values.
+_KNOWN_PROJECT = "SELECT id FROM sortyard.project WHERE workspace_id = %s AND id = %s"
+_ITEM_PROJECT = (
+    "SELECT p.id FROM sortyard.item AS i JOIN sortyard.project AS p"
+    "   ON (p.workspace_id, p.id) = (i.workspace_id, i.project_id)"
+    " WHERE i.workspace_id = %s AND i.id = %s"
 )
-_ITEM_PROJECT = "SELECT project_id FROM sortyard.item WHERE workspace_id = %s AND id = %s"
 
 
 @dataclass(frozen=True)
