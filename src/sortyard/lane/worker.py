@@ -58,7 +58,13 @@ from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import VERDICTS, Owner, Payload
-from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
+from sortyard.kernel.preflight import (
+    CAPACITY_NEED,
+    ForTenant,
+    Probe,
+    ProbeResult,
+    capacity_wait,
+)
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -817,14 +823,18 @@ def probes(
     `get` answers the HTTP status of a GET of a URL within a timeout, or raises. No probe
     output holds a secret's value: the secret probe reads metadata only. A model credential
     variable (`MODEL_CREDENTIALS`) is there too when a credential of a kind that stands in for
-    it is stored in `credentials`: a Job runs on that one instead (SY-DEC-031).
+    it is stored in `credentials` for the item's workspace: a Job of that workspace runs on that
+    one instead (SY-DEC-031). The pool is asked for the item's workspace alone (the probe is
+    `ForTenant`), so neither a pass nor the output ever rests on, or names, a credential a Job
+    of the item could not run on; with no workspace known no stored credential stands in.
     """
 
-    def secret(need: Need, lane: Lane) -> ProbeResult:
+    def secret(need: Need, lane: Lane, tenant: str | None) -> ProbeResult:
         name, _ = config.secret_ref(need.name)
         found = jobs.secret_minted(name) is not None
-        if not found and credentials is not None and (kinds := sorted(standing_in(need.name))):
-            usable, again = credentials.usable(kinds)
+        kinds = sorted(standing_in(need.name))
+        if not found and credentials is not None and tenant is not None and kinds:
+            usable, again = credentials.usable(kinds, tenant)
             if usable or again is not None:
                 stored = usable[0]["slot"] if usable else f"one of {kinds}"
                 return ProbeResult(
@@ -848,4 +858,4 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    return {SECRET: secret, SERVICE: service, WORKER_IMAGE: worker_image}
+    return {SECRET: ForTenant(secret), SERVICE: service, WORKER_IMAGE: worker_image}

@@ -12,7 +12,9 @@ personal is what this registry says, not the shape (`personal_slots`): a shared 
 stored under such a name before the reservation stays the workspace's. The workspace's
 credential and subscription APIs neither list nor write a personal one or another workspace's
 (`foreign_slots`), and the kernel's unbound credential pool never runs a Job on either, nor
-a Job of another workspace than the store's on any. Writes and these reads are ordered by the
+a Job of another workspace than the store's on any, nor any Job on a shared one under the
+personal shape (a Job refers to its Secret by name, and a personal value may come to be stored
+under that name). Writes and these reads are ordered by the
 registry lock (`REGISTRY_LOCK`). An item's reads show a run's personal credential id to the
 principal it is bound to alone (`sortyard.api.handlers._own_runs`). Who
 may set, rotate and remove one is `principals.can`'s (2).4 rows: a shared credential is an

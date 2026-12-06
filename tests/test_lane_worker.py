@@ -28,7 +28,13 @@ from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
-from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
+from sortyard.kernel.preflight import (
+    CAPACITY_MARGIN,
+    ForTenant,
+    Preflight,
+    ProbeResult,
+    TaskNeeds,
+)
 from sortyard.kernel.states import shipped
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
@@ -1780,12 +1786,13 @@ def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisf
         pool = Pool()
         jobs = KubeJobs(w.cluster.url, w.cluster.namespace, token=lambda: w.cluster.token)
         secret = probes(jobs, config, pool)["secret"]
+        assert isinstance(secret, ForTenant)  # asked with the item's workspace
         need = Need("secret", "ANTHROPIC_API_KEY")
-        assert not secret(need, lane).passed
+        assert not secret(need, lane, "ws").passed
         pool.stored = [key]
-        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane)
+        found = secret(Need("secret", "CLAUDE_CODE_OAUTH_TOKEN"), lane, "ws")
         assert found.passed and "byok/anthropic/default" in found.output
-        assert not secret(Need("secret", "OPENAI_API_KEY"), lane).passed
+        assert not secret(Need("secret", "OPENAI_API_KEY"), lane, "ws").passed
 
 
 def test_a_template_with_a_file_kind_needs_a_path_and_unknown_kinds_are_refused() -> None:

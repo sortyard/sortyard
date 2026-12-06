@@ -26,7 +26,7 @@ from typing import Any
 from sortyard.credential_precedence import foreign_slots, lock_for_read
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
-from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
+from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, is_reserved, keys_of, secret_name
 from sortyard.secrets.store import RetiredCredential
 
 
@@ -34,9 +34,14 @@ class StoreCredentialPool:
     """``workspace`` is the workspace the store's credentials belong to
     (SORTYARD_CREDENTIAL_WORKSPACE): a Job of another workspace never runs on any of them,
     and a Job never runs on a credential the registry holds as personal or as another
-    workspace's (with none configured: on no registered one). The store is read and the
-    registry filtered under the registry's lock (`credential_precedence.lock_for_read`), so no
-    write changes whose a listed value is in between."""
+    workspace's (with none configured: on no registered one), nor on one stored under a name of
+    a personal credential's shape (`slots.is_reserved`), whoever's the registry says it is: a
+    Job holds its credential by Secret name and key, which its pod resolves when it starts, and
+    a personal credential may take such a name once the shared one stored there is removed, so
+    a Job only ever refers to a name no personal value can come to be stored at. The store is
+    read and the registry filtered under the registry's lock
+    (`credential_precedence.lock_for_read`), so no write changes whose a listed value is in
+    between."""
 
     def __init__(
         self,
@@ -71,6 +76,9 @@ class StoreCredentialPool:
             # Job this pool launches is bound to no principal, so it never runs on one; nor on
             # another workspace's.
             found = {n: e for n, e in found.items() if f"{kind}/{n}" not in foreign}
+            # Nor on one under a personal name's shape (a legacy shared one): the Job's Secret
+            # reference would reach whatever personal value is stored there after its removal.
+            found = {n: e for n, e in found.items() if not is_reserved(n)}
             if kind in RETIRED:  # one with only the earlier format's file must sign in again
                 found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):

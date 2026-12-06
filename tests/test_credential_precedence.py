@@ -324,13 +324,69 @@ class _Registry:
 def test_the_unbound_pool_never_runs_a_job_on_a_personal_credential() -> None:
     mine = personal_name(WS, ALICE, "mine")
     # A shared credential stored under a name of the reserved shape before the reservation
-    # (the registry does not say it is personal) stays in the pool.
+    # (the registry does not say it is personal) is not in the pool either: a Job refers to
+    # its credential by Secret name and key, resolved when its pod starts, and once that
+    # shared one is removed a personal credential may be stored under the same name.
     legacy = "p-0123abcd-team"
     pool = StoreCredentialPool(
-        _Listing([mine, legacy]),  # type: ignore[arg-type]
+        _Listing([mine, legacy, "team"]),  # type: ignore[arg-type]
         lambda: _Registry([f"byok/anthropic/{mine}"]),  # type: ignore[arg-type,return-value]
     )
-    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == [f"byok/anthropic/{legacy}"]
+    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == ["byok/anthropic/team"]
+    only_legacy = StoreCredentialPool(
+        _Listing([legacy]),  # type: ignore[arg-type]
+        lambda: _Registry([]),  # type: ignore[arg-type,return-value]
+    )
+    assert only_legacy.usable(["byok/anthropic"]) == ([], None)  # as if none is stored
+
+
+def test_the_preflight_asks_the_pool_for_the_items_own_workspace() -> None:
+    """The secret probe names the item's workspace to the pool: a credential of the credential
+    workspace neither passes nor is named in the probe output of another workspace's item."""
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    from sortyard.kernel.capabilities import KINDS, Need
+    from sortyard.kernel.preflight import Preflight, ProbeResult, TaskNeeds
+    from sortyard.lane import worker
+    from tests.gap_registry import InMemoryGapRegistry
+    from tests.worker_harness import LANE
+
+    asked: list[Any] = []
+    slot = "byok/anthropic/team"
+
+    class Pool:
+        def usable(self, kinds: Any, workspace: Any = None) -> Any:
+            asked.append(workspace)
+            mine = workspace == WS and "byok/anthropic" in kinds
+            return ([{"slot": slot}] if mine else []), None
+
+        def exhaust(self, slot: str, marker: str, until: str) -> None:
+            raise AssertionError("not marked by a probe")
+
+    jobs = MagicMock(secret_minted=lambda name: None)
+    config = worker.WorkerConfig(agents={"build": ["a"], "fix": ["a"], "review": ["a"]})
+    made = worker.probes(jobs, config, Pool())
+    lane = replace(LANE, secrets=("ANTHROPIC_API_KEY",), defaults=())
+    every = {**dict.fromkeys(KINDS, lambda need, lane: ProbeResult(True, "ok")), **made}
+
+    def check(tenant: str) -> Any:
+        preflight = Preflight(
+            lookup=lambda t, item: TaskNeeds(lane, ("secret:ANTHROPIC_API_KEY",)),
+            probes=every,
+            gaps=InMemoryGapRegistry(),
+        )
+        return preflight.check({"tenant": tenant, "item": "it-1", "dispatch": 1})
+
+    ours = check(WS)
+    assert ours["outcome"] == "ready" and slot in ours["detail"]["probes"][0]["output"]
+    theirs = check(OTHER_WS)
+    (probe,) = theirs["detail"]["probes"]
+    assert not probe["passed"] and slot not in probe["output"] and "team" not in probe["output"]
+    assert asked == [WS, OTHER_WS]
+    # Called with no workspace (a plain Probe), no stored credential stands in.
+    assert not made["secret"](Need("secret", "ANTHROPIC_API_KEY"), lane).passed
+    assert asked == [WS, OTHER_WS]
 
 
 # --- the store: rights, bindings, recording -----------------------------------------------
