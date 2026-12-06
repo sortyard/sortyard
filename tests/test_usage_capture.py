@@ -2280,3 +2280,17 @@ def test_claude_the_only_model_named_by_init_contradicting_usage_is_unreadable(
     usage["input_tokens"] = 5  # agreeing: read
     got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
     assert got is not None and (got.input_tokens, got.cache_read_tokens) == (5, 11)
+
+
+def test_a_standalone_stuck_answer_after_claudes_result_is_the_fixs_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fix's stuck line printed on its own after an earlier Claude result is the final
+    answer: it is no log line to trim, so the fix is stuck and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
+    output = "\n".join([json.dumps(result), stuck])
+    assert worker._events(output) == output.split("\n")
+    assert worker._answered(output) == output
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
