@@ -629,3 +629,47 @@ def test_a_sign_in_never_takes_a_personal_credentials_name_shape(api: Api) -> No
             "POST", f"/credentials/byos/{provider}/sign-in", "admin", {"name": "p-0123abcd-mine"}
         )
         assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+
+
+def _pending(api: Api, slot: str) -> Any:
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT pending FROM sortyard.model_credential WHERE id = %s", [slot]
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+@requires_postgres
+def test_a_new_shared_write_rolled_back_after_the_store_write_stays_the_workspaces(
+    api: Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The slot's owner commits before the value is published: a database failure after the
+    store write rolls the request back, but the value stays the workspace's (pending until a
+    listing finds it stored), so another workspace never registers or writes it."""
+    import psycopg
+
+    from sortyard.api import credentials as api_credentials
+
+    slot = "byos/claude/rolled-back"
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise psycopg.OperationalError("forced failure after the store write")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(api_credentials, "_entry", fail)
+        token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
+        r = api.ws("PUT", f"/credentials/{slot}", "admin", token)
+    assert r.status == 500, r.body
+    assert api.cluster is not None
+    stored = data_key("rolled-back", "CLAUDE_CODE_OAUTH_TOKEN")
+    assert api.cluster.secret_value("sortyard-credential-byos-claude", stored) == "x"
+    assert audited(api, slot) == []  # the request's own records rolled back
+    pending = _pending(api, slot)
+    assert pending is True
+    assert _registered(api, slot) == [(slot, WS, "workspace", "claude", "subscription")]
+    # A listing finds the value stored: it is the workspace's credential.
+    assert "rolled-back" in names(api, "byos/claude")
+    pending = _pending(api, slot)
+    assert pending is False
+    assert api.ws("DELETE", f"/credentials/{slot}", "admin").status == 204
+    assert _registered(api, slot) == []

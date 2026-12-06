@@ -72,6 +72,9 @@ class Request:
     #: The credential store (sortyard.secrets) and the workspace it belongs to; None when the
     #: service runs without one.
     credentials: CredentialAccess | None = None
+    #: Opens another connection to the database, for what must commit before the request's
+    #: own transaction does (a shared credential's ownership, before its value is written).
+    connect: Callable[[], Conn] | None = None
 
     @property
     def actor(self) -> Doc:

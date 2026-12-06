@@ -346,6 +346,14 @@ def test_a_poll_that_wrote_the_credential_and_failed_is_finished_by_the_next_wit
         assert cluster.secret_value(CODEX_SECRET, "retry.auth.json")
         labels = cluster.get("secret", CODEX_SECRET)["metadata"]["labels"]
         assert labels[REVISION + "retry"] == started.body["flow_id"]
+        # The slot's owner committed with the flow, before the write: the rollback of the poll
+        # that wrote it leaves the value the workspace's, for no other workspace to take.
+        with api.db() as conn:
+            owner = conn.execute(
+                "SELECT workspace_id, scope FROM sortyard.model_credential WHERE id = %s",
+                ["byos/codex/retry"],
+            ).fetchall()
+        assert [tuple(r) for r in owner] == [(WS, "workspace")]
         done = polled(api, started.body["flow_id"])
         assert done["state"] == "complete", done
         assert len(codex.issued) == exchanges + 1  # the code was not exchanged again

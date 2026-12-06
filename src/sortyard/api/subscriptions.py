@@ -265,6 +265,10 @@ def start_codex_sign_in(req: Request) -> Reply:
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
     assert row is not None
+    # Committed with the flow, before any poll writes the store: the value a poll writes lands
+    # under a committed row saying it is the workspace's, whatever becomes of that poll's own
+    # transaction (SY-DEC-028 (3)).
+    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/codex/{name}")
     return Reply(201, _view(row, creds.codex.verification_url))
 
 
@@ -312,6 +316,11 @@ def poll_codex_sign_in(req: Request) -> Reply:
     document, claims = codex_auth_json(tokens)
     if (taken := _not_shared(req, slot)) is not None:
         reason = f"signed in, but the credential is not the workspace's to write: {taken}"
+        return Reply(200, _view(_end(req, flow, "failed", reason), url))
+    if not credential_precedence.claimed(req.conn, req.workspace_id, slot):
+        # The flow's reservation is gone (the credential was removed meanwhile): nothing is
+        # written that no committed row says is the workspace's.
+        reason = "signed in, but the credential's slot was released meanwhile: start again"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
         # The write names the flow, so a retry can tell that it happened.

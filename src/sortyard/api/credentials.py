@@ -199,11 +199,21 @@ def set_credential(req: Request) -> Reply:
     if not all(isinstance(value, str) and value for value in files.values()):
         raise unprocessable("each file must be a non-empty string", "credential_keys")
     credentials = open_store(access)
+    # The slot's ownership commits before the value is written, on a connection of its own: a
+    # rollback after the write must not leave the value with no workspace's row over it.
+    if req.connect is None:
+        raise ApiError(503, "Service Unavailable", "no database to commit to", "database")
+    credential_precedence.claim_shared(req.connect, req.workspace_id, slot)
     credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
     # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
     credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=existed)
+    if not existed and not credential_precedence.claimed(req.conn, req.workspace_id, slot):
+        # Dropped in between (a sync found nothing stored there, or a removal): no new value
+        # is written that no committed row says is the workspace's. (A value already stored is
+        # rotated: a rollback leaves its ownership as it was.)
+        raise store.conflict(f"{slot!r} changed while it was written: try again", "credential_slot")
     # Audited first, inside the request's transaction: a failed store write rolls it back.
     store.record(
         req.conn,

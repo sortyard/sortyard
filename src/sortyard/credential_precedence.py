@@ -15,9 +15,10 @@ credential and subscription APIs neither list nor write a personal one or anothe
 credential pool never runs a Job on either, nor a Job of another workspace than the store's on
 any, and a Job runs only on the write it was chosen on (its seal: a Job refers to its Secret by
 name, and another value may come to be stored under that name). A Claude sign-in reserves its
-slot when it starts (`reserve_shared`). Writes and these reads are ordered by the
-registry lock (`REGISTRY_LOCK`). An item's reads show a run's personal credential id to the
-principal it is bound to alone (`sortyard.api.handlers._own_runs`). Who
+slot when it starts (`reserve_shared`), as a Codex sign-in does; the credential API commits a
+new shared slot's row before it writes the value (`claim_shared`). Writes and these reads are
+ordered by the registry lock (`REGISTRY_LOCK`). An item's reads show a run's personal
+credential id to the principal it is bound to alone (`sortyard.api.handlers._own_runs`). Who
 may set, rotate and remove one is `principals.can`'s (2).4 rows: a shared credential is an
 owner's or admin's; a personal one its owner's alone, whatever their role short of viewer;
 nobody acts on another principal's personal credential. Removing a member revokes their
@@ -702,8 +703,9 @@ def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
 
 
 def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
-    """Reserve ``slot`` for the workspace-shared credential a Claude sign-in's Job will write
-    there (the Job writes to the store, not here, after the flow was started): registered as the
+    """Reserve ``slot`` for the workspace-shared credential a sign-in will write there (a
+    Claude sign-in's Job, or a Codex sign-in's poll, writes the store after the flow was
+    started, in a transaction of its own): registered as the
     workspace's, ``pending`` (not usable) until a value is stored and the sign-in completes
     (`register_shared`), so no other workspace (a backing store reused after the credential
     workspace changed) registers it in between and has its value written over. A slot the
@@ -724,6 +726,40 @@ def reserve_shared(conn: Conn, workspace_id: str, slot: str) -> None:
     )
     if foreign_slot(conn, workspace_id, slot) is not None:
         raise store.unprocessable(NOT_SHARED.format(slot=slot), "credential_slot")
+
+
+def claim_shared(connect: Callable[[], Conn], workspace_id: str, slot: str) -> None:
+    """Commit ``slot`` as the workspace's, ``pending``, on a connection of its own, before the
+    caller's transaction writes a new shared value there: a value published to the store
+    while its owning row is still uncommitted would, on a rollback after the write, be left
+    with no owner, for another workspace (a backing store reused after the credential workspace
+    changed) to take. A slot the registry already holds, as anyone's, is left as it is, and so
+    is a new one of a personal name's shape: the caller's checks refuse what is not the
+    workspace's. A rollback leaves the pending row, unusable; `sync_shared` makes it the
+    workspace's credential when a value is stored there, and drops it when none is. The caller
+    checks, under its own locks, that the claim still stands (`claimed`). Call it before the
+    caller's transaction takes the registry or slot lock."""
+    store_kind, _, name = slot.rpartition("/")
+    if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name) or is_reserved(name):
+        return
+    provider, kind = OF_STORE_KIND[store_kind]
+    with connect() as other, other.transaction():
+        lock_for_write(other)
+        other.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
+        other.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot, pending)"
+            " VALUES (%s, %s, 'workspace', NULL, %s, %s, %s, %s, true)"
+            " ON CONFLICT DO NOTHING",
+            [slot, workspace_id, provider, kind, name, slot],
+        )
+
+
+def claimed(conn: Conn, workspace_id: str, slot: str) -> bool:
+    """Whether ``slot`` is registered, committed, as the workspace's shared credential: what a
+    new shared value is written under. Ask under the registry lock (shared) and the slot's."""
+    found = get_credential(conn, slot, lock=True)
+    return found is not None and (found.workspace_id, found.scope) == (workspace_id, WORKSPACE)
 
 
 def forget_shared(conn: Conn, workspace_id: str, slot: str) -> None:
@@ -749,7 +785,7 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
     """Make the registry's workspace-shared credentials those set in the store (``secrets`` is
     the workspace's: SORTYARD_CREDENTIAL_WORKSPACE): registers each set credential that is not
     registered as personal or as another workspace's, and drops the rows of those no longer
-    set, but a Claude sign-in's reservation while its flow is on record (`reserve_shared`).
+    set, but a sign-in's reservation while its flow is on record (`reserve_shared`).
     Answers the registered ids. The API service runs it at start and on each listing.
 
     It holds the registry lock exclusively (`lock_for_read`) from before it reads the store
@@ -767,8 +803,8 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
             "DELETE FROM sortyard.model_credential c"
             " WHERE c.workspace_id = %s AND c.scope = 'workspace' AND NOT (c.id = ANY(%s))"
             " AND NOT (c.pending AND EXISTS (SELECT 1 FROM sortyard.sign_in_flow f"
-            " WHERE f.workspace_id = c.workspace_id AND f.provider = 'claude'"
-            " AND c.id = 'byos/claude/' || f.name))",
+            " WHERE f.workspace_id = c.workspace_id"
+            " AND c.id = 'byos/' || f.provider || '/' || f.name))",
             [workspace_id, found],
         )
     return found
