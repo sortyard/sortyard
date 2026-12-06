@@ -11,6 +11,7 @@ deployment's stack reads: Prometheus text and OTLP/HTTP JSON.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import itertools
 import json
 import pathlib
@@ -974,8 +975,19 @@ def test_stalled_scrape_connections_are_bounded_and_cut(monkeypatch: pytest.Monk
             assert closed and time.monotonic() - started < 5
             refused += 1
         assert refused == len(stalled)
-        with urllib.request.urlopen(request, timeout=5) as reply:
-            assert b"sortyard_x_total 1" in reply.read()
+        # A cut connection's slot is freed by its handler thread just after the cut reaches
+        # the caller, so a scrape at once may still find none free: it is answered within moments.
+        answered = None
+        until = time.monotonic() + 5
+        while answered is None:
+            try:
+                with urllib.request.urlopen(request, timeout=5) as reply:
+                    answered = reply.read()
+            except (ConnectionError, http.client.HTTPException, urllib.error.URLError):
+                if time.monotonic() > until:
+                    raise
+                time.sleep(0.05)
+        assert b"sortyard_x_total 1" in answered
     finally:
         for conn in stalled:
             conn.close()
