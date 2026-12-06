@@ -1072,12 +1072,13 @@ class KernelTelemetry:
         seconds at most, so a process that stops leaves them to the next kernel's sweep, never
         lost with its memory. A Job claimed already (by another kernel meanwhile) keeps its
         claim (`ON CONFLICT DO NOTHING`), so it is not counted again; one a returning thread
-        claims later takes its owed row. True when every one is written; those that are not
-        go back to wait for a reclaiming thread, and are logged."""
+        claims later takes its owed row. The Jobs stay in `_reclaims` while they are written,
+        so a reclaiming thread released meanwhile still finds them (never exiting on a queue
+        emptied for the write); those written are taken out after it. True when every one is
+        written; those that are not stay waiting for a reclaiming thread (one is started if
+        a place is free), and are logged."""
         with self._reclaimed:
             waiting = list(self._reclaims)
-            self._reclaims.clear()
-            self._reclaimed.notify_all()
         if not waiting:
             return True
         groups: dict[int, tuple[Callable[[], Conn], list[tuple[Any, ...]]]] = {}
@@ -1116,8 +1117,14 @@ class KernelTelemetry:
             log.exception("telemetry of an owed Job")
         done.wait(timeout)
         with self._reclaimed:
-            left = [entry for entry in waiting if entry[0] not in written]
-            self._reclaims.extendleft(reversed(left))
+            owed = {id(entry) for entry in waiting if entry[0] in written}
+            kept = [entry for entry in self._reclaims if id(entry) not in owed]
+            self._reclaims.clear()
+            self._reclaims.extend(kept)
+            self._reclaimed.notify_all()
+            ids = {id(entry) for entry in waiting}
+            left = [entry for entry in kept if id(entry) in ids]  # not written, not claimed
+        self._start_reclaimer()  # Jobs left waiting are claimed once a place is free
         if left:
             log.warning("telemetry: %d Job outcomes not written owed at shutdown", len(left))
         return not left

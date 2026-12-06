@@ -2695,3 +2695,52 @@ def test_jobs_waiting_on_stalled_reclaim_threads_at_shutdown_are_written_owed(
         stalled.set()
         ledger.gates["sy-e-2"].set()
     assert telemetry.reclaimed(5)
+
+
+def test_a_reclaim_thread_returning_during_the_shutdown_write_claims_the_jobs_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At drain, a Job being written owed stays waiting while it is written: a stalled
+    reclaiming thread returning during the write finds it and claims it, so a write that then
+    fails never strands it in a queue no thread serves."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.2)
+    ledger, telemetry = _OwingGatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    stalled = ledger.gates["sy-e-1"] = threading.Event()
+    queued = ledger.gates["sy-e-2"] = threading.Event()
+    inner_call = ledger.__call__
+
+    class Ledger:
+        def __call__(self) -> Any:
+            conn = inner_call()
+            execute = conn.execute
+
+            def owe(sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 7:
+                    # The stalled thread returns during the write; the write then fails.
+                    stalled.set()
+                    queued.set()
+                    deadline = time.monotonic() + 2
+                    while "sy-e-2" not in ledger.claimed and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    raise RuntimeError("ledger unreachable")
+                return execute(sql, params)
+
+            conn.execute = owe
+            return conn
+
+    stay["_connect"] = Ledger()
+    try:
+        telemetry._owing_ended("sy-e-1", _reclaim_labels("Stalled"), False, stay)
+        telemetry._owing_ended("sy-e-2", _reclaim_labels("Queued"), False, stay)
+        telemetry.drain(5.0)
+    finally:
+        stalled.set()
+        queued.set()
+    assert telemetry.reclaimed(5)
+    assert "sy-e-2" in ledger.claimed
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
