@@ -2127,3 +2127,46 @@ def test_an_earlier_shape_start_and_completion_naming_no_submission_give_no_verd
     output = "\n".join(json.dumps(line) for line in lines)
     assert worker._answered(output) == ""
     assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("trailer", ["codex: session ended", "null", '"text"', "[1, 2]"])
+@pytest.mark.parametrize("shape", ["exec", "earlier"])
+def test_a_line_that_is_no_event_ending_codex_stream_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, trailer: str, shape: str
+) -> None:
+    """A plain log line or JSON that is no object after Codex's events carries no answer: the
+    stream's own stuck line is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    if shape == "exec":
+        events: list[dict[str, Any]] = [
+            {"type": "thread.started", "thread_id": "t"},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": stuck}},
+            {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+        ]
+    else:
+        events = [
+            {"id": "0", "msg": {"type": "task_started"}},
+            {"id": "0", "msg": {"type": "task_complete", "last_agent_message": stuck}},
+        ]
+    output = "\n".join([*(json.dumps(event) for event in events), trailer])
+    assert worker._events(output) == output.split("\n")[:-1]
+    result = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize("ident", ["", 0, 1, True, ["0"], {"id": "0"}])
+def test_an_earlier_shape_submission_id_that_is_no_non_empty_string_gives_no_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, ident: Any
+) -> None:
+    """An empty or non-string submission id names no submission, even when the start and the
+    completion carry equal ones: the completion's message is no verdict, and no fix is
+    pushed past it."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    lines = [
+        {"id": ident, "msg": {"type": "task_started"}},
+        {"id": ident, "msg": {"type": "task_complete", "last_agent_message": approve}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"

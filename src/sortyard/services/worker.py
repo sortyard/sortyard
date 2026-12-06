@@ -1026,18 +1026,20 @@ def _trailer(event: object) -> bool:
 def _events(answer: str) -> list[str]:
     """The non-blank lines of what the command printed, without the Codex events that end it
     and carry no answer (`_trailer`): a warning that its stream lagged written after its final
-    `turn.completed`, an earlier-shape token count repeated after its `task_complete`. The
-    last line is then the stream's last event, whose answer a trailing one must not hide.
-    The lines as they are when what is left does not end with a Codex event. A line that is
-    JSON but no object (null, a string, an array) is no event: it ends nothing."""
+    `turn.completed`, an earlier-shape token count repeated after its `task_complete` - and
+    without the lines after them that are no JSON object (a plain log line, JSON null, a
+    string, an array): such a line is no event, so neither a verdict nor a stuck line, and
+    carries no answer either. The last line is then the stream's last event, whose answer a
+    trailing one must not hide. The lines as they are when what is left does not end with a
+    Codex event: a line that is no object then ends the output as it is."""
     lines = [line for line in answer.split("\n") if line.strip()]
     end = len(lines)
     while end:
         try:
             event = json.loads(lines[end - 1])
         except (ValueError, RecursionError):
-            break
-        if not _trailer(event):
+            event = None  # no JSON: a plain line, no event
+        if isinstance(event, Mapping) and not _trailer(event):
             break
         end -= 1
     if end == len(lines) or not end:
@@ -1051,13 +1053,14 @@ def _events(answer: str) -> list[str]:
 
 def _own_completion(lines: Sequence[str]) -> bool:
     """Whether the earlier-shape Codex `task_complete` ending `lines` completes the task last
-    started: its submission id is that `task_started`'s, and both name one. Another
+    started: its submission id is that `task_started`'s, and both name one (a non-empty
+    string: an empty or non-string id names no submission). Another
     submission's completion (or one with no task started, or one where neither event names
     its submission, so nothing ties them) carries another answer than the started task's,
     which never completed: its `last_agent_message` is neither a verdict nor a fix's stuck
     line."""
     ended = json.loads(lines[-1]).get("id")
-    if ended is None:
+    if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
         return False
     for line in reversed(lines[:-1]):
         try:
