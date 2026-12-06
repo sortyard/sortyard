@@ -98,6 +98,7 @@ def test_item_lifecycle_and_a_failed_job_are_exported(
                     await service.run_pass()
             finally:
                 await service.kill()
+            assert telemetry.settled(5)
             assert w.path("ITEM-1") == HAPPY
             # The admissions, by the project their body names (no path parameter has it).
             with scrape(w.api.base) as reply:
@@ -514,6 +515,7 @@ def test_a_dispatch_whose_first_launch_failed_after_creating_the_job_is_counted_
     jobs.refuse_secret = False
     owner(stay)  # the retry completes it: launch answers False, the Job was there
     owner(stay)  # and a retry after that counts nothing more
+    assert telemetry.settled(5)
     assert telemetry.dispatches.value(**WHERE, stage="building") == 1
 
 
@@ -560,6 +562,7 @@ def test_a_job_that_failed_unobserved_is_counted_when_the_next_dispatch_deletes_
     # The stay's limit passed, then the cluster failed the Job: no look saw it end.
     jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="BackoffLimitExceeded")
     owner(second)
+    assert telemetry.settled(5)
     assert list(jobs.jobs) == [f"sy-{label}-4"]
     assert telemetry.dispatches.value(**WHERE, stage="fixing") == 1
     assert (
@@ -595,6 +598,7 @@ def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is
     counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
     telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)(stay)
+    assert telemetry.settled(5)
     assert not jobs.jobs
     assert (
         telemetry.job_outcomes.value(
@@ -841,6 +845,7 @@ def test_every_secret_of_a_cleanup_goes_before_any_job_is_read_or_labelled() -> 
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
     owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
     owner(stay)
+    assert telemetry.settled(5)
     assert calls[:2] == [("secret", first), ("secret", second)]
     assert not jobs.jobs
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
@@ -887,6 +892,7 @@ def test_an_ended_jobs_secret_goes_before_its_labels_are_read() -> None:
 
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 4}
     telemetry._owner("worker", observe, connect)(stay)
+    assert telemetry.settled(5)
     assert calls[0] == ("secret", name)
     assert any(kind == "ledger" for kind, _ in calls[1:])
     assert (
@@ -914,3 +920,42 @@ def test_the_kernel_serves_no_metrics_without_a_scrape_token() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_stalled_label_read_holds_no_look() -> None:
+    """A look that saw a Job end returns, and the next look (which deletes the next ended Job's
+    per-job Secret) runs, while the database read of the first one's labels is stalled."""
+    reading, release = threading.Event(), threading.Event()
+    held: list[bool] = []
+
+    class Stalled(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> FakeLedger:
+            reading.set()
+            held.append(release.wait(5))
+            return super().execute(sql, params)
+
+    telemetry, ledger, jobs = KernelTelemetry(), Stalled(), FakeJobs()
+    connect: Any = ledger
+    first, second = (f"sy-{item_label('ws-a', 'ITEM-9')}-{n}" for n in (3, 4))
+    jobs.jobs[first] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.jobs[second] = JobStatus(FAILED, reason="DeadlineExceeded")
+    ledger.stages.update({3: "building", 4: "fixing"})
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+
+    def observe(name: str) -> Any:
+        def look(stay: Any) -> None:
+            assert counted.status(name) is not None
+            counted.delete_secret(name)
+
+        return look
+
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    telemetry._owner("look:worker", observe(first), connect)(stay)
+    assert reading.wait(5)  # the first look's labels are being read, and the read is stalled
+    telemetry._owner("look:worker", observe(second), connect)({**stay, "dispatch": 4})
+    assert jobs.secrets_deleted == [first, second]  # both looks returned while it was stalled
+    release.set()
+    assert telemetry.settled(5)
+    assert held and all(held)
+    assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2
+    assert telemetry.owner_calls.value(**WHERE, owner="look:worker") == 2

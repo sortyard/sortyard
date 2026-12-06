@@ -30,6 +30,9 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       never waits on it), so one the cluster removes itself (`ttlSecondsAfterFinished`) before
       any delete is counted before it goes.
 
+An owner call's or a look's counts (its own, its dispatches, the Jobs it saw end) are labelled
+on a thread of their own after it returns: the call never waits on a label's database read.
+
 These counts are the process's own (as every Prometheus counter is): a step another process
 ran before this one started is counted by that one.
 
@@ -42,6 +45,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import logging
+import queue
 import re
 import threading
 import time
@@ -66,6 +70,7 @@ UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # transitions, dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
+_BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
 _LANDED = (
@@ -137,6 +142,9 @@ class KernelTelemetry:
         self._clock, self._swept_at = clock, clock()
         self._sweeping = threading.Lock()
         self._sweeper: threading.Thread | None = None
+        # Counts waiting for their labels (database reads), labelled on a thread of their own.
+        self._backlog: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_BACKLOG)
+        self._labeller: threading.Thread | None = None
         self._lock = threading.Lock()
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
@@ -193,11 +201,48 @@ class KernelTelemetry:
                 return reply
             finally:
                 _STAY.reset(token)
-                self._ended_after(held)
-                self._count_call(name, stay, result, connect)
+                ended, answered = self._claim_ended(held), result
+
+                def count() -> None:
+                    self._ended_after(held, ended)
+                    self._count_call(name, stay, answered, connect)
+
+                self._later(count)
                 self._sweep_beside()
 
         return wrapped
+
+    def _later(self, work: Callable[[], None]) -> None:
+        """Run `work` (a count and the database reads of its labels) on the labelling thread:
+        a call or look never waits on a label read, so a stalled lookup never holds the next
+        look (one that deletes an ended Job's per-job Secret). When the backlog is full the
+        count is dropped rather than waited for."""
+        with self._lock:
+            if self._labeller is None or not self._labeller.is_alive():
+                self._labeller = threading.Thread(
+                    target=self._label, name="telemetry-labels", daemon=True
+                )
+                self._labeller.start()
+        try:
+            self._backlog.put_nowait(work)
+        except queue.Full:
+            log.warning("telemetry backlog full: a count was dropped")
+
+    def _label(self) -> None:
+        while True:
+            work = self._backlog.get()
+            try:
+                work()
+            except Exception:  # telemetry never fails what it watches
+                log.exception("telemetry labels")
+            finally:
+                self._backlog.task_done()
+
+    def settled(self, timeout: float | None = None) -> bool:
+        """Wait for every count waiting for its labels to be counted; True when none waits."""
+        done = self._backlog.all_tasks_done
+        with done:
+            return done.wait_for(lambda: self._backlog.unfinished_tasks == 0, timeout)
 
     def _count_call(
         self, name: str, stay: Payload, result: str, connect: Callable[[], Conn]
@@ -224,7 +269,7 @@ class KernelTelemetry:
                 record(transition)
             finally:
                 _STAY.reset(token)
-                self._ended_after(held)
+                self._ended_after(held, self._claim_ended(held))
                 self._recorded_once(transition, connect)
 
         return wrapped
@@ -370,8 +415,12 @@ class KernelTelemetry:
         stage = str(stay.get("state"))
         self._claim(self._stages, name, stage)
         self._claim(self._open, name, {k: v for k, v in stay.items() if k != "_ended"})
-        where, _ = self._job_labels(name, stay)
-        self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
+
+        def count() -> None:
+            where, _ = self._job_labels(name, stay)
+            self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
+
+        self._later(count)  # its labels never hold the call that launched it
 
     def seen_ended(self, name: str, status: JobStatus) -> None:
         """The Job `name` was seen to end by the call that is running: counted once that call
@@ -383,19 +432,28 @@ class KernelTelemetry:
         else:
             stay["_ended"].append((name, status))
 
-    def _ended_after(self, held: Payload) -> None:
-        for name, status in held["_ended"]:
+    def _claim_ended(self, held: Payload) -> list[tuple[str, JobStatus]]:
+        """The Jobs the call saw end, each claimed now (no label read): the ones to count."""
+        return [(n, s) for n, s in held["_ended"] if self._ended_claim(n)]
+
+    def _ended_after(self, held: Payload, ended: list[tuple[str, JobStatus]]) -> None:
+        for name, status in ended:
             try:
-                self.ended(name, status, held)
+                self._count_ended(name, status, held)
             except Exception:  # telemetry never fails the call it watches
                 log.exception("telemetry of the Job %s", name)
 
-    def ended(self, name: str, status: JobStatus, stay: Payload | None = None) -> None:
+    def _ended_claim(self, name: str) -> bool:
         with self._lock:
             self._open.pop(name, None)
-        if not self._claim(self._ended, name):
-            return
-        where, stage = self._job_labels(name, stay if stay is not None else _STAY.get())
+        return self._claim(self._ended, name)
+
+    def ended(self, name: str, status: JobStatus, stay: Payload | None = None) -> None:
+        if self._ended_claim(name):
+            self._count_ended(name, status, stay if stay is not None else _STAY.get())
+
+    def _count_ended(self, name: str, status: JobStatus, stay: Payload | None) -> None:
+        where, stage = self._job_labels(name, stay)
         self.job_outcomes.inc(
             project=where.project,
             lane=where.lane,
