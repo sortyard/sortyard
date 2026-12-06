@@ -804,7 +804,10 @@ def test_a_cleanup_with_no_reader_thread_deletes_its_jobs_unread(
         kernel_telemetry,
         "threading",
         types.SimpleNamespace(
-            Thread=Refused, Condition=real.Condition, current_thread=real.current_thread
+            Thread=Refused,
+            Condition=real.Condition,
+            Lock=real.Lock,
+            current_thread=real.current_thread,
         ),
     )
     label = item_label("ws-a", "ITEM-9")
@@ -1349,3 +1352,77 @@ def test_a_secret_put_back_goes_even_when_its_jobs_configmap_delete_fails() -> N
         telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
     assert not jobs.jobs and not jobs.secrets
     assert jobs.secrets_deleted == [name, name]
+
+
+def test_a_stalled_secret_read_after_the_jobs_go_holds_no_other_secrets_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the Jobs are gone their Secrets are read side by side: one stalled read holds no
+    other Secret's delete, and past `READ_SECONDS` the stalled one is deleted unread."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.5)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    stalled, later = (f"sy-{label}-{n}" for n in (2, 3))
+    release = threading.Event()
+    deleted: dict[str, float] = {}
+
+    class Stalled(FakeJobs):
+        def secret_minted(self, name: str) -> str | None:
+            if name == stalled:
+                release.wait(10)
+            return super().secret_minted(name)
+
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            super().delete_job(name)
+
+        def delete_secret(self, name: str) -> None:
+            deleted[name] = time.monotonic()
+            super().delete_secret(name)
+
+    jobs = Stalled()
+    for name in (stalled, later):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    start = time.monotonic()
+    try:
+        telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+        assert time.monotonic() - start < 5
+        assert not jobs.jobs and not jobs.secrets
+        assert deleted[later] - start < 0.4  # not held by the stalled read
+    finally:
+        release.set()
+
+
+def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> None:
+    """A Secret put back while its Job stood whose delete then fails has no Job to list it by:
+    the cleanup fails, and its retry deletes the Secret first."""
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+
+    class Refused(FakeJobs):
+        refuse = False
+
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            self.refuse = True
+            super().delete_job(name)
+
+        def delete_secret(self, name: str) -> None:
+            if self.refuse:
+                raise JobsError("DELETE secrets answered 500")
+            super().delete_secret(name)
+
+    jobs = Refused()
+    jobs.jobs[name] = JobStatus(SUCCEEDED)
+    jobs.secrets.add(name)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    with pytest.raises(JobsError, match="secrets"):
+        counted.delete_earlier(label, 5)
+    assert not jobs.jobs and jobs.secrets == {name}
+    jobs.refuse = False
+    counted.delete_earlier(label, 5)
+    assert not jobs.secrets

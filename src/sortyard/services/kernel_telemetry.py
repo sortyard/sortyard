@@ -490,6 +490,10 @@ class _CountedJobs:
 
     def __init__(self, inner: JobsPort, telemetry: KernelTelemetry) -> None:
         self._inner, self._telemetry = inner, telemetry
+        # Secrets whose delete failed once their Job was gone: no listing of Jobs finds them, so
+        # the next cleanup (the failed one's retry) deletes them first.
+        self._owed: set[str] = set()
+        self._owing = threading.Lock()
 
     def launch(
         self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
@@ -563,7 +567,10 @@ class _CountedJobs:
         each of their secrets is deleted once more: each is read (its metadata only)
         and deleted only when it is there again, so no Secret is deleted twice, and one recreated
         while its Job stood, up to the moment it went, goes then. That read comes after every Job's
-        delete, so no secret call (no read at all) holds any Job's delete. Then the Jobs are read by
+        delete, so no secret call (no read at all) holds any Job's delete, and the reads run side
+        by side within `READ_SECONDS` (`_delete_put_back`), so none holds another's delete. A
+        secret whose delete then fails is owed, and the next cleanup deletes it with its own
+        first, since its Job, gone, lists it no more. Then the Jobs are read by
         at most `_READERS` threads of this cleanup (and `_READERS_ALL` of the process's cleanups at
         once), and each Job is deleted as soon as its own read is back, or when `READ_SECONDS` from
         the start have passed, whichever comes first: a stalled or failed read never keeps a Job (a
@@ -574,10 +581,14 @@ class _CountedJobs:
         names = list(dict.fromkeys(names))
         first: Exception | None = None
         revoked: set[str] = set()
-        for name in names if secrets else ():
+        with self._owing:
+            owed = [n for n in self._owed if n not in names] if secrets else []
+        for name in [*names, *owed] if secrets else ():
             try:
                 self._inner.delete_secret(name)
                 revoked.add(name)
+                with self._owing:
+                    self._owed.discard(name)
             except Exception as error:
                 first = first or error
         stay = _STAY.get()
@@ -656,18 +667,83 @@ class _CountedJobs:
                 gone.append(name)
         with back:
             cut = True
-        for name in gone if secrets else ():
-            try:  # read now that no Job waits on it: only one a launch's retry put back goes
-                if self._inner.secret_minted(name) is None:
-                    continue  # still gone: its Secret is not deleted twice
-            except Exception:  # unread: deleted all the same, as gone already is no error
-                log.debug("secret of %s", name, exc_info=True)
-            try:  # what a launch's retry put back while its Job stood: no Job puts it back now
-                self._inner.delete_secret(name)
-            except Exception as error:  # owned by the deleted Job: its collector removes it too
-                first = first or error
+        if secrets:
+            first = self._delete_put_back(gone) or first
         if first is not None:
             raise first
+
+    def _delete_put_back(self, gone: list[str]) -> Exception | None:
+        """Delete the secret of each Job of `gone` that a launch's retry put back while the Job
+        stood (no Job puts it back now); the first error, if any.
+
+        Each is read (its metadata only) and deleted only when it is there again, so no Secret
+        is deleted twice. The reads run on at most `_READERS` threads (within `_READERS_ALL`),
+        so a stalled read holds no other Secret's; once `READ_SECONDS` have passed, every Secret
+        not yet seen to is deleted unread, as is each when no reader can start. One whose delete
+        fails is owed: the next cleanup (this one's retry) deletes it first, as no listing of
+        Jobs finds it now its Job is gone."""
+        pending = list(reversed(gone))  # popped from the end: in order
+        done: dict[str, Exception | None] = {}
+        back = threading.Condition()
+        cut = False
+
+        def deleting(name: str) -> Exception | None:
+            try:
+                self._inner.delete_secret(name)
+                return None
+            except Exception as error:
+                with self._owing:
+                    self._owed.add(name)
+                return error
+
+        def checking() -> None:
+            try:
+                while True:
+                    with back:
+                        if cut or not pending:
+                            return
+                        name = pending.pop()
+                    there = True
+                    try:
+                        there = self._inner.secret_minted(name) is not None
+                    except Exception:  # unread: deleted all the same, as gone already is no error
+                        log.debug("secret of %s", name, exc_info=True)
+                    with back:
+                        if cut:  # past the deadline: deleted unread already
+                            return
+                    outcome = deleting(name) if there else None
+                    with back:
+                        done[name] = outcome
+                        back.notify_all()
+            finally:
+                _READER_SLOTS.release()
+
+        checkers = 0
+        for _ in range(min(_READERS, len(gone))):
+            if not _READER_SLOTS.acquire(blocking=False):
+                break
+            try:
+                threading.Thread(target=checking, name="secret-read", daemon=True).start()
+            except Exception:  # no thread: its Secrets deleted unread
+                _READER_SLOTS.release()
+                log.warning("no thread to read the Secrets of a cleanup", exc_info=True)
+                break
+            checkers += 1
+        deadline = time.monotonic() + READ_SECONDS
+        with back:
+            while checkers and len(done) < len(gone):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                back.wait(left)
+            cut = True
+            outcomes = dict(done)
+        first = next((e for e in outcomes.values() if e is not None), None)
+        for name in gone:
+            if name not in outcomes:  # its read not back in time, or never begun: deleted unread
+                error = deleting(name)
+                first = first or error
+        return first
 
     def delete(self, name: str) -> None:
         self._delete_read([name])
