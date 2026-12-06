@@ -392,6 +392,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("submitClaudeSignIn", "admin", 200),  # likewise, once the Job waits for the code
     ("cancelClaudeSignIn", "admin", 200),  # likewise
     ("getProjectQueue", "grooming-agent", 200),
+    ("listProjectAsks", "grooming-agent", 200),
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),

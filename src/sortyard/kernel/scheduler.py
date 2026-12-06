@@ -6,8 +6,9 @@ an item admitted before items pinned their tables, of the image's.
 Among a lane's queued items whose blockers are merged, the one most others wait on goes first
 (SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
 ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
-Between equal counts the one admitted first goes first; that is link order, since an item cannot be dispatched
-before what it is blocked by. The scheduler is outside the item workflow, so the order changes
+Between equal counts the one admitted first goes first; that is link order, since an item
+cannot be dispatched before what it is blocked by. The scheduler is outside the item workflow,
+so the order changes
 nothing a running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
