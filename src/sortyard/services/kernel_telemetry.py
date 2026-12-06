@@ -78,6 +78,8 @@ SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are 
 _READERS = 4  # the threads one cleanup reads its Jobs on
 _READERS_ALL = 16  # the threads every cleanup at once reads Jobs on; past it, Jobs go unread
 _READER_SLOTS = threading.BoundedSemaphore(_READERS_ALL)
+_DELETERS_ALL = 16  # the threads every cleanup at once deletes put-back Secrets on
+_DELETER_SLOTS = threading.BoundedSemaphore(_DELETERS_ALL)
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
@@ -682,7 +684,8 @@ class _CountedJobs:
         Each is read (its metadata only) and deleted only when it is there again, so no Secret
         is deleted twice. The reads run on at most `_READERS` threads (within `_READERS_ALL`),
         so a stalled read holds no other Secret's; once `READ_SECONDS` have passed, every Secret
-        not yet seen to is deleted unread, as is each when no reader can start. One whose delete
+        not yet seen to is deleted unread, as is each when no reader can start, those deletes
+        side by side (`_delete_side_by_side`), so a stalled one holds no other's. One whose delete
         fails is owed: the next cleanup (this one's retry) deletes it first, as no listing of
         Jobs finds it now its Job is gone; and the cluster's garbage collector deletes it in any
         case, its owner Job gone, so a restart loses no revocation."""
@@ -743,10 +746,70 @@ class _CountedJobs:
             cut = True
             outcomes = dict(done)
         first = next((e for e in outcomes.values() if e is not None), None)
-        for name in gone:
-            if name not in outcomes:  # its read not back in time, or never begun: deleted unread
-                error = deleting(name)
-                first = first or error
+        # Each read not back in time, or never begun: its Secret deleted unread, side by side.
+        late = [name for name in gone if name not in outcomes]
+        return first or self._delete_side_by_side(late, deleting)
+
+    def _delete_side_by_side(
+        self, names: list[str], deleting: Callable[[str], Exception | None]
+    ) -> Exception | None:
+        """Run `deleting` for each of `names`, each on a thread of its own (within
+        `_DELETERS_ALL` of the process's), waiting at most `READ_SECONDS` for them all; the first
+        error, if any. A stalled delete holds no other's: one not back in time is owed (the next
+        cleanup, this one's retry, deletes it first) and fails the cleanup so it is retried, while
+        its own delete goes on. One with no thread to run on (none free, or the thread refused) is
+        deleted here, after every other has started, so it holds none of theirs."""
+        done: dict[str, Exception | None] = {}
+        back = threading.Condition()
+
+        def running(name: str) -> None:
+            try:
+                outcome = deleting(name)
+                with back:
+                    done[name] = outcome
+                    if outcome is None:  # owed if it came back late: owed no more
+                        with self._owing:
+                            self._owed.discard(name)
+                    back.notify_all()
+            finally:
+                _DELETER_SLOTS.release()
+
+        started: list[str] = []
+        inline: list[str] = []
+        for name in names:
+            if not _DELETER_SLOTS.acquire(blocking=False):
+                inline.append(name)
+                continue
+            try:
+                threading.Thread(
+                    target=running, args=(name,), name="secret-delete", daemon=True
+                ).start()
+            except Exception:  # no thread: deleted here, once the others have started
+                _DELETER_SLOTS.release()
+                log.warning("no thread to delete the Secret of %s", name, exc_info=True)
+                inline.append(name)
+                continue
+            started.append(name)
+        first: Exception | None = None
+        for name in inline:
+            first = first or deleting(name)
+        deadline = time.monotonic() + READ_SECONDS
+        with back:
+            while len(done) < len(started):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                back.wait(left)
+            outcomes = dict(done)
+            late = [name for name in started if name not in outcomes]
+            with self._owing:  # under `back`: one back from here on is owed no more
+                self._owed.update(late)
+        for name in started:
+            if name not in outcomes:  # not back in time: owed to the retry
+                log.warning("the delete of the Secret of %s is not back in time", name)
+                first = first or TimeoutError(f"the delete of the Secret of {name} is not back")
+            else:
+                first = first or outcomes[name]
         return first
 
     def delete(self, name: str) -> None:

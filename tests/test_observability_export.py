@@ -1476,3 +1476,55 @@ def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> N
     jobs.refuse = False
     counted.delete_earlier(label, 5)
     assert not jobs.secrets
+
+
+def test_a_stalled_unread_secret_delete_holds_no_other_secrets_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past `READ_SECONDS` the put-back Secrets not yet seen to are deleted unread side by side:
+    one stalled delete holds no other's; the stalled one is owed and the cleanup fails, so its
+    retry deletes it first."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.3)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    stalled, later = (f"sy-{label}-{n}" for n in (2, 3))
+    release = threading.Event()
+    deleted: dict[str, float] = {}
+
+    class Stalled(FakeJobs):
+        put_back = False
+
+        def secret_minted(self, name: str) -> str | None:
+            release.wait(10)  # every read stalls: each Secret is deleted unread
+            return super().secret_minted(name)
+
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            super().delete_job(name)
+            self.put_back = True
+
+        def delete_secret(self, name: str) -> None:
+            if self.put_back and name == stalled and not release.is_set():
+                release.wait(10)
+                raise JobsError("DELETE secrets timed out")
+            deleted[name] = time.monotonic()
+            super().delete_secret(name)
+
+    jobs = Stalled()
+    for name in (stalled, later):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            counted.delete_earlier(label, 5)
+        assert time.monotonic() - start < 2
+        assert later not in jobs.secrets and stalled in jobs.secrets
+        assert deleted[later] - start < 0.6 + 0.2  # not held by the stalled delete
+    finally:
+        release.set()
+    counted.delete_earlier(label, 5)  # the retry: the owed Secret goes first
+    assert not jobs.secrets
