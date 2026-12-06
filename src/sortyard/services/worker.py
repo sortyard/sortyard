@@ -995,7 +995,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     try:  # an answer it cannot read (JSON that is no object, say) fails the result, usage kept
         said = answer
         if mode in ("review", "fix"):
-            said = _answered(answer, verdict=mode == "review")
+            said = _answered(answer, verdict=mode == "review", clipped=clipped)
         codex_fix = (
             mode == "fix"
             and "history" in brief
@@ -1011,6 +1011,13 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
                 "unannounced; an earlier-shape stream must end with its task's own completion): "
                 "a fix whose stuck "
                 "answer may be the one missing is not pushed"
+            )
+        if mode == "fix" and not stopped and not _stuck(said) and _claude_unfinished(answer):
+            # A Claude session began after the last result and gave none of its own: its
+            # answer, a stuck one maybe, is not there, so the fix's commits are not pushed.
+            raise WorkerError(
+                "a Claude session began after the last result and gave no result of its own: "
+                "a fix whose stuck answer may be the one missing is not pushed"
             )
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
@@ -1041,6 +1048,7 @@ CLAUDE_SESSION_EVENTS = (
     "prompt_suggestion",
     "auth_status",
     "autocompact_state",
+    "tool_use_summary",
 )
 _LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count")  # earlier-shape events carrying no answer
 
@@ -1354,7 +1362,19 @@ def _codex_stream(answer: str) -> bool:
     )
 
 
-def _answered(answer: str, verdict: bool = True) -> str:
+def _claude_unfinished(answer: str) -> bool:
+    """Whether the command's output ends (after the lines that carry no answer, read as a
+    review's are: `_events`) with a Claude session's own event after its last result, or with
+    no result at all: that session gave no result, so its answer is not in the output."""
+    lines = _events(answer, verdict=True)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    return _claude_session_event(last)
+
+
+def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
@@ -1380,6 +1400,11 @@ def _answered(answer: str, verdict: bool = True) -> str:
             # An error result (`is_error` true, or an `error_` subtype such as the turn limit
             # even with `is_error` false) is no completed review: whatever its `result` says
             # is no verdict, so none is read.
+            return ""
+        if verdict and clipped:
+            # The output lost its start to the limit on its size: an earlier copy of this
+            # result, or another session's events, may be in what was lost, so nothing proves
+            # this result the review's own final answer (`_own_session` cannot see them).
             return ""
         if verdict and not _own_session(lines):
             return ""  # another session began and gave no result: this one is no verdict

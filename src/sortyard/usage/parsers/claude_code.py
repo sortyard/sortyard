@@ -448,6 +448,17 @@ def _shaped(result: dict[str, Any]) -> bool:
     )
 
 
+def _whole(result: dict[str, Any]) -> bool:
+    """Whether a shaped result (`_shaped`) is a session's own: a successful one always carries
+    its `result` text and its usage, so a cleanup status `success` with neither result text nor
+    any usage (`usage`, `total_cost_usd`, `modelUsage`) is no second session."""
+    return _shaped(result) and (
+        result.get("subtype") != "success"
+        or isinstance(result.get("result"), str)
+        or any(key in result for key in ("usage", "total_cost_usd", "modelUsage"))
+    )
+
+
 # Claude Code's stream-json events that name their session (`session_id`) other than its
 # result: a tool's progress, a rate-limit notice, a prompt suggestion, an auth or autocompact
 # status names its session as a message does.
@@ -461,11 +472,26 @@ SESSION_EVENTS = (
     "prompt_suggestion",
     "auth_status",
     "autocompact_state",
+    "tool_use_summary",
 )
 
 # Claude Code's telemetry events: a rate-limit notice, a prompt suggestion, an auth or
 # autocompact status carry no tokens; one of the result's own session after it adds none.
 TELEMETRY = ("rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state")
+
+
+def _placeholder(
+    result: dict[str, Any], aggregate: dict[str, int], named: list[tuple[str, dict[str, int]]]
+) -> bool:
+    """Whether an error result's usage is Claude Code's startup-error placeholder: every count
+    0, no model listed and no cost (absent or 0). The CLI failed before any request, so it
+    measured nothing, and its zeros are no usage (none is recorded, not zeros)."""
+    error = result.get("is_error") is True or str(result.get("subtype")).startswith("error")
+    cost = result.get("total_cost_usd")
+    no_cost = cost is None or (
+        not isinstance(cost, bool) and isinstance(cost, int | float | Decimal) and cost == 0
+    )
+    return error and not named and no_cost and not any(aggregate.values())
 
 
 class ClaudeCodeParser:
@@ -475,10 +501,13 @@ class ClaudeCodeParser:
         # Claude Code's own result says `is_error` and its `subtype`: an object tagged `result`
         # without them after it (a JSON cleanup log) is no result to read the usage from.
         shaped = [i for i in tagged if _shaped(read[i])]
-        last = max(shaped or tagged, default=None)
+        # A success-shaped cleanup status with no `result` text is no session's result either:
+        # the session's own one, carrying its text, is read and counted.
+        whole = [i for i in shaped if _whole(read[i])]
+        last = max(whole or shaped or tagged, default=None)
         if last is None:
             return None
-        if len(shaped) > 1:
+        if len(whole) > 1:
             # One command relaying two sessions: each result is its own session's, the last
             # one short of the stay's by the others' tokens and cost.
             raise UsageUnreadable(
@@ -534,6 +563,8 @@ class ClaudeCodeParser:
             found, matched = _with_partial(named, usage, init)
         else:
             aggregate = _counts(usage)
+            if _placeholder(result, aggregate, named):
+                return None  # the CLI failed before any request: it measured no usage
             found, sole = _with_usage(named, aggregate, init)
         models = tuple(sorted(found, key=lambda each: -each.output_tokens))
         model: str | None

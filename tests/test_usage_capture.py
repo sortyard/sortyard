@@ -3088,3 +3088,76 @@ def test_a_clipped_answer_gives_no_usage_and_its_mark_is_sealed(tmp_path: pathli
     (work / worker.SENTINEL).write_text(json.dumps(sealed))
     with pytest.raises(worker.WorkerError):
         worker._sealed(work, key)
+
+
+def test_a_clipped_claude_review_gives_no_verdict(tmp_path: pathlib.Path) -> None:
+    """An answer clipped to its end may have lost the first copy of a Claude result: its replay
+    left in the answer is not proven the review's own, so it gives no verdict."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    replay = json.dumps({**RESULT, "session_id": "s1", "uuid": "a", "result": approve})
+    assert worker._answered(replay) == approve
+    assert worker._answered(replay, clipped=True) == ""
+
+
+def test_a_claude_tool_use_summary_of_another_session_is_a_session_boundary() -> None:
+    """A `tool_use_summary` naming a newer session is that session's event: after the result
+    the review is no verdict and the usage unreadable; one of the result's own session before
+    it changes neither."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    result = {**RESULT, "session_id": "s1", "result": approve,
+              "usage": {"input_tokens": 5, "output_tokens": 7}}  # fmt: skip
+    other = {"type": "tool_use_summary", "session_id": "s2", "summary": "ran tests"}
+    for events in ([other, result], [result, other]):
+        output = "\n".join(json.dumps(event) for event in events)
+        assert worker._answered(output) == ""
+        with pytest.raises(UsageUnreadable):
+            ClaudeCodeParser().parse("claude", output, 0)
+    own = "\n".join(json.dumps(event) for event in [{**other, "session_id": "s1"}, result])
+    assert worker._answered(own) == approve
+    assert ClaudeCodeParser().parse("claude", own, 0) is not None
+
+
+def test_a_result_shaped_cleanup_status_after_the_result_keeps_its_usage() -> None:
+    """A cleanup status tagged `type: result`, `subtype: success` with no `result` text is no
+    second session: the result's usage before it is still read."""
+    result = {**RESULT, "session_id": "s1", "result": "done",
+              "usage": {"input_tokens": 5, "output_tokens": 7}}  # fmt: skip
+    plain = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    output = json.dumps(result) + "\n" + json.dumps(RESULT)
+    assert ClaudeCodeParser().parse("claude", output, 0) == plain is not None
+
+
+def test_a_fix_with_a_later_claude_session_and_no_result_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero-exit fix whose output ends with a later Claude session that gave no result never
+    reaches git: that session's answer, a stuck one maybe, is not there."""
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise worker.WorkerError("git reached")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    result = json.dumps({**RESULT, "session_id": "s1", "result": "done"})
+    later = json.dumps({"type": "system", "subtype": "init", "session_id": "s2", "model": "m"})
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    work, state = _sealed_stay(tmp_path / "a", "0", result + "\n" + later)
+    reason = worker.push(brief, work, state)["reason"]
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+    rate = json.dumps({"type": "rate_limit_event", "session_id": "s1"})  # s1's own telemetry
+    work, state = _sealed_stay(tmp_path / "b", "0", result + "\n" + rate)
+    assert worker.push(brief, work, state)["reason"] == "WorkerError: git reached"
+
+
+def test_claudes_startup_error_placeholder_records_no_usage() -> None:
+    """An error result whose usage is all zeros, with no model listed and no cost, is the
+    CLI's startup-error placeholder: it measured nothing, so no usage is recorded, not zeros."""
+    zeros = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0,
+             "cache_read_input_tokens": 0}  # fmt: skip
+    failed = {"type": "result", "subtype": "success", "is_error": True, "result": "Invalid API key",
+              "total_cost_usd": 0, "usage": zeros, "modelUsage": {}}  # fmt: skip
+    assert ClaudeCodeParser().parse("claude", json.dumps(failed), 1) is None
+    measured = {**failed, "usage": {**zeros, "input_tokens": 3}}
+    assert ClaudeCodeParser().parse("claude", json.dumps(measured), 1) is not None
