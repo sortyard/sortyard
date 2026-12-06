@@ -3550,3 +3550,21 @@ def test_a_log_whose_type_begins_item_is_no_codex_stream() -> None:
     item = {"id": "i", "type": "agent_message", "text": "done"}
     assert worker._codex_stream(json.dumps({"type": "item.completed", "item": item}))
     assert worker._codex_stream(json.dumps({"type": "turn.completed", "usage": {}}))
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        ['{"type":"turn.started"}'],
+        ['{"type":"turn.started"}', '{"type":"turn.failed","error":{"message":"boom"}}'],
+        ['{"type":"turn.started"}', '{"type":"turn.completed"}'],
+    ],
+)
+def test_a_current_format_turn_after_earlier_shape_counts_is_unreadable(turn: list[str]) -> None:
+    """A completed earlier-shape transcript followed by a current-format turn (unfinished,
+    failed, or completed without usage): that turn's tokens are in none of the counts, so
+    their total is no stay's."""
+    output = fixture("codex/token-count-earlier.jsonl").rstrip("\n") + "\n" + "\n".join(turn)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0) is None

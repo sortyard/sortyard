@@ -25,7 +25,9 @@ Two shapes are read:
   merged into the next count's difference, their cache writes placed on the sum. A task's own
   count is a measured one (not Codex's all-zero default) between its `task_started` and its
   `task_complete` (a count after it completed is none), and each task completes (its
-  `task_complete` the same submission id as its `task_started`) before the next starts.
+  `task_complete` the same submission id as its `task_started`) before the next starts. A
+  current-format turn (`turn.started`, `turn.completed`, `turn.failed`) beside these counts
+  makes them unreadable: that turn's tokens are in none of them.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
@@ -300,6 +302,14 @@ class CodexParser:
             running.append(_counts(total))
         if not any(any(total) for total in running):
             return None  # no count measured anything (a count before any turn): nothing used
+        if completed or started or any(e.get("type") == "turn.failed" for e in events):
+            # A current-format turn beside the earlier shape's counts (started, failed, or
+            # completed with or without usage): its tokens are in none of those counts, so
+            # their running total is short of the stay's.
+            raise UsageUnreadable(
+                "a current-format turn beside earlier-shape token counts: their total is not "
+                "the stay's"
+            )
         tasks = [
             msg["type"] for msg in msgs if msg.get("type") in ("task_started", "task_complete")
         ]
