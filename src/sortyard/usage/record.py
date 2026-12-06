@@ -108,7 +108,7 @@ def _listed(
         first = first or price
         if share.model == name:
             main = price
-        dates[share.model[:NAME_LIMIT]] = price.as_of
+        dates[share.model] = price.as_of  # by the whole name: two cut alike are two models
         total = _sum(total, price.cost(*(getattr(share, field) for field in TOKEN_FIELDS)))
     return total, main or first, dates
 
@@ -166,7 +166,12 @@ def record(
         made["price_version"] = table.version  # whole: the loader refuses a longer one
         made["price_as_of"] = price.as_of  # the main model's entry's
         if len(set(dates.values())) > 1:  # models priced by entries of other dates: each's
-            made["price_as_of_by_model"] = dates
+            # A list, each model's name cut as the record keeps names: keyed by the cut name,
+            # two models sharing its first characters would keep one date only.
+            made["price_as_of_by_model"] = [
+                {"model": whole_name[:NAME_LIMIT], "as_of": as_of}
+                for whole_name, as_of in dates.items()
+            ]
     return made
 
 

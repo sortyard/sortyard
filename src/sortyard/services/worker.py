@@ -1064,13 +1064,38 @@ CLAUDE_SESSION_EVENTS = (
 _LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count", "shutdown_complete")
 
 
+# Codex's `exec --json` event types (its `ThreadEvent`): a notice (`error`) aside, the events
+# a stream of its own is made of.
+_EXEC_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+    }
+)
+
+
+def _exec_event(event: object) -> bool:
+    """Whether `event` is a Codex `exec --json` event: one of its types (`_EXEC_TYPES`), an
+    `item.` one holding the item it reports (an object with a string `type`). A log line
+    whose own type merely begins `item.`, `turn.` or `thread.` (`{"type":"item.saved"}`) is
+    no event of Codex's."""
+    if not isinstance(event, Mapping) or event.get("type") not in _EXEC_TYPES:
+        return False
+    if str(event["type"]).startswith("item."):
+        item = event.get("item")
+        return isinstance(item, Mapping) and isinstance(item.get("type"), str)
+    return True
+
+
 def _codex_event(event: object) -> bool:
-    """Whether `event` is one of Codex's events: an `exec --json` one (`turn.`, `item.`,
-    `thread.`) or an earlier-shape one (`_legacy_msg`)."""
-    return isinstance(event, Mapping) and (
-        str(event.get("type") or "").startswith(("turn.", "item.", "thread."))
-        or _legacy_msg(event) is not None
-    )
+    """Whether `event` is one of Codex's events: an `exec --json` one (`_exec_event`) or an
+    earlier-shape one (`_legacy_msg`)."""
+    return _exec_event(event) or _legacy_msg(event) is not None
 
 
 # The `msg` types of Codex's earlier-shape events (its protocol's `EventMsg`).
@@ -1378,9 +1403,7 @@ def _codex_stream(answer: str) -> bool:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
         return False
-    return isinstance(last, Mapping) and str(last.get("type") or "").startswith(
-        ("turn.", "item.", "thread.")
-    )
+    return _exec_event(last)
 
 
 def _claude_unfinished(answer: str) -> bool:
@@ -1472,7 +1495,7 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
         return ""  # a Claude session that gave no result: it gave no verdict either
     if _stuck_object(last):
         return "\n".join(lines)  # the fix's own stuck line, the lines after it trimmed
-    if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
+    if not _exec_event(last):
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message
     # is never the answer: a final turn with none has answered nothing ("").

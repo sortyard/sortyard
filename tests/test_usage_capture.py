@@ -3427,4 +3427,80 @@ def test_a_multi_model_record_dates_its_price_by_the_main_models_entry() -> None
     shares = (ModelTokens("side", 1, 0, 0, 0), ModelTokens("main", 2, 0, 0, 0))
     usage = record(parsed(model="main", input_tokens=3, by_model=shares), table)
     assert usage["price_as_of"] == "2026-12-01"
-    assert usage["price_as_of_by_model"] == {"side": "2026-01-01", "main": "2026-12-01"}
+    assert usage["price_as_of_by_model"] == [
+        {"model": "side", "as_of": "2026-01-01"},
+        {"model": "main", "as_of": "2026-12-01"},
+    ]
+
+
+def test_an_earlier_shape_shutdown_before_the_completion_records_no_usage() -> None:
+    """`shutdown_complete` before the task's `task_complete`: the session ended with its task
+    open, so the completion after it is no task of that session's and no usage is recorded."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    shutdown = json.dumps({"id": "", "msg": {"type": "shutdown_complete"}})
+    crossed = "\n".join([*lines[:-1], shutdown, lines[-1]])
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", crossed, 0)
+    assert capture("codex", crossed, 0, model="gpt-5-codex") is None
+    # After the completion it ends the session and changes nothing.
+    ended = "\n".join([*lines, shutdown])
+    got = CodexParser().parse("codex", ended, 0)
+    assert got is not None and got.output_tokens == 1900
+    # A task started after the session shut down is no task of that session's.
+    again = "\n".join([*lines, shutdown, lines[0]])
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", again, 0)
+
+
+def test_price_dates_of_models_sharing_a_cut_name_are_each_kept() -> None:
+    """Two priced models whose names share their first 80 characters, by entries of different
+    dates: each date is kept, neither overwriting the other's."""
+    stem = "m" * 90
+    entry = (
+        '[[price]]\nprovider = "anthropic"\nmodel = "{model}"\ninput = 1\noutput = 0\n'
+        'cache_read = 0\ncache_write = 0\ncurrency = "USD"\nas_of = "{date}"\nsource = "s"\n'
+    )
+    table = parse_table(
+        'version = "v"\n'
+        + entry.format(model=stem + "a", date="2026-01-01")
+        + entry.format(model=stem + "b", date="2026-12-01")
+    )
+    shares = (ModelTokens(stem + "a", 1, 0, 0, 0), ModelTokens(stem + "b", 2, 0, 0, 0))
+    usage = record(parsed(model=stem + "b", input_tokens=3, by_model=shares), table)
+    assert usage["price_as_of"] == "2026-12-01"
+    assert usage["price_as_of_by_model"] == [
+        {"model": stem[:80], "as_of": "2026-01-01"},
+        {"model": stem[:80], "as_of": "2026-12-01"},
+    ]
+
+
+def test_claude_a_cost_only_dated_model_is_the_init_alias_usage_counts() -> None:
+    """Two dated models share the init alias; one gives only a cost, the other counts `usage`
+    contradicts: the cost-only one, whose counts `usage` gives whole, is the init model."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "usage": {"input_tokens": 5, "output_tokens": 70},
+        "modelUsage": {
+            "claude-sonnet-4-5-20250929": {"costUSD": 0.1},
+            "claude-sonnet-4-5-20251120": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+    assert (got.input_tokens, got.output_tokens) == (8, 72)
+
+
+def test_a_log_whose_type_begins_item_is_no_codex_stream() -> None:
+    """An extension agent's output ending with a log line typed `item.saved` (or an `item.`
+    event with no item) is no Codex `exec --json` stream: its fix is not held for a dropped
+    Codex answer. Codex's own events still are."""
+    for log in ({"type": "item.saved", "path": "x"}, {"type": "item.completed"}):
+        output = "working\n" + json.dumps(log)
+        assert not worker._codex_stream(output)
+        assert worker._answered(output) == output
+    item = {"id": "i", "type": "agent_message", "text": "done"}
+    assert worker._codex_stream(json.dumps({"type": "item.completed", "item": item}))
+    assert worker._codex_stream(json.dumps({"type": "turn.completed", "usage": {}}))

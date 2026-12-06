@@ -348,11 +348,28 @@ class CodexParser:
         last: list[int] = []  # the last measured running total a task gave
         task: Any = None  # the submission id of the open task's start
         prior: Any = None  # the last usage the last measured count gave
+        shut = False  # whether the session shut down (`shutdown_complete`)
         for event in legacy:
             msg = event["msg"]
             kind = msg.get("type")
             if kind == "token_count" and not _measured(msg):
                 continue  # no count, or Codex's all-zero default: no data, no task's tokens
+            if kind == "shutdown_complete":
+                if open_task:
+                    # The session ended with its task open: a completion after it completes
+                    # no task of that session, and the task's tokens may be short in its counts.
+                    raise UsageUnreadable(
+                        "the session shut down before its task completed: its counts are not "
+                        "the task's"
+                    )
+                shut = True
+                continue
+            if shut and kind in ("task_started", "task_complete"):
+                # A task event after the session ended belongs to no task of that session (a
+                # count after it is outside every task: checked below like any other).
+                raise UsageUnreadable(
+                    f"a {kind} after the session shut down: it is no task of that session's"
+                )
             if kind in ("task_started", "task_complete", "token_count") and not _named(event):
                 # An empty, missing or non-string submission id names no submission: nothing
                 # ties this start, count or completion to a task (two such ids would compare
