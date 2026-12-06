@@ -961,13 +961,20 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     if mode in ("review", "fix"):
         said = _answered(answer, verdict=mode == "review")
     try:
-        codex_fix = mode == "fix" and "history" in brief and _codex_stream(answer)
+        codex_fix = (
+            mode == "fix"
+            and "history" in brief
+            and (_codex_stream(answer) or _foreign_completion(answer))
+        )
         if codex_fix and not stopped and not _stuck(said):
             # Codex can drop its final agent message from this stream without a warning: the
             # dropped one may be the stuck answer, and a push would publish commits it held.
+            # An earlier-shape completion of another submission hides the started task's
+            # answer the same way: it may have been the stuck one.
             raise WorkerError(
-                "Codex's exec --json stream can drop its final agent message unannounced: a "
-                "fix whose stuck answer may be the one dropped is not pushed"
+                "Codex's output may not hold the fix's final answer (exec --json can drop it "
+                "unannounced; another submission's completion is not it): a fix whose stuck "
+                "answer may be the one missing is not pushed"
             )
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
@@ -989,7 +996,8 @@ _CODEX_NOTICES = ("error", "warning", "stream_error")  # Codex's notice events
 
 def _events(answer: str) -> list[str]:
     """The non-blank lines of what the command printed, without the Codex notices that end it
-    (a warning that its stream lagged, say, written after its final `turn.completed`): the
+    (a warning that its stream lagged, say, written after its final `turn.completed`, or an
+    `item.completed` whose item is an error, as Codex also reports one): the
     last line is then the stream's last event, whose answer a trailing notice must not hide.
     The lines as they are when what is left does not end with a Codex `exec --json` event."""
     lines = [line for line in answer.split("\n") if line.strip()]
@@ -999,7 +1007,15 @@ def _events(answer: str) -> list[str]:
             event = json.loads(lines[end - 1])
         except (ValueError, RecursionError):
             break
-        if not isinstance(event, Mapping) or event.get("type") not in _CODEX_NOTICES:
+        item = event.get("item") if isinstance(event, Mapping) else None
+        error_item = (
+            event.get("type") == "item.completed"
+            and isinstance(item, Mapping)
+            and item.get("type") == "error"
+        )
+        if not error_item and (
+            not isinstance(event, Mapping) or event.get("type") not in _CODEX_NOTICES
+        ):
             break
         end -= 1
     if end == len(lines) or not end:
@@ -1013,6 +1029,39 @@ def _events(answer: str) -> list[str]:
     ):
         return lines[:end]
     return lines
+
+
+def _own_completion(lines: Sequence[str]) -> bool:
+    """Whether the earlier-shape Codex `task_complete` ending `lines` completes the task last
+    started: its submission id is that `task_started`'s. Another submission's completion (or
+    one with no task started) carries another answer than the started task's, which never
+    completed: its `last_agent_message` is neither a verdict nor a fix's stuck line."""
+    ended = json.loads(lines[-1]).get("id")
+    for line in reversed(lines[:-1]):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        msg = event.get("msg") if isinstance(event, Mapping) else None
+        if isinstance(msg, Mapping) and msg.get("type") in ("task_started", "task_complete"):
+            return msg.get("type") == "task_started" and event.get("id") == ended
+    return False
+
+
+def _foreign_completion(answer: str) -> bool:
+    """Whether the command's output ends with an earlier-shape Codex `task_complete` that does
+    not complete the task last started (`_own_completion`)."""
+    lines = _events(answer)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    msg = last.get("msg") if isinstance(last, Mapping) else None
+    return (
+        isinstance(msg, Mapping)
+        and msg.get("type") == "task_complete"
+        and not _own_completion(lines)
+    )
 
 
 def _codex_stream(answer: str) -> bool:
@@ -1054,6 +1103,8 @@ def _answered(answer: str, verdict: bool = True) -> str:
         return said if isinstance(said, str) else answer
     msg = last.get("msg")
     if isinstance(msg, Mapping) and msg.get("type") == "task_complete":  # Codex, earlier shape
+        if not _own_completion(lines):
+            return ""  # another submission's completion: the started task's answer is not it
         said = msg.get("last_agent_message")
         return said if isinstance(said, str) else answer
     if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):

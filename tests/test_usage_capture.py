@@ -1732,7 +1732,7 @@ def test_codex_earlier_shape_middle_task_without_a_count_is_unreadable() -> None
     would be merged into the third's difference, their cache writes placed on the sum."""
 
     def total(n: int) -> dict[str, Any]:
-        return {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": {
+        return {"id": str(n - 1), "msg": {"type": "token_count", "info": {"total_token_usage": {
             "input_tokens": 100 * n, "cached_input_tokens": 0,
             "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
 
@@ -1780,8 +1780,10 @@ def _legacy(events: list[dict[str, Any]]) -> str:
     return "\n".join(json.dumps(e) for e in events)
 
 
-def _legacy_total(n: int) -> dict[str, Any]:
-    return {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": {
+def _legacy_total(n: int, sub: str | None = None) -> dict[str, Any]:
+    """Running total `n`, given by submission `sub` (task n's, "n - 1", by default)."""
+    given = str(n - 1) if sub is None else sub
+    return {"id": given, "msg": {"type": "token_count", "info": {"total_token_usage": {
         "input_tokens": 100 * n, "cached_input_tokens": 0,
         "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
 
@@ -1844,7 +1846,7 @@ def test_codex_earlier_shape_count_after_the_last_task_is_no_tasks_tokens() -> N
         CodexParser().parse("codex", _legacy([*stream, _legacy_total(5)]), 0)
     between = [start[0], _legacy_total(1), done[0], _legacy_total(4), start[1]]
     with pytest.raises(UsageUnreadable):
-        CodexParser().parse("codex", _legacy([*between, _legacy_total(5), done[1]]), 0)
+        CodexParser().parse("codex", _legacy([*between, _legacy_total(5, "1"), done[1]]), 0)
 
 
 def test_a_codex_lag_notice_after_the_final_turn_hides_no_stuck_answer(
@@ -1973,3 +1975,78 @@ def test_the_wall_time_ends_at_the_commands_exit_not_after_its_output_is_drained
     )
     ended = time.monotonic()
     assert status == "0" and len(exits) == 1 and ended - exits[0] >= 0.9
+
+
+def test_codex_earlier_shape_count_of_another_submission_is_not_the_open_tasks() -> None:
+    """Submission 0's task is open; the measured count is submission 1's: it measures that
+    submission's turns, so submission 0's task gave no count of its own."""
+    total = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "1", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+        {"id": "0", "msg": {"type": "task_complete"}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    got = CodexParser().parse("codex", output.replace('"id": "1"', '"id": "0"'), 0)
+    assert got is not None and got.input_tokens == 10
+
+
+def test_codex_earlier_shape_completion_of_another_submission_gives_no_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Submission 0's task started; the terminal completion is submission 1's: its message is
+    not the started task's answer, so no verdict, and a fix is not pushed past it."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "1", "msg": {"type": "task_complete", "last_agent_message": approve}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert worker._answered(output.replace('"id": "1"', '"id": "0"')) == approve
+    only = json.dumps(lines[1])  # no task started at all
+    assert worker._answered(only) == ""
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == "failed"
+
+
+def test_a_codex_error_item_ending_the_stream_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `item.completed` error after the final `turn.completed` is a notice, as a top-level
+    one is: the stuck answer before it is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    error = {"type": "item.completed", "item": {"type": "error", "message": "stream lagged"}}
+    output = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": stuck}}
+            ),
+            json.dumps(
+                {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
+            ),
+            json.dumps(error),
+        ]
+    )
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    result = worker.push(brief, work, state)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")

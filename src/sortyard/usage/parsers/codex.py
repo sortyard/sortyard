@@ -288,6 +288,13 @@ class CodexParser:
                 total = _counts(found["total_token_usage"]) if isinstance(found, dict) else []
                 if not any(total):
                     continue  # no count, or Codex's all-zero default: no data
+                if open_task and event.get("id") != task:
+                    # Another submission's count while this task is open: it measures that
+                    # submission's turns, not this task's, which then has no count of its own.
+                    raise UsageUnreadable(
+                        "a token count of another submission than the open task's: the task "
+                        "gave no token count of its own"
+                    )
                 if open_task:
                     own, last = True, total
                 elif total != last:
