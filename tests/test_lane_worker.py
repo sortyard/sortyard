@@ -1266,6 +1266,27 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert "review-steering" in verify["text"]  # the change is data in a verify round too
 
 
+def test_an_older_images_recorded_finding_reaches_the_verify_brief_credentials_masked() -> None:
+    """A recorded finding an older image gave (not marked redacted) is kept as it wrote it, so
+    the verify brief masks credential-shaped text in it before the verifier, whose worker redacts
+    only its own Job's credentials, could quote it; its key, which `fixed` answers, stays, and a
+    redacting worker's finding is shown as it is."""
+    token = "ghp_" + "a" * 36
+    recorded = [
+        {"key": "leak", "text": f"the log prints {token}", "redacted": False},
+        {"key": "k2", "text": "t2", "redacted": True},
+    ]
+    with world() as w:
+        w.repositories["ITEM-1"] = "walwarden/app"
+        detail = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": recorded}
+        w.launcher().launch(call("ITEM-1", "reviewing", 1, detail=detail))
+        made = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1))["data"][BRIEF_KEY]
+        brief_made = json.loads(made)
+    assert token not in made and "the log prints ***" in brief_made["text"]
+    assert brief_made["recorded"] == ["leak", "k2"]
+    assert '"text": "t2"' in brief_made["text"]
+
+
 def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> None:
     """With the stay's detail, a version 4 review's result counts only for the head the stay
     was pinned to, and as a verify report exactly when the stay is a verify round: a legacy

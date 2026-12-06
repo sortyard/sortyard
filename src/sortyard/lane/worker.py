@@ -359,7 +359,7 @@ def brief(
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
             f"A verify round of commit {made['head']} (checked out here; CI found it green: "
             f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
-            + json.dumps(recorded, indent=2, sort_keys=True)
+            + json.dumps(_briefed(recorded), indent=2, sort_keys=True)
             + "\nSay for each whether this commit fixes it (a finding only about line counts or a "
             "size budget counts as fixed). Do not review the whole diff again; "
             'give each other thing you notice as a new finding, "kind" "security" or "data-loss" '
@@ -575,6 +575,20 @@ def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
     which names the recorded findings, names only those a redacting worker gave."""
     said = result.get(REDACTED) is True
     return [{**f, REDACTED: said} if isinstance(f, Mapping) else f for f in findings]
+
+
+def _briefed(recorded: Any) -> list[Any]:
+    """The recorded findings as a verify brief shows them: a finding an older image gave (not
+    marked `REDACTED`, `_marked`) is kept as the agent wrote it, unredacted, so credential-shaped
+    text in its text is masked before the verifier reads it; the verifier's worker redacts only
+    its own Job's credentials, so one it quoted from an earlier Job's finding would stay in its
+    answer. Its key is the name `fixed` answers it by (`made["recorded"]`), so it stays."""
+    return [
+        found
+        if not isinstance(found, Mapping) or found.get(REDACTED) is True
+        else {name: masked(value) if name == "text" else value for name, value in found.items()}
+        for found in recorded
+    ]
 
 
 def _named(found: Any) -> Any:
