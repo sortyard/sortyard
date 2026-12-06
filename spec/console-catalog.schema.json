@@ -341,7 +341,7 @@
     },
     "Timeline": {
       "type": "object",
-      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure. Or one line per element of a bound list: `rows` is a path to a list of objects and `entry` names the row fields (RowField) each line shows; its status is the row's `status` field when that is a status, else done when the line has ended and running when not. `events` (a path to another list) adds to the body of each line the elements whose `at` time falls in the line's [started_at, ended_at) window, each as its `text` fields joined by spaces.",
+      "description": "One line per entry (a task's chain on one timeline), each expandable to a plain-text body shown in a code block. An absent value (no start, no end, no field value, no body, status absent), whether omitted or null, is shown as its own 'not recorded' state, never as a failure. Or one line per element of a bound list: `rows` is a path to a list of objects and `entry` names the row fields (RowField) each line shows; its status is the row's `status` field when that is a status, else done when the line has ended or its `kind` is terminal and running when not. `events` (a path to another list) adds to the body of each line the elements whose `at` time falls in the line's [started_at, ended_at) window, each as its `text` fields joined by spaces.",
       "required": [
         "id",
         "component"
@@ -481,16 +481,35 @@
                   "label"
                 ],
                 "additionalProperties": false,
-                "description": "A labelled value from the row field `field` (a Url when it is http/https), or the literal `value` when `field` is absent or not recorded in the row.",
+                "description": "A labelled value from the row field `field` (a list of fields: their recorded values joined), or from `leaving`, a field of the first event placed under the next line (what left this one: its outcome); else the literal `value`. With `link` \"pull\", a pull request number becomes the Timeline repository's pull request address.",
                 "properties": {
                   "label": {
                     "type": "string"
                   },
                   "field": {
-                    "$ref": "#/$defs/RowField"
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RowField"
+                      },
+                      {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                          "$ref": "#/$defs/RowField"
+                        }
+                      }
+                    ]
                   },
                   "value": {
                     "type": "string"
+                  },
+                  "leaving": {
+                    "$ref": "#/$defs/RowField"
+                  },
+                  "link": {
+                    "enum": [
+                      "pull"
+                    ]
                   }
                 }
               }
@@ -512,14 +531,29 @@
                   "items": {
                     "$ref": "#/$defs/RowField"
                   }
+                },
+                "sequence": {
+                  "$ref": "#/$defs/RowField"
                 }
               },
-              "description": "How a line shows the Timeline's `events`: their `at` field places them, their `text` fields are joined by spaces."
+              "description": "How a line shows the Timeline's `events`: with `sequence` (and the entry's `sequence`), the events whose field equals the row's; else those whose `at` falls in the line's [started_at, ended_at) window. Their `text` fields are joined by spaces."
+            },
+            "kind": {
+              "$ref": "#/$defs/RowField",
+              "description": "The row's state kind: a line whose kind is terminal is done though it has not ended."
+            },
+            "sequence": {
+              "$ref": "#/$defs/RowField",
+              "description": "The row field events are matched to (events.sequence)."
             }
           }
         },
         "events": {
           "$ref": "#/$defs/PathBinding"
+        },
+        "repository": {
+          "$ref": "#/$defs/TextValue",
+          "description": "The repository (owner/name) a field with link \"pull\" makes its pull request number an address in."
         }
       },
       "oneOf": [
@@ -562,7 +596,7 @@
     },
     "Table": {
       "type": "object",
-      "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes.",
+      "description": "A table of rows bound to a data-model list (rows is a path to a list of objects). Each column shows the row field `key` by `kind` (text, age, state, count, or link: a link to `route` built from the row fields in `linkFields`, each a field name; its value is percent-encoded as one path segment, an empty value or . / .. leaves the cell as text). At most 500 rows are shown, with a note of how many are omitted, after sorting. Headers click to sort client-side. A list with no rows shows `empty` (default 'no rows'), never an error. Cells are text nodes. A row that is a scalar (an id in a list of ids) is the row {\"value\": it}.",
       "required": [
         "id",
         "component",

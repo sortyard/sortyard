@@ -164,19 +164,47 @@
             },
             {
               "id": "blocks",
-              "component": "Stat",
-              "label": "Blocks",
-              "value": {
+              "component": "Table",
+              "rows": {
                 "@path": "/item/blocks"
-              }
+              },
+              "columns": [
+                {
+                  "key": "value",
+                  "header": "Blocks",
+                  "kind": "link"
+                }
+              ],
+              "empty": "None",
+              "route": "/items/{item_id}",
+              "linkFields": [
+                {
+                  "name": "item_id",
+                  "field": "value"
+                }
+              ]
             },
             {
               "id": "blocked_by",
-              "component": "Stat",
-              "label": "Blocked by",
-              "value": {
+              "component": "Table",
+              "rows": {
                 "@path": "/item/blocked_by"
-              }
+              },
+              "columns": [
+                {
+                  "key": "value",
+                  "header": "Blocked by",
+                  "kind": "link"
+                }
+              ],
+              "empty": "None",
+              "route": "/items/{item_id}",
+              "linkFields": [
+                {
+                  "name": "item_id",
+                  "field": "value"
+                }
+              ]
             },
             {
               "id": "deps",
@@ -197,7 +225,8 @@
               },
               "entry": {
                 "title": "state",
-                "status": "status",
+                "kind": "state_kind",
+                "sequence": "sequence",
                 "started_at": "entered_at",
                 "ended_at": "left_at",
                 "fields": [
@@ -207,15 +236,14 @@
                   },
                   {
                     "label": "Job",
+                    "field": [
+                      "dispatch",
+                      "attempt"
+                    ]
+                  },
+                  {
+                    "label": "Action",
                     "field": "action"
-                  },
-                  {
-                    "label": "Dispatch",
-                    "field": "dispatch"
-                  },
-                  {
-                    "label": "Attempt",
-                    "field": "attempt"
                   },
                   {
                     "label": "Cause",
@@ -223,19 +251,35 @@
                   },
                   {
                     "label": "Pull request",
-                    "field": "detail.pull_request"
+                    "field": [
+                      "detail.pull_request",
+                      "detail.pull"
+                    ],
+                    "link": "pull"
                   },
                   {
                     "label": "Checks",
                     "field": "detail.checks"
                   },
                   {
-                    "label": "Verdict",
-                    "field": "detail.verdict"
+                    "label": "Failed checks",
+                    "field": [
+                      "detail.failed",
+                      "detail.finding"
+                    ]
+                  },
+                  {
+                    "label": "Review verdict",
+                    "leaving": "facts.outcome"
                   },
                   {
                     "label": "Findings",
-                    "field": "detail.findings"
+                    "field": [
+                      "detail.findings",
+                      "detail.new",
+                      "detail.noticed",
+                      "detail.recorded"
+                    ]
                   },
                   {
                     "label": "Cost",
@@ -244,6 +288,7 @@
                 ],
                 "events": {
                   "at": "ts",
+                  "sequence": "facts.sequence",
                   "text": [
                     "ts",
                     "transition.name",
@@ -251,6 +296,9 @@
                     "transition.to"
                   ]
                 }
+              },
+              "repository": {
+                "@path": "/item/repository"
               }
             }
           ]

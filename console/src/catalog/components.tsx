@@ -85,8 +85,22 @@ const RowEntry = z
     started_at: RowField.optional(),
     ended_at: RowField.optional(),
     body: RowField.optional(),
-    fields: z.array(z.object({ label: z.string(), field: RowField.optional(), value: z.string().optional() }).strict()).optional(),
-    events: z.object({ at: RowField, text: z.array(RowField).min(1) }).strict().optional(),
+    kind: RowField.optional(),
+    sequence: RowField.optional(),
+    fields: z
+      .array(
+        z
+          .object({
+            label: z.string(),
+            field: z.union([RowField, z.array(RowField).min(1)]).optional(),
+            leaving: RowField.optional(),
+            link: z.enum(["pull"]).optional(),
+            value: z.string().optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    events: z.object({ at: RowField, text: z.array(RowField).min(1), sequence: RowField.optional() }).strict().optional(),
   })
   .strict();
 
@@ -99,7 +113,7 @@ const VALID: Record<string, z.ZodTypeAny> = {
   Text: strict({ text: Text }),
   Stat: strict({ label: Text, value: Text, delta: Text.optional() }),
   Badge: strict({ text: Text, tone: z.enum(TONES as [string, ...string[]]).optional() }),
-  Timeline: z.union([strict({ entries: z.array(Entry) }), strict({ rows: path, entry: RowEntry, events: path.optional() })]),
+  Timeline: z.union([strict({ entries: z.array(Entry) }), strict({ rows: path, entry: RowEntry, events: path.optional(), repository: Text.optional() })]),
   Chart: strict({
     kind: z.enum(CHART_KINDS as [string, ...string[]]),
     data: path,
@@ -597,30 +611,64 @@ function rowValue(row: unknown, field: unknown): unknown {
 const shown = (v: unknown): string | null =>
   v === undefined || v === null || v === "" ? null : typeof v === "object" ? JSON.stringify(v) : String(v);
 
-/** The entries of a list-bound Timeline: one per row, its events grouped by time into its body. */
-function rowEntries(rows: unknown, tpl: Resolved, events: unknown): Resolved[] {
+// A field's value: the first key's when `field` is one key, the recorded values of every key
+// joined when it is a list (a PR under either key, a dispatch and its attempt as one job).
+function fieldValue(row: unknown, field: unknown): string | null {
+  const keys = Array.isArray(field) ? field : [field];
+  const vals = keys.map((k) => shown(rowValue(row, k))).filter((v): v is string => v !== null);
+  return vals.length === 0 ? null : vals.join(" · ");
+}
+
+const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// A pull request number (or its address) as the repository's pull request address; else null.
+function pullUrl(value: string | null, repository: unknown): string | null {
+  if (value === null) return null;
+  if (/^https?:\/\//.test(value)) return value;
+  if (typeof repository !== "string" || !/^[1-9]\d*$/.test(value)) return null;
+  const repo = repository.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "");
+  return REPOSITORY.test(repo) ? `https://github.com/${repo}/pull/${value}` : null;
+}
+
+/** The entries of a list-bound Timeline: one per row, its events grouped into its body by
+ * sequence (`events.sequence` equal to the row's `sequence`) or, without one, by time. */
+function rowEntries(rows: unknown, tpl: Resolved, events: unknown, repository: unknown): Resolved[] {
   if (!Array.isArray(rows)) return [];
   const evs = Array.isArray(events) ? events : [];
   const ev = asObject(tpl.events);
-  return rows.map((row) => {
+  const bySequence = typeof ev.sequence === "string" && typeof tpl.sequence === "string";
+  const own = (row: unknown, from: number, to: number): unknown[] =>
+    evs.filter((e) => {
+      if (bySequence) {
+        const k = shown(rowValue(e, ev.sequence));
+        return k !== null && k === shown(rowValue(row, tpl.sequence));
+      }
+      const at = Date.parse(shown(rowValue(e, ev.at)) ?? "");
+      return !Number.isNaN(at) && !Number.isNaN(from) && at >= from && at < to;
+    });
+  const spans = rows.map((row) => {
     const started = shown(rowValue(row, tpl.started_at));
     const ended = shown(rowValue(row, tpl.ended_at));
-    const raw = shown(rowValue(row, tpl.status));
-    const status = raw !== null && STATUSES.includes(raw) ? raw : ended !== null ? "done" : "running";
-    const fields = (Array.isArray(tpl.fields) ? tpl.fields : []).map(asObject).map((f) => ({
-      label: f.label,
-      value: shown(rowValue(row, f.field)) ?? (typeof f.value === "string" ? f.value : null),
-    }));
-    const lines: string[] = [];
     const from = started === null ? NaN : Date.parse(started);
     const to = ended === null ? Infinity : Date.parse(ended);
-    for (const e of evs) {
-      const at = Date.parse(shown(rowValue(e, ev.at)) ?? "");
-      if (Number.isNaN(at) || Number.isNaN(from) || at < from || !(at < to)) continue;
-      lines.push((Array.isArray(ev.text) ? ev.text : []).map((t) => shown(rowValue(e, t)) ?? "").join(" ").trim());
-    }
-    const own = shown(rowValue(row, tpl.body));
-    const body = [own, ...lines].filter((l) => l !== null && l !== "").join("\n");
+    return { started, ended, events: own(row, from, to) };
+  });
+  return rows.map((row, i) => {
+    const { started, ended } = spans[i];
+    const raw = shown(rowValue(row, tpl.status));
+    const terminal = shown(rowValue(row, tpl.kind)) === "terminal";
+    const status = raw !== null && STATUSES.includes(raw) ? raw : ended !== null || terminal ? "done" : "running";
+    // What left this stay is on the first event of the next one (its outcome: a review's verdict).
+    const next = i + 1 < spans.length ? spans[i + 1].events[0] : undefined;
+    const fields = (Array.isArray(tpl.fields) ? tpl.fields : []).map(asObject).map((f) => {
+      const got = f.leaving !== undefined ? (next === undefined ? null : shown(rowValue(next, f.leaving))) : fieldValue(row, f.field);
+      const value = got ?? (typeof f.value === "string" ? f.value : null);
+      const url = f.link === "pull" ? pullUrl(got, repository) : null;
+      return url !== null ? { label: f.label, value, url } : { label: f.label, value };
+    });
+    const lines = spans[i].events.map((e) =>
+      (Array.isArray(ev.text) ? ev.text : []).map((t) => shown(rowValue(e, t)) ?? "").join(" ").trim(),
+    );
+    const body = [shown(rowValue(row, tpl.body)), ...lines].filter((l) => l !== null && l !== "").join("\n");
     return { title: shown(rowValue(row, tpl.title)) ?? "", status, started_at: started, ended_at: ended, fields, body: body || null };
   });
 }
@@ -633,17 +681,25 @@ export const Timeline = define(
     rows: z.union([z.array(z.unknown()), path]).catch([]).optional(),
     entry: z.unknown().optional(),
     events: z.union([z.array(z.unknown()), path]).catch([]).optional(),
+    repository: Text.optional(),
   },
   (p) => {
     const tpl = asObject(p.entry);
-    const entries = p.rows !== undefined ? rowEntries(p.rows, tpl, p.events) : Array.isArray(p.entries) ? p.entries.map(asObject) : [];
+    const entries = p.rows !== undefined ? rowEntries(p.rows, tpl, p.events, p.repository) : Array.isArray(p.entries) ? p.entries.map(asObject) : [];
     if (entries.length === 0) return <p className="text-sm text-slate-500 dark:text-slate-400">No entries</p>;
     return (
-      <Trace>
-        {entries.map((e, i) => (
-          <TimelineEntry key={i} entry={e} />
-        ))}
-      </Trace>
+      <>
+        {literal(p.repository) !== "" ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            repository: <InertText value={p.repository} />
+          </p>
+        ) : null}
+        <Trace>
+          {entries.map((e, i) => (
+            <TimelineEntry key={i} entry={e} />
+          ))}
+        </Trace>
+      </>
     );
   },
 );
@@ -702,7 +758,11 @@ function TableView({ p }: { p: Resolved }) {
     return `${n}:${id}`;
   });
   const rows: Row[] = useMemo(
-    () => (Array.isArray(p.rows) ? p.rows : []).filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
+    // A scalar row (an id in a list of ids, such as an item's blocked_by) is the row {value: it}.
+    () =>
+      (Array.isArray(p.rows) ? p.rows : [])
+        .map((r: unknown) => (typeof r === "string" || typeof r === "number" || typeof r === "boolean" ? { value: r } : r))
+        .filter((r: unknown): r is Row => typeof r === "object" && r !== null && !Array.isArray(r)),
     [p.rows],
   );
   const [sort, setSort] = useState<{ col: string; dir: 1 | -1 } | null>(null);
