@@ -22,6 +22,7 @@ held to by `item.register`).
 
 from __future__ import annotations
 
+import json
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -107,10 +108,9 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         return [f"not valid TOML: {error}"], None
-    try:
+    errors += states.errors(text)
+    if not errors:
         record = states.to_record(states.load(text))
-    except states.StateTableError as error:
-        errors.append(str(error))
     image = _image_table()
     level = raw.get("version")
     if level != image.version:
@@ -177,12 +177,16 @@ def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
         raise ValueError(f"kind is one of {list(KINDS)}")
     if not isinstance(text, str) or not text.strip():
         return ["the definition is empty"], None
+    if "\x00" in text:
+        return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
-        return _table_errors(text)
-    try:
-        return [], _policy_record(policy.load(text))
-    except ValueError as error:
-        return [str(error)], None
+        found, record = _table_errors(text)
+    else:
+        found = policy.errors(text)
+        record = None if found else _policy_record(policy.load(text))
+    if record is not None and "\\u0000" in json.dumps(record):
+        return ["the definition holds a NUL character (\\u0000), which cannot be stored"], None
+    return found, record
 
 
 def image_text(kind: str) -> str:

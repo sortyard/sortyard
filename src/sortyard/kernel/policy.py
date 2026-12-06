@@ -35,22 +35,33 @@ class Policy:
         return None
 
 
-def load(text: str) -> Policy:
-    """Load a decision policy from its TOML text, or raise `ValueError`."""
+def errors(text: str) -> list[str]:
+    """Every broken rule of a policy's text: the file's shape, then each rule on its own."""
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
-        raise ValueError(f"the decision policy is not TOML: {error}") from error
+        return [f"the decision policy is not TOML: {error}"]
     rules = raw.get("rules", [])
     if raw.get("version") != 1 or set(raw) - {"version", "rules"} or not isinstance(rules, list):
-        raise ValueError("a decision policy is {version = 1, rules = [...]}")
+        return ["a decision policy is {version = 1, rules = [...]}"]
+    found: list[str] = []
     for rule in rules:
         if not isinstance(rule, Mapping) or set(rule) - _RULE_KEYS:
-            raise ValueError(f"a rule has only the keys {sorted(_RULE_KEYS)}: {rule!r}")
-        if not all(isinstance(value, str) and value.strip() for value in rule.values()):
-            raise ValueError(f"every value of a rule is a non-empty string: {rule!r}")
-        if not {"answer", "reverse"} <= set(rule):
-            raise ValueError(f"a rule gives an answer and how to reverse it: {rule!r}")
+            found.append(f"a rule has only the keys {sorted(_RULE_KEYS)}: {rule!r}")
+        elif not all(isinstance(value, str) and value.strip() for value in rule.values()):
+            found.append(f"every value of a rule is a non-empty string: {rule!r}")
+        elif not {"answer", "reverse"} <= set(rule):
+            found.append(f"a rule gives an answer and how to reverse it: {rule!r}")
+    return found
+
+
+def load(text: str) -> Policy:
+    """Load a decision policy from its TOML text, or raise `ValueError` (its first broken
+    rule)."""
+    found = errors(text)
+    if found:
+        raise ValueError(found[0])
+    rules = tomllib.loads(text).get("rules", [])
     return Policy(tuple(dict(rule) for rule in rules))
 
 

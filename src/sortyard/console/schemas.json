@@ -14,7 +14,14 @@
   "getCredentialCustody": [],
   "getDecision": [],
   "getDecisionLogEntry": [],
+  "getDefaultDefinition": [],
+  "getDefinitionVersion": [
+   "project_id"
+  ],
   "getDeploymentConfig": [],
+  "getEffectiveDefinition": [
+   "project_id"
+  ],
   "getEscalation": [],
   "getEval": [],
   "getEvalRun": [],
@@ -61,8 +68,6 @@
   "getTask": [],
   "getThroughputWindow": [],
   "getView": [],
-  "getWorkflow": [],
-  "getWorkflowVersion": [],
   "getWorkspace": [],
   "listActingIdentities": [],
   "listAgentVersions": [
@@ -127,6 +132,9 @@
    "limit",
    "project_id",
    "state"
+  ],
+  "listDefinitionVersions": [
+   "project_id"
   ],
   "listEscalations": [
    "chain_id",
@@ -302,14 +310,6 @@
    "limit"
   ],
   "listViews": [],
-  "listWorkflowVersions": [
-   "cursor",
-   "limit"
-  ],
-  "listWorkflows": [
-   "cursor",
-   "limit"
-  ],
   "listWorkspaces": [
    "cursor",
    "limit"
