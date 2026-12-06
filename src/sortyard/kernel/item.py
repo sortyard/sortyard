@@ -41,6 +41,13 @@ an item from spinning between rounds with no timer, or churning between rounds f
   record step does), so an answer that sends the item back to work goes to the queue first and
   on to that work once the scheduler dispatches it again (SY-V3-ESCALATION-FREES-SLOT).
 
+From rules level 9 (SY-DEC-040, amended 2026-12-06) each rule below that the code held by table
+version is a key of the table, read through `Rules` (`rules_of`): which state is the review and
+which finding kinds block its verify round, which owner is probed at its limit, which call
+carries the rounds, which states a round of no progress stops, which stays give the slot back,
+and which questions the table never answers itself. Up to level 8 `rules_of` returns the rules as
+the code held them, so an item replays on exactly what it ran on.
+
 Nothing outside the workflow changes an item's state. A person or an agent who wants a change
 sends a request (`send_request`); the workflow takes the item to its decision state with the
 request as the question, and the decision service answers it like any other decision. A request
@@ -54,12 +61,14 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
 from sortyard.kernel.states import (
     ORIGIN,
+    RULES_IN_TABLE,
     Default,
     State,
     StateTable,
@@ -274,12 +283,14 @@ def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
     return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
 
 
-def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], Any]:
+def _verified(
+    recorded: list[Any], detail: Payload, kinds: tuple[str, ...] = ("security", "data-loss")
+) -> tuple[tuple[str, Any], Any]:
     """A verify round's outcome, judged here (SY-DEC-024): approved only when `fixed` has a "1"
     for each recorded finding, in their order, and no `new` finding is security or data loss;
     such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
     fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
-    blocking = [found for found in new if found.get("kind") in BLOCKING]
+    blocking = [found for found in new if found.get("kind") in kinds]
     keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
     fresh = [found for found in blocking if found["key"] not in keys]
     unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
@@ -306,6 +317,73 @@ HEAD = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
 # The work states a round of no progress stops (version 8, SY-DEC-034), and the cause it gives.
 PROGRESS, NO_PROGRESS = ("fixing", REVIEWING), "no-progress"
+
+
+@dataclass(frozen=True)
+class Rules:
+    """The rules the workflow applies to a table, by state name.
+
+    Up to rules level 8 they are the ones this module held in code, each from the table version
+    that brought it, so an item replays on exactly the rules it ran on. From level 9 (SY-DEC-040,
+    amended 2026-12-06) every one is read from the table (`State.review`, `probe`, `history`,
+    `progress`, `release`, `not_by_table`, `always_person`; the table's `[history]`)."""
+
+    bounded: bool  # the table's own answer is given once, then a person is asked
+    via_queue: bool  # work after a slot was given back goes through the queue first
+    releases: frozenset[str]  # states whose stay gives the lane slot back
+    review: Mapping[str, tuple[str, ...]]  # review states, and the finding kinds that block
+    probe: frozenset[str]  # states whose owner is asked once at the limit
+    history_to: frozenset[str]  # states whose owner call carries the item's rounds
+    rounds: tuple[str, ...]  # outcomes that end a round
+    keep: int  # rounds kept
+    said: int  # characters kept of what a round said
+    progress: frozenset[str]  # states a round of no progress stops
+    spent: frozenset[str]  # outcomes whose head is left unchanged
+    unchanged_blocks: frozenset[str]  # states an unchanged head may not come back to
+    never_causes: frozenset[str]  # causes the table never answers itself
+    never_outcomes: frozenset[str]  # outcomes the table never answers itself
+    always_person: frozenset[str]  # causes a person answers, whatever else does
+
+
+def rules_of(table: StateTable) -> Rules:
+    states, v = table.states.values(), table.version
+    if v < RULES_IN_TABLE:
+        return Rules(
+            bounded=v > 1,
+            via_queue=v > 2,
+            releases=frozenset(s.name for s in states if s.owner == PERSON_OWNER),
+            review={REVIEWING: BLOCKING} if v > 3 else {},
+            probe=frozenset({CHECKING}) if v > 4 else frozenset(),
+            history_to=frozenset({"fixing"}) if v > 6 else frozenset(),
+            rounds=ROUNDS,
+            keep=KEPT,
+            said=SAID,
+            progress=frozenset(PROGRESS) if v > 7 else frozenset(),
+            spent=frozenset({"no-change"}) if v > 7 else frozenset(),
+            unchanged_blocks=frozenset({"fixing"}) if v > 7 else frozenset(),
+            never_causes=frozenset({"rounds", NO_PROGRESS}),
+            never_outcomes=frozenset({"stuck"}),
+            always_person=frozenset({NO_PROGRESS}),
+        )
+    history = table.history or {}
+    deciding = [s for s in states if s.decision]
+    return Rules(
+        bounded=True,
+        via_queue=True,
+        releases=frozenset(s.name for s in states if s.release),
+        review={s.name: s.review for s in states if s.review is not None},
+        probe=frozenset(s.name for s in states if s.probe),
+        history_to=frozenset(s.name for s in states if s.history),
+        rounds=tuple(history.get("rounds", ())),
+        keep=int(history.get("keep", 1)),
+        said=int(history.get("said", 1)),
+        progress=frozenset(s.name for s in states if s.progress),
+        spent=frozenset(o for s in states for o in s.unchanged_by),
+        unchanged_blocks=frozenset(s.name for s in states if s.unchanged_by),
+        never_causes=frozenset(c for s in deciding for c in s.not_by_table.get("causes", ())),
+        never_outcomes=frozenset(o for s in deciding for o in s.not_by_table.get("outcomes", ())),
+        always_person=frozenset(c for s in deciding for c in s.always_person),
+    )
 
 
 class _Inputs:
@@ -377,6 +455,7 @@ class _Inputs:
 
 async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     table = from_record(arg["table"])
+    rules = rules_of(table)
     item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
     who = {"item": item, "tenant": tenant}
     item_default: Any = arg.get("decision_default")
@@ -425,7 +504,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
-        if table.version > 3 and state.name == REVIEWING:  # its review's record, on the stay
+        if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
         await ctx.step(
             RECORD_STEP,
@@ -446,6 +525,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 "detail": detail,
                 "entered_at": entered.isoformat(),
                 "table_version": table.version,
+                # From level 9 the table says which stays give the slot back (the record step
+                # gives it back); before, a person's stay did.
+                **({"releases": state.name in rules.releases} if table.version > 8 else {}),
                 # What the move into the state was: `move` gives those it has.
                 **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
                 **move,
@@ -480,12 +562,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             reverse: str = chosen["reverse"]
             requested = question["cause"] == "request"
             asked = [question["state"], question["cause"], question["outcome"], detail]
-            bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
+            bounded = rules.bounded  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
-            again = again or question["cause"] in ("rounds", NO_PROGRESS)
-            again = again or question["outcome"] == "stuck"
+            again = again or question["cause"] in rules.never_causes
+            again = again or question["outcome"] in rules.never_outcomes
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
-            escalate = escalate or question["cause"] == NO_PROGRESS  # no policy restarts it
+            escalate = escalate or question["cause"] in rules.always_person  # no policy restarts it
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -523,9 +605,9 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 resume = interrupted
             interrupted = None
             state = back if target == ORIGIN else table.state(target)
-            slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)
-            work = not state.queue and state.owner not in (None, PERSON_OWNER)
-            if table.version > 2 and slotless and work:
+            slotless = origin and (origin.queue or origin.name in rules.releases)
+            work = not state.queue and state.owner is not None and state.name not in rules.releases
+            if rules.via_queue and slotless and work:
                 # It holds no slot (a person's stay gave it back, or none was granted yet): the
                 # work waits in the queue for the scheduler's grant.
                 then, state = (state.name, detail), table.state(table.initial)
@@ -566,7 +648,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "action": move.get("action"),
             "detail": detail,
             # From version 7 a fix sees the item's earlier rounds; an older call is unchanged.
-            **({"history": history} if table.version > 6 and state.name == "fixing" else {}),
+            **({"history": history} if state.name in rules.history_to else {}),
             # What is left of the stay's limit: work the owner starts need not outlive it.
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
@@ -585,13 +667,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
-                if (
-                    outcome is None
-                    and table.version > 4
-                    and state.name == CHECKING
-                    and deadline
-                    and left
-                ):
+                if outcome is None and state.name in rules.probe and deadline and left:
                     # The end of a checking stay: the owner is asked once, as a limit, for what
                     # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
                     # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
@@ -630,11 +706,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             state = table.state(_apply_default(state, default, retries_used))
         else:
             retries_used.pop(state.name, None)
-            if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
+            if state.name in rules.review and outcome[0] in VERDICTS:
                 if recorded is None:  # the item's one full review: its findings are the record
                     recorded = list(outcome[1].get("findings") or [])
                 else:  # what else it noticed is kept on the reviewing stay's run as it closes
-                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                    blocks = rules.review[state.name]
+                    outcome, here["left_detail"] = _verified(recorded, outcome[1], blocks)
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
@@ -642,28 +719,28 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 (after, detail), then = then, None
             else:
                 after, detail = state.next[outcome[0]], outcome[1]
-            if outcome[0] in ROUNDS:  # a build or fix round ended: its head, and a stuck's reason
+            if outcome[0] in rules.rounds:  # a round ended: its head, and a stuck's reason
                 kept = {
                     key: str(detail[key])[:bound]
-                    for key, bound in (("head", 64), ("reason", SAID))
+                    for key, bound in (("head", 64), ("reason", rules.said))
                     if key in detail and (key != "head" or HEAD.fullmatch(str(detail[key])))
                 }
                 entry = {"state": state.name, "outcome": outcome[0], **kept}
                 if history and "head" in history[-1]:
                     entry["start"] = history[-1]["head"]  # the head this round began from
-                history = [*history, entry][-KEPT:]
+                history = [*history, entry][-rules.keep :]
             elif history and "finding" in detail and "finding" not in history[-1]:
                 # What failed after the round: a check's output, or a review's findings.
-                said = str(detail.get("output") or detail.get("findings") or "")[:SAID]
-                history[-1] |= {"finding": str(detail["finding"])[:SAID], "output": said}
+                said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
+                history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
-            if table.version > 7 and outcome[0] == "no-change" and isinstance(head, str):
+            if outcome[0] in rules.spent and isinstance(head, str):
                 unchanged.add(head)  # a fix (or build) that left this head as it was
             done = (after, str(head), None if finding is None else str(finding))
-            if table.version > 7 and after in PROGRESS and isinstance(head, str):
+            if after in rules.progress and isinstance(head, str):
                 # No progress (version 8): this work was done on this head since the last
                 # decision, or a fix already left this head unchanged. Not dispatched again.
-                if done in worked or (after == "fixing" and head in unchanged):
+                if done in worked or (after in rules.unchanged_blocks and head in unchanged):
                     said = "" if finding is None else f" with the finding {done[2]}"
                     why = f"no progress: {after} again on head {head}{said}, nothing changed"
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
