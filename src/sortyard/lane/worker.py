@@ -647,7 +647,7 @@ def _unclaimed(key: str, taken: set[Any]) -> str:
 
 def _outlined(findings: list[Any], taken: Sequence[Any] = ()) -> list[Any]:
     """An unmarked result's findings as a stay keeps them: how many there were, the blocking
-    ones (with the first one's kind) apart from the others, never a key or text the agent wrote
+    ones apart from the others and by kind, never a key or text the agent wrote
     (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`). Its keys
     are none of `taken` (a verify round's recorded keys): a new finding that shared one would
     be read as naming that recorded finding not fixed, and reopen it."""
@@ -656,12 +656,16 @@ def _outlined(findings: list[Any], taken: Sequence[Any] = ()) -> list[Any]:
     blocking = [f for f in found if f.get("kind") in BLOCKING_KINDS]
     ordinary = sum(_counted(f) for f in found if f not in blocking)
     outline: list[Any] = []
-    if blocking:
+    # One entry per blocking kind: a table's rules may block on some kinds and not others
+    # (version 9's review.blocking), so no blocker is kept under another's kind.
+    for kind in dict.fromkeys(f["kind"] for f in blocking):
         outline.append(
             {
                 "key": _unclaimed(OUTLINE_BLOCKING_KEY, claimed),
-                "text": OUTLINE_TEXT.format(n=sum(_counted(f) for f in blocking)),
-                "kind": blocking[0]["kind"],
+                "text": OUTLINE_TEXT.format(
+                    n=sum(_counted(f) for f in blocking if f["kind"] == kind)
+                ),
+                "kind": kind,
                 REDACTED: False,
             }
         )

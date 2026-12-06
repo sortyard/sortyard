@@ -1473,28 +1473,27 @@ def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str
     what the answer said and could show a secret, and the result is printed and written to the
     termination message, so they are withheld (fail closed). They are not reported one by one
     under a placeholder either, which would stand for findings no one can identify or fix: they
-    become one finding that says how many there were, the blocking ones (with the first one's
-    kind, a protocol word) apart from the others. The caller counts them `dropped`, so the item
+    become findings that say how many there were, the blocking ones apart from the others and
+    one per kind (a protocol word). The caller counts them `dropped`, so the item
     does not keep them as its record and its next review is a full one. The review's outcome is
     still findings: they are not lost to a failed Job."""
     if redacted:
         return found
     blocking = [f for f in found if f.get("kind") in BLOCKING]
     ordinary = len(found) - len(blocking)
+    # One per blocking kind: a table's rules may block on one kind and not another (version 9's
+    # review.blocking), so no blocking finding is counted under another's kind.
+    kinds = dict.fromkeys(f["kind"] for f in blocking)
     summary = [
-        *(
-            [
-                {
-                    "key": WITHHELD,
-                    "text": WITHHELD_TEXT.format(n=len(blocking)),
-                    "kind": blocking[0]["kind"],
-                }
-            ]
-            if blocking
-            else []
-        ),
-        *([{"key": WITHHELD, "text": WITHHELD_TEXT.format(n=ordinary)}] if ordinary else []),
+        {
+            "key": WITHHELD,
+            "text": WITHHELD_TEXT.format(n=sum(f["kind"] == kind for f in blocking)),
+            "kind": kind,
+        }
+        for kind in kinds
     ]
+    if ordinary:
+        summary.append({"key": WITHHELD, "text": WITHHELD_TEXT.format(n=ordinary)})
     return summary
 
 

@@ -676,6 +676,18 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
         },
         {"key": "withheld", "text": worker.OUTLINE_TEXT.format(n=1), "redacted": False},
     ]
+    # Each blocking kind keeps its own outline entry: a table whose rules block only data-loss
+    # (version 9's review.blocking) still sees the data-loss blocker behind a security one.
+    mixed = [
+        {"key": "sqli", "kind": "security", "text": "raw SQL"},
+        {"key": "drop", "kind": "data-loss", "text": "drops a table"},
+        {"key": "xss", "kind": "security", "text": "unescaped"},
+    ]
+    both = outcome_of("reviewing", result("findings", finding="sqli", findings=mixed), 0.0)
+    assert [(f["key"], f.get("kind"), f["text"]) for f in both["detail"]["findings"]] == [  # type: ignore[index]
+        ("withheld-blocking", "security", worker.OUTLINE_TEXT.format(n=2)),
+        ("withheld-blocking-2", "data-loss", worker.OUTLINE_TEXT.format(n=1)),
+    ]
     # An unmarked verify round's outline takes no recorded finding's key: one that shared it
     # would be read by the workflow as naming that finding not fixed, and reopen it.
     taken = {"head": HEAD, "recorded": [{"key": "withheld-blocking"}, {"key": "withheld"}]}
