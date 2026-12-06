@@ -985,3 +985,50 @@ def test_claude_a_partial_usage_and_the_only_model_complement_each_other() -> No
     }
     with pytest.raises(UsageUnreadable):  # the model lacking counts is not `usage`'s
         ClaudeCodeParser().parse("claude", json.dumps(disagreeing), 0)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_cache_counts_no_model_matches_are_unreadable_not_zero(partial: bool) -> None:
+    """Two models omit their cache counts and neither's counts are `usage`'s: `usage`'s 11
+    cache reads are no model's to take, so they are unreadable, not recorded as 0."""
+    usage = {"input_tokens": 9, "output_tokens": 70, "cache_read_input_tokens": 11}
+    if partial:
+        del usage["output_tokens"]
+    line = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 70},
+            "claude-haiku-4-5": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert capture("claude", json.dumps(line), 0) is None
+    usage["cache_read_input_tokens"] = 0  # 0 either way: nothing dropped
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None and got.cache_read_tokens == 0
+    usage["cache_read_input_tokens"] = 11
+    line["modelUsage"]["claude-haiku-4-5"]["cacheReadInputTokens"] = 11  # type: ignore[index]
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None and got.cache_read_tokens == 11  # a model gives its own
+
+
+def test_codex_earlier_shape_a_later_task_without_a_count_is_no_total() -> None:
+    """A second task that completes without a token count of its own: the last count is the
+    first task's total, not the stay's."""
+    output = (
+        fixture("codex/token-count-earlier.jsonl").rstrip("\n")
+        + "\n"
+        + "\n".join(
+            [
+                '{"id":"1","msg":{"type":"task_started"}}',
+                '{"id":"1","msg":{"type":"agent_message","message":"Again."}}',
+                '{"id":"1","msg":{"type":"task_complete","last_agent_message":"Done."}}',
+            ]
+        )
+    )
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0) is None
+    assert CodexParser().parse("codex", fixture("codex/token-count-earlier.jsonl"), 0)

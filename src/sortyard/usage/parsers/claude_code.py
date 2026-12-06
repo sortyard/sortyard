@@ -9,7 +9,8 @@ Fields: tokens from `modelUsage`, each model's share kept apart (a stay that use
 for small tasks has that model's tokens, priced at its own price), read even when `usage` is
 absent or lacks an input or output count (a cache count a model omits is then `usage`'s for the
 only model or the one whose counts match those `usage` gives, 0 for another, and unreadable when
-more than one matches and those cache counts are not 0); `usage` counts the main model alone
+more than one matches and those cache counts are not 0, or when none matches, no model
+gives its own, and `usage`'s is not 0: dropped as 0 otherwise); `usage` counts the main model alone
 (input tokens there exclude cache reads and writes, as the record's do; a count it omits is not
 there, never 0 to compare a model's own with, and a model lacking a count `usage` gives takes it
 from there when it is `usage`'s model), so a model whose counts are `usage`'s takes the cache
@@ -131,6 +132,7 @@ def _with_usage(
         }
         found.append(ModelTokens(model=name, **filled))
     if not lacking:
+        _taken(named, aggregate, bool(matching) or len(named) == 1)
         return found, None
     if len(lacking) > 1:
         raise UsageUnreadable("more than one model gives no counts: their tokens are not there")
@@ -179,7 +181,19 @@ def _with_partial(named: list[tuple[str, dict[str, int]]], usage: Any) -> list[M
             mine: given.get(mine, caches.get(mine, 0) if main else 0) for mine, _ in MODEL_FIELDS
         }
         found.append(ModelTokens(model=name, **filled))
+    _taken(named, caches, bool(matching) or len(named) == 1)
     return found
+
+
+def _taken(named: list[tuple[str, dict[str, int]]], usage: dict[str, int], main: bool) -> None:
+    """Raise when a cache count `usage` gives (not 0) is in no model: no model's counts are
+    `usage`'s to take it, and no model gives its own. Recorded as 0, it would be dropped."""
+    for mine in ("cache_read_tokens", "cache_write_tokens"):
+        if usage.get(mine) and not main and not any(mine in given for _, given in named):
+            raise UsageUnreadable(
+                f"`usage` gives {mine} and no model's counts are `usage`'s or give their own: "
+                "which model's they are is not there"
+            )
 
 
 def _complemented(
