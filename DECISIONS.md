@@ -1517,8 +1517,11 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   records it (`principal_session.second_factor_asserted` false and `second_factor_waiver`,
   migration 0019) so those sessions can be found and ended when the waiver comes off. A token
   that does evidence one is still recorded as asserted. Every other check holds: the adapter's
-  token checks, PKCE, nonce and state, membership, and the first-owner claim's matching. The
-  capability check (`require_capable`) has no waiver.
+  token checks, PKCE, nonce and state, membership, and the first-owner claim's matching. Core
+  takes the waiver from the configured adapter's rule, never from the assertion alone; the
+  WorkOS refusal and Entra's Temporary Access Pass shape are never waived; an invite's
+  redemption still needs a second factor. The capability check (`require_capable`) has no
+  waiver.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
