@@ -84,6 +84,18 @@ def _rate(entry: dict[str, Any], name: str) -> Decimal:
     return rate
 
 
+def _plain(value: str) -> bool:
+    """Whether `value` is a string jsonb takes: no NUL and no lone surrogate (TOML's escapes
+    give both), so a table's strings, copied into a usage record, never make it unwritable."""
+    if "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def parse_table(text: str) -> PriceTable:
     """The table in `text`; `PriceTableError` when it is not one."""
     try:
@@ -93,12 +105,18 @@ def parse_table(text: str) -> PriceTable:
     version = data.get("version")
     if not isinstance(version, str) or not version.strip():
         raise PriceTableError("the price file has no version")
+    if not _plain(version):
+        raise PriceTableError("the price file's version holds NUL or a lone surrogate")
     prices: list[Price] = []
     for entry in data.get("price", []):
         for name in ("provider", "model", "currency", "as_of", "source"):
             value = entry.get(name)
             if not isinstance(value, str) or not value.strip():
                 raise PriceTableError(f"price entry {entry.get('model')!r} has no {name}")
+            if not _plain(value):
+                raise PriceTableError(
+                    f"price entry {entry.get('model')!r}: {name} holds NUL or a lone surrogate"
+                )
         prices.append(
             Price(
                 provider=entry["provider"],

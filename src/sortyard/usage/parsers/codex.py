@@ -33,7 +33,9 @@ the last usage seen short of the stay's, and a missing turn's counts merged into
 cannot have their cache writes placed turn by turn. When Codex rerouted the session to
 another model (its `model_reroute` event or a notice that the request was routed to a fallback),
 the stay is unreadable too: its tokens are not all the model named's. In the earlier shape
-the output must open with its first task's start (`task_started`): the worker keeps only the
+the output must open with its first task's start (`task_started`, of the first submission,
+id "0"; a later task's start opens a cut output whose running total holds tasks not there):
+the worker keeps only the
 end of a long output, and a cut one's first count holds turns that are not there. A usage
 object of all zeros is Codex's default when it has no token usage data: it is no usage, not a
 stay of zero tokens; a stay where some turns give it and others measured usage is unreadable, as
@@ -52,6 +54,7 @@ from sortyard.usage.ports import ParsedUsage, UsageUnreadable
 PROVIDER = "openai"
 
 
+NOTICES = ("error", "warning", "stream_error")  # the event types Codex says a notice in
 COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
 
 
@@ -102,11 +105,11 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
     envelope): a turn's events may be missing."""
     for event in events:
         item, error, msg = event.get("item"), event.get("error"), event.get("msg")
-        said = [
-            event.get("message"),
-            item.get("message") if isinstance(item, dict) else None,
+        said = [  # notices, never an agent's own message (which may say "lagged" itself)
+            event.get("message") if event.get("type") in NOTICES else None,
+            item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
             error.get("message") if isinstance(error, dict) else None,
-            msg.get("message") if isinstance(msg, dict) else None,
+            msg.get("message") if isinstance(msg, dict) and msg.get("type") in NOTICES else None,
         ]
         if any(isinstance(text, str) and "lagged" in text for text in said):
             return True
@@ -130,9 +133,7 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
             event.get("message"),
             item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
             error.get("message") if isinstance(error, dict) else None,
-            msg.get("message")
-            if isinstance(msg, dict) and msg.get("type") in ("error", "warning", "stream_error")
-            else None,
+            msg.get("message") if isinstance(msg, dict) and msg.get("type") in NOTICES else None,
         ]
         if any(
             isinstance(text, str) and ("rerouted" in text or "routed to" in text) for text in said
@@ -229,9 +230,11 @@ class CodexParser:
         info = counts[-1].get("info")
         if info is None:
             return None  # a token count before any turn: nothing used yet
-        if msgs[0].get("type") != "task_started":
+        first = next(e for e in events if isinstance(e.get("msg"), dict))
+        if msgs[0].get("type") != "task_started" or first.get("id") != "0":
             # The worker keeps only the end of a long output: a stream not opening with its
-            # first task's start was cut, its first count holding turns that are not there.
+            # first task's start (the first submission's, id "0") was cut, its first count
+            # holding turns that are not there (a later task's running total among them).
             raise UsageUnreadable("the output was cut before its first task started")
         last_count = max(i for i, msg in enumerate(msgs) if msg.get("type") == "token_count")
         last_start = max(

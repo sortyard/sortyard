@@ -1496,3 +1496,80 @@ def test_a_price_table_that_does_not_load_keeps_the_tokens_and_the_reported_cost
     got = capture("claude", "{}", 0, find=lambda _: fake, table=broken)
     assert got is not None and got["input_tokens"] == 10
     assert got["cost"] == {"amount": None, "currency": None, "basis": "unknown"}
+
+
+def test_claude_init_model_names_the_record_over_a_side_model_with_more_output() -> None:
+    """The init event names Sonnet, the session's main model; Haiku wrote more output: the
+    record is Sonnet's, Haiku's tokens kept apart."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 7},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 900},
+        },
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    alone = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert alone is not None and alone.model == "claude-haiku-4-5"  # no init: most output
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_main_models_cache_count_contradicting_usage_is_unreadable(partial: bool) -> None:
+    """Sonnet's input and output are `usage`'s, so it is `usage`'s model, and its 3 cache reads
+    contradict `usage`'s 11, every model giving its own: which is the stay's is not there."""
+    usage: dict[str, int] = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}
+    if partial:
+        del usage["output_tokens"]
+    result = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3},
+            "claude-haiku-4-5": {"inputTokens": 1, "outputTokens": 1, "cacheReadInputTokens": 0},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+
+
+def test_a_legacy_codex_agent_message_saying_lagged_is_no_lag_notice() -> None:
+    lines = fixture("codex/token-count-earlier.jsonl").replace(
+        '"Working on it."', '"The build lagged; working on it."'
+    )
+    assert "lagged" in lines
+    got = CodexParser().parse("codex", lines, 0)
+    assert got is not None and got.output_tokens == 1900
+
+
+def test_a_legacy_codex_stream_opening_at_a_later_task_is_unreadable() -> None:
+    """A cut output whose first surviving event starts a later task: its first count holds the
+    earlier tasks' tokens too, not one interval's."""
+    lines = fixture("codex/token-count-earlier.jsonl").replace('"id":"0"', '"id":"1"')
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", lines, 0)
+
+
+@pytest.mark.parametrize("bad", ["\\u0000", "\\udc80"])
+def test_a_price_table_string_jsonb_refuses_is_no_table_and_the_tokens_stay(bad: str) -> None:
+    text = (
+        f'version = "v{bad}"\n'
+        "[[price]]\n"
+        'provider = "anthropic"\nmodel = "claude-sonnet-4-5"\ncurrency = "USD"\n'
+        'as_of = "2026-01-01"\nsource = "x"\n'
+        'input = "3"\noutput = "15"\ncache_read = "0.3"\ncache_write = "3.75"\n'
+    )
+    with pytest.raises(PriceTableError):
+        parse_table(text)
+    with pytest.raises(PriceTableError):
+        parse_table(text.replace(f"v{bad}", "v1").replace('source = "x"', f'source = "x{bad}"'))
+    parsed = ParsedUsage(
+        provider="anthropic", model="claude-sonnet-4-5", input_tokens=10, output_tokens=5,
+        cache_read_tokens=1, cache_write_tokens=0, wall_seconds=None,
+        reported_cost=None, billing="api",
+    )  # fmt: skip
+    fake = StrictUsageParser("claude", b"{}", parsed)
+    got = capture("claude", "{}", 0, find=lambda _: fake, table=lambda: parse_table(text))
+    assert got is not None

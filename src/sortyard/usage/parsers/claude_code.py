@@ -26,7 +26,9 @@ model's, and the one omitting counts a side model whose tokens are not there: un
 part recorded as the whole, as when more than one model gives no counts; unless the stream's
 init event names the model omitting counts: `usage` is then its, the others side models);
 without `modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init`
-event names; the model named is otherwise the one with the most output tokens;
+event names; the model named is the init event's when it is one of `modelUsage`'s (the
+session's main model, even when a side model wrote more output), otherwise the one with the
+most output tokens;
 `wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
 `total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
@@ -152,6 +154,8 @@ def _with_usage(
             mine: given.get(mine, aggregate.get(mine, 0) if main else 0) for mine, _ in MODEL_FIELDS
         }
         found.append(ModelTokens(model=name, **filled))
+    if len(named) > 1:
+        _conflicting(giving, aggregate, matching, init)
     if not lacking:
         if named:  # no model named: the tokens are `usage`'s, its cache counts with them
             _taken(named, aggregate, bool(matching) or len(named) == 1)
@@ -210,6 +214,8 @@ def _with_partial(
             mine: given.get(mine, caches.get(mine, 0) if main else 0) for mine, _ in MODEL_FIELDS
         }
         found.append(ModelTokens(model=name, **filled))
+    if len(named) > 1:
+        _conflicting(named, {**given_usage, **caches}, matching, init)
     _taken(named, caches, bool(matching) or len(named) == 1)
     return found
 
@@ -227,6 +233,39 @@ def _agrees(name: str, given: dict[str, int], usage: dict[str, int]) -> None:
                 f"model {name[:80]!r} has `usage`'s counts and a {mine} `usage` contradicts: "
                 "which is the stay's is not there"
             )
+
+
+def _conflicting(
+    named: list[tuple[str, dict[str, int]]],
+    usage: dict[str, int],
+    matching: list[str],
+    init: str | None,
+) -> None:
+    """Raise when no model's counts are `usage`'s, yet a model's input and output counts
+    (those `usage` gives) are `usage`'s, so it is `usage`'s model (the init event's when it
+    names one of them), and a cache count both give differs: which of the two is the stay's
+    is not there, and neither is dropped for the other."""
+    if matching:
+        return
+    shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
+    if not shared:
+        return
+    mains = [
+        (name, given)
+        for name, given in named
+        if all(mine in given and given[mine] == usage[mine] for mine in shared)
+    ]
+    if init in [name for name, _ in mains]:
+        mains = [(name, given) for name, given in mains if name == init]
+    caches = ("cache_read_tokens", "cache_write_tokens")
+    if mains and all(
+        any(mine in given and mine in usage and given[mine] != usage[mine] for mine in caches)
+        for _, given in mains
+    ):
+        raise UsageUnreadable(
+            f"model {mains[0][0][:80]!r} has `usage`'s input and output counts and a cache "
+            "count `usage` contradicts: which is the stay's is not there"
+        )
 
 
 def _taken(named: list[tuple[str, dict[str, int]]], usage: dict[str, int], main: bool) -> None:
@@ -335,7 +374,10 @@ class ClaudeCodeParser:
         model: str | None
         if models:
             counts = {mine: sum(getattr(m, mine) for m in models) for mine, _ in MODEL_FIELDS}
-            model = models[0].model
+            # The stream's init event names the session's main model; when it is one of the
+            # models, it is the stay's, whatever a side model's output count.
+            names = [m.model for m in models]
+            model = init if init in names else models[0].model
         else:
             assert isinstance(usage, dict)
             counts = _aggregate(usage)  # `usage` is the stay's: the one model's, or unnamed
