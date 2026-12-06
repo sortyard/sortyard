@@ -12,3 +12,9 @@ CREATE TABLE sortyard.transition_counted (
     sequence integer NOT NULL,
     PRIMARY KEY (workspace_id, item_id)
 );
+
+-- The transitions recorded before this table are not owed: each item's highest is taken as
+-- counted. The kernel counts any transition above an item's row (or of an item with none) that
+-- the ledger holds, at its sweep: a count that failed is owed durably, across a restart.
+INSERT INTO sortyard.transition_counted (workspace_id, item_id, sequence)
+SELECT workspace_id, item_id, max(sequence) FROM sortyard.item_run GROUP BY workspace_id, item_id;

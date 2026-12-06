@@ -442,11 +442,13 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert 'operation="requestItemChange",project="proj-a"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
 
-        # One span per request; the caller's trace context is carried.
+        # One span per request; the caller's trace context is linked, never joined: an
+        # authorized caller places no span in a trace it names (another workspace's item's).
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
         assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 11
-        assert sum(1 for s in spans if s["traceId"] == "1" * 32) == 1
+        assert not any(s["traceId"] == "1" * 32 for s in spans)
+        callers = telemetry.trace_id("api-caller", WS, "1" * 32)
         assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 6
         stored = {"key": "sortyard.project", "value": {"stringValue": "stored-only"}}
         assert all(stored not in s["attributes"] for s in spans)
@@ -460,8 +462,10 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert len(refusals) == 2
         for refusal in refusals:
             assert all(a["key"] != "sortyard.project" for a in refusal["attributes"])
-        (joined,) = [s for s in spans if s.get("parentSpanId") == "2" * 16]
-        assert joined["traceId"] == "1" * 32 and joined["name"] == "getProjectQueue"
+        assert not any(s.get("parentSpanId") == "2" * 16 for s in spans)
+        (joined,) = [s for s in spans if s["traceId"] == callers]
+        assert joined["links"] == [{"traceId": "1" * 32, "spanId": "2" * 16}]
+        assert "parentSpanId" not in joined and joined["name"] == "getProjectQueue"
         assert joined["kind"] == 2
         attributes = {a["key"]: a["value"] for a in joined["attributes"]}
         assert attributes["http.response.status_code"] == {"intValue": "200"}
@@ -503,6 +507,13 @@ class FakeLedger:
                 held = self.held.get((item, sequence), ("withdrawn", "building", "decision"))
                 entered, since = self.runs[(item, sequence)], self.runs.get((item, sequence - 1))
                 row = (*held, entered, since)
+        elif "coalesce(c.sequence" in sql:  # the transitions not yet counted
+            pending = [
+                ("ws-a", item, sequence)
+                for item, sequence in sorted(self.runs)
+                if sequence > self.counted.get(item, 0)
+            ]
+            return _Row(None, pending[: params[0]])
         elif "transition_counted" in sql:
             _, item, sequence = params
             with self._claiming:
@@ -516,11 +527,16 @@ class FakeLedger:
 
 
 class _Row:
-    def __init__(self, row: tuple[Any, ...] | None) -> None:
-        self._row = row
+    def __init__(
+        self, row: tuple[Any, ...] | None, rows: list[tuple[Any, ...]] | None = None
+    ) -> None:
+        self._row, self._rows = row, rows or []
 
     def fetchone(self) -> tuple[Any, ...] | None:
         return self._row
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self._rows
 
 
 class FakeJobs:
@@ -1592,3 +1608,29 @@ def test_a_transition_whose_count_failed_is_retried_though_no_other_comes() -> N
     telemetry.retry_owed()  # what the sweep timer does
     assert ledger.counted == {"ITEM-9": 5}
     assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 1
+
+
+def test_a_transition_whose_count_failed_is_counted_by_a_restarted_kernel() -> None:
+    """The owed list is the ledger's: a kernel that stopped before retrying a failed count
+    leaves the transition unclaimed, and the next kernel's sweep counts it, in order."""
+    down = [True]
+
+    class Flaky(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if down[0]:
+                raise OSError("connection reset")
+            return super().execute(sql, params)
+
+    ledger = Flaky()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 5)] = start
+    ledger.runs[("ITEM-9", 6)] = start + timedelta(seconds=30)
+    KernelTelemetry()._record(lambda t: None, connect)(_transition(5, start))
+    assert ledger.counted == {}
+    down[0] = False
+    restarted = KernelTelemetry()  # the first kernel's owed list is gone with it
+    restarted._ledger = connect
+    restarted.retry_owed()  # what its sweep timer does
+    assert ledger.counted == {"ITEM-9": 6}
+    assert restarted.transitions.value(project="proj-a", lane="walwarden") == 2

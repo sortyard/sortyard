@@ -100,6 +100,16 @@ _CLAIM = (
     " DO UPDATE SET sequence = EXCLUDED.sequence WHERE c.sequence < EXCLUDED.sequence"
     " RETURNING c.sequence"
 )
+# The ledger's transitions not yet counted, oldest first per item: the durable list of what is
+# owed (a count that failed, in a kernel since restarted or whose in-process list forgot it).
+_UNCOUNTED = (
+    "SELECT r.workspace_id, r.item_id, r.sequence FROM sortyard.item_run AS r"
+    " LEFT JOIN sortyard.transition_counted AS c"
+    "   ON (c.workspace_id, c.item_id) = (r.workspace_id, r.item_id)"
+    " WHERE r.sequence > coalesce(c.sequence, 0)"
+    " ORDER BY r.workspace_id, r.item_id, r.sequence LIMIT %s"
+)
+_UNCOUNTED_READ = 1_000  # transitions recounted from the ledger per sweep, at most
 _STAGE = (
     "SELECT state FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
     " AND dispatch = %s ORDER BY sequence LIMIT 1"
@@ -170,6 +180,7 @@ class KernelTelemetry:
         self._lock = threading.Lock()
         # Transitions recorded whose count failed, by item, in order: retried before the
         # item's next and by the sweep timer.
+        self._ledger: Callable[[], Conn] | None = None
         self._owed: OrderedDict[tuple[str, str], list[tuple[Payload, Callable[[], Conn]]]] = (
             OrderedDict()
         )
@@ -238,6 +249,9 @@ class KernelTelemetry:
             name: self._owner(f"look:{name}", look, connect) for name, look in runtime.looks.items()
         }
         record = self._record(runtime.record, connect)
+        # The sweep timer runs from the start: what a kernel before this one owed is counted.
+        self._ledger = connect
+        self._tick_beside()
         return replace(runtime, owners=owners, looks=looks, record=record)
 
     def _owner(self, name: str, call: Owner | Look, connect: Callable[[], Conn]) -> Owner | Look:
@@ -384,11 +398,31 @@ class KernelTelemetry:
                         owed.pop(0)
 
     def retry_owed(self) -> None:
-        """Retry every count owed (a transition whose count failed)."""
+        """Retry every count owed (a transition whose count failed): those this process holds,
+        then those the ledger holds unclaimed, so none is lost to a restart or to the
+        in-process list's bound."""
         with self._lock:
             keys = list(self._owed)
         for key in keys:
             self._retry_owed(key)
+        connect = self._ledger
+        if connect is not None:
+            self.recount_ledger(connect)
+
+    def recount_ledger(self, connect: Callable[[], Conn]) -> None:
+        """Count the ledger's transitions not yet claimed, each item's in order, stopping at
+        an item's first that fails again (retried at the next sweep)."""
+        with connect() as conn:
+            rows = conn.execute(_UNCOUNTED, (_UNCOUNTED_READ,)).fetchall()
+        failed: set[tuple[str, str]] = set()
+        for tenant, item, sequence in rows:
+            key = (str(tenant), str(item))
+            if key in failed:
+                continue
+            transition = {"tenant": key[0], "item": key[1], "sequence": int(sequence)}
+            with self._retrying:
+                if not self._recorded_once(transition, connect):
+                    failed.add(key)
 
     def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> bool:
         """Count the transition when the ledger holds it, as the ledger holds it, once: the run

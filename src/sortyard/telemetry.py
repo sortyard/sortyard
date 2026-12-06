@@ -347,8 +347,9 @@ class Tracer:
         parent: str | None = None,
         error: bool = False,
         kind: int = SPAN_KIND_INTERNAL,
+        links: Sequence[tuple[str, str]] = (),
     ) -> None:
-        record = {
+        record: dict[str, Any] = {
             "traceId": trace,
             "spanId": span,
             "name": name,
@@ -360,6 +361,8 @@ class Tracer:
         }
         if parent:
             record["parentSpanId"] = parent
+        if links:
+            record["links"] = [{"traceId": t, "spanId": s} for t, s in links]
         with self._lock:
             if len(self.outbox) >= OUTBOX:
                 self.outbox.popleft()

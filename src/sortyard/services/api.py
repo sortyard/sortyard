@@ -12,7 +12,8 @@ Endpoints:
                  only a project record of the workspace (never a string an item merely
                  stores), read once the caller was let through (empty on a 401). Each
                  request is also one span sent to the OTLP collector named by
-                 OTEL_EXPORTER_OTLP_ENDPOINT, in the caller's trace when it sent `traceparent`.
+                 OTEL_EXPORTER_OTLP_ENDPOINT, linking the caller's `traceparent` (never joining its
+                 trace: the span's trace is one the caller's fixes within its workspace).
   /v1/workspaces/{workspace_id}/...   the Phase 1 REST surface of spec/openapi.json — tasks,
                  lanes, policy read paths, the DecisionLog, decisions, a build worker's stage-run
                  calls, findings, the Integrator instruction, role bindings and service-account
@@ -389,6 +390,7 @@ class Server(ThreadingHTTPServer):
     def request_span(
         self,
         traceparent: str | None,
+        workspace: str | None,
         operation: str,
         method: str,
         project: str,
@@ -396,13 +398,24 @@ class Server(ThreadingHTTPServer):
         start: datetime,
         end: datetime,
     ) -> None:
-        """The request's span: in the caller's trace when it sent a W3C `traceparent`."""
+        """The request's span, a root span that links the caller's W3C `traceparent`.
+
+        A caller's trace id is never the span's own: an item's trace id is derived (so
+        guessable), and a caller could otherwise place spans in another workspace's item trace.
+        The span's trace is instead one fixed by the caller's trace id within the path's
+        workspace (a caller's requests still share one trace), and the caller's context is a
+        link; with no workspace, or no well-formed context, the trace is a fresh one."""
         parent = _TRACEPARENT.fullmatch((traceparent or "").strip().lower())
+        if parent is not None and workspace:
+            trace = telemetry.trace_id("api-caller", workspace, parent.group(1))
+            links = [(parent.group(1), parent.group(2))]
+        else:
+            trace, links = os.urandom(16).hex(), []
         self.tracer.span(
             operation,
-            trace=parent.group(1) if parent else os.urandom(16).hex(),
+            trace=trace,
             span=os.urandom(8).hex(),
-            parent=parent.group(2) if parent else None,
+            links=links,
             start=start,
             end=end,
             kind=telemetry.SPAN_KIND_SERVER,
@@ -625,6 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             authorized = answer is not None and answer.authorized
             self.server.request_span(
                 self.headers.get("traceparent") if authorized else None,
+                routed[1].get("workspace_id") if routed is not None else None,
                 operation,
                 method,
                 project,
