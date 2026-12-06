@@ -5070,19 +5070,31 @@ together, as definition keys with these defaults, before the other preventions.
        with that adapter and still holds it: **a dispatcher never unloads an adapter, on a
        reload or otherwise, while it holds an unrecorded attempt or an unrecorded `overran`
        of its channel, or an open trailing row bound to it (below)**, and it holds the
-       adapter's secrets in memory for that long. When the channel is recorded `drained`,
-       the API, in the transaction that records the `overran`, writes the new trailing rows
-       **bound to the reporting dispatcher instance** (claimable only by it) and records the
-       channel `drained_reopened`; the dispatcher claims and applies them, each after its
-       whole `fill_hold`, before it reports ready again or exits on shutdown. Other
-       dispatchers treat `drained_reopened` as `drained` for the configuration check (it
-       stops none of them), and the API records the channel `drained` again once those rows
-       are applied or closed `gone`. Should the reporting process die before applying them,
+       adapter's secrets in memory for that long. When the channel is recorded `drained`
+       **or `drained_reopened`** (any state in which it is absent from both lists), the API,
+       in the transaction that records the `overran` (which locks the channel's state row),
+       writes the new trailing rows **bound to the reporting dispatcher instance** (claimable
+       only by it) and records the channel `drained_reopened`; the dispatcher claims and
+       applies them, each after its whole `fill_hold`, before it reports ready again or exits
+       on shutdown. Every late report is handled so, the first and each later one, from the
+       same instance or another: a second `overran` arriving while the channel is already
+       `drained_reopened` binds its rows to its own reporter, never leaves them unbound or
+       bound to the first. Other dispatchers treat `drained_reopened` as `drained` for the
+       configuration check (it stops none of them), and the API records the channel `drained`
+       again only in the transaction that applies or closes (`gone`, `redact_abandoned`) the
+       **last** open trailing row of the channel, whichever instance it is bound to; the
+       state is derived under the channel row's lock from the count of the channel's open
+       rows, never from the rows of one report, so one instance finishing cannot end the
+       state while another's bound rows are still open. Should the reporting process die before applying them,
        the rows stay open on a channel no adapter is loaded for: the API raises an operator
        alert naming the channel and writes it to the AuditLog, and the channel's name put
        back in `notify.draining_channels` (the API then records it `draining` and any
        dispatcher applies the rows) or in `notify.abandon_drain` (closed
-       `redact_abandoned`, recorded) settles it. *Rejected:* refusing an `overran` for a
+       `redact_abandoned`, recorded) settles it. *Rejected:* binding only the rows of an
+       `overran` that finds the channel `drained` (the second late report, finding it
+       `drained_reopened`, would write rows no loaded adapter is bound to claim, and the
+       first instance's rows being applied would record the channel `drained` with those
+       rows still open); refusing an `overran` for a
        drained channel (the late content would stay with no removal written); re-recording
        the channel `draining` (every dispatcher whose lists no longer name it would stop or
        turn not ready, halting every channel's notifications for one late call); holding
@@ -5115,11 +5127,18 @@ together, as definition keys with these defaults, before the other preventions.
        before it may begin its vendor call up to `send_window` after its claim request. So
        the operation that removes a member, narrows their role or project scope, or revokes
        or removes a binding is **not complete at its commit**: after the commit, and only if
-       its sweep found a `fill` row of the recipient claimed and unreported, the API waits
-       `send_window` (the longest any such claim was handed) plus `notify.clock_margin`
+       its sweep found a `fill` **attempt** of the recipient's deliveries that its own
+       claimant has not reported (read from the `delivery_attempt` records of (5).2, not
+       from the row's current state: an attempt whose lease lapsed, early or not, and was
+       closed `lease_lapsed`, or whose row was since claimed again, returned to `pending`
+       or closed `ineligible` by this very sweep, still counts, since its dispatcher may
+       still be inside its `send_window` and begin the call), the API waits
+       `send_window` (the longest any such attempt was handed, recorded on the attempt) plus
+       `notify.clock_margin`
        (default 1 second, the allowance for the rate difference between the API's and the
        dispatcher's elapsed clocks over the window), measured on the API's `CLOCK_BOOTTIME`
-       from the commit, or until every such claim has been reported (whichever is sooner),
+       from the commit, or until every such attempt has been reported by its own claimant
+       (whichever is sooner),
        and only then answers the request, records the change **effective** in the AuditLog
        (the commit time and the effective time both) and shows it done in the console. The
        wait is bounded by `send_window` (2 seconds by default) and never by a vendor or by a
@@ -5136,7 +5155,14 @@ together, as definition keys with these defaults, before the other preventions.
        cleared just before it could begin its call after the requester was told access was
        gone); holding the commit itself until in-flight fills report (rejected below: it
        waits on a vendor or on a dispatcher that never reports); a dispatcher-side re-check
-       before the call (below).
+       before the call (below); waiting only for a `fill` row currently claimed and
+       unreported (a forward step of the database clock lapses a lease early and the row
+       returns to `pending`, then this sweep closes it, so no wait is taken while the
+       lapsed claim's dispatcher may still begin its call within its window); bounding which
+       unreported attempts count by their database claim time (the same clock step would
+       exclude the very attempt at risk; the wait is bounded by `send_window` in any case,
+       so an attempt of a dispatcher that died long ago costs an access change at most that
+       bound).
      - **Redaction on access loss, ordered after the content.** The sweep, for the
        recipient's deliveries (the binding revoked or removed, or the principal's for items
        they may no longer see) on a channel with `edit`: closes every `pending` `fill` row
@@ -5283,7 +5309,8 @@ together, as definition keys with these defaults, before the other preventions.
      message filled before the change is effective (above), including one filled by a
      `fill` **claimed** before its commit (the claim committed first under the guard rows'
      share locks, so the sweep found it claimed; its vendor call begins, if at all, before
-     the change is effective, since the operation waits out that claim's `send_window`, and
+     the change is effective, since the operation waits out the `send_window` of every
+     fill attempt its claimant has not reported, a lapsed one included, and
      lands up to `fill_hold` after the claim), until its `redact` edit is applied, which is one claim cycle for
      a reported fill and at most `fill_hold` after the redaction is written for any attempt
      that may still land, retried with backoff up to `notify.redact_deadline`. No `fill`
@@ -5876,7 +5903,12 @@ together, as definition keys with these defaults, before the other preventions.
      outcome `sent` with the `DeliveryRef`, `retryable`, `permanent` or `lease_lapsed`, and
      the error), written once and closed once: the outcome recorded under the lease closes
      it, and a lease that lapses unrecorded has its attempt closed `lease_lapsed` by the
-     claim that takes the row next (or by the closing of the row). The row's attempt count
+     claim that takes the row next (or by the closing of the row). A `fill` attempt also
+     records the `send_window` its claim was handed and whether **its own claimant has
+     reported** it: a report sent under a lease that has since lapsed is still recorded on
+     its attempt (`reported_late`, the outcome kept, the row not changed by it, except an
+     `overran`, which acts as (2).5 says), so an access change's wait ((2).5) can tell an
+     attempt whose dispatcher may still begin its call from one that has finished. The row's attempt count
      and last error are a summary of those records, never the only trace of an attempt.
      **Eligibility is checked again at every claim, not only at prepare:** `claimDeliveries`
      hands out a row only if, at that moment, it would still be prepared, and closes it
@@ -6353,9 +6385,11 @@ a build entry settles is listed as its open points; this record does not settle 
    `fill_hold` on the claiming dispatcher's monotonic clock, whatever any fill attempt
    reported), and mark
    claimed, unreported `send` rows `redact_on_report`** ((2).5); **such an operation is
-   answered, recorded effective in the AuditLog and shown done only after its sweep's
-   claimed, unreported `fill` rows have all reported or the longest `send_window` they
-   were handed plus `notify.clock_margin` (default 1 second, new) has elapsed on the API's
+   answered, recorded effective in the AuditLog and shown done only after every `fill`
+   attempt of the recipient's deliveries that its own claimant has not reported (read
+   from the `delivery_attempt` records, a `lease_lapsed` attempt and one whose row the
+   sweep just closed included, not from the rows' current state) has reported or the
+   longest `send_window` they were handed plus `notify.clock_margin` (default 1 second, new) has elapsed on the API's
    `CLOCK_BOOTTIME` since its commit**, whichever is sooner, so no vendor call carrying
    content begins after the change is effective ((2).5); **a Web Push binding is started only for an endpoint
    that passes the destination check** (`https`, port 443, no userinfo, host in
@@ -6389,8 +6423,11 @@ a build entry settles is listed as its open points; this record does not settle 
    claim that waits on a removal closes its row `ineligible`; a removal whose sweep finds a
    claimed, unreported `fill` is answered only after that fill reports or its 2 s
    `send_window` plus `clock_margin` has elapsed on the fake boot clock, with the
-   AuditLog holding its commit and effective times, and a removal that finds none is
-   answered at its commit; the `notifier` role cannot
+   AuditLog holding its commit and effective times, a removal made after the fake
+   database clock is stepped forward so a fill's lease lapsed early (its attempt closed
+   `lease_lapsed`, its row `pending` and closed by the sweep) waits the same way until
+   that attempt's late report or the window, and a removal that finds no unreported
+   attempt is answered at its commit; the `notifier` role cannot
    read preferences or make, revoke or remove bindings; a claimed Web Push `bind` row
    returns the subscription's `material` and an unclaimed row never does; a lapsed lease
    leaves a `lease_lapsed` attempt record beside the next claim's). Open points: binding expiry
@@ -6482,7 +6519,10 @@ a build entry settles is listed as its open points; this record does not settle 
    recorded, the channel recorded `drained_reopened`, and the new trailing `redact`, bound
    to the reporting instance, is applied by that instance with the adapter it kept (a
    reload meanwhile does not unload it) before it reports ready, another dispatcher whose
-   lists name neither list's channel staying ready; a fill claimed
+   lists name neither list's channel staying ready; a second `overran` from another
+   instance recorded while the channel is `drained_reopened` gets its rows bound to that
+   instance, and the first instance's rows being applied leaves the channel
+   `drained_reopened` until the second's are applied too; a fill claimed
    with the claim's `send_window` and `call_timeout` and the dispatcher's configuration
    then reloaded with other values still runs on the claim's). **Content-removal edits** (`redact`, `strip`, and a closing edit of a delivery that
    may hold content) are claimed at once (a trailing row then held `fill_hold`), retried
@@ -6566,9 +6606,11 @@ a build entry settles is listed as its open points; this record does not settle 
    `notify.redact_deadline` after it is written has passed and
    `notify.redact_min_attempts` failed attempts are recorded, or `redact_abandoned` by
    `notify.abandon_drain` ((2).5); an `overran` recorded for a channel recorded `drained`
-   writes its trailing rows bound to the reporting dispatcher instance and records the
-   channel `drained_reopened` (treated as `drained` by the configuration check) until they
-   are applied or `gone`, with an operator alert and an AuditLog entry if they are left
+   or `drained_reopened` writes its trailing rows bound to its own reporting dispatcher
+   instance and records the channel `drained_reopened` (treated as `drained` by the
+   configuration check) until the last open trailing row of the channel, whichever
+   instance it is bound to, is applied, `gone` or `redact_abandoned` (the state derived
+   under the channel row's lock from the channel's open rows), with an operator alert and an AuditLog entry if they are left
    open by an instance that ended; the channel states `enabled`, `draining`, `drained_reopened` and `drained`
    recorded from `notify.channels` and `notify.draining_channels` (a channel recorded
    `enabled` and named in neither list recorded `draining`, its sweep run, or `drained`
