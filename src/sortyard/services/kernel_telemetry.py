@@ -145,7 +145,9 @@ class KernelTelemetry:
             "Worker Jobs seen to end, by outcome and the cluster's reason.",
             ("project", "lane", "stage", "outcome", "reason"),
         )
-        self._where: dict[tuple[str, str], Where] = {}
+        # The labels of the items seen last (at most `_REMEMBERED`, least recently used out
+        # first): an item not among them is read again, so the cache never outgrows that.
+        self._where: OrderedDict[tuple[str, str], Where] = OrderedDict()
         self._ended: OrderedDict[str, None] = OrderedDict()
         self._launched: OrderedDict[str, None] = OrderedDict()
         self._stages: OrderedDict[str, str] = OrderedDict()
@@ -173,10 +175,13 @@ class KernelTelemetry:
     # Labels.
 
     def where(self, connect: Callable[[], Conn], tenant: str, item: str) -> Where:
-        """The item's project and lane (fixed at admission, so read once)."""
+        """The item's project and lane (fixed at admission, so kept once read, for the last
+        `_REMEMBERED` items used)."""
         key = (tenant, item)
-        if (known := self._where.get(key)) is not None:
-            return known
+        with self._lock:
+            if (known := self._where.get(key)) is not None:
+                self._where.move_to_end(key)
+                return known
         with connect() as conn:
             row = conn.execute(
                 "SELECT i.project_id, s.lane FROM sortyard.item AS i"
@@ -190,6 +195,9 @@ class KernelTelemetry:
         found = Where(str(row[0]), str(row[1] or UNKNOWN))
         with self._lock:
             self._where[key] = found
+            self._where.move_to_end(key)
+            while len(self._where) > _REMEMBERED:
+                self._where.popitem(last=False)
         return found
 
     # The wrappers.

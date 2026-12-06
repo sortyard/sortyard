@@ -1196,3 +1196,40 @@ def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> 
     assert done.wait(5)
     assert telemetry.settled(5)
     assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2
+
+
+def test_the_item_label_cache_keeps_only_the_items_used_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_REMEMBERED", 3)
+    reads: list[str] = []
+
+    class Rows:
+        def __init__(self, item: str) -> None:
+            self.item = item
+
+        def fetchone(self) -> tuple[str, str]:
+            return ("p-" + self.item, "lane")
+
+    class Conn:
+        def __enter__(self) -> Conn:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+        def execute(self, _sql: str, params: tuple[str, str]) -> Rows:
+            reads.append(params[1])
+            return Rows(params[1])
+
+    connect: Any = Conn
+    telemetry_ = KernelTelemetry(Registry())
+    for n in range(10):
+        assert telemetry_.where(connect, "ws", f"i{n}").project == f"p-i{n}"
+    assert len(telemetry_._where) == 3
+    telemetry_.where(connect, "ws", "i9")  # kept: no read
+    assert reads == [f"i{n}" for n in range(10)]
+    telemetry_.where(connect, "ws", "i0")  # forgotten: read again, and still right
+    assert reads[-1] == "i0" and len(telemetry_._where) == 3
