@@ -35,7 +35,6 @@ from sortyard.usage.prices import PriceTable
 BASES = ("reported", "computed", "list_equivalent", "unclassified", "unknown")
 # The bounds of a name in the record: the record rides in a termination message of 4096 bytes.
 NAME_LIMIT = 80
-PLACES = Decimal("0.000001")
 
 
 def writable(value: Any) -> bool:
@@ -59,23 +58,24 @@ def writable(value: Any) -> bool:
     return value is None or isinstance(value, bool | int)
 
 
-def amount(value: Decimal) -> float:
-    """A computed amount as the record keeps it: a JSON number to the millionth."""
-    return float(value.quantize(PLACES))
+def _exactly(value: Decimal, currency: str | None) -> dict[str, Any]:
+    """An amount as the record keeps it: never rounded (a cost below the millionth, one
+    cache-read token at list price, say, is kept, not made zero). `amount` is the nearest JSON
+    number; when that is not the amount itself (more digits than a float holds), `exact` keeps
+    the amount as its decimal text, which totals read."""
+    made: dict[str, Any] = {"amount": float(value), "currency": currency}
+    if Decimal(repr(made["amount"])) != value:
+        made["exact"] = str(value)
+    return made
 
 
 def _money(value: Decimal | None, currency: str | None) -> dict[str, Any] | None:
-    return None if value is None else {"amount": amount(value), "currency": currency}
+    return None if value is None else _exactly(value, currency)
 
 
 def _given(reported: Money) -> dict[str, Any]:
-    """A reported amount as given: never rounded (a cost below the millionth is kept). `amount`
-    is the nearest JSON number; when that is not the amount itself (more digits than a float
-    holds), `exact` keeps the amount as its decimal text, which totals read."""
-    made = {"amount": float(reported.amount), "currency": reported.currency[:NAME_LIMIT]}
-    if Decimal(repr(made["amount"])) != reported.amount:
-        made["exact"] = str(reported.amount)
-    return made
+    """A reported amount as given."""
+    return _exactly(reported.amount, reported.currency[:NAME_LIMIT])
 
 
 def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[Any, Any]:

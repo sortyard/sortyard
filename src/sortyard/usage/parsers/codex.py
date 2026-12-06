@@ -14,8 +14,10 @@ Two shapes are read:
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
 in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
-when it fits there (kept apart otherwise). A usage object of all zeros is Codex's default when
-it has no token usage data: it is no usage, not a stay of zero tokens. Codex writes no
+when it fits there (kept apart otherwise), decided turn by turn. A usage object of all zeros is
+Codex's default when it has no token usage data: it is no usage, not a stay of zero tokens;
+a stay where some turns give it and others measured usage is unreadable, as a stay where some
+turns give no usage is. Codex writes no
 model in these events (None: the worker names the launcher's choice) and no cost; billing is
 `unknown`, since nothing in the output says whether it ran on an API key or a ChatGPT plan.
 """
@@ -42,15 +44,24 @@ def _counts(usage: Any) -> list[int]:
     ]
 
 
-def _parsed(totals: list[int], model: str | None) -> ParsedUsage | None:
-    input_tokens, cached, written, output = totals
-    if not any(totals):
-        return None  # Codex's default usage object: it had no token usage data
+def _split(counts: list[int]) -> list[int] | None:
+    """One usage object's counts as the record's (uncached input, cached, written, output);
+    None for Codex's default object of all zeros (no token usage data, not zero tokens).
+    Whether the cache writes fit inside the uncached input is decided per usage object: one
+    turn's writes counted apart are never taken out of another turn's input."""
+    input_tokens, cached, written, output = counts
+    if not any(counts):
+        return None
     if cached > input_tokens:
         raise UsageUnreadable("more cached input tokens than input tokens")
     uncached = input_tokens - cached
     if written <= uncached:
         uncached -= written
+    return [uncached, cached, written, output]
+
+
+def _parsed(split: list[int], model: str | None) -> ParsedUsage:
+    uncached, cached, written, output = split
     return ParsedUsage(
         provider=PROVIDER,
         model=model,
@@ -82,9 +93,16 @@ class CodexParser:
                 "the output was cut before its first turn: not every turn is there"
             )
         if turns:
-            totals = [0, 0, 0, 0]
-            for turn in turns:
-                totals = [a + b for a, b in zip(totals, _counts(turn["usage"]), strict=True)]
+            splits = [_split(_counts(turn["usage"])) for turn in turns]
+            measured = [split for split in splits if split is not None]
+            if not measured:
+                return None  # every turn gave Codex's default usage: no token usage data
+            if len(measured) != len(splits):
+                raise UsageUnreadable(
+                    "a completed turn has Codex's default usage (no data): the measured "
+                    "turns' sum is not the stay's"
+                )
+            totals = [sum(column) for column in zip(*measured, strict=True)]
             return _parsed(totals, model)
         counts = [
             e["msg"]
@@ -99,4 +117,5 @@ class CodexParser:
         total = info.get("total_token_usage") if isinstance(info, dict) else None
         if not isinstance(total, dict):
             raise UsageUnreadable("the token count has no total usage")
-        return _parsed(_counts(total), model)
+        split = _split(_counts(total))
+        return None if split is None else _parsed(split, model)

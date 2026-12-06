@@ -212,7 +212,7 @@ def test_claude_code_output_is_read_from_its_result_object() -> None:
         for price, m in zip(each, (sonnet, haiku), strict=True)
         if price
     )
-    assert usage["list_equivalent"]["amount"] == float(expected.quantize(Decimal("0.000001")))
+    assert usage["list_equivalent"]["amount"] == float(expected)  # not rounded
     one = ClaudeCodeParser().parse("claude", fixture("claude/subscription-2.1.331.json"), 0)
     assert one is not None and one.model == "claude-opus-4-5-20251101"
 
@@ -614,3 +614,87 @@ def test_a_total_keeps_an_exact_amount_past_the_default_decimal_digits() -> None
     }
     assert totals([usage])["unclassified"] == {"USD": Decimal(exact)}
     assert totals([usage, usage])["unclassified"] == {"USD": Decimal("2." + "4" * 28)}
+
+
+def test_codex_a_measured_turn_beside_a_default_zero_turn_is_unreadable() -> None:
+    lines = [
+        {"type": "thread.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 30, "output_tokens": 4}},
+        {"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 0}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0) is None
+
+
+def test_codex_cache_writes_fit_inside_each_turns_own_input() -> None:
+    """Turn one's writes are counted apart (more than its uncached input): they are not taken
+    out of turn two's uncached input, which the sum alone would have let them fit inside."""
+    lines = [
+        {"type": "thread.started"},
+        {
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 100,
+                "cached_input_tokens": 90,
+                "cache_write_input_tokens": 50,
+                "output_tokens": 1,
+            },
+        },
+        {
+            "type": "turn.completed",
+            "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 1},
+        },
+    ]
+    found = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
+    assert found is not None
+    assert (found.input_tokens, found.cache_read_tokens, found.cache_write_tokens) == (
+        10 + 1000,
+        90,
+        50,
+    )
+
+
+def test_claude_one_cost_only_model_takes_the_usage_counts_and_siblings_keep_theirs() -> None:
+    line = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 70, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"costUSD": 0.01},
+            "claude-haiku-4-5": {"inputTokens": 2, "outputTokens": 3, "costUSD": 0.001},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (7, 73, 11)
+    assert got.model == "claude-sonnet-4-5"
+    assert {m.model: m.output_tokens for m in got.by_model} == {
+        "claude-sonnet-4-5": 70,
+        "claude-haiku-4-5": 3,
+    }
+
+
+def test_claude_model_counts_are_read_without_a_usage_object() -> None:
+    line = {
+        "type": "result",
+        "total_cost_usd": 0.02,
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 4, "outputTokens": 6}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.model) == (4, 6, "claude-sonnet-4-5")
+
+
+def test_a_list_equivalent_below_the_millionth_is_kept_not_zero() -> None:
+    one = parsed(
+        model="claude-haiku-4-5",
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=1,
+        cache_write_tokens=0,
+    )
+    made = record(one, prices.load(), bound="subscription")
+    assert made["list_equivalent"]["amount"] == pytest.approx(1e-7)
+    assert made["cost"]["amount"] == pytest.approx(1e-7)
+    assert totals([made])["list_equivalent"] == {"USD": Decimal("0.0000001")}
