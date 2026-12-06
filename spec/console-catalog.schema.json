@@ -37,6 +37,9 @@
       "$ref": "#/$defs/Table"
     },
     {
+      "$ref": "#/$defs/Board"
+    },
+    {
       "$ref": "#/$defs/Chart"
     }
   ],
@@ -312,9 +315,11 @@
       }
     },
     "Route": {
-      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view).",
+      "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and the item destination a Board links to: `/items/{id}`, or `/items/{item_id}` as a saved view's route names it).",
       "enum": [
         "/overview",
+        "/items/{id}",
+        "/items/{item_id}",
         "/settings"
       ]
     },
@@ -589,6 +594,163 @@
           "$ref": "#/$defs/TextValue"
         }
       }
+    },
+    "BoardItem": {
+      "type": "object",
+      "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds; null is absent; other fields are not read, and the console drops them before the message is processed.",
+      "required": [
+        "id",
+        "title",
+        "state"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "title": {
+          "$ref": "#/$defs/TextValue"
+        },
+        "owner": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state_kind": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "age_seconds": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TextValue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blocked_by": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TextValue"
+              }
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Board": {
+      "type": "object",
+      "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+      "required": [
+        "id",
+        "component",
+        "items",
+        "group_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Board"
+        },
+        "items": {
+          "description": "The cards: a list, or a data-model path to a list of items.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/BoardItem"
+              }
+            },
+            {
+              "$ref": "#/$defs/PathBinding"
+            }
+          ]
+        },
+        "group_by": {
+          "enum": [
+            "state",
+            "state_kind"
+          ]
+        },
+        "columns": {
+          "type": "array",
+          "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
+          "items": {
+            "type": "object",
+            "required": [
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "value": {
+                "$ref": "#/$defs/TextValue"
+              },
+              "title": {
+                "$ref": "#/$defs/TextValue"
+              }
+            }
+          }
+        },
+        "route": {
+          "$ref": "#/$defs/RouteValue"
+        },
+        "id_param": {
+          "$ref": "#/$defs/ParamName"
+        }
+      }
+    },
+    "ParamName": {
+      "description": "A route parameter name (an identifier, not model text).",
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
     },
     "FieldName": {
       "description": "The name of a field of the items of a data-model list. It selects a value; it is never displayed.",

@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
+import { listViews, type ConsoleView } from "../views/api";
+import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
+import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
   PROJECT_KEY,
@@ -17,23 +21,49 @@ export function initialTheme(): "light" | "dark" {
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
 // A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
-// recognised prefix (`#/overview/%`) does not open a view.
+// recognised prefix (`#/overview/%`) does not open a view. `#/items/<id>` (the schema's `/items/{id}`,
+// what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
+// Table row link there keeps showing the Overview.
+const ITEM_ROUTE = "items";
 interface Route {
   segments: string[];
   path: string;
   bad: boolean;
+  /** A fixed screen chosen in the navigation: shown whatever saved view the console root is. */
+  screen?: string;
+  /** The id in `items/<id>` (one encoded segment), else undefined. */
+  item?: string;
 }
+// The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
+// `/console/board`: views have real paths, which the API answers with the page).
 // The encoded path is split first, then each segment decoded, so an escaped "/" stays inside its segment.
 export function routeFromHash(): Route {
-  const raw = window.location.hash.replace(/^#/, "").replace(/^\/+/, "");
-  try {
-    const segments = raw.split("/").map(decodeURIComponent);
-    return { segments, path: segments.join("/"), bad: false };
-  } catch {
+  const segments = consoleSegments();
+  if (segments === null) {
+    const raw = window.location.hash.replace(/^#\/*/, "") || window.location.pathname.replace(/^\/console\/?/, "");
     return { segments: raw.split("/"), path: raw, bad: true };
   }
+  const s = segments.length ? segments : [""];
+  const path = s.join("/");
+  // A history entry made by choosing a fixed screen remembers it, so Back and Forward restore it.
+  const saved: unknown = (history.state as { screen?: unknown } | null)?.screen;
+  const screen = path === "" && typeof saved === "string" && NAV_ITEMS.some((n) => n.id === saved) ? saved : undefined;
+  // `items/<id>`: one encoded segment after `items` (an escaped "/" stays in the id).
+  const item = s.length === 2 && s[0] === ITEM_ROUTE && s[1] !== "" ? s[1] : undefined;
+  const r: Route = { segments: s, path, bad: false };
+  if (screen !== undefined) r.screen = screen;
+  if (item !== undefined) r.item = item;
+  return r;
 }
-const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
+// Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
+// A fixed screen chosen in the navigation is kept in the entry's state.
+function clearRoute(path?: string, screen?: string) {
+  const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
+  history.pushState(screen === undefined ? null : { screen }, "", (path ?? root) + window.location.search);
+}
+// An item destination belongs to the Overview in the navigation.
+const viewOf = (r: Route) =>
+  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
 
 export function Shell({
   session,
@@ -51,19 +81,49 @@ export function Shell({
   const [active, setActive] = useState(NAV_ITEMS[0].id);
   const [route, setRoute] = useState(routeFromHash);
   const [project, setProject] = useState(sessionStorage.getItem(PROJECT_KEY) ?? "");
+  const [views, setViews] = useState<ConsoleView[]>([]);
+  const [viewsFailed, setViewsFailed] = useState(false);
+  // Until listViews settles, a path cannot be told apart from a saved route, so none is opened.
+  const [viewsSettled, setViewsSettled] = useState(false);
+
+  // The navigation lists the workspace's views (listViews); a failed list leaves the fixed screens.
+  useEffect(() => {
+    let live = true;
+    listViews(session.workspace_id).then(
+      (v) => {
+        if (!live) return;
+        if (Array.isArray(v)) setViews(v);
+        setViewsSettled(true);
+      },
+      (e) => {
+        if (!live || e instanceof Unauthorized) return;
+        setViewsFailed(true);
+        setViewsSettled(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [session.workspace_id]);
 
   // Following an internal link: a route whose first segment is a view opens it; any other route
   // is reported below, not silently ignored.
   useEffect(() => {
     const onHash = () => {
       const r = routeFromHash();
-      setRoute(r);
-      const view = viewOf(r);
-      if (view) setActive(view.id);
+      // An event that names no route (a late hashchange after the fragment was dropped) keeps
+      // the fixed screen chosen in the navigation instead of reopening the console root.
+      setRoute((prev) => (prev.screen !== undefined && !r.bad && r.path === "" ? prev : r));
+      const view = r.screen ?? viewOf(r)?.id;
+      if (view) setActive(view);
     };
     window.addEventListener("hashchange", onHash);
+    window.addEventListener("popstate", onHash);
     onHash();
-    return () => window.removeEventListener("hashchange", onHash);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("popstate", onHash);
+    };
   }, []);
 
   useEffect(() => {
@@ -99,7 +159,26 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
-  const noView = route.path !== "" && !viewOf(route);
+  // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
+  // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
+  // path, and a fixed screen's own path opens it only when no saved route takes it.
+  const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
+  // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
+  const canonical = route.segments[0] === "v" && route.segments.length >= 2 && route.segments[1] !== "";
+  const pending = !chosen && !route.bad && !viewsSettled && !canonical;
+  const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
+  const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
+  const noView = !pending && route.path !== "" && !fixed && !target;
+  // A view's navigation entry carries the route parameters the shell knows (project_id: the
+  // project picked above); one whose route needs a parameter the shell lacks cannot be opened here.
+  const navPath = (v: ConsoleView): string | null => {
+    const names = typeof v.spec?.route === "string" ? routeParamNames(v.spec.route) : [];
+    const known: Record<string, string> = project ? { project_id: project } : {};
+    if (!names.every((n) => Object.hasOwn(known, n))) return null;
+    return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  };
+  // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
+  const itemId = noView || target || chosen ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -111,17 +190,40 @@ export function Shell({
               key={n.id}
               onClick={() => {
                 setActive(n.id);
-                // Choosing a view leaves a stale fragment (and its no-view state) behind.
-                setRoute({ segments: [""], path: "", bad: false });
-                if (window.location.hash) history.replaceState(null, "", window.location.pathname + window.location.search);
+                // Choosing a view leaves a stale fragment or view path (and its no-view state) behind.
+                setRoute({ segments: [""], path: "", bad: false, screen: n.id });
+                if (window.location.hash || window.location.pathname.startsWith("/console/") && window.location.pathname !== "/console/") clearRoute(undefined, n.id);
+                else history.replaceState({ screen: n.id }, "", window.location.href);
                 contentRef.current?.focus();
               }}
-              aria-current={active === n.id && !noView ? "page" : undefined}
+              aria-current={active === n.id && !noView && !target ? "page" : undefined}
               className="rounded px-2 py-1 text-left hover:bg-slate-100 dark:hover:bg-slate-700"
             >
               {n.label}
             </button>
           ))}
+          {views.length > 0 && <div className="mt-2 text-xs uppercase text-slate-500 dark:text-slate-400">Views</div>}
+          {views.map((v) => {
+            const path = navPath(v);
+            return (
+            <button
+              key={v.id}
+              disabled={path === null}
+              title={path === null ? "Pick a project to open this view" : undefined}
+              onClick={() => {
+                if (path === null) return;
+                clearRoute(path);
+                setRoute(routeFromHash());
+                contentRef.current?.focus();
+              }}
+              aria-current={target?.viewId === v.id ? "page" : undefined}
+              className="rounded px-2 py-1 text-left hover:bg-slate-100 disabled:opacity-50 dark:hover:bg-slate-700"
+            >
+              {v.title || v.id}
+            </button>
+            );
+          })}
+          {viewsFailed && <span className="text-xs text-slate-500 dark:text-slate-400">Views could not be listed.</span>}
         </nav>
         <div className="mt-auto flex flex-col gap-2 text-sm">
           <div>
@@ -174,10 +276,30 @@ export function Shell({
           <section
             ref={contentRef}
             tabIndex={-1}
-            id={active} aria-label={NAV_ITEMS.find((n) => n.id === active)?.label}
+            id={target ? `view-${target.viewId}` : active}
+            aria-label={target ? (views.find((v) => v.id === target.viewId)?.title ?? target.viewId) : NAV_ITEMS.find((n) => n.id === active)?.label}
             className="outline-none"
           >
-            {noView ? null : active === "settings" ? <Settings session={session} /> : children}
+            {pending ? (
+              <p role="status">Loading…</p>
+            ) : noView ? null : target ? (
+              // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
+              // and its surface never reads with the new route's parameters.
+              <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} />
+            ) : itemId !== undefined ? (
+              <div className="flex flex-col gap-2">
+                <h1 className="text-xl font-semibold">
+                  Item <span className="break-all"><InertText value={itemId} /></span>
+                </h1>
+                <a href="#/overview" className="text-sm underline">
+                  Back to Overview
+                </a>
+              </div>
+            ) : active === "settings" ? (
+              <Settings session={session} />
+            ) : (
+              children
+            )}
           </section>
         </main>
       </div>

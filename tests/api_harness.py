@@ -469,6 +469,7 @@ def running_api(
     credentials: bool = True,
     credential_workspace: str | None = WS,
     claude: bool = True,
+    sign_in: Any = None,
 ) -> Iterator[Api]:
     """A migrated, seeded database and the API service on it.
 
@@ -480,7 +481,8 @@ def running_api(
     `credential_workspace` is the workspace the credentials belong to (WS; None: none).
     The Codex issuer is its strict fake (`Api.codex`). `claude`: the Claude sign-in channel
     Secret, as the chart makes it with kernel.signIn.image, on the same fake; False: no
-    sign-in image is configured.
+    sign-in image is configured. `sign_in`: browser sign-in (a `sortyard.api.signin.SignIn`);
+    None leaves it off.
     """
     for database in migrated_database():
         conninfo = psycopg.conninfo.make_conninfo(dbname=database.name)
@@ -521,6 +523,7 @@ def running_api(
             credentials=KubernetesCredentialStore(client) if credentials else None,
             codex=HttpCodexIssuer(codex.url),
             claude=ApiChannel(client) if claude else None,
+            sign_in=sign_in,
         )
         # A short poll: shutdown waits for the loop's next look, half a second by default.
         threading.Thread(

@@ -1065,6 +1065,158 @@
      ],
      "type": "object"
     },
+    "Board": {
+     "additionalProperties": false,
+     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+     "properties": {
+      "columns": {
+       "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "title": {
+          "$ref": "#/$defs/TextValue"
+         },
+         "value": {
+          "$ref": "#/$defs/TextValue"
+         }
+        },
+        "required": [
+         "value"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "component": {
+       "const": "Board"
+      },
+      "group_by": {
+       "enum": [
+        "state",
+        "state_kind"
+       ]
+      },
+      "id": {
+       "$ref": "#/$defs/ComponentId"
+      },
+      "id_param": {
+       "$ref": "#/$defs/ParamName"
+      },
+      "items": {
+       "description": "The cards: a list, or a data-model path to a list of items.",
+       "oneOf": [
+        {
+         "items": {
+          "$ref": "#/$defs/BoardItem"
+         },
+         "type": "array"
+        },
+        {
+         "$ref": "#/$defs/PathBinding"
+        }
+       ]
+      },
+      "route": {
+       "$ref": "#/$defs/RouteValue"
+      }
+     },
+     "required": [
+      "id",
+      "component",
+      "items",
+      "group_by"
+     ],
+     "type": "object"
+    },
+    "BoardItem": {
+     "additionalProperties": true,
+     "description": "One card of a Board: an item as the API lists it. Every string is a Text; age_seconds is whole seconds; null is absent; other fields are not read, and the console drops them before the message is processed.",
+     "properties": {
+      "age_seconds": {
+       "oneOf": [
+        {
+         "minimum": 0,
+         "type": "integer"
+        },
+        {
+         "$ref": "#/$defs/PathBinding"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "blocked_by": {
+       "oneOf": [
+        {
+         "items": {
+          "$ref": "#/$defs/TextValue"
+         },
+         "type": "array"
+        },
+        {
+         "$ref": "#/$defs/PathBinding"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "id": {
+       "$ref": "#/$defs/TextValue"
+      },
+      "owner": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "reason": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "state": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "state_kind": {
+       "oneOf": [
+        {
+         "$ref": "#/$defs/TextValue"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "title": {
+       "$ref": "#/$defs/TextValue"
+      }
+     },
+     "required": [
+      "id",
+      "title",
+      "state"
+     ],
+     "type": "object"
+    },
     "Card": {
      "additionalProperties": false,
      "description": "A bordered panel around one child.",
@@ -1245,6 +1397,11 @@
      ],
      "type": "object"
     },
+    "ParamName": {
+     "description": "A route parameter name (an identifier, not model text).",
+     "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+     "type": "string"
+    },
     "PathBinding": {
      "additionalProperties": false,
      "properties": {
@@ -1260,9 +1417,11 @@
      "type": "object"
     },
     "Route": {
-     "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view).",
+     "description": "An internal route template: only a route the console Shell resolves today (console/src/shell/nav-items.ts, one per view, and the item destination a Board links to: `/items/{id}`, or `/items/{item_id}` as a saved view's route names it).",
      "enum": [
       "/overview",
+      "/items/{id}",
+      "/items/{item_id}",
       "/settings"
      ]
     },
@@ -1642,6 +1801,9 @@
     },
     {
      "$ref": "#/$defs/Table"
+    },
+    {
+     "$ref": "#/$defs/Board"
     },
     {
      "$ref": "#/$defs/Chart"

@@ -16,13 +16,18 @@ Configuration (`from_environ`):
   client (unset: a public client, PKCE alone). The secret goes as the issuer advertises
   (`token_endpoint_auth_methods_supported`, default `client_secret_basic`): HTTP Basic when
   offered, else `client_secret_post`.
+- `SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED` (`true`): the client is confidential and its
+  secret has not been provided while it is unset (the chart sets it with a Secret reference):
+  the adapter is then not configured (`AuthNotConfigured`), never opened without it.
 - `SORTYARD_AUTH_OIDC_TRUSTED_AUDIENCES`: audiences besides the client id an ID token may also
   name (space separated; default none: a token naming any other audience is refused).
 - `SORTYARD_AUTH_OIDC_EVIDENCE`: the second-factor evidence rule, JSON
   (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`). An
   Entra, Google or WorkOS issuer (`issuer_profile`, by its host, and `document_profiles`, by
   the endpoints and members of its discovery document) is accepted only with a rule naming
-  that provider; a WorkOS rule refuses every token (WorkOS asserts no second factor).
+  that provider; a WorkOS rule refuses every token (WorkOS asserts no second factor). The rule's
+  optional `accept_without_second_factor` (a reason) accepts a token with no second-factor
+  evidence as no second factor (`sortyard.auth.evidence`; owner intent I114).
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
   `SORTYARD_AUTH_OIDC_ALGORITHMS` (default `RS256`), and `SORTYARD_AUTH_OIDC_CLAIMS`: a JSON
   `claims` request parameter (Google: request `amr` this way).
@@ -54,6 +59,7 @@ from sortyard.auth.evidence import EvidenceRule, timestamp
 from sortyard.auth.ports import (
     Assertion,
     AuthConfigError,
+    AuthNotConfigured,
     AuthRefused,
     AuthRequest,
     Callback,
@@ -734,7 +740,13 @@ def from_environ(environ: Mapping[str, str] = os.environ) -> OidcProvider:
         if not isinstance(claims, dict):
             raise AuthConfigError(f"{ENV_PREFIX}CLAIMS must be a JSON object")
     if not get("ISSUER"):
-        raise AuthConfigError(f"{ENV_PREFIX}ISSUER is not set")
+        raise AuthNotConfigured(f"{ENV_PREFIX}ISSUER is not set")
+    if not get("CLIENT_ID"):
+        raise AuthNotConfigured(f"{ENV_PREFIX}CLIENT_ID is not set")
+    if get("CLIENT_SECRET_REQUIRED").lower() == "true" and not get("CLIENT_SECRET"):
+        # A confidential client whose secret has not been provided yet (the chart's Secret
+        # reference is unresolved): sign-in stays off rather than failing at every exchange.
+        raise AuthNotConfigured(f"{ENV_PREFIX}CLIENT_SECRET is not set (the client needs one)")
     return OidcProvider(
         issuer=get("ISSUER"),
         client_id=get("CLIENT_ID"),

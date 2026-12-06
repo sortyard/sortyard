@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 from typing import Any
@@ -127,6 +128,20 @@ elif action.startswith("say:"):
     print(action.split(":", 1)[1])
 elif action == "fail":
     sys.exit(3)
+elif action.startswith("hang:"):
+    # Runs on past any limit; told to stop (SIGTERM), it commits its work and ends. It starts
+    # with SIGTERM blocked (run_worker's block_sigterm), so a stop sent before the handler is
+    # in place waits for it instead of killing it.
+    import signal
+
+    def stop(*_):
+        commit(action.split(":", 1)[1])
+        sys.exit(124)  # stopped, its work committed: the one status a stopped run is pushed for
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    while True:
+        signal.pause()
 elif action.startswith("exit:"):
     # exit:<status>:<last line>: work committed, then the line, then that exit status.
     _, status, line = action.split(":", 2)
@@ -200,6 +215,7 @@ def run_worker(
     *,
     token_in: str = "file",
     agent_env: dict[str, str] | None = None,
+    block_sigterm: bool = False,
 ) -> tuple[int, str]:
     """Run the real entry point as a Job's pod would: `clone`, then `agent`, then `push`, each
     its own process with its own environment, sharing the workspace directory. Only `clone`
@@ -210,7 +226,8 @@ def run_worker(
     With `token_in="env"` the token is instead put in the environment of all three, the agent
     step included: the worst a deployment could do. `agent_env` is added to the agent's
     environment alone, as the lane's secrets are. What each step printed (its container's
-    log) is left in `root` as `<step>.log`.
+    log) is left in `root` as `<step>.log`. With `block_sigterm` the agent step starts with
+    SIGTERM blocked, as the agent command it runs does, until that unblocks it.
     """
     trusted, untrusted = worker_env(root, brief, token, token_in=token_in)
     untrusted = {**untrusted, **(agent_env or {})}
@@ -219,6 +236,7 @@ def run_worker(
         done = subprocess.run(
             [sys.executable, "-m", "sortyard.services.worker", step],
             env=untrusted if step == "agent" else trusted,
+            preexec_fn=_block_sigterm if block_sigterm and step == "agent" else None,
             capture_output=True,
             text=True,
             timeout=120,
@@ -232,6 +250,10 @@ def run_worker(
         elif status != 0:
             break
     return status, text
+
+
+def _block_sigterm() -> None:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 
 
 def worker_env(

@@ -27,8 +27,11 @@ What a Job gets:
 
 A launch first deletes the Jobs of the item's earlier dispatches with what they created, so a
 Job whose stay closed before it ended (its limit passed) leaves nothing behind once the item
-is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call), and
-its brief and the agent's `SORTYARD_LIMIT_SECONDS` give that figure, so the agent can stop in time.
+is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of the call, in the
+brief too). The agent is given less (`agent_seconds`: the brief's `agent_seconds` and the
+agent's `SORTYARD_LIMIT_SECONDS`), `PUSH_MARGIN` before the deadline, and is stopped there by
+the entry point: what it committed is then pushed before the Job's deadline ends the pod, and
+the next build of the item continues from it (SY-DEC-037).
 
 A stage runs its provider's template (`providers`), else `agents`; with neither it ends at once.
 
@@ -95,6 +98,13 @@ SECRET_NAMES_ENV, SECRET_FILES_ENV = "SORTYARD_SECRET_NAMES", "SORTYARD_SECRET_F
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
+# The seconds of a Job's deadline the agent is not given (SY-DEC-037): what the clone before it,
+# the commit of what it left when it is stopped, and the push after it have, so that a build
+# stopped at its limit is pushed before the Job's deadline kills the pod.
+PUSH_MARGIN = 300
+# The fewest seconds of a stay's limit a failover Job is launched with: under that the agent would
+# have no time to work in, and the stay's capacity outcome stands instead (SY-DEC-037).
+MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
 # A review's verdict as the reviewing stay keeps it: an approve's parts, the most entries of a
@@ -263,6 +273,12 @@ def item_label(tenant: str, item: str) -> str:
     return hashlib.sha256(f"{len(tenant)}:{tenant}:{item}".encode()).hexdigest()[:24]
 
 
+def agent_seconds(deadline: int) -> int:
+    """The seconds the agent is given of a Job's `deadline`: `PUSH_MARGIN` fewer, or half of a
+    deadline too short for that margin."""
+    return max(1, deadline - PUSH_MARGIN, deadline // 2)
+
+
 def brief(
     mode: str, work: Work, call: Payload, config: WorkerConfig, agent: Sequence[str] = ()
 ) -> dict[str, Any]:
@@ -282,12 +298,20 @@ def brief(
         "branch": branch_of(item),  # the one the adapters find the pull request by
         "spec": dict(work.spec),
         "agent": list(agent or config.agents.get(mode, ())),
-        "limit_seconds": seconds,  # the Job's deadline: what the agent has, clone and push included
+        "limit_seconds": seconds,  # the Job's deadline, clone and push included
+        "agent_seconds": agent_seconds(seconds),  # what the agent has: it is stopped there
     }
     lines = [
         f"Item {item} in repository {work.repository}.",
         f"Base branch: {work.base}. Work branch: {made['branch']} (checked out here).",
-        f"This Job is stopped {seconds} seconds after it starts ({LIMIT_ENV}): end before then.",
+        f"You have {made['agent_seconds']} seconds ({LIMIT_ENV}); then you are stopped. End "
+        "before then."
+        + (
+            ""
+            if mode == REVIEW
+            else " What you committed by then is pushed to the work branch, and the item's next "
+            "build continues from it: commit your work as you go."
+        ),
         "The item's spec:",
         json.dumps(made["spec"], indent=2, sort_keys=True),
     ]
@@ -384,8 +408,9 @@ def manifest(
 
     Three containers of the lane's worker image share the workspace. `clone` (an init
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
-    holds neither, and alone gets the lane's declared secrets, the deadline (`LIMIT_ENV`) and
-    the names and paths of its secrets, whose values its entry point redacts from the answer.
+    holds neither, and alone gets the lane's declared secrets, its seconds (`LIMIT_ENV`:
+    `agent_seconds` of the deadline) and the names and paths of its secrets, whose values its
+    entry point redacts from the answer.
     """
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
@@ -441,7 +466,7 @@ def manifest(
             SECRET_FILES_ENV: json.dumps([mount["mountPath"] for mount in mounted]),
         }
     )
-    limit = envs({LIMIT_ENV: str(deadline)})
+    limit = envs({LIMIT_ENV: str(agent_seconds(deadline))})
 
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
         return {
@@ -902,7 +927,7 @@ class Launcher:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:
             nxt = None
-        if nxt is None or handed >= FAILOVERS or (left is not None and left < 1):
+        if nxt is None or handed >= FAILOVERS or (left is not None and left < MIN_RUN):
             return {"outcome": CAPACITY, "detail": {**wait, "kinds": kinds}}
         work, mint = self._mint(tenant, item, state)
         call = {**stay, "limit_seconds": left}

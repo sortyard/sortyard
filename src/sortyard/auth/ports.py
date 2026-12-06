@@ -7,7 +7,10 @@ saw. Core never handles an unverified token. Adapters are found by entry point
 
 A second factor is required whatever the adapter: `sortyard.auth.session` refuses an assertion
 whose `second_factor.asserted` is not true, and refuses an adapter whose `capabilities` say it
-cannot assert one. The assertion must be about this sign-in, never an account flag.
+cannot assert one. The assertion must be about this sign-in, never an account flag. The one
+exception is a deployer's explicit waiver in the evidence rule (owner intent I114): the
+assertion then says `asserted=False` with the waiver's reason in `waived`, and the session
+records that no second factor was asserted.
 """
 
 from __future__ import annotations
@@ -36,6 +39,12 @@ class AuthConfigError(AuthError):
     second factor. The service refuses to start on it."""
 
 
+class AuthNotConfigured(AuthConfigError):
+    """The adapter's required settings (its issuer, its client) are not set at all: browser
+    sign-in is off and the adapter is never used, rather than the service refusing to start.
+    A setting that is present but wrong is an `AuthConfigError`, and the service refuses."""
+
+
 class NotInteractive(AuthError):
     """`begin` of an adapter with no browser flow (the token-verifying adapter)."""
 
@@ -60,12 +69,15 @@ class Principal:
 class SecondFactor:
     """Whether a second factor was used for this sign-in, and the evidence: `method` names
     what the provider reported (e.g. `pwd+otp`, `mfa`, an `acr` value), `at` when, `source`
-    whether it came from a token claim or a provider API result."""
+    whether it came from a token claim or a provider API result. `waived` is set only when
+    no second factor was evidenced and the deployer's evidence rule accepts the sign-in
+    without one (`asserted` is then false): the rule's stated reason, recorded on the session."""
 
     asserted: bool
     method: str | None
     at: dt.datetime | None
     source: Literal["claim", "api"]
+    waived: str | None = None
 
 
 @dataclass(frozen=True)
