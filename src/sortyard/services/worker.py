@@ -103,9 +103,11 @@ launcher refreshed is the one that pushes. Its value is cut from every message. 
 without the host's or the user's configuration.
 
 The termination message is capped at 4096 bytes by Kubernetes, so the result is kept compact:
-each finding's text is cut to 600 characters, trailing findings are dropped (and counted in
-`dropped`), and the leading finding's text is cut further until the result is under 3500
-bytes. A verify result is under 3500 bytes by construction (`_verified`).
+an approve's `checked` and `evidence` entries and each finding's text are cut only at the
+item's bound (`APPROVAL_TEXT`, 2000 characters), trailing entries are dropped (and counted in
+`dropped`), and the leading one is cut further until the result is under 3500 bytes; how
+many entries the result holds shorter than written is `cut`. A verify result is under 3500
+bytes by construction (`_verified`), a clipped new finding or evidence entry counted in `cut`.
 
 Configuration: `SORTYARD_BRIEF` (the brief file), `SORTYARD_WORKDIR` (the workspace volume),
 `SORTYARD_STATE` (the state volume of `clone` and `push`), `SORTYARD_GITHUB_TOKEN_FILE` or
@@ -1333,10 +1335,13 @@ def _verdict(
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
     # Each text is cut only at the bound the item keeps it to (`APPROVAL_TEXT`), or where the
     # result would not fit its budget; how many were kept shorter than written is `cut`.
-    said = [_finding(f, ANSWER_LIMIT) for f in findings]
+    # A finding's kind is kept, and withheld ones outlined, by the review's own blocking kinds
+    # (its level 9 table's), as for a verify round, not only the kinds of SY-DEC-024.
+    blocking = tuple(dict.fromkeys(blocking))
+    said = [_finding(f, ANSWER_LIMIT, blocking) for f in findings]
     written = [len(f["text"]) for f in said]
     said = [{**f, "text": f["text"][:APPROVAL_TEXT].rstrip()} for f in said]
-    kept = _unique(_withheld(said, redacted), ())
+    kept = _unique(_withheld(said, redacted, blocking), ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,

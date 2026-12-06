@@ -3944,6 +3944,17 @@ def test_a_verdict_entry_within_the_items_bound_is_kept_whole_and_a_longer_one_c
         answer = json.dumps({"verdict": "findings", "findings": [{"key": "k", "text": text}]})
         found = entry._verdict(answer, "h", None, True)
         assert len(found["findings"][0]["text"]) == size and found.get("cut") == cut
+    # Through the worker's path: the answer redacted as sealed, then read as the result.
+    said: dict[str, Any]
+    for said, part in (
+        ({"verdict": "approve", "checked": [long], "evidence": [long]}, "evidence"),
+        ({"verdict": "findings", "findings": [{"key": "k", "text": long}]}, "findings"),
+    ):
+        sealed = entry.redact_answer(json.dumps(said), ["not-in-the-answer-0123"])
+        found = entry._verdict(sealed, "h", None, True)
+        texts = [f["text"] for f in found[part]] if part == "findings" else found[part]
+        assert texts == [long] and found.get("checked", [long]) == [long]
+        assert "cut" not in found
 
 
 def test_a_verify_rounds_evidence_is_cut_only_where_the_result_ends_and_the_cut_is_counted() -> (
@@ -3979,3 +3990,16 @@ def test_a_verify_rounds_new_findings_clipped_to_their_slot_are_counted_cut() ->
     assert both["cut"] == 2 and len(json.dumps(both).encode()) <= entry.RESULT_BUDGET
     whole = entry._verdict(verify_answer({"k": True}, new[1:]), "f" * 64, ["k"], True)
     assert "cut" not in whole
+
+
+def test_a_full_reviews_findings_keep_the_kinds_its_level_9_table_blocks_on() -> None:
+    """A full review's finding of a kind the item's own table blocks on (a stored level 9 table's
+    custom rule) keeps that kind, and withheld ones are outlined under it, not dropped as an
+    ordinary finding because only the kinds of SY-DEC-024 were known."""
+    said = [{"key": "slow", "text": "a hot loop", "kind": "perf"}, {"key": "nit", "text": "typo"}]
+    answer = json.dumps({"verdict": "findings", "findings": said})
+    kept = entry._verdict(answer, "h", None, True, ("perf", "perf"))
+    assert kept["findings"][0]["kind"] == "perf" and "kind" not in kept["findings"][1]
+    withheld = entry._verdict(answer, "h", None, False, ("perf",))
+    assert [f.get("kind") for f in withheld["findings"]] == ["perf", None]
+    assert "kind" not in entry._verdict(answer, "h", None, True)["findings"][0]
