@@ -8725,7 +8725,8 @@
           "conductor",
           "grooming-agent"
         ],
-        "x-sortyard-mcp-tool": "list_workflows"
+        "x-sortyard-mcp-tool": "list_workflows",
+        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
       },
       "post": {
         "operationId": "createWorkflow",
@@ -8734,7 +8735,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions. (SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)",
         "requestBody": {
           "required": true,
           "content": {
@@ -8884,7 +8885,8 @@
           "conductor",
           "grooming-agent"
         ],
-        "x-sortyard-mcp-tool": "get_workflow"
+        "x-sortyard-mcp-tool": "get_workflow",
+        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
       }
     },
     "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions": {
@@ -8985,7 +8987,8 @@
           "conductor",
           "grooming-agent"
         ],
-        "x-sortyard-mcp-tool": "list_workflow_versions"
+        "x-sortyard-mcp-tool": "list_workflow_versions",
+        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
       },
       "post": {
         "operationId": "proposeWorkflowVersion",
@@ -8994,7 +8997,7 @@
         "tags": [
           "Definitions"
         ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions.",
+        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions. (SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)",
         "requestBody": {
           "required": true,
           "content": {
@@ -9152,7 +9155,8 @@
           "conductor",
           "grooming-agent"
         ],
-        "x-sortyard-mcp-tool": "get_workflow_version"
+        "x-sortyard-mcp-tool": "get_workflow_version",
+        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
       }
     },
     "/v1/workspaces/{workspace_id}/roles": {
