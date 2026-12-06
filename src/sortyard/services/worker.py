@@ -1012,6 +1012,15 @@ def _answered(answer: str, verdict: bool = True) -> str:
     return ""
 
 
+def _exit_code(status: str) -> int:
+    """The exit code a sealed status gives the usage parser: its number, also when the status
+    marks the command stopped at its limit ("-9 (stopped at its limit)" is -9, the SIGKILL it
+    exited by); -1 only for a status with no number ("with processes that could not be
+    killed")."""
+    found = re.match(r"-?[0-9]{1,10}(?= \(stopped at its limit\)$|$)", status)
+    return int(found.group()) if found else -1
+
+
 def _with_usage(
     result: dict[str, Any],
     brief: Mapping[str, Any],
@@ -1023,7 +1032,7 @@ def _with_usage(
     and the result still fits the termination message with it; else `result` as it is. Usage is
     evidence, not the outcome: nothing here fails the result."""
     from sortyard.usage.capture import capture
-    from sortyard.usage.discovery import named_by
+    from sortyard.usage.discovery import model_named_by, named_by
 
     # A brief with no provider (a lane's `agents` command made before its choice named one):
     # the CLI it runs, when a parser reads it. Looking that up reads the installed entry
@@ -1036,10 +1045,13 @@ def _with_usage(
             print(f"usage: not recorded: {type(error).__name__}: {error}"[:500], file=sys.stderr)
             return result
     model = brief.get("model")
+    if not isinstance(model, str) and not brief.get("provider") and isinstance(agents, list):
+        # A lane's `agents` command records no model: the one it selects itself, when it does.
+        model = model_named_by([str(part) for part in agents])
     usage = capture(
         str(provider or ""),
         answer,
-        int(status) if status.lstrip("-").isdigit() else -1,
+        _exit_code(status),
         model=str(model) if isinstance(model, str) else None,
         wall_seconds=seconds,
     )

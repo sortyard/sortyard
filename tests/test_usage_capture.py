@@ -1621,3 +1621,54 @@ def test_claude_side_models_cache_count_is_no_contradiction_of_the_init_models_u
     assert got is not None and got.model == "claude-sonnet-4-5"
     shares = {s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens) for s in got.by_model}
     assert shares == {"claude-sonnet-4-5": (5, 7, 11), "claude-haiku-4-5": (5, 7, 3)}
+
+
+def test_a_command_stopped_at_its_limit_gives_the_parser_its_own_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A status marked as stopped at its limit gives the parser the exit it carries (a SIGKILL
+    is -9), never -1; only a status with no number is -1."""
+    seen: list[int] = []
+
+    def capture_(agent: str, stdout: str, exit_code: int, **_: Any) -> None:
+        seen.append(exit_code)
+
+    monkeypatch.setattr("sortyard.usage.capture.capture", capture_)
+    for status in ("-9 (stopped at its limit)", "-15", "0", "with processes that could not be"):
+        worker._with_usage({}, {"provider": "claude"}, status, "")
+    assert seen == [-9, -15, 0, -1]
+
+
+def test_an_agents_command_selecting_its_model_is_priced_at_it() -> None:
+    """A lane's `agents` command records no model: the one its own argv selects names the
+    record's model, so the stay is priced (Codex's output names none)."""
+    output = fixture("codex/token-count-earlier.jsonl")
+    for argv in (
+        ["codex", "exec", "-m", "gpt-5"],
+        ["codex", "exec", "--model=gpt-5"],
+        ["codex", "-c", 'model="gpt-5"', "exec"],
+    ):
+        usage = worker._with_usage({}, {"agent": argv}, "0", output)["usage"]
+        assert usage["model"] == "gpt-5" and usage["cost"]["basis"] == "computed"
+    usage = worker._with_usage({}, {"agent": ["codex", "exec"]}, "0", output)["usage"]
+    assert usage["model"] is None and usage["cost"]["amount"] is None
+
+
+def test_claude_cache_only_usage_contradicting_the_init_models_is_unreadable() -> None:
+    """`usage` gives cache reads alone (no input or output count); the init event names Sonnet,
+    whose own cache reads differ: which is the stay's is not there, never Sonnet's kept and
+    `usage`'s dropped."""
+    result = {
+        "type": "result",
+        "usage": {"cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3},
+            "claude-haiku-4-5": {"inputTokens": 2, "outputTokens": 4, "cacheReadInputTokens": 0},
+        },
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    result["usage"] = {"cache_read_input_tokens": 3}  # Sonnet's own: read
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.cache_read_tokens == 3

@@ -260,12 +260,14 @@ def _conflicting(
     differs: which of the two is the stay's is not there, and neither is dropped for the other.
     When the init event names one of the models `listed` (one lacking counts too), `usage` is
     that model's: a side model whose input and output counts happen to be `usage`'s has its
-    own cache counts, no contradiction of `usage`'s."""
+    own cache counts, no contradiction of `usage`'s. A `usage` giving cache counts alone (no
+    input or output count) is then still the init model's: a cache count of the init model's
+    that it contradicts is unreadable, never the model's own kept and `usage`'s dropped."""
     if matching:
         return
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
-    if not shared:
-        return
+    if not shared and init not in listed:
+        return  # no input or output count to say which model is `usage`'s
     mains = [
         (name, given)
         for name, given in named

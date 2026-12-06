@@ -35,3 +35,24 @@ def named_by(argv: Sequence[str]) -> str | None:
     program = PurePosixPath(str(argv[0])).name if argv else ""
     names = {point.name for point in metadata.entry_points(group=GROUP)}
     return program if program in names else None
+
+
+def model_named_by(argv: Sequence[str]) -> str | None:
+    """The model a command with no recorded model selects itself (a lane's `agents` command):
+    the value of its last `--model`/`-m` option (`--model X`, `--model=X`, `-m X`), or of a
+    Codex `-c model=X` override, else None (the CLI's own default, which its output may name)."""
+    parts = [str(part) for part in argv[1:]]
+    found: str | None = None
+    for index, part in enumerate(parts):
+        after = parts[index + 1] if index + 1 < len(parts) else None
+        if part in ("--model", "-m") and after is not None:
+            found = after
+        elif part.startswith("--model="):
+            found = part.partition("=")[2]
+        elif part in ("-c", "--config") and after is not None and after.startswith("model="):
+            found = after.partition("=")[2].strip().strip("\"'")
+        elif part.startswith("--config=model="):
+            found = part.partition("model=")[2].strip().strip("\"'")
+        if part == "--":
+            break
+    return found or None
