@@ -995,7 +995,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     try:  # an answer it cannot read (JSON that is no object, say) fails the result, usage kept
         said = answer
         if mode in ("review", "fix"):
-            said = _answered(answer, verdict=mode == "review", clipped=clipped)
+            said = _answered(
+                answer, verdict=mode == "review", clipped=clipped, codex=_maybe_codex(brief)
+            )
         codex_fix = (
             mode == "fix"
             and "history" in brief
@@ -1173,7 +1175,9 @@ def _trailer(event: object) -> bool:
     )
 
 
-def _events(answer: str, verdict: bool, sessions: bool | None = None) -> list[str]:
+def _events(
+    answer: str, verdict: bool, sessions: bool | None = None, codex: bool = True
+) -> list[str]:
     """The non-blank lines of what the command printed, without the Codex events that end it
     and carry no answer (`_trailer`): a warning that its stream lagged written after its final
     `turn.completed`, an earlier-shape token count repeated after its `task_complete` - and
@@ -1191,7 +1195,10 @@ def _events(answer: str, verdict: bool, sessions: bool | None = None) -> list[st
     The lines as they are when no Codex event, Claude result or answer of the agent's own is
     left. A Claude session's own event ends the scan for a review (`sessions`, by default
     `verdict`); a fix's scan for an unfinished session (`_claude_unfinished`) ends there too,
-    its answer still of the fix's shape (an object with a `verdict` key is a log line there)."""
+    its answer still of the fix's shape (an object with a `verdict` key is a log line there).
+    An agent that is not Codex (`codex` false: `_maybe_codex`) prints no Codex event: a line
+    shaped like one (an extension's log typed `turn.completed` with a `usage` object, say) is
+    a log line there, trimmed, and hides no stuck answer before it."""
     if sessions is None:
         sessions = verdict
     lines = [line for line in answer.split("\n") if line.strip()]
@@ -1211,7 +1218,9 @@ def _events(answer: str, verdict: bool, sessions: bool | None = None) -> list[st
             # earlier result: that session never gave its result, so the earlier one is not
             # the review's answer. The scan ends here, on no result (`_answered`: no verdict).
             return lines[:end]
-        if not _trailer(event) and (_codex_event(event) or _claude_result(event)):
+        if codex and not _trailer(event) and _codex_event(event):
+            return lines[:end]
+        if _claude_result(event):
             return lines[:end]
         # A trailer, or a line that is neither a Codex event nor Claude's result (a JSON
         # formatted log line, say): no answer, and no end of the CLI's stream either.
@@ -1512,7 +1521,7 @@ def _claude_unproven(answer: str, clipped: bool) -> bool:
     )
 
 
-def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
+def _answered(answer: str, verdict: bool = True, clipped: bool = False, codex: bool = True) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
@@ -1525,8 +1534,9 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
     proves it is. A fix's stuck line is still read from the last visible message, since a
     stuck answer seen is not one to push past (stuck commits nothing); a fix of that stream
     with no stuck line seen is not pushed (`push`): the dropped message may have been one.
-    Codex notices ending the stream (`_events`) are not its last event."""
-    lines = _events(answer, verdict)
+    Codex notices ending the stream (`_events`) are not its last event. An agent that is not
+    Codex (`codex` false) prints no Codex event: one shaped like it is read as a log line."""
+    lines = _events(answer, verdict, codex=codex)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
@@ -1548,7 +1558,7 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
             return ""  # another session began and gave no result: this one is no verdict
         said = last.get("result")
         return said if isinstance(said, str) else answer
-    msg = _legacy_msg(last)
+    msg = _legacy_msg(last) if codex else None
     if msg is not None and msg.get("type") == "task_complete":  # Codex, earlier shape
         if not _own_completion(lines):
             return ""  # another submission's completion: the started task's answer is not it
@@ -1566,7 +1576,7 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
         return ""  # a Claude session that gave no result: it gave no verdict either
     if _stuck_object(last):
         return "\n".join(lines)  # the fix's own stuck line, the lines after it trimmed
-    if not _exec_event(last):
+    if not codex or not _exec_event(last):
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message
     # is never the answer: a final turn with none has answered nothing ("").

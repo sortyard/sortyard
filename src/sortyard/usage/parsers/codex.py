@@ -256,12 +256,15 @@ class CodexParser:
         # session's, and the launcher's choice the worker gives is the stay's (an earlier-shape
         # `session_configured` event names its session's, below).
         model = None
-        completed = [e for e in events if e.get("type") == "turn.completed"]
-        turns = [e for e in completed if "usage" in e]
-        if turns and len(turns) != len(completed):
-            raise UsageUnreadable(
-                "a completed turn has no usage: the other turns' sum is not the stay's"
-            )
+        # Codex's own completion always carries its turn's usage object: a plain log line
+        # typed `turn.completed` without one (a cleanup log, say) is no turn of Codex's, the
+        # worker's rule too (`_exec_event`), and makes no earlier-shape count unreadable.
+        completed = [
+            e
+            for e in events
+            if e.get("type") == "turn.completed" and isinstance(e.get("usage"), dict)
+        ]
+        turns = completed
         started = sum(1 for e in events if e.get("type") == "turn.started")
         unfinished = any(e.get("type") == "turn.failed" for e in events) or started > len(completed)
         if turns and unfinished:

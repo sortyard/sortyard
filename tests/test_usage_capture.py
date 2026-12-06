@@ -3759,3 +3759,35 @@ def test_a_plain_turn_completed_log_after_a_stuck_line_hides_no_stuck_answer(
     brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
     result = worker.push(brief, work, state)
     assert result.get("reason") != "WorkerError: git reached", result
+
+
+def test_a_plain_turn_completed_log_after_earlier_shape_counts_keeps_their_usage() -> None:
+    """A completed earlier-shape transcript followed by a cleanup log typed `turn.completed`
+    with no usage object: the log is no Codex turn (the worker's rule too), so the counts'
+    usage is still the stay's."""
+    earlier = fixture("codex/token-count-earlier.jsonl")
+    expected = CodexParser().parse("codex", earlier, 0)
+    assert expected is not None
+    output = earlier.rstrip("\n") + '\n{"type":"turn.completed"}'
+    assert CodexParser().parse("codex", output, 0) == expected
+
+
+def test_an_extensions_usage_log_after_its_stuck_line_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-Codex extension's fix: a stuck line followed by a log typed `turn.completed`
+    with a usage object. That agent prints no Codex event, so the log is trimmed, the stuck
+    line is the answer, and the fix is not pushed."""
+    monkeypatch.setattr(worker, "git", lambda *a, **k: (_ for _ in ()).throw(
+        worker.WorkerError("git reached")))  # fmt: skip
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    stuck = '{"outcome":"stuck","reason":"needs a spec change"}'
+    output = stuck + '\n{"type":"turn.completed","usage":{"input_tokens":1}}'
+    assert worker._stuck(worker._answered(output, verdict=False, codex=False))
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {
+        "mode": "fix", "branch": "b", "clone_url": "file:///x", "history": [],
+        "provider": "extension",
+    }  # fmt: skip
+    result = worker.push(brief, work, state)
+    assert result.get("reason") != "WorkerError: git reached", result
