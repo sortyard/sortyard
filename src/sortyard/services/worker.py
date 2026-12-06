@@ -998,11 +998,23 @@ _LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count")  # earlier-shape events carr
 
 def _codex_event(event: object) -> bool:
     """Whether `event` is one of Codex's events: an `exec --json` one (`turn.`, `item.`,
-    `thread.`) or an earlier-shape one (its `msg` an object)."""
+    `thread.`) or an earlier-shape one (`_legacy_msg`)."""
     return isinstance(event, Mapping) and (
         str(event.get("type") or "").startswith(("turn.", "item.", "thread."))
-        or isinstance(event.get("msg"), Mapping)
+        or _legacy_msg(event) is not None
     )
+
+
+def _legacy_msg(event: object) -> Mapping[str, Any] | None:
+    """The `msg` of an earlier-shape Codex event: an object holding only its submission `id` and
+    a `msg` object whose `type` is a string. A JSON log line with an object-valued `msg` and
+    fields of its own (a level, a time) is no Codex event: None."""
+    if not isinstance(event, Mapping) or not set(event) <= {"id", "msg"}:
+        return None
+    msg = event.get("msg")
+    if not isinstance(msg, Mapping) or not isinstance(msg.get("type"), str):
+        return None
+    return msg
 
 
 def _trailer(event: object) -> bool:
@@ -1011,7 +1023,7 @@ def _trailer(event: object) -> bool:
     a notice or a token count in its `msg` (Codex can repeat a count after `task_complete`)."""
     if not isinstance(event, Mapping):
         return False
-    item, msg = event.get("item"), event.get("msg")
+    item, msg = event.get("item"), _legacy_msg(event)
     return (
         event.get("type") in _CODEX_NOTICES
         or (
@@ -1078,8 +1090,18 @@ def _verdict_object(event: object) -> bool:
 def _claude_result(event: object) -> bool:
     """Whether `event` is Claude Code's result object (`--output-format json` or the last
     event of `stream-json`): a plain log line after it carries no answer either, so its
-    `result` (a fix's stuck line, say) is still the answer."""
-    return isinstance(event, Mapping) and event.get("type") == "result"
+    `result` (a fix's stuck line, say) is still the answer. Claude Code's result always says
+    whether it is an error (`is_error`, a boolean) and its `subtype` (`success`, or `error_`
+    and what failed); an object tagged `type: result` without them (a JSON cleanup log, say)
+    is no result: a log line, trimmed, and it hides no answer before it."""
+    if not isinstance(event, Mapping) or event.get("type") != "result":
+        return False
+    subtype = event.get("subtype")
+    return (
+        isinstance(event.get("is_error"), bool)
+        and isinstance(subtype, str)
+        and (subtype == "success" or subtype.startswith("error"))
+    )
 
 
 def _own_completion(lines: Sequence[str]) -> bool:
@@ -1098,8 +1120,8 @@ def _own_completion(lines: Sequence[str]) -> bool:
             event = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        msg = event.get("msg") if isinstance(event, Mapping) else None
-        if isinstance(msg, Mapping) and msg.get("type") in ("task_started", "task_complete"):
+        msg = _legacy_msg(event)
+        if msg is not None and msg.get("type") in ("task_started", "task_complete"):
             return msg.get("type") == "task_started" and event.get("id") == ended
     return False
 
@@ -1114,8 +1136,8 @@ def _legacy_unfinished(answer: str) -> bool:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
         return False
-    msg = last.get("msg") if isinstance(last, Mapping) else None
-    if not isinstance(msg, Mapping):
+    msg = _legacy_msg(last)
+    if msg is None:
         return False
     return (
         _lagged(answer)  # dropped events: the task's own final answer may be among them
@@ -1127,8 +1149,9 @@ def _legacy_unfinished(answer: str) -> bool:
 
 def _lagged(answer: str) -> bool:
     """Whether the command's output holds Codex's warning that it dropped events (a notice,
-    top-level or in an earlier-shape `msg`, saying its event stream lagged), wherever it is:
-    a trimmed trailer (`_events`) still says the stream before it is not whole."""
+    top-level, in an earlier-shape `msg` or an `item.completed` error item, saying its event
+    stream lagged), wherever it is: a trimmed trailer (`_events`) still says the stream before
+    it is not whole."""
     for line in answer.split("\n"):
         try:
             event = json.loads(line)
@@ -1136,8 +1159,9 @@ def _lagged(answer: str) -> bool:
             continue
         if not isinstance(event, Mapping):
             continue
-        msg = event.get("msg")
-        for notice in (event, msg):
+        msg = _legacy_msg(event)
+        item = event.get("item") if event.get("type") == "item.completed" else None
+        for notice in (event, msg, item):  # an `item.completed` error item is a notice too
             if (
                 isinstance(notice, Mapping)
                 and notice.get("type") in _CODEX_NOTICES
@@ -1189,11 +1213,11 @@ def _answered(answer: str, verdict: bool = True) -> str:
         return answer
     if not isinstance(last, Mapping):
         return answer
-    if last.get("type") == "result":  # Claude Code: --output-format json or stream-json
+    if _claude_result(last):  # Claude Code: --output-format json or stream-json
         said = last.get("result")
         return said if isinstance(said, str) else answer
-    msg = last.get("msg")
-    if isinstance(msg, Mapping) and msg.get("type") == "task_complete":  # Codex, earlier shape
+    msg = _legacy_msg(last)
+    if msg is not None and msg.get("type") == "task_complete":  # Codex, earlier shape
         if not _own_completion(lines):
             return ""  # another submission's completion: the started task's answer is not it
         if verdict and _lagged(answer):

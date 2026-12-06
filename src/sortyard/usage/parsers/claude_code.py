@@ -139,7 +139,15 @@ def _with_usage(
     ]
     matching = _main(matching, init, [name for name, _ in giving])
     short = [name for name, given in named if (name, given) not in giving]
-    if init is not None and named and init not in dict(named) and not short:
+    if init is not None and named and init not in dict(named) and short:
+        # The init event names the main model, which `usage` counts, and `modelUsage` lists it
+        # not: a model listed without its input or output count (a cost only, say) is a side
+        # model whose tokens are not there, never the main model `usage` is taken for.
+        raise UsageUnreadable(
+            f"model {short[0][:80]!r}, a side model of the init event's {init[:80]!r}, gives "
+            "no input or output count: its tokens are not there"
+        )
+    if init is not None and named and init not in dict(named):
         # The init event names the main model, which `usage` counts, and `modelUsage` lists it
         # not: those listed are side models (one whose counts happen to be `usage`'s too), and
         # `usage` is the init event's model's, its tokens kept beside theirs.
@@ -229,6 +237,12 @@ def _with_partial(
         if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
     ]
     matching = _main(matching, init, [name for name, _ in named])
+    if len(named) > 1 and not matching:
+        # `usage` counts the main model and no model listed has the counts it gives: the main
+        # model's tokens are in none of them, so their sum is a part of the stay's.
+        raise UsageUnreadable(
+            "no model's counts are `usage`'s: the main model's tokens are not in modelUsage"
+        )
     found = []
     for name, given in named:
         main = name in matching or len(named) == 1
@@ -399,12 +413,25 @@ def _seconds(duration: Any) -> float | None:
     return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
+def _shaped(result: dict[str, Any]) -> bool:
+    """Whether a `type: result` object has the shape of Claude Code's result: an `is_error`
+    boolean and a `subtype` (`success`, or `error` and what failed)."""
+    subtype = result.get("subtype")
+    return (
+        isinstance(result.get("is_error"), bool)
+        and isinstance(subtype, str)
+        and (subtype == "success" or subtype.startswith("error"))
+    )
+
+
 class ClaudeCodeParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
         read = list(objects(stdout))
-        last = max(
-            (i for i, found in enumerate(read) if found.get("type") == "result"), default=None
-        )
+        tagged = [i for i, found in enumerate(read) if found.get("type") == "result"]
+        # Claude Code's own result says `is_error` and its `subtype`: an object tagged `result`
+        # without them after it (a JSON cleanup log) is no result to read the usage from.
+        shaped = [i for i in tagged if _shaped(read[i])]
+        last = max(shaped or tagged, default=None)
         if last is None:
             return None
         result = read[last]

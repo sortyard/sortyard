@@ -183,12 +183,13 @@ def _covered(total: list[int], before: list[int], given: Any) -> None:
     its own counts. When that interval holds writes and its count gives a last usage other
     than it, the snapshots are sparse (the total covers more requests than the last one, a
     count between them not written): the writes would be placed on the sum of requests,
-    where one request's writes counted apart fit in another's input. Unreadable. Without
-    writes the split is the same on a sum: nothing to check."""
+    where one request's writes counted apart fit in another's input. Unreadable; so too when
+    the count gives no last usage (missing or null): nothing shows the interval is one
+    request. Without writes the split is the same on a sum: nothing to check."""
     interval = [now - then for now, then in zip(total, before or [0, 0, 0, 0], strict=True)]
-    if given is None or not interval[2] or not any(interval):
+    if not interval[2] or not any(interval):
         return
-    if _counts(given) != interval:
+    if given is None or _counts(given) != interval:
         raise UsageUnreadable(
             "a token count's total covers more than its last usage: its cache writes cannot "
             "be placed request by request"
@@ -325,6 +326,10 @@ class CodexParser:
                         "a token count of another submission than the open task's: the task "
                         "gave no token count of its own"
                     )
+                if open_task and total == last:
+                    # The running total unmoved: a repeat of the count before (Codex repeats a
+                    # count, its `last_token_usage` too), no measurement of this task's own.
+                    continue
                 if open_task:
                     own_last = found.get("last_token_usage") if isinstance(found, dict) else None
                     _covered(total, last, own_last)

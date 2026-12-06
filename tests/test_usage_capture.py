@@ -327,8 +327,10 @@ def test_codex_cache_writes_are_kept_and_its_default_zero_usage_is_none() -> Non
     assert capture("codex", zero, 0) is None
 
 
+# Claude Code's result object says its subtype and whether it is an error (`_claude_result`).
+RESULT = {"type": "result", "subtype": "success", "is_error": False}
 CLAUDE_REVIEW = (
-    '{"type":"result","subtype":"success","duration_ms":1000,"result":'
+    '{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"result":'
     + json.dumps('Checked.\n{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}')
     + ',"total_cost_usd":0.5,"usage":{"input_tokens":10,"output_tokens":20}}'
 )
@@ -351,7 +353,7 @@ def test_the_verdict_is_read_from_the_clis_final_message_and_usage_from_the_outp
     said = worker._answered(CODEX_REVIEW, verdict=False)  # a fix's answer: its last message
     assert worker._verdict(said, HEAD) == {"outcome": "approved", "head": HEAD}
     assert worker._answered('plain text\n{"a": 1}') == 'plain text\n{"a": 1}'
-    stuck = json.dumps({"type": "result", "result": '{"outcome":"stuck","reason":"why"}'})
+    stuck = json.dumps({**RESULT, "result": '{"outcome":"stuck","reason":"why"}'})
     assert worker._stuck(worker._answered(stuck)) == "why"
 
 
@@ -451,7 +453,7 @@ def test_a_string_jsonb_refuses_gives_no_usage_and_the_launcher_leaves_it_out() 
 
 def test_json_lines_end_at_a_newline_only_not_at_a_unicode_line_separator() -> None:
     said = "line\u2028sep\x85next\x0cfeed"  # literal separators, valid inside a JSON string
-    result = {"type": "result", "result": f"done {said}", "usage": {"input_tokens": 3}}
+    result = {**RESULT, "result": f"done {said}", "usage": {"input_tokens": 3}}
     output = json.dumps({"type": "system"}) + "\n" + json.dumps(result, ensure_ascii=False)
     output = output.replace('"input_tokens": 3', '"input_tokens": 3, "output_tokens": 4')
     found = ClaudeCodeParser().parse("claude", output, 0)
@@ -1058,17 +1060,15 @@ def test_claude_cache_counts_no_model_matches_are_unreadable_not_zero(partial: b
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert capture("claude", json.dumps(line), 0) is None
-    usage["cache_read_input_tokens"] = 0  # 0 either way: nothing dropped
-    if not partial:  # a whole `usage` no model's counts are: the main model's are in none
-        with pytest.raises(UsageUnreadable):
-            ClaudeCodeParser().parse("claude", json.dumps(line), 0)
-        return
-    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
-    assert got is not None and got.cache_read_tokens == 0
+    usage["cache_read_input_tokens"] = 0
+    # A `usage`, whole or partial, no model's counts are: the main model's are in none.
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    usage["input_tokens"] = 5  # Sonnet's: it is `usage`'s, and the others keep their own
     usage["cache_read_input_tokens"] = 11
     line["modelUsage"]["claude-haiku-4-5"]["cacheReadInputTokens"] = 11  # type: ignore[index]
     got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
-    assert got is not None and got.cache_read_tokens == 11  # a model gives its own
+    assert got is not None and got.cache_read_tokens == 22  # Sonnet takes 11, Haiku its own
 
 
 def test_claude_no_listed_model_has_usage_counts_is_no_subtotal() -> None:
@@ -1316,8 +1316,11 @@ def test_codex_cache_writes_fit_inside_uncached_input_turn_by_turn(shape: str) -
             lines += [{"type": "turn.started"}, {"type": "turn.completed", "usage": total}]
     else:
         lines = [{"id": "0", "msg": {"type": "task_started"}}]
+        before = dict.fromkeys(totals[0], 0)
         for total in totals:
-            info = {"total_token_usage": total}
+            last = {key: total[key] - before[key] for key in total}  # one request apiece
+            info = {"total_token_usage": total, "last_token_usage": last}
+            before = total
             lines.append({"id": "0", "msg": {"type": "token_count", "info": info}})
         lines.append({"id": "0", "msg": {"type": "task_complete"}})
     got = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
@@ -1408,8 +1411,9 @@ def test_an_earlier_shape_codex_stream_not_opening_with_its_task_start_is_unread
     before it holds turns cut away, its cache writes split on their merged counts."""
     total = {"input_tokens": 250, "cached_input_tokens": 0, "cache_write_input_tokens": 110,
              "output_tokens": 2}  # fmt: skip
+    info = {"total_token_usage": total, "last_token_usage": total}
     lines = [
-        {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+        {"id": "0", "msg": {"type": "token_count", "info": info}},
         {"id": "0", "msg": {"type": "task_complete"}},
     ]
     with pytest.raises(UsageUnreadable):
@@ -1778,7 +1782,8 @@ def test_codex_earlier_shape_middle_task_without_a_count_is_unreadable() -> None
     def total(n: int) -> dict[str, Any]:
         return {"id": str(n - 1), "msg": {"type": "token_count", "info": {"total_token_usage": {
             "input_tokens": 100 * n, "cached_input_tokens": 0,
-            "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
+            "cache_write_input_tokens": 60 * n, "output_tokens": n},
+            "last_token_usage": ONE_REQUEST}}}  # fmt: skip
 
     def task(n: int, counted: bool) -> list[dict[str, Any]]:
         start = {"id": str(n - 1), "msg": {"type": "task_started"}}
@@ -1812,7 +1817,7 @@ def test_a_model_name_past_the_record_limit_is_priced_by_its_whole_name() -> Non
 def test_a_stuck_reason_holding_nul_or_a_lone_surrogate_is_still_stuck_and_writable() -> None:
     """jsonb holds no NUL nor lone surrogate: each is U+FFFD in the reason, which stays one."""
     line = json.dumps({"outcome": "stuck", "reason": "a\u0000b" + chr(0xD800)})
-    claude = json.dumps({"type": "result", "result": line})
+    claude = json.dumps({**RESULT, "result": line})
     assert worker._stuck(worker._answered(claude)) == "a�b�"
     assert worker._stuck(json.dumps({"outcome": "stuck", "reason": "\u0000"})) == "�"
     result = {"outcome": "stuck", "head": HEAD, "reason": "a\u0000b" + chr(0xD800)}
@@ -1829,7 +1834,13 @@ def _legacy_total(n: int, sub: str | None = None) -> dict[str, Any]:
     given = str(n - 1) if sub is None else sub
     return {"id": given, "msg": {"type": "token_count", "info": {"total_token_usage": {
         "input_tokens": 100 * n, "cached_input_tokens": 0,
-        "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
+        "cache_write_input_tokens": 60 * n, "output_tokens": n},
+        "last_token_usage": ONE_REQUEST}}}  # fmt: skip
+
+
+# The last usage of a count one request (one unit of `_legacy_total`) past the one before.
+ONE_REQUEST = {"input_tokens": 100, "cached_input_tokens": 0, "cache_write_input_tokens": 60,
+               "output_tokens": 1}  # fmt: skip
 
 
 def test_codex_earlier_shape_task_boundaries_are_each_tasks_own() -> None:
@@ -2471,3 +2482,101 @@ def test_an_earlier_shape_count_covering_more_than_its_last_usage_with_writes_is
     assert got is not None and got.cache_write_tokens == 110
     got = CodexParser().parse("codex", stream(0, 200), 0)
     assert got is not None and got.input_tokens == 250
+
+
+@pytest.mark.parametrize(
+    "trailer",
+    [
+        {"type": "result", "level": "info", "msg": "cleanup done"},
+        {"type": "result", "result": "ok"},
+        {"level": "info", "msg": {"step": "cleanup", "type": "done"}},
+        {"id": "0", "level": "info", "msg": {"type": "task_complete"}},
+    ],
+)
+def test_a_json_log_tagged_result_or_holding_a_msg_object_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, trailer: dict[str, Any]
+) -> None:
+    """A cleanup log tagged `type: result` without Claude's `subtype` and `is_error`, or one
+    whose `msg` is an object beside fields of its own, is no Claude result nor Codex event:
+    the stuck line of Claude's result before it is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    output = "\n".join([json.dumps({**RESULT, "result": stuck}), json.dumps(trailer)])
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
+    assert worker._answered(output, verdict=False) == stuck
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+def test_claudes_usage_is_read_from_its_result_not_a_log_tagged_result_after_it() -> None:
+    result = {**RESULT, "usage": {"input_tokens": 5, "output_tokens": 7}}
+    log = {"type": "result", "usage": {"input_tokens": 500, "output_tokens": 700}}
+    got = ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(log), 0)
+    assert got is not None and (got.input_tokens, got.output_tokens) == (5, 7)
+
+
+def test_an_earlier_shape_error_item_saying_lagged_leaves_the_completion_no_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An `item.completed` error saying the stream lagged is a lag notice: the earlier-shape
+    completion before it is no verdict, and a fix is not pushed past it."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    lag = {"type": "item.completed", "item": {"type": "error", "message": "stream lagged"}}
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}},
+        lag,
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+def test_an_earlier_shape_count_with_writes_and_no_last_usage_is_unreadable() -> None:
+    """Nothing shows the interval of a count with cache writes is one request when it gives
+    no `last_token_usage`: its writes cannot be placed request by request."""
+    count = _legacy_total(1)
+    del count["msg"]["info"]["last_token_usage"]
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, count]
+    stream.append({"id": "0", "msg": {"type": "task_complete"}})
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(stream), 0)
+
+
+def test_an_earlier_shape_task_repeating_the_last_total_gives_no_count_of_its_own() -> None:
+    """A second task whose only count repeats the first task's total (its last usage too)
+    measured nothing of its own: its turns are not there, the stay unreadable."""
+    start = [{"id": str(n), "msg": {"type": "task_started"}} for n in range(2)]
+    done = [{"id": str(n), "msg": {"type": "task_complete"}} for n in range(2)]
+    stream = [start[0], _legacy_total(1), done[0], start[1], _legacy_total(1, "1"), done[1]]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(stream), 0)
+    within = [start[0], _legacy_total(1), _legacy_total(1), done[0]]
+    assert CodexParser().parse("codex", _legacy(within), 0) is not None
+
+
+def test_claude_no_model_matching_a_partial_usage_is_unreadable() -> None:
+    """`usage` gives 40 input tokens and no output count; neither listed model has 40: the
+    main model's tokens are in none of them, never their subtotal recorded as the stay's."""
+    result = {
+        **RESULT,
+        "usage": {"input_tokens": 40},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 30, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 2},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+
+
+def test_claude_an_unlisted_init_model_beside_a_cost_only_side_model_is_unreadable() -> None:
+    """The init event names Sonnet, which modelUsage lists not; Haiku is listed with a cost
+    only: `usage` is Sonnet's, never recorded as Haiku's, and Haiku's tokens are not there."""
+    result = {
+        **RESULT,
+        "usage": {"input_tokens": 5, "output_tokens": 7},
+        "modelUsage": {"claude-haiku-4-5": {"costUSD": 0.01}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
