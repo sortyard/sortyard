@@ -397,6 +397,7 @@ class Server(ThreadingHTTPServer):
         status: int,
         start: datetime,
         end: datetime,
+        vetted: bool = True,
     ) -> None:
         """The request's span, a root span that links the caller's W3C `traceparent`.
 
@@ -426,6 +427,7 @@ class Server(ThreadingHTTPServer):
                 "sortyard.project": project or None,
             },
             error=status >= 500,
+            vetted=vetted,
         )
 
 
@@ -645,6 +647,7 @@ class Handler(BaseHTTPRequestHandler):
                 int(status),
                 wall,
                 wall + timedelta(seconds=seconds),
+                vetted=authorized,
             )
         self._json(answer.status, answer.body, answer.content_type)
 

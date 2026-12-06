@@ -47,6 +47,9 @@ STATE_BUCKETS = (1.0, 10.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 7200.0, 21600.0,
 REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 SPAN_KIND_INTERNAL, SPAN_KIND_SERVER = 1, 2
 OUTBOX = 5000  # spans waiting for the collector, at most
+# Of which the spans of requests no one was let through for (unauthenticated, refused at the
+# door) have a share of their own: anyone can make them, so they evict only each other.
+UNVETTED_OUTBOX = 500
 BATCH = 256
 # Of a collector's reply, at most this much is read (its body says nothing the export needs):
 # an oversized reply never fills the process's memory.
@@ -308,6 +311,7 @@ class Tracer:
         self.service, self.endpoint = service, endpoint
         self.headers = dict(headers or {})
         self.outbox: collections.deque[dict[str, Any]] = collections.deque()
+        self.unvetted: collections.deque[dict[str, Any]] = collections.deque()
         self._lock = threading.Lock()
         self.dropped = registry.counter(
             "sortyard_telemetry_spans_dropped_total",
@@ -348,7 +352,11 @@ class Tracer:
         error: bool = False,
         kind: int = SPAN_KIND_INTERNAL,
         links: Sequence[tuple[str, str]] = (),
+        vetted: bool = True,
     ) -> None:
+        """Queue a finished span. One not `vetted` (of a request anyone could make, let into no
+        workspace) is held in a share of its own, where a full share evicts only its own kind:
+        a flood of them never pushes out another span."""
         record: dict[str, Any] = {
             "traceId": trace,
             "spanId": span,
@@ -363,11 +371,12 @@ class Tracer:
             record["parentSpanId"] = parent
         if links:
             record["links"] = [{"traceId": t, "spanId": s} for t, s in links]
+        box, cap = (self.outbox, OUTBOX) if vetted else (self.unvetted, UNVETTED_OUTBOX)
         with self._lock:
-            if len(self.outbox) >= OUTBOX:
-                self.outbox.popleft()
+            if len(box) >= cap:
+                box.popleft()
                 self.dropped.inc(service=self.service, why="outbox_full")
-            self.outbox.append(record)
+            box.append(record)
 
     def withdraw(self, trace: str, span: str) -> None:
         """Take back a span still waiting in the outbox (of a count whose claim did not
@@ -380,7 +389,7 @@ class Tracer:
 
     def spans(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self.outbox)
+            return list(self.outbox) + list(self.unvetted)
 
     def payload(self, spans: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """The OTLP ExportTraceServiceRequest (JSON encoding) of `spans`."""
@@ -400,6 +409,8 @@ class Tracer:
         while deadline is None or time.monotonic() < deadline:
             with self._lock:
                 batch = [self.outbox.popleft() for _ in range(min(BATCH, len(self.outbox)))]
+                more = min(BATCH - len(batch), len(self.unvetted))
+                batch += [self.unvetted.popleft() for _ in range(more)]
             if not batch:
                 return
             self._export(batch)

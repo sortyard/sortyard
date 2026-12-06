@@ -1483,6 +1483,36 @@ def test_spans_an_otlp_partial_success_rejects_are_counted_dropped() -> None:
         collector.server_close()
 
 
+def test_spans_anyone_can_make_evict_only_each_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telemetry, "OUTBOX", 4)
+    monkeypatch.setattr(telemetry, "UNVETTED_OUTBOX", 2)
+    tracer = Tracer("sortyard-api", Registry(), None)
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    for n in range(3):
+        tracer.span("kept", trace="a" * 32, span=f"{n:016x}", start=start, end=start, attributes={})
+    # A flood of unauthenticated refusals: each evicts only an earlier refusal.
+    for n in range(100):
+        tracer.span(
+            "refused",
+            trace="b" * 32,
+            span=f"{n + 1000:016x}",
+            start=start,
+            end=start,
+            attributes={},
+            vetted=False,
+        )
+    spans = tracer.spans()
+    assert [s["name"] for s in spans].count("kept") == 3
+    assert [s["name"] for s in spans].count("refused") == 2
+    assert tracer.dropped.value(why="outbox_full") == 98
+    # Both shares are sent: the batch takes the kept spans first.
+    sent: list[list[str]] = []
+    tracer.endpoint = "http://collector/v1/traces"
+    monkeypatch.setattr(tracer, "_export", lambda batch: sent.append([s["name"] for s in batch]))
+    tracer.flush()
+    assert sent == [["kept"] * 3 + ["refused"] * 2] and tracer.spans() == []
+
+
 def test_a_malformed_endpoint_fails_its_batch_counted_and_keeps_the_exporter() -> None:
     tracer = Tracer("sortyard-kernel", Registry(), None)
     tracer.endpoint = "collector:4318/v1/traces"  # no scheme: urllib cannot build the request
