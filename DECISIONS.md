@@ -3309,7 +3309,9 @@ build lead places them in MILESTONES.md when applying them.
      - `Notification(id, item, question, answers[], link, expires)`: `id` an opaque random
        128-bit value, unique per (notification, address) so that an answer names exactly one
        recipient; `item` (workspace, project, item id, title, state, reason); `question` (the
-       escalation's question or the state's reason, plain text, marked as data); `answers[]`,
+       escalation's question or the state's reason, plain text, marked as data), with the
+       item's title and reason and the question filled **only for a channel with `inbound`**
+       and empty for email and Web Push ((2).5); `answers[]`,
        each `(answer, label, mode)` with `mode` `one_tap` or `console` ((4).3); `link`, the
        console URL of the item's decision (with the answer preselected for a `console`
        button); `expires` ((4).4).
@@ -3368,7 +3370,29 @@ build lead places them in MILESTONES.md when applying them.
      sent to the claimed address with `send`; for Telegram, which cannot message a user who
      has not started the bot, the console shows a deep link
      `https://t.me/<bot>?start=<notification id>` and the bot's `/start` update comes back
-     through `receive`. **Possession** is proven per channel: for Slack and Telegram by
+     through `receive`. **A Web Push endpoint is an untrusted destination until it is
+     checked, and it is checked before anything is sent to it.** The subscription's
+     endpoint URL comes from the browser of the session that starts the binding, so a
+     session (or a script in it) can supply any URL, and the dispatcher, which sends the
+     `bind` push before possession is established, would otherwise make a request of the
+     session's choosing from inside the deployment's network. So the API operation that starts a binding, for a
+     Web Push endpoint, refuses (422 `push_endpoint_refused`) unless the endpoint is `https`, on port
+     443, with no userinfo, and its host is in `notify.webpush.push_services`, an allow-list
+     of push-service hosts (shipped with the browser vendors' documented push services;
+     a deployer may narrow it or add a self-hosted one), and the `bind` row is written only
+     for an endpoint that passed. The adapter checks again at every `send` (the API's check
+     and the claim are not the network): the host still in the allow-list, every resolved
+     address public (no loopback, private, link-local, unique-local, multicast or
+     cloud-metadata address), the connection made to the address it checked (no second
+     resolution), redirects never followed, and a response body never read beyond the
+     status and the `Location` it needs; a refused endpoint is a permanent failure marking
+     the binding `failing` ((3).1). The `bind` push itself carries only the fixed text and
+     `link` ((2).5). *Rejected:* proving possession before the first push (the push is the
+     only proof Web Push has); an address filter alone with no allow-list (DNS rebinding
+     defeats a check made apart from the connection, and any public host could still be
+     made a target of the dispatcher's requests); trusting the endpoint because the
+     browser produced it (the session's page or an extension controls what is submitted).
+     **Possession** is proven per channel: for Slack and Telegram by
      `receive` returning `Answer(confirm)` for that notification from that address (for
      Telegram, the address is the one the vendor reports); for email and Web Push, which
      have no inbound path, by the `bind` message's link, which opens the console and is
@@ -3525,14 +3549,65 @@ build lead places them in MILESTONES.md when applying them.
      at the claim can cover a member's project access revoked in that interval, and the
      API cannot recall what the dispatcher already holds. So the edit is built to carry no
      decision: the recipient learns only that the question they were sent is closed, which
-     the removed buttons and a stale press ("already answered" or "expired") would tell
-     them anyway; what was decided and by whom is shown only in the console, under the
+     the removed buttons and a stale press (answered with the fixed `closed` or `expired`
+     text of (4).4, which also carries no outcome) would tell them anyway; what was decided and by whom is shown only in the console, under the
      reader's visibility when they read it. *Rejected:* an outcome-bearing edit ("granted
      by <name>: rebuild") re-checked at claim (the claim-to-call window above leaks it to a
      member who just lost the project); re-checking in the dispatcher just before the
      vendor call (narrows the window, does not close it, and the dispatcher is not the
      authority on access); no edit at all (stale buttons stay pressable-looking on the
      channels that can remove them).
+  5. **What a sent message discloses, and the window after a recipient loses access.** A
+     `send` claim hands the dispatcher the item's title, reason and question, and the vendor
+     call follows the claim; access lost between the two cannot be seen by the claim's
+     check, and no vendor message can be unseen once delivered. The record bounds that
+     exposure in three ways and records the residual:
+     - **Content only where it is answered.** The item's title, reason and question are
+       put in a `send` claim only for a channel with `inbound` (Slack, Telegram), where the
+       recipient answers in the channel and must read the question to answer it. Email and
+       Web Push messages, whose every button opens the console anyway ((1).2), carry no
+       item content: the claim gives them the notification id, the workspace name, the
+       answer labels and `link`, and the adapter renders the fixed text "A Sortyard item
+       needs your answer" with them. The console shows the question under the reader's
+       visibility when it is opened (the Web Push service worker may fetch it from the API
+       with the browser's console session to show it in the notification, checked then).
+       So a forwarded email, a mail store, a push service or a member who has lost access
+       holds no item content from these channels at all.
+     - **A hard deadline on the vendor call.** Every `send` claim carries `send_by`, the
+       claim's time plus `notify.send_window` (default 30 seconds, shorter than the lease):
+       the dispatcher does not begin the vendor call for a claimed row at or after
+       `send_by` by its own clock, and reports the attempt abandoned (`retryable`), so the
+       row is claimed again and rechecked. The content of a claim can thus reach the vendor
+       at most `send_window` after the claim's eligibility check, which is what a
+       revocation committed after the claim can at worst let through.
+     - **Redaction on access loss.** Every operation that removes a member, narrows their
+       role or project scope so that they can no longer see an item, or revokes or removes
+       a binding (the operations of (4).2 that cancel authorizations) also, in its own
+       transaction, writes a `redact` `edit` row, carrying the same fixed closed notice as
+       (2).4's `NotificationUpdate`, for every `sent` delivery on a channel with `edit`
+       that went to the binding revoked or removed, or to the principal for an item they
+       may no longer see, and marks each such `send` row that is claimed and not yet
+       reported `redact_on_report`; when
+       such a row's `sent` outcome is recorded with its `DeliveryRef`, the API writes the
+       `redact` row in that transaction. A `redact` row is claimed and retried as any
+       `edit` row ((5).2) but is **not** subject to the recipient's membership or binding
+       (it removes content; it discloses none), and it needs only the stored
+       `DeliveryRef`, which the channel's bot can edit whatever the binding's state.
+     **The residual, recorded:** on Slack and Telegram, a message claimed before a
+     revocation committed may reach the vendor up to `send_window` after the claim and stay
+     readable there until its `redact` edit is applied (one claim cycle, retried with
+     backoff), and a vendor-side preview already shown on a device (a mobile push of the
+     Slack or Telegram app) cannot be recalled by any edit. That is the same exposure as a
+     message sent just before the revocation, which no revocation recalls, and the redact
+     row recalls even those on the channels that can. *Rejected:* content-free messages on
+     Slack and Telegram too (a one-tap answer to a question the presser cannot read is a
+     blind answer; the console link already serves a recipient who wants no content in the
+     channel, through `one_tap = false`, (4).6); a dispatcher-side access re-check before
+     the vendor call (narrows the window without closing it, and the dispatcher is not the
+     authority on access; `send_by` is a bound on time, not an access decision); holding a
+     send until the next revocation sweep (delays every notification for a rare case and
+     still cannot close the window); no redaction (a message claimed in the window, and
+     every earlier message, would stay readable to a removed member for good).
 
   **(3) Who receives it.**
   1. Each principal binds **verified addresses per channel** ((1).3): any number per channel,
@@ -3600,7 +3675,7 @@ build lead places them in MILESTONES.md when applying them.
      recipient's `one_tap` answers and in its `answerable` set recomputed now ((2).2), and
      the press not already recorded ((4).4); records the press; marks
      the whole group **in flight** (one answer at a time; later presses are answered "an
-     answer is being applied"); and writes the request to an **outbox row** (request id, item,
+     answer is being applied", the fixed `busy` reply of (4).4); and writes the request to an **outbox row** (request id, item,
      answer, reason `"<label> from <channel>"`, `by` with the principal's role, the stay, and
      the bound below), committed with the group's use or not at all. The workflow signal is
      sent **only after commit**, from that row, and retried from it until the engine accepts
@@ -3632,13 +3707,16 @@ build lead places them in MILESTONES.md when applying them.
        the principal removed from the workspace, or their role or project scope narrowed so
        that `answer_one_tap` (or, for `rebuild`, `start_stages`) or the item's scope is lost
        ((4).1); the tap's channel removed from `notify.channels` or its `one_tap` turned off
-       ((4).6); the notification's `expires` passing. Each API operation that makes one of
+       ((4).6). These are decided in commit order (below). **Expiry is not on that list and is
+       not decided in commit order:** a tap is refused as expired when the consume statement
+       of its authorization reads the clock at or after its effective deadline, and the record
+       promises nothing about the time the consume commits (below, "Expiry is decided at the
+       consume's clock reading"). Each API operation that makes one of
        the first three changes cancels, **in its own transaction**, every `valid`
        authorization of that binding, identity or principal (`valid` → `cancelled`, with the
        reason); a channel setting takes effect when the API records the setting it reads
        (at start and on reload, (4).6), and that transaction cancels the channel's `valid`
-       authorizations. Expiry needs no writer, and it is the one cause decided by a clock
-       reading rather than by commit order (below).
+       authorizations. Expiry needs no writer.
        **Creation and cancellation serialize on guard rows.** Each authorization depends on
        four rows: the binding, its acting identity, the principal's membership (which holds
        the role and project scope) and the API's recorded setting of the channel. The
@@ -3670,28 +3748,40 @@ build lead places them in MILESTONES.md when applying them.
        one request per authorization but is not left undefined. If the result is not
        `applied` the workflow applies no answer, the interrupted stay resumes, and the
        timeline records the request as not granted (`cancelled`, with the stored reason).
-       So exactly one of a cancelling change and the answer wins, in commit order (both
-       write the record's row, and the row lock orders them), and a queued hold can never
-       apply after the change that should have stopped it.
-       **Expiry is decided at the consume statement's clock reading, with a margin, not at
-       its commit.** No SQL statement can compare a deadline with its own commit time: the
-       consume statement reads the database clock, and its commit follows by the rest of
-       the transaction. So the record does not claim that expiry cancels a tap until the
-       `applied` update commits. It defines instead: the consume runs as its own
-       transaction of that one statement, under `SET LOCAL statement_timeout` of half of
-       `notify.consume_margin` (default 60 seconds), and treats the record as expired when
-       the statement's `clock_timestamp()` is at or after `expires − notify.consume_margin`;
-       `expires` itself is what the notification and the console show. A tap whose consume
-       read the clock before that effective deadline has won when its `applied` commits,
-       which, with the timeout, falls before `expires` unless the commit itself stalls for
-       longer than half the margin (a WAL flush stalled that long); that stall is the
-       residual, recorded here, and its worst case is a hold or a step forward applied
-       seconds past a 24-hour deadline, never a later stay ((4).2 `stay`) or a console-only
-       answer (`bound`). A consume that times out commits nothing, and its retry reads the
-       clock again, so a retry after the effective deadline cancels the record `expired`;
-       the submission check and the outbox drain of an unsent row use the same effective
-       deadline, so no path accepts what consumption would refuse. *Rejected:* `now()`
-       (the transaction's start time, which makes the gap unbounded by the statement);
+       So exactly one of a cancelling change of the list above and the answer wins, in commit
+       order (both write the record's row, and the row lock orders them), and a queued hold
+       can never apply after the change that should have stopped it. Expiry is the one cause
+       outside that order, decided by a clock reading as the next paragraph defines.
+       **Expiry is decided at the consume's clock reading; the record makes no promise about
+       commit time.** No SQL statement can compare a deadline with its own commit time: the
+       consume statement reads the database clock, and its commit follows. So the rule is
+       stated on the reading, which is what can be implemented and tested, and nowhere does
+       this record say that expiry cancels a tap "until it is applied" or "until the
+       `applied` update commits". The rule: the consume runs as its own transaction of that
+       one statement and treats the record as expired when the statement's
+       `clock_timestamp()` is at or after the **effective deadline**, `expires −
+       notify.consume_margin` (default 60 seconds); a `valid` record read before it becomes
+       `applied`, one read at or after it becomes `cancelled` `expired`, and whichever the
+       statement wrote is the durable result the retries described above return. A consume that
+       fails or times out commits nothing, and its retry reads the clock again, so a retry
+       at or after the effective deadline cancels the record. The submission check of (4).2
+       and the outbox drain of an unsent row compare the same effective deadline with their
+       own clock reading, so no path accepts what consumption would refuse. What expiry
+       guarantees is therefore exactly: **no tap whose consume read the clock at or after
+       `expires − notify.consume_margin` is applied.** It does not guarantee that the
+       workflow applies an accepted tap before `expires` (the workflow applies it when the
+       activity result is in its history, as for any answer), and nothing in this record
+       relies on that: the API ends the group, writes its `edit` rows and refuses presses at
+       `expires` by its own clock ((2).4, (4).4) whatever is in flight, which tells the
+       recipients only that the question is closed; the margin makes the reading that
+       accepts a tap fall at least `notify.consume_margin` before the `expires` the
+       notification and the console show. What a stale application can never do is act on
+       a later stay ((4).2 `stay`) or produce a console-only answer (`bound`); those are
+       decided by the workflow, not by a clock. *Rejected:* `now()`
+       (the transaction's start time, which makes the gap unbounded by the statement); a
+       statement timeout offered as a bound on commit time (a timeout bounds the
+       statement, not the commit that follows it, so the bound could not be relied on or
+       tested);
        deciding expiry in the workflow from its own timer (it would put the notification's
        deadline into the counted `kernel` and race the record the same way); claiming
        commit-time exactness (PostgreSQL offers no commit-time predicate, so the claim
@@ -3725,9 +3815,11 @@ build lead places them in MILESTONES.md when applying them.
      dispatcher's service account is recorded in the entry's detail as the transport, not as a
      party, since it relays an answer the vendor verified and decides nothing (this reads
      SY-DEC-028 (4).1, "machine tokens are actor only", as applying to what a machine does on
-     its own account; no field is added). The channel is answered with what was decided,
-     read back from the timeline ("granted", or "not granted: <reason>"), as SY-DEC-014's
-     observer reads its requests back.
+     its own account; no field is added). **The channel is never answered with what was
+     decided.** The API reads the outcome back from the timeline, as SY-DEC-014's observer
+     reads its requests back, but only to use or reopen the group (above) and to show it in
+     the console and the in-app list, under the reader's visibility when they read it; the
+     reply a press gets on the channel is one of the fixed, outcome-free replies of (4).4.
   3. **Which answers are one-tap.** The class is a data file in the API,
      `src/sortyard/api/notify_answers.toml`, **default deny**: an answer is `one_tap` only if
      listed. Shipped list: `resume`, `rebuild`, `recheck`, `wait` (approve, retry, answer a
@@ -3736,14 +3828,39 @@ build lead places them in MILESTONES.md when applying them.
      invites, standing start authorizations and overriding a gate are not item answers and
      are never offered in a notification at all; the console is their only door.
   4. **Single-use and expiring.** A group is used by its first answer the workflow grants,
-     from any recipient ((4).2); later presses are answered "already answered by <name> (<answer>)" and change
-     nothing. `expires` is the earliest of: the logical stay ending ((2).3), the state's own
+     from any recipient ((4).2); later presses change nothing and get the fixed `closed`
+     reply below.
+     **A press is answered on the channel only with a fixed, outcome-free reply.** The reply
+     `submitNotificationAnswer` gives (and the dispatcher passes to the vendor, the Slack
+     response or Telegram's `answerCallbackQuery`) is one of a closed set of codes with
+     fixed text, none of which carries an answer, a name, a policy reason or whether a
+     request was granted: `received` ("Your answer was received; open Sortyard to see the
+     outcome", for a tap accepted into the outbox), `busy` ("Another answer is being
+     applied; open Sortyard or try again shortly", the group in flight), `closed` ("This
+     question is closed; open Sortyard to see what was decided", the group used or its stay
+     ended), `expired`, `console_only` ((4).6, with the link), and `refused` ("This answer
+     can't be given from here; open Sortyard", for every refusal about the press itself: an
+     address with no live binding or acting identity, an answer not in the recipient's
+     one-tap or `answerable` set, a lost right). The reason of a refusal is recorded in the
+     AuditLog and the press record, not sent. **The stored result of a press is that reply
+     code, fixed when the press is checked and never updated with the workflow's outcome**,
+     so a vendor's retry of a press, however late and whoever holds the old message then,
+     gets back `received`, never "granted" or who answered. Who answered, with what, and
+     whether it was granted is read only in the console, under the reader's visibility at
+     the time, so an old button pressed by a member who has since lost the item's project
+     (or by anyone holding their device) learns no more than the removed buttons say: the
+     question is closed. *Rejected:* "already answered by <name> (<answer>)" for a later
+     press and "granted" / "not granted: <reason>" for the tapper (both disclose the outcome
+     to whoever presses an old button, past the reader's current visibility; re-checking
+     visibility before replying has the claim-to-call window of (2).4 and a stored result
+     returned to a retry would bypass it); a stored result updated with the outcome (a
+     retried press would then carry it). `expires` is the earliest of: the logical stay ending ((2).3), the state's own
      limit (escalated: 24h, SY-DEC-015), and `notify.answer_ttl` (default 24h); a press after
      it is refused as expired. **Presses are deduplicated apart from the group's use.** A
      group can reopen ((4).2), so its state cannot tell a vendor's retry of a refused press
      from a deliberate new tap. `submitNotificationAnswer` records each press by
      `(channel, answer.interaction)`, unique, with the result it gave, in the transaction
-     that checks it; a press already recorded returns that stored result and does nothing
+     that checks it; a press already recorded returns that stored reply code and does nothing
      else, whether the group is now open, in flight or used. So a retried refused press is
      never taken as a new answer after the group reopens, a retried granted press never acts
      twice, and a new tap, which carries a new `interaction`, is checked as (4).2 says. The
@@ -3764,39 +3881,69 @@ build lead places them in MILESTONES.md when applying them.
      `begin(redirect_uri, state, reauth: Reauth | None = None)`, `Reauth(max_age,
      requested_at)`, by which core asks the adapter for a sign-in that re-authenticates the
      user with a second factor no older than `max_age`; `complete` returns the `Assertion` as
-     today, and core accepts it as step-up evidence only if `second_factor.asserted` and
-     `second_factor.at` is at or after `requested_at` (bound to that request by `state`), so
-     an adapter that ignored the request cannot pass a stale factor off as fresh.
-     **Freshness is judged only on an authentication time, never on a token's issuance
-     time.** Main's OIDC evidence code fills `second_factor.at` from `auth_time` and, when
+     today, and core accepts it as step-up evidence only if `second_factor.asserted`,
+     `second_factor.at` is at or after `requested_at` (bound to that request by `state`) and
+     its `at_source` is `factor` (below), so an adapter that ignored the request cannot pass
+     a stale factor off as fresh.
+     **Freshness is judged only on the time a second factor was presented, never on a
+     token's issuance time or a bare authentication time.** Main's OIDC evidence code fills `second_factor.at` from `auth_time` and, when
      the token has none, from `iat` (`_auth_time`, `src/sortyard/auth/evidence.py`); `iat`
      is when the token was minted, which a refresh or a silent re-issue moves forward
      without anyone presenting a factor, so a fallback `at` would let an old sign-in pass as
-     a fresh one. `SecondFactor` therefore gains `at_source: Literal["auth_time",
-     "issued_at", "api"] | None`, set by whoever fills `at` (`auth_time` when the claim was
-     read, or the token adapter's configured `second_factor_at_claim`, which main's token adapter
-     documents as when the sign-in happened, `src/sortyard/auth/token.py`, and which may
-     not be set to `iat`; `issued_at` when the evidence
-     code fell back to `iat`; `api` when a provider API reported when the factor was used),
-     and **every freshness check of this record (the `reauth` acceptance above, the
-     `notify.step_up_max_age` window below, the step-up of (1).3) treats an `at` whose
-     `at_source` is `issued_at` or absent as no time at all: not fresh**. A session's
+     a fresh one. **Nor is a generic authentication time enough.** `auth_time` says when the
+     issuer last authenticated the user, not that a second factor was presented then: an
+     issuer may re-prompt for a password while honouring a remembered device or an earlier
+     MFA of its own session, and still report `amr` with `mfa` and a new `auth_time`, so an
+     old factor would pass as fresh. Step-up therefore needs evidence that **the second
+     factor itself was presented in that authentication**. `SecondFactor` gains
+     `at_source: Literal["factor", "auth_time", "issued_at"] | None`, set by whoever fills
+     `at`:
+     - `factor` only when the issuer's configured **step-up rule** establishes that the
+       factor was presented in the authentication `at` names: an issuer-specific rule in the
+       adapter's evidence configuration, beside SY-DEC-028 (1).3's evidence rule and refused
+       at configuration when the issuer's table row offers none, of one of two kinds: an
+       `acr` (or Entra authentication-context) value **exactly equal** to one the deployer
+       has configured the issuer to emit only for an authentication that presents a second
+       factor every time, requested in the re-authentication (`acr_values` or a claims
+       request) and present in the returned token, together with SY-DEC-028's factor
+       evidence; or a provider API that reports the time of the factor's own use for this
+       session (the adapter's call, made by core's request, never a token claim). A
+       remembered-device or "MFA within the session" policy does not qualify, and the
+       configuration names the issuer policy it relies on;
+     - `auth_time` when only the authentication time was read (the `auth_time` claim, or
+       the token adapter's configured `second_factor_at_claim`, which main's token adapter
+       documents as when the sign-in happened, `src/sortyard/auth/token.py`, and which may
+       not be set to `iat`);
+     - `issued_at` when the evidence code fell back to `iat`.
+     **Every freshness check of this record (the `reauth` acceptance above, the
+     `notify.step_up_max_age` window below, the step-up of (1).3) accepts only an `at` whose
+     `at_source` is `factor`; `auth_time`, `issued_at` or absent is no time at all: not
+     fresh.** An issuer with no step-up rule configured cannot satisfy step-up: the
+     operations that need it answer 403 `step_up_unavailable`, naming the missing
+     configuration, rather than falling back to a weaker time, and the deployment's
+     destructive and security-related actions stay with the operator token's flagged path
+     (SY-DEC-028 (4).3) until it configures one. A session's
      `second_factor.at` stays as SY-DEC-028 records it for display and audit; only its
      use as step-up evidence is narrowed. A provider that returns no `auth_time` to a
-     re-authentication request therefore cannot satisfy step-up until its adapter proves
-     the time another way (OIDC Core requires `auth_time` when `max_age` is requested,
-     which is what entry 10 asks for). An adapter
+     re-authentication request, or no step-up rule's evidence with it, therefore cannot
+     satisfy step-up (OIDC Core requires `auth_time` when `max_age` is requested, and the
+     step-up rule supplies what `auth_time` alone does not). An adapter
      with no browser flow (the token-verifying adapter) raises `NotInteractive` as it does
      for `begin` today; its sessions are refreshed by `complete(bearer_token)` with a new
-     token, which counts as step-up under the same `second_factor.at` rule (the time read
-     from the configured authentication-time claim, never `iat`: a token reissued from a
-     refresh token keeps its old `auth_time` and is not fresh), and its client obtains a
-     re-authenticated token from its issuer. *Rejected:* removing the `iat` fallback from
+     token, which counts as step-up under the same rule (its `at_source` must be `factor`,
+     which for a token adapter means its configuration names a step-up `acr` the issuer
+     emits only when the factor was presented, beside the authentication-time claim, never
+     `iat`: a token reissued from a refresh token keeps its old `auth_time` and is not
+     fresh), and its client obtains a re-authenticated token from its issuer. *Rejected:* removing the `iat` fallback from
      the evidence code (it changes what SY-DEC-028's sessions record for every sign-in, for
      a rule only step-up needs); accepting `iat` when `reauth` was requested (a provider that
      ignored `max_age` and silently re-issued would pass); requiring step-up by a fresh
      `Assertion` with `issued_at` after `requested_at` (the same flaw: issuance is not
-     authentication). How each provider is asked (OIDC `prompt=login`
+     authentication); accepting a fresh `auth_time` with SY-DEC-028's factor evidence (the
+     evidence may describe a factor the issuer remembered from an earlier authentication,
+     so the time and the factor need not belong to the same ceremony); falling back to the
+     session's sign-in factor when an issuer has no step-up rule (that is the stale factor
+     step-up exists to refuse). How each provider is asked (OIDC `prompt=login`
      and `max_age`, issuer-specific claims challenges, re-authentication in a token issuer's
      SDK) is that entry's open point, not settled here. This step-up rule applies to every
      destructive or security-related action of the list in (4).3, whether it was reached
@@ -3915,7 +4062,10 @@ build lead places them in MILESTONES.md when applying them.
      item now (role and project scope, SY-DEC-021, the same visibility check as a `send`
      row) and the binding not revoked; the edit carries no outcome ((2).4), so this check
      only stops writing to a removed member's message at all, and a revocation after the
-     claim can at worst let a closed-question notice through. A retry, after a failure
+     claim can at worst let a closed-question notice through. A `redact` row ((2).5) is the
+     exception: it is handed out whatever the recipient's membership and binding, since it
+     only removes content. Every item `send` claim carries `send_by` ((2).5), and the
+     dispatcher never begins a vendor call at or after it. A retry, after a failure
      or a lapsed lease, is a new claim and is checked again, so a row queued before a
      member's removal discloses nothing after it. A crash
      after preparing and before sending leaves the rows `pending` and they are sent on
@@ -4330,7 +4480,14 @@ a build entry settles is listed as its open points; this record does not settle 
    binding, identity or principal** ((4).2), once entry 4 has made them, **writing the
    changed guard row (binding, identity or membership) before the cancel statement**, and
    settling any cancelled tap whose outbox row was not yet accepted (outbox row `settled`,
-   press result refused, group reopened or, if expired, ended), as (4).2 orders it. Any spec text that binds an
+   press result refused, group reopened or, if expired, ended), as (4).2 orders it; **the
+   same operations write, in that transaction, a `redact` `edit` row for every `sent`
+   delivery on an edit-capable channel to the binding revoked or removed, or to the
+   principal for an item they may no longer see, and mark such claimed, unreported `send`
+   rows `redact_on_report`** ((2).5); **a Web Push binding is started only for an endpoint
+   that passes the destination check** (`https`, port 443, no userinfo, host in
+   `notify.webpush.push_services`; else 422 `push_endpoint_refused`, and no `bind` row
+   written, (1).3). Any spec text that binds an
    address by entering it (no confirmation), keys a Telegram binding by username, confirms
    a binding through the item-answer checks, makes a binding live without the principal's
    session, accepts a channel binding without step-up, gives a channel identity a right its
@@ -4347,7 +4504,12 @@ a build entry settles is listed as its open points; this record does not settle 
    and a press from it refused; a member's channel identity holds both rights; accepting a
    Slack binding with an old second factor refused `step_up_required` and accepted after
    re-authentication, while accepting an email binding needs only the session; a repeated
-   `bind` press (same interaction) returns its stored result; the `notifier` role cannot
+   `bind` press (same interaction) returns its stored result; a Web Push endpoint on a
+   host outside the allow-list, on `http`, another port or with userinfo (an internal
+   address such as `https://169.254.169.254/` among them) refused with no `bind` row
+   written; a member removed, or narrowed out of an item's project, gets a `redact` row
+   for each sent Slack or Telegram message of that item, and a send claimed before the
+   removal and reported `sent` after it gets one when reported; the `notifier` role cannot
    read preferences or make, revoke or remove bindings; a claimed Web Push `bind` row
    returns the subscription's `material` and an unclaimed row never does; a lapsed lease
    leaves a `lease_lapsed` attempt record beside the next claim's). Open points: binding expiry
@@ -4395,7 +4557,11 @@ a build entry settles is listed as its open points; this record does not settle 
    one already prepared is prepared by the next reconciliation; a row the fake API closes
    `ineligible` at claim is never sent; a row held back while its group is in flight is
    sent after the group reopens; an escalation Event read before its transition Event
-   prepares the same one group; a Web Push send is given the subscription's keys). Open
+   prepares the same one group; a Web Push send is given the subscription's keys; a
+   claimed row whose `send_by` has passed (the fake clock moved on) is never sent and is
+   reported for a new claim; a `redact` row is applied by `edit` even after the
+   recipient's binding was removed). The dispatcher never begins a vendor call for a
+   claimed row at or after its `send_by` ((2).5). Open
    points: backoff values, lease
    length and attempt limit, SSE reconnect, the reconcile interval, the `notifier` role's exact operation list in
    `spec/PERMISSIONS.md`.
@@ -4431,7 +4597,11 @@ a build entry settles is listed as its open points; this record does not settle 
    `claimDeliveries` extended from entry 2's `bind` rows to item `send` and `edit` rows
    (**rechecking eligibility at every claim**: membership, item scope,
    live binding, current preference, channel enabled, group not used and stay not ended,
-   notification unexpired, answers and modes recomputed; **a row of a group in flight
+   notification unexpired, answers and modes recomputed; **each item `send` claim
+   carrying `send_by`** (claim time plus `notify.send_window`, default 30 s, a new
+   setting) **and the item's title, reason and question only for a channel with
+   `inbound`**, email and Web Push claims carrying none ((2).5); a `redact` row handed out
+   whatever the recipient's membership and binding; **a row of a group in flight
    neither handed out nor closed**, kept `pending` until the group reopens or ends; a `bind` row only while
    `pending` with its starter a member; an `edit` row only for a member who may still see
    the item (role and project scope, as for a `send` row) through an unrevoked binding;
@@ -4452,18 +4622,24 @@ a build entry settles is listed as its open points; this record does not settle 
    answer and reopened when it does not ((4).2, (4).4), the group closed only when the
    logical stay ends, not by a decision pass that resumes it ((2).3, (2).4), **each press
    recorded by `(channel, interaction)` with its result, a repeated press returning the
-   stored result whatever the group's state** ((4).4), and the request
+   stored result whatever the group's state** ((4).4), **the channel answered only with a
+   fixed, outcome-free reply code** (`received`, `busy`, `closed`, `expired`,
+   `console_only`, `refused`), stored with the press when it is checked and never updated
+   with the workflow's outcome, the outcome read back only for the group and the console
+   ((4).2, (4).4), and the request
    written to an **outbox row** in that transaction, signalled to the workflow only after
    commit and resent from the row until the engine accepts it (on the call, on API start
    and on a timer); **an answer authorization record** written `valid` in the same
    transaction, cancelled in their own transactions by a binding or identity revoked,
    removed or `failing`, a member removed or a role or scope narrowed (entry 2's
    operations), and the API's recording of a channel removed or turned `one_tap = false`
-   (at start and reload), and expired when the consume statement's `clock_timestamp()`,
-   in a one-statement transaction under a `statement_timeout` of half
-   `notify.consume_margin` (default 60 s, a new setting), is at or after `expires −
-   notify.consume_margin`, the same effective deadline used by the submission check and
-   the outbox drain ((4).2);
+   (at start and reload), all decided in commit order; and expired, decided not in commit
+   order but by a clock reading, when the consume statement's `clock_timestamp()`, in a
+   one-statement transaction, is at or after `expires − notify.consume_margin` (default
+   60 s, a new setting), the same effective deadline used by the submission check and the
+   outbox drain; the spec promises no tap consumed at or after that reading is applied and
+   makes no promise about commit time or about the workflow applying a tap before
+   `expires` ((4).2);
    **creation and cancellation serialized on the guard rows** (the submission locks the
    binding, identity, membership and channel-setting rows `FOR SHARE` and checks under
    them; a cancelling change writes its guard row before its cancel statement, (4).2);
@@ -4502,8 +4678,11 @@ a build entry settles is listed as its open points; this record does not settle 
    under another principal's binding. Acceptance test: `tests/test_notify_answer.py` (a one-tap answer becomes a
    request on the item's timeline attributed to both parties; a second press, an expired
    one, one from another address, from a revoked binding, from a principal who lost the
-   right, and `withdraw` each refused with the reason; an answer not in the data file
-   refused; a policy rule mapping a tapped `resume` to `withdraw`, and an item default of
+   right, and `withdraw` each refused, the reason recorded in the AuditLog and the press
+   record while the channel gets only the fixed reply code; a press on an old button
+   after another recipient's answer was granted, and a vendor retry of a granted press
+   after the presser lost the item's project, each get back a reply naming no answer, no
+   answerer and no grant; an answer not in the data file refused; a policy rule mapping a tapped `resume` to `withdraw`, and an item default of
    `withdraw` with no matching rule, each leave the item in its stay, recorded
    `outside_bound`; a rolled-back submit sends no signal; a signal lost after commit is
    resent and acted on once; a tap that reaches the workflow after the stay ended is
@@ -4528,15 +4707,17 @@ a build entry settles is listed as its open points; this record does not settle 
    the recipient's removal, or retried after it, closed `ineligible` and never sent; an
    open stay whose entering Event became visible below a prepared `seq` returned by
    `listUnpreparedStays`; a tap accepted and then, before the workflow applies it, made
-   stale by its binding's revocation, the principal's removal or loss of the right, the
-   channel's `one_tap` turned off or the notification's expiry, recorded `cancelled` and
+   stale by its binding's revocation, the principal's removal or loss of the right or the
+   channel's `one_tap` turned off, recorded `cancelled` and
    not applied, while one applied before the change stands; a submission and a binding
    revocation run concurrently in both commit orders, and in neither is a `valid` record
    left after the revocation commits; a consume activity whose completion is lost after
    `applied` committed, retried for the same request, returns `applied` and the answer is
    applied once; a consume whose `clock_timestamp()` falls within `notify.consume_margin`
    of `expires` (the database clock set forward in the test) cancels the record `expired`
-   and applies nothing, and the consume runs under its `statement_timeout`; a tap cancelled before its signal is dispatched leaves no group in
+   and applies nothing, while one whose reading falls before it is `applied` even if the
+   workflow applies it after `expires` (and the group, ended at `expires` by the API,
+   stays ended); a tap cancelled before its signal is dispatched leaves no group in
    flight: its outbox row is never sent, the group reopens, and another recipient's held
    delivery is sent and their tap taken; an `edit` row for a recipient who lost the item's
    project but is still a workspace member closed `ineligible` and never sent; a trigger
@@ -4561,11 +4742,15 @@ a build entry settles is listed as its open points; this record does not settle 
    console and is redeemed and accepted by the starting principal's session ((1).3);
    `edit = false` (`edit` never called); a hard bounce is reported as a permanent failure
    and marks the binding `failing` ((3).1); `List-Unsubscribe` to the preference page; the
-   strict SMTP fake under `tests/contracts/smtp/`. Remove any spec text that acts on a
-   link's GET or POST without a session, or attributes an email answer to the binding.
+   strict SMTP fake under `tests/contracts/smtp/`; **the message carries no item content**
+   (no title, reason or question: the fixed text, the workspace name, the answer labels
+   and the console link, (2).5). Remove any spec text that acts on a
+   link's GET or POST without a session, puts an item's title or question in an email, or
+   attributes an email answer to the binding.
    Acceptance test: `tests/test_notify_email.py` against the fake (message shape; every
    button is a console link with no action token; `receive` raises `NotInteractive`; a
-   forwarded message's link reaches only the sign-in page and acts as nobody; a `bind`
+   forwarded message's link reaches only the sign-in page and acts as nobody; the message
+   contains none of the item's title, reason or question; a `bind`
    link redeemed by another principal's session refused; a bounce marks `failing`). Open points:
    HTML and text templates, bounce detection (DSN parsing or provider webhook), sender domain
    alignment (SPF, DKIM) as deployment guidance.
@@ -4574,7 +4759,9 @@ a build entry settles is listed as its open points; this record does not settle 
    signature with a five-minute timestamp window and takes the address from the payload's
    `user` and `team`, never from button values; `edit(ref, update)` by `chat.update`
    ((1).2, (2).4); a `confirm` only proves the address, the principal accepts in a session
-   ((1).3); the strict fake
+   ((1).3); a press is answered with the API's fixed reply text only, never the outcome or
+   the answerer ((4).4); a `redact` update is applied by the same `chat.update` ((2).5);
+   the strict fake
    under `tests/contracts/slack/` held to Slack's published Web API description. Remove any
    spec text that posts actionable buttons to a shared channel. Acceptance test:
    `tests/test_notify_slack.py` (signed press accepted; stale or bad signature refused; a
@@ -4592,7 +4779,10 @@ a build entry settles is listed as its open points; this record does not settle 
    `chat_id` and `message_id`, with `text` = the update's text and no inline keyboard, so
    one call shows the outcome and removes the buttons ((1).2, (2).4); never
    `editMessageReplyMarkup` alone, which cannot change the text; the strict fake checks
-   `editMessageText` against the vendored contract and shows the message as edited; the deep-link `/start` only proves the vendor-reported id, which the
+   `editMessageText` against the vendored contract and shows the message as edited;
+   `answerCallbackQuery` carries the API's fixed reply text only, never the outcome or
+   the answerer ((4).4), and a `redact` update is applied by the same `editMessageText`
+   ((2).5); the deep-link `/start` only proves the vendor-reported id, which the
    principal accepts in a session ((1).3); the strict fake under
    `tests/contracts/telegram/`. Remove any spec text that keys on `@username` or uses
    long-polling `getUpdates` in production. Acceptance test: `tests/test_notify_telegram.py`
@@ -4617,13 +4807,27 @@ a build entry settles is listed as its open points; this record does not settle 
    acting identity** ((1).2): `inbound = false`, no MAC'd action, every action opens `link`
    in the console (`clients.openWindow`) where the signed-in session answers; `edit = false`;
    404 or 410 reported as a permanent failure, marking the binding `failing` ((3).1); the
-   strict fake under `tests/contracts/webpush/` with the RFC test vectors. Remove any spec
-   text that answers from the service worker without the console. Acceptance test:
+   strict fake under `tests/contracts/webpush/` with the RFC test vectors; **the payload
+   carries no item content** (the fixed text, the answer labels and `link`; the service
+   worker may fetch the question from the API with the browser's console session, (2).5);
+   **the endpoint is an untrusted destination** ((1).3): the adapter, at every `send`,
+   refuses a host outside `notify.webpush.push_services`, any scheme but `https`, any
+   port but 443, and any resolved address that is not public (loopback, private,
+   link-local, unique-local, multicast, cloud metadata), connects to the address it
+   checked without resolving again, follows no redirect and reads no response body beyond
+   the status and `Location`, reporting a refusal as a permanent failure. Remove any spec
+   text that answers from the service worker without the console, or sends to an endpoint
+   that has not passed the destination check. Acceptance test:
    `tests/test_notify_webpush.py` (encrypted payload, made from the `material` of the
    `Address` given to `send`, decrypts in the fake; `send` with no `material` refused; a bad VAPID JWT
    refused by the fake; 410 marks `failing`; the payload carries no action token and every
-   action is a console link; `receive` raises `NotInteractive`). Open points: payload size limits per push service, the
-   service worker's action UI per browser, VAPID key rotation.
+   action is a console link; `receive` raises `NotInteractive`; the payload contains none
+   of the item's title, reason or question; an endpoint whose host resolves to a loopback
+   or private address, one answering with a redirect, and one outside the allow-list are
+   each refused without a request reaching them). Open points: payload size limits per
+   push service, the service worker's action UI per browser, VAPID key rotation, the
+   shipped `notify.webpush.push_services` host list per browser vendor, and egress
+   configuration guidance for the dispatcher's network.
 9. **`sy-console-notify-settings`**: *Console: Settings › Notifications.* **Spec amendments:**
    the screen binds and removes addresses per channel (confirm flow, Telegram deep link, push
    subscribe), redeems email and push `bind` links and asks the principal to accept a
@@ -4636,8 +4840,10 @@ a build entry settles is listed as its open points; this record does not settle 
    session, (1).2) and, when the API refuses an action `step_up_required` or the timeline
    records a request `outside_bound` with `step_up_required` ((4).5), runs the
    re-authentication and sends it again (the console does not decide when step-up is
-   needed; the API and the workflow do); the in-app list of notifications, including a
-   binding marked `failing`.
+   needed; the API and the workflow do), and shows `step_up_unavailable` as a deployment
+   that has configured no step-up rule ((4).5), with no fallback; the in-app list of
+   notifications, including a binding marked `failing` and the outcome of the principal's
+   own channel taps, which the channel itself is never told ((4).4).
    It shows only channels enabled in `notify.channels`. Remove any spec text that offers
    withdraw without step-up or lets one principal edit another's bindings (owner and admin may
    only remove). Acceptance test: console tests (`console/`) for binding states and
@@ -4651,12 +4857,20 @@ a build entry settles is listed as its open points; this record does not settle 
    `Reauth(max_age, requested_at)`, asking the adapter for a sign-in that re-authenticates
    with a second factor no older than `max_age`; a call without it behaves as SY-DEC-028
    (1).2 says; core accepts the resulting `Assertion` as step-up evidence only when
-   `second_factor.asserted` and `second_factor.at` is at or after `requested_at`, the
-   request bound by `state`; **`SecondFactor` gains `at_source` (`auth_time`, `issued_at`,
-   `api`, or absent)**, the OIDC evidence code setting `issued_at` when it falls back to
-   `iat` (`_auth_time`, `src/sortyard/auth/evidence.py`) and the token adapter refusing a
-   `second_factor_at_claim` of `iat`, and every step-up freshness check treats an `at`
-   whose `at_source` is `issued_at` or absent as not fresh ((4).5), so the session record
+   `second_factor.asserted`, `second_factor.at` is at or after `requested_at`, the
+   request bound by `state`, and `at_source` is `factor`; **`SecondFactor` gains
+   `at_source` (`factor`, `auth_time`, `issued_at`, or absent)**, `factor` set only when
+   the issuer's configured **step-up rule** holds (an exactly-equal `acr` or
+   authentication-context value the issuer is configured to emit only when a second factor
+   is presented in that authentication, requested in the re-authentication and present
+   in the token beside SY-DEC-028's factor evidence, or a provider API reporting the
+   factor's own use; a configuration naming no such rule, or one the issuer's table row
+   does not offer, refused), `auth_time` when only the authentication time was read, the
+   OIDC evidence code setting `issued_at` when it falls back to `iat` (`_auth_time`,
+   `src/sortyard/auth/evidence.py`) and the token adapter refusing a
+   `second_factor_at_claim` of `iat`; every step-up freshness check accepts only
+   `at_source` = `factor` ((4).5), and an issuer with no step-up rule makes the operations
+   that need step-up answer 403 `step_up_unavailable`; so the session record
    (`sy-session-cutover`'s) stores `at_source` beside `second_factor.at`, admitted with this
    entry's follow-up if that one is already built; an adapter with no
    browser flow raises `NotInteractive` for
@@ -4668,10 +4882,17 @@ a build entry settles is listed as its open points; this record does not settle 
    factor is accepted as step-up; one whose `second_factor.at` predates `requested_at`
    (the adapter ignored the request) is refused; a `reauth` sign-in whose ID token has a
    fresh `iat` and no `auth_time` (the fake told to omit it) is refused as step-up while
-   the sign-in itself still succeeds; a bearer token reissued with a new `iat` and its old
-   `auth_time` does not satisfy step-up; `begin` without `reauth` is unchanged; a
+   the sign-in itself still succeeds; a `reauth` sign-in with a fresh `auth_time` and `amr`
+   with `mfa` but without the configured step-up `acr` (the fake told to model a
+   remembered device) is refused as step-up; with no step-up rule configured, a fresh
+   sign-in never satisfies step-up and the operation answers `step_up_unavailable`; a
+   bearer token reissued with a new `iat` and its old `auth_time` does not satisfy
+   step-up; `begin` without `reauth` is unchanged; a
    token adapter's `begin` with `reauth` raises `NotInteractive` and a re-authenticated
-   bearer token (a fresh `auth_time`) satisfies step-up. Open points: per provider, how the re-authentication is requested
+   bearer token (a fresh `auth_time` and the configured step-up `acr`) satisfies step-up.
+   Open points: per provider, which step-up rule is offered (the issuer policy and `acr`
+   or authentication-context value that forces a factor every time, or the provider API
+   that reports the factor's use), the table rows that offer none; how the re-authentication is requested
    and proven (OIDC `prompt=login` and `max_age` with `auth_time`, Entra claims
    challenges, Google and WorkOS behaviour, Firebase re-authentication on the client),
    and whether `max_age` is honoured by every listed issuer.
