@@ -69,6 +69,8 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
             ),
             "state 'constructing'",
         ),
+        # A merged change that ends nowhere: links would clear differently after a rollback.
+        (edited(TABLE, 'lifecycle = "merged"\n', ""), "state 'merged'"),
         # An owner no worker registers.
         (edited(TABLE, 'owner = "merge-adapter"', 'owner = "deployer"'), "state 'merging'"),
         # A queue owned by the decision step, which no worker dispatches.

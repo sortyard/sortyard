@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
-from sortyard.kernel.store import Conn
+from sortyard.kernel.store import Conn, merged_of, pins_ready
 
 
 @dataclass(frozen=True)
@@ -76,15 +76,18 @@ class Different(Refused):
 # Whether an item ended without merging, and whether the given links already wait on it.
 # An item's merged states are its own pinned table's (item_spec.merged_states, migration 0021),
 # else, for an item admitted before items pinned them, the image table's (the parameter).
-MERGED = "COALESCE(s.merged_states, %s)"
-_REPLACED = (
-    f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({MERGED}), EXISTS (WITH RECURSIVE"
-    " up (id) AS (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM sortyard.item_link"
-    "  AS l JOIN up ON l.item_id = up.id WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up"
-    " WHERE up.id = i.id) FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
-    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
-    " WHERE (i.workspace_id, i.id) = (%s, %s)"
-)
+def _replaced(merged: str) -> str:
+    return (
+        f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({merged}), EXISTS (WITH"
+        " RECURSIVE up (id) AS (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM"
+        "  sortyard.item_link AS l JOIN up ON l.item_id = up.id"
+        "  WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up WHERE up.id = i.id)"
+        " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+        "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+        " WHERE (i.workspace_id, i.id) = (%s, %s)"
+    )
+
+
 _REF_BAD = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
 
@@ -161,7 +164,10 @@ def check(
         links, old = list(asked.blocked_by), asked.replaces
         # The link writers' lock (Ledger.link): no other rewrite can pass its own check meanwhile.
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{asked.tenant}",))
-        ended = conn.execute(_REPLACED, (merged_states(), links, asked.tenant, old)).fetchone()
+        merged = merged_of("s", pins_ready(conn))
+        ended = conn.execute(
+            _replaced(merged), (merged_states(), links, asked.tenant, old)
+        ).fetchone()
         if ended is None or not ended[0] or ended[1]:
             reasons.append(f"bad-replaces: {old!r} is not an ended, unmerged item it can replace")
     return reasons
@@ -195,6 +201,7 @@ def admit(
         sorted(set(asked.blocked_by)),
         asked.replaces,
     )
+    ready = pins_ready(conn)
     # One admission of an id at a time, so two cannot both find it absent.
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
@@ -204,7 +211,8 @@ def admit(
         "       s.base, s.needs, s.spec, COALESCE(s.admitted_links, ARRAY(SELECT l.blocked_by"
         "         FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)),"
-        f"       s.replaces, i.state_kind = 'terminal' AND NOT i.state = ANY({MERGED}), i.state"
+        "       s.replaces, i.state_kind = 'terminal'"
+        f"       AND NOT i.state = ANY({merged_of('s', ready)}), i.state"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE i.workspace_id = %s AND i.id = %s",
@@ -237,17 +245,20 @@ def admit(
         "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s",
         (asked.item, asked.tenant, asked.replaces),
     )
+    spec = (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:])
+    if not ready:  # the database before migration 0021: the item pins nothing, as before
+        conn.execute(
+            "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base,"
+            " needs, spec, admitted_links, replaces) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            spec,
+        )
+        return True
     conn.execute(
         "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base, needs,"
         " spec, admitted_links, replaces, definitions, merged_states, decision_policy)"
         " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
-            asked.tenant,
-            asked.item,
-            *wanted[4:7],
-            Jsonb(needs),
-            Jsonb(wanted[8]),
-            *wanted[9:],
+            *spec,
             Jsonb(dict(pinned.definitions)) if pinned else None,
             list(pinned.merged_states) if pinned else None,
             Jsonb(dict(pinned.decision_policy)) if pinned and pinned.decision_policy else None,
