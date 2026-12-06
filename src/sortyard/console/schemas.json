@@ -64,6 +64,7 @@
   "getWorkflow": [],
   "getWorkflowVersion": [],
   "getWorkspace": [],
+  "listActingIdentities": [],
   "listAgentVersions": [
    "cursor",
    "limit"
@@ -191,6 +192,7 @@
    "limit",
    "scope"
   ],
+  "listMembers": [],
   "listMilestones": [
    "cursor",
    "limit",
