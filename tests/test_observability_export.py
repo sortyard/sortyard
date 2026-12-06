@@ -1528,3 +1528,141 @@ def test_a_stalled_unread_secret_delete_holds_no_other_secrets_delete(
         release.set()
     counted.delete_earlier(label, 5)  # the retry: the owed Secret goes first
     assert not jobs.secrets
+
+
+def test_a_failed_put_back_delete_skips_no_unread_ones_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One put-back Secret whose delete fails holds no delete of another past `READ_SECONDS`:
+    the unread one is deleted all the same, and the cleanup fails for the refused one."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.3)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    refused, stalled = (f"sy-{label}-{n}" for n in (2, 3))
+    release = threading.Event()
+
+    class Mixed(FakeJobs):
+        put_back = False
+
+        def secret_minted(self, name: str) -> str | None:
+            if name == stalled:
+                release.wait(10)
+            return super().secret_minted(name)
+
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            super().delete_job(name)
+            self.put_back = True
+
+        def delete_secret(self, name: str) -> None:
+            if self.put_back and name == refused:
+                raise JobsError("DELETE secrets answered 500")
+            super().delete_secret(name)
+
+    jobs = Mixed()
+    for name in (refused, stalled):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    try:
+        with pytest.raises(JobsError, match="secrets"):
+            telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+        assert jobs.secrets == {refused}  # the unread one went all the same
+    finally:
+        release.set()
+
+
+def test_a_failed_unthreaded_secret_delete_skips_no_later_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no reader nor deleter thread free, the put-back Secrets are deleted one by one: one
+    refused skips none after it."""
+    from sortyard.services import kernel_telemetry
+
+    readers, deleters = threading.BoundedSemaphore(1), threading.BoundedSemaphore(1)
+    readers.acquire()
+    deleters.acquire()
+    monkeypatch.setattr(kernel_telemetry, "_READER_SLOTS", readers)
+    monkeypatch.setattr(kernel_telemetry, "_DELETER_SLOTS", deleters)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    refused, later = (f"sy-{label}-{n}" for n in (2, 3))
+
+    class Refused(FakeJobs):
+        put_back = False
+
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            super().delete_job(name)
+            self.put_back = True
+
+        def delete_secret(self, name: str) -> None:
+            if self.put_back and name == refused:
+                raise JobsError("DELETE secrets answered 500")
+            super().delete_secret(name)
+
+    jobs = Refused()
+    for name in (refused, later):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    with pytest.raises(JobsError, match="secrets"):
+        telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+    assert not jobs.jobs and jobs.secrets == {refused}
+
+
+def test_a_stalled_owed_secret_delete_holds_no_other_items_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Secret owed by one item's cleanup is deleted beside the next cleanup's work: when its
+    delete stalls, another item's Secret and Job go at once, and that cleanup then fails within
+    `READ_SECONDS` so the owed one is tried again."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.3)
+    telemetry = KernelTelemetry()
+    owed = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    other_label = item_label("ws-a", "ITEM-7")
+    other = f"sy-{other_label}-2"
+    release = threading.Event()
+    gone: dict[str, float] = {}
+
+    class Owing(FakeJobs):
+        refuse = False
+        stall = False
+
+        def delete_job(self, name: str) -> None:
+            if name == owed:
+                self.secrets.add(name)  # a launch's retry, right before the Job goes
+                self.refuse = True
+            gone[name] = time.monotonic()
+            super().delete_job(name)
+
+        def delete_secret(self, name: str) -> None:
+            if name == owed and self.stall:
+                release.wait(10)
+            if name == owed and self.refuse:
+                raise JobsError("DELETE secrets answered 500")
+            super().delete_secret(name)
+
+    jobs = Owing()
+    jobs.jobs[owed] = JobStatus(SUCCEEDED)
+    jobs.secrets.add(owed)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    with pytest.raises(JobsError, match="secrets"):
+        counted.delete_earlier(item_label("ws-a", "ITEM-9"), 5)
+    jobs.stall = True
+    jobs.jobs[other] = JobStatus(SUCCEEDED)
+    jobs.secrets.add(other)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            counted.delete_earlier(other_label, 5)
+        assert time.monotonic() - start < 2
+        assert gone[other] - start < 0.2  # not held by the stalled owed delete
+        assert other not in jobs.secrets and other not in jobs.jobs
+    finally:
+        release.set()
+    jobs.stall = jobs.refuse = False
+    counted.delete_earlier(other_label, 5)  # the retry: the owed Secret goes
+    assert not jobs.secrets

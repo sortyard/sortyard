@@ -487,6 +487,18 @@ class KernelTelemetry:
         )
 
 
+class _Deletes:
+    """Secret deletes started side by side: those started, those left to run inline, and how
+    each started one came back, by its deadline."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.back = threading.Condition()
+        self.done: dict[str, Exception | None] = {}
+        self.started: list[str] = []
+        self.inline: list[str] = []
+
+
 class _CountedJobs:
     """The jobs port, counting each Job created and each Job seen to end."""
 
@@ -571,11 +583,13 @@ class _CountedJobs:
         while its Job stood, up to the moment it went, goes then. That read comes after every Job's
         delete, so no secret call (no read at all) holds any Job's delete, and the reads run side
         by side within `READ_SECONDS` (`_delete_put_back`), so none holds another's delete. A
-        secret whose delete then fails is owed, and the next cleanup deletes it with its own
-        first, since its Job, gone, lists it no more; owed in memory only, but every per-job
-        secret names its Job as its owner (`KubeJobs.launch`), so the cluster's garbage collector
-        deletes one whose Job is gone even when this kernel restarts first. No Secret is ever
-        listed: the kernel's Role has no list on secrets. Then the Jobs are read by
+        secret whose delete then fails is owed, and the next cleanup deletes it beside its own
+        work (on threads of its own from its start, waited on only at its end, so a stalled one
+        holds none of that cleanup's deletes), since its Job, gone, lists it no more; owed in
+        memory only, but every per-job secret names its Job as its owner (`KubeJobs.launch`),
+        so the cluster's garbage collector deletes one whose Job is gone even when this kernel
+        restarts first. No Secret is ever listed: the kernel's Role has no list on secrets. Then
+        the Jobs are read by
         at most `_READERS` threads of this cleanup (and `_READERS_ALL` of the process's cleanups at
         once), and each Job is deleted as soon as its own read is back, or when `READ_SECONDS` from
         the start have passed, whichever comes first: a stalled or failed read never keeps a Job (a
@@ -588,7 +602,10 @@ class _CountedJobs:
         revoked: set[str] = set()
         with self._owing:
             owed = [n for n in self._owed if n not in names] if secrets else []
-        for name in [*names, *owed] if secrets else ():
+        # Secrets owed by earlier cleanups (other items' too) are deleted beside this one's work,
+        # each on its own thread, and waited on only at its end: none holds this one's deletes.
+        owing = self._start_deletes(owed)
+        for name in names if secrets else ():
             try:
                 self._inner.delete_secret(name)
                 revoked.add(name)
@@ -674,6 +691,8 @@ class _CountedJobs:
             cut = True
         if secrets:
             first = self._delete_put_back(gone) or first
+        owed_error = self._finish_deletes(owing)  # always: its unthreaded deletes run here
+        first = first or owed_error
         if first is not None:
             raise first
 
@@ -694,15 +713,6 @@ class _CountedJobs:
         back = threading.Condition()
         cut = False
 
-        def deleting(name: str) -> Exception | None:
-            try:
-                self._inner.delete_secret(name)
-                return None
-            except Exception as error:
-                with self._owing:
-                    self._owed.add(name)
-                return error
-
         def checking() -> None:
             try:
                 while True:
@@ -718,7 +728,7 @@ class _CountedJobs:
                     with back:
                         if cut:  # past the deadline: deleted unread already
                             return
-                    outcome = deleting(name) if there else None
+                    outcome = self._delete_owing(name) if there else None
                     with back:
                         done[name] = outcome
                         back.notify_all()
@@ -746,71 +756,85 @@ class _CountedJobs:
             cut = True
             outcomes = dict(done)
         first = next((e for e in outcomes.values() if e is not None), None)
-        # Each read not back in time, or never begun: its Secret deleted unread, side by side.
+        # Each read not back in time, or never begun: its Secret deleted unread, side by side,
+        # whether or not another's delete failed.
         late = [name for name in gone if name not in outcomes]
-        return first or self._delete_side_by_side(late, deleting)
+        return self._delete_side_by_side(late) or first
 
-    def _delete_side_by_side(
-        self, names: list[str], deleting: Callable[[str], Exception | None]
-    ) -> Exception | None:
-        """Run `deleting` for each of `names`, each on a thread of its own (within
-        `_DELETERS_ALL` of the process's), waiting at most `READ_SECONDS` for them all; the first
-        error, if any. A stalled delete holds no other's: one not back in time is owed (the next
-        cleanup, this one's retry, deletes it first) and fails the cleanup so it is retried, while
-        its own delete goes on. One with no thread to run on (none free, or the thread refused) is
-        deleted here, after every other has started, so it holds none of theirs."""
-        done: dict[str, Exception | None] = {}
-        back = threading.Condition()
+    def _delete_owing(self, name: str) -> Exception | None:
+        """Delete the secret `name`; when that fails it is owed (the next cleanup deletes it)."""
+        try:
+            self._inner.delete_secret(name)
+            return None
+        except Exception as error:
+            with self._owing:
+                self._owed.add(name)
+            return error
+
+    def _delete_side_by_side(self, names: list[str]) -> Exception | None:
+        """Delete the secret of each of `names` side by side (`_start_deletes`), waiting at
+        most `READ_SECONDS` for them all; the first error, if any."""
+        return self._finish_deletes(self._start_deletes(names))
+
+    def _start_deletes(self, names: list[str]) -> _Deletes:
+        """Start the delete of the secret of each of `names`, each on a thread of its own
+        (within `_DELETERS_ALL` of the process's), and return at once; `_finish_deletes` waits
+        for them. One with no thread to run on (none free, or the thread refused) is left to
+        `_finish_deletes`, which deletes it there, so here none holds the caller."""
+        deletes = _Deletes(time.monotonic() + READ_SECONDS)
 
         def running(name: str) -> None:
             try:
-                outcome = deleting(name)
-                with back:
-                    done[name] = outcome
+                outcome = self._delete_owing(name)
+                with deletes.back:
+                    deletes.done[name] = outcome
                     if outcome is None:  # owed if it came back late: owed no more
                         with self._owing:
                             self._owed.discard(name)
-                    back.notify_all()
+                    deletes.back.notify_all()
             finally:
                 _DELETER_SLOTS.release()
 
-        started: list[str] = []
-        inline: list[str] = []
         for name in names:
             if not _DELETER_SLOTS.acquire(blocking=False):
-                inline.append(name)
+                deletes.inline.append(name)
                 continue
             try:
                 threading.Thread(
                     target=running, args=(name,), name="secret-delete", daemon=True
                 ).start()
-            except Exception:  # no thread: deleted here, once the others have started
+            except Exception:  # no thread: deleted when finished, once the others have started
                 _DELETER_SLOTS.release()
                 log.warning("no thread to delete the Secret of %s", name, exc_info=True)
-                inline.append(name)
+                deletes.inline.append(name)
                 continue
-            started.append(name)
-        first: Exception | None = None
-        for name in inline:
-            first = first or deleting(name)
-        deadline = time.monotonic() + READ_SECONDS
-        with back:
-            while len(done) < len(started):
-                left = deadline - time.monotonic()
+            deletes.started.append(name)
+        return deletes
+
+    def _finish_deletes(self, deletes: _Deletes) -> Exception | None:
+        """Delete the secrets `_start_deletes` found no thread for, each one (no failure skips
+        a later one), then wait for the started deletes until their deadline; the first error,
+        if any. A stalled delete holds no other's: one not back in time is owed (the next
+        cleanup, this one's retry, deletes it first) and fails the cleanup so it is retried,
+        while its own delete goes on."""
+        errors = [self._delete_owing(name) for name in deletes.inline]
+        with deletes.back:
+            while len(deletes.done) < len(deletes.started):
+                left = deletes.deadline - time.monotonic()
                 if left <= 0:
                     break
-                back.wait(left)
-            outcomes = dict(done)
-            late = [name for name in started if name not in outcomes]
+                deletes.back.wait(left)
+            outcomes = dict(deletes.done)
+            late = [name for name in deletes.started if name not in outcomes]
             with self._owing:  # under `back`: one back from here on is owed no more
                 self._owed.update(late)
-        for name in started:
+        for name in deletes.started:
             if name not in outcomes:  # not back in time: owed to the retry
                 log.warning("the delete of the Secret of %s is not back in time", name)
-                first = first or TimeoutError(f"the delete of the Secret of {name} is not back")
+                errors.append(TimeoutError(f"the delete of the Secret of {name} is not back"))
             else:
-                first = first or outcomes[name]
-        return first
+                errors.append(outcomes[name])
+        return next((e for e in errors if e is not None), None)
 
     def delete(self, name: str) -> None:
         self._delete_read([name])
