@@ -47,10 +47,13 @@ from sortyard.lane.worker import (
     LIMIT_ENV,
     MIN_RUN,
     PUSH_MARGIN,
+    SECRET_FILES_ENV,
+    SECRET_NAMES_ENV,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
     TOKEN_FILE_ENV,
+    WORKER_OUTPUT,
     CredentialPool,
     Launcher,
     Provider,
@@ -553,7 +556,7 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
         w.cluster.finish(job_name(TENANT, "ITEM-1", 6), result("approved"))
         w.cluster.finish(
             job_name(TENANT, "ITEM-2", 6),
-            result("findings", finding="missing-fix-txt", findings=findings),
+            result("findings", finding="missing-fix-txt", findings=findings, redacted=True),
         )
         # Findings with no finding key, and a result so long the kubelet cut it.
         w.cluster.finish(job_name(TENANT, "ITEM-3", 6), result("findings", findings=findings))
@@ -568,8 +571,10 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
             "detail": {
                 "head": HEAD,
                 "finding": "missing-fix-txt",
-                "findings": findings,
+                # each marked as its worker redacted it, so a verify verdict may name its key
+                "findings": [{**found, "redacted": True} for found in findings],
                 "dropped": 0,
+                "verdict": {"verdict": "findings", "findings": findings, "source": WORKER_OUTPUT},
             },
         }
         assert launcher.observe(keyless) is None
@@ -583,6 +588,142 @@ def test_a_finished_review_is_observed_as_approved_or_as_findings_with_a_finding
     assert outcome_of("reviewing", result("findings", finding="k"), 0.0) is None
     assert outcome_of("reviewing", '{"outcome":"approved"}', 0.0) is None
     assert outcome_of("reviewing", result("built"), 0.0) is None
+
+
+def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach_the_reviewing_stays_outcome_detail_bounded() -> (  # noqa: E501
+    None
+):
+    """The review's verdict reaches the reviewing stay's outcome detail as `verdict`
+    (SY-REVIEW-VERDICT-RECORDED): {verdict, checked, evidence} for an approve, {verdict,
+    findings} for findings, marked as worker output, each string cut to 2000 characters and
+    each list to 50 entries. The kernel keeps it on the reviewing stay as that stay closes."""
+    approve = result("approved", checked=["no injection"], evidence=["pytest: ok"], redacted=True)
+    assert outcome_of("reviewing", approve, 0.0) == {
+        "outcome": "approved",
+        "detail": {
+            "head": HEAD,
+            "verdict": {
+                "verdict": "approve",
+                "checked": ["no injection"],
+                "evidence": ["pytest: ok"],
+                "source": WORKER_OUTPUT,
+            },
+        },
+    }
+    huge = result(
+        "approved", checked=["c" * 5000] * 80, evidence=["e" * 9000], dropped=3, redacted=True
+    )
+    said = outcome_of("reviewing", huge, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert len(said["checked"]) == 50 and {len(entry) for entry in said["checked"]} == {2000}
+    assert [len(entry) for entry in said["evidence"]] == [2000]
+    # What is not kept whole is said: entries past 50 join the worker's dropped count, and each
+    # entry cut to 2 000 characters is counted cut, so no shortened entry or list looks whole.
+    assert said["dropped"] == 3 + 30 and said["cut"] == 51
+    whole = result("approved", checked=["c"] * 55, evidence=["e" * 1200], redacted=True)
+    said = outcome_of("reviewing", whole, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert said["dropped"] == 5 and "cut" not in said and said["evidence"] == ["e" * 1200]
+    findings = [{"key": "k" * 3000, "text": "t" * 3000, "kind": "security"}] * 60
+    found = outcome_of(
+        "reviewing", result("findings", finding="k", findings=findings, redacted=True), 0.0
+    )
+    assert found is not None
+    kept = found["detail"]["verdict"]
+    assert kept["verdict"] == "findings" and kept["source"] == WORKER_OUTPUT
+    assert len(kept["findings"]) == 50
+    assert kept["findings"][0] == {"key": "k" * 2000, "text": "t" * 2000, "kind": "security"}
+    # No NUL reaches the detail: PostgreSQL's JSONB could not record the transition.
+    nul = result("approved", checked=["a\u0000b"], evidence=[{"x\u0000": "y\u0000"}], redacted=True)
+    held = outcome_of("reviewing", nul, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert held["checked"] == ["ab"] and held["evidence"] == [{"x": "y"}]
+    # A credential the worker was not named (one the agent came by as it ran) is masked too.
+    leaked = "ghp_" + "a" * 36
+    shown = result("approved", checked=[f"token={leaked}"], evidence=[leaked], redacted=True)
+    masked = outcome_of("reviewing", shown, 0.0)["detail"]["verdict"]  # type: ignore[index]
+    assert leaked not in json.dumps(masked) and masked["evidence"] == ["***"]
+    # A result without the mark that its worker redacted the answer (a lane pinned to a worker
+    # image from before redaction) has its outcome observed, but no verdict kept: it could
+    # show a lane secret or a model credential through the API.
+    for legacy in (
+        result("approved", checked=["no injection"], evidence=["pytest: ok"]),
+        result("findings", finding="k", findings=[{"key": "k", "text": "t"}]),
+        result("findings", finding="k", findings=[{"key": "k", "text": "t"}], redacted="yes"),
+    ):
+        observed = outcome_of("reviewing", legacy, 0.0)
+        assert observed is not None and "verdict" not in observed["detail"]
+    # An unmarked full review's findings (a lane pinned to an older image) are kept as it
+    # reported them, as before verdicts were kept: its fixer is briefed with them and its record
+    # stays whole, so a kernel-only upgrade leaves its review/fix cycle working. No verdict.
+    leaky = [
+        {"key": "sqli", "kind": "security", "text": "raw SQL in query()"},
+        {"key": "nit", "text": "a typo"},
+    ]
+    older = outcome_of("reviewing", result("findings", finding="sqli", findings=leaky), 0.0)
+    assert older is not None and older["outcome"] == "findings"
+    kept = older["detail"]
+    assert kept["finding"] == "sqli" and kept["dropped"] == 0 and "verdict" not in kept
+    assert kept["findings"] == [{**f, "redacted": False} for f in leaky]
+    # A verify round's report carries no verdict of its own: its findings are judged there.
+    report = result("approved", fixed="1", new=[], noticed_dropped=0)
+    verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
+    assert "verdict" not in outcome_of("reviewing", report, 0.0, verifying)["detail"]  # type: ignore[index]
+    # A marked verify round's verdict keeps its decision on each recorded finding and how many
+    # findings it noticed but could not carry, as the stay's verdict says them.
+    marked = result(
+        "findings", fixed="10", new=[], noticed_dropped=2, evidence=["ran"], redacted=True
+    )
+    recorded = {
+        "head": HEAD,
+        "recorded": [{"key": "k1", "redacted": True}, {"key": "k2", "redacted": True}],
+    }
+    kept = outcome_of("reviewing", marked, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["fixed"] == "10" and kept["noticed_dropped"] == 2
+    # Each decision names the recorded finding it answers, in their order, so the verdict says
+    # which finding was fixed wherever it is read; a key the bits leave out is not fixed.
+    assert kept["decisions"] == [{"key": "k1", "fixed": "1"}, {"key": "k2", "fixed": "0"}]
+    short = result("findings", fixed="1", new=[], evidence=["ran"], redacted=True)
+    kept = outcome_of("reviewing", short, 0.0, recorded)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["decisions"] == [{"key": "k1", "fixed": "1"}, {"key": "k2", "fixed": "0"}]
+    # A recorded finding an older image gave (its result not marked redacted) holds the agent's
+    # unredacted key: the verdict answers it without naming it.
+    older = {"head": HEAD, "recorded": [{"key": "k1", "redacted": True}, {"key": "sk-leak"}]}
+    kept = outcome_of("reviewing", marked, 0.0, older)["detail"]["verdict"]  # type: ignore[index]
+    assert kept["decisions"] == [
+        {"key": "k1", "fixed": "1"},
+        {"key": "withheld (its worker redacted nothing)", "fixed": "0"},
+    ]
+    # The mark is the worker's, set on each finding as its result was marked: one an agent wrote
+    # into an unmarked result is not kept, and a marked result's findings carry it.
+    forged = [{"key": "k", "kind": "security", "text": "t", "redacted": True}]
+    unmarked = result("findings", finding="k", findings=forged)
+    found = outcome_of("reviewing", unmarked, 0.0)["detail"]["findings"]  # type: ignore[index]
+    assert [f["redacted"] for f in found] == [False]
+    told = result("findings", fixed="", new=forged, evidence=["ran"])
+    fresh = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]["new"]  # type: ignore[index]
+    assert [(f["key"], f["kind"], f["redacted"]) for f in fresh] == [("k", "security", False)]
+    # An older verify worker's new findings are kept as it reported them, its dropped count too.
+    told = result("findings", fixed="", new=leaky, dropped=20, evidence=["ran"])
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
+    assert seen["dropped"] == 20 and [f["key"] for f in seen["new"]] == ["sqli", "nit"]
+    # An older verify worker that found nothing new reports nothing withheld: no notice is made.
+    told = result("approved", fixed="1", new=[], dropped=0, noticed_dropped=0)
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": [{"key": "k1"}]})
+    assert seen is not None and seen["detail"]["new"] == [] and seen["detail"]["dropped"] == 0
+    # Findings the worker already withheld (its inventory not whole) are counted once, as it did,
+    # its second summary keyed as it numbers it.
+    said = [
+        {"key": "withheld", "text": "2 finding(s) withheld", "kind": "security"},
+        {"key": "withheld-2", "text": "1 finding(s) withheld"},
+    ]
+    once = result("findings", finding="withheld", findings=said, dropped=3)
+    kept = outcome_of("reviewing", once, 0.0)["detail"]  # type: ignore[index]
+    assert kept["dropped"] == 3 and [f["text"] for f in kept["findings"]] == [
+        f["text"] for f in said
+    ]
+    told = result("findings", fixed="", new=said, dropped=2, evidence=["ran"], noticed_dropped=0)
+    seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
+    assert seen["dropped"] == 2 and [f["text"] for f in seen["new"]] == [f["text"] for f in said]
+    sealed = result("findings", finding="k", findings=forged[:1], redacted=True)
+    assert outcome_of("reviewing", sealed, 0.0)["detail"]["findings"][0]["redacted"] is True  # type: ignore[index]
 
 
 def test_a_job_whose_model_account_is_out_of_capacity_is_a_wait_on_model_capacity_until_its_reset() -> (  # noqa: E501
@@ -801,7 +942,10 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
                         ),
                         f"idle in {state}",
                     )
-                    stay = {key: events[-1][key] for key in ("tenant", "item", "state", "dispatch")}
+                    stay = {
+                        key: events[-1][key]
+                        for key in ("tenant", "item", "state", "dispatch", "detail")
+                    }
                     assert launcher.observe(stay) is None  # the Job is running
                     # What the cluster would do: start the pod with its brief and its token,
                     # and keep the container's termination message.
@@ -863,6 +1007,19 @@ def test_an_item_goes_from_building_to_merged_on_real_jobs_with_one_fix_round(
             "new": [],
             "dropped": None,
             "noticed_dropped": 0,
+            # Its verdict too: what the verify round ran, kept on the reviewing stay.
+            "verdict": {
+                "verdict": "verify",
+                "evidence": ["ls: fix.txt"],
+                "findings": [],
+                "fixed": "11",
+                # each beside the recorded finding it answers, in the full review's order
+                "decisions": [
+                    {"key": found["key"], "fixed": "1"}
+                    for found in reported[1]["detail"]["findings"]
+                ],
+                "source": "worker-output",
+            },
         }
         assert reported[3]["detail"] == verified
         told = json.loads((tmp_path / "review.json").read_text())["stdin"]
@@ -1109,6 +1266,27 @@ def test_a_first_review_gets_the_full_brief_and_a_later_one_the_verify_brief_of_
     assert "review-steering" in verify["text"]  # the change is data in a verify round too
 
 
+def test_an_older_images_recorded_finding_reaches_the_verify_brief_credentials_masked() -> None:
+    """A recorded finding an older image gave (not marked redacted) is kept as it wrote it, so
+    the verify brief masks credential-shaped text in it before the verifier, whose worker redacts
+    only its own Job's credentials, could quote it; its key, which `fixed` answers, stays, and a
+    redacting worker's finding is shown as it is."""
+    token = "ghp_" + "a" * 36
+    recorded = [
+        {"key": "leak", "text": f"the log prints {token}", "redacted": False},
+        {"key": "k2", "text": "t2", "redacted": True},
+    ]
+    with world() as w:
+        w.repositories["ITEM-1"] = "walwarden/app"
+        detail = {"head": HEAD, "checks": ["test"], "pull": 7, "recorded": recorded}
+        w.launcher().launch(call("ITEM-1", "reviewing", 1, detail=detail))
+        made = w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 1))["data"][BRIEF_KEY]
+        brief_made = json.loads(made)
+    assert token not in made and "the log prints ***" in brief_made["text"]
+    assert brief_made["recorded"] == ["leak", "k2"]
+    assert '"text": "t2"' in brief_made["text"]
+
+
 def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> None:
     """With the stay's detail, a version 4 review's result counts only for the head the stay
     was pinned to, and as a verify report exactly when the stay is a verify round: a legacy
@@ -1120,7 +1298,13 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     full = {"head": HEAD, "recorded": None}
     assert outcome_of("reviewing", report, 0.0, verifying) == {
         "outcome": "approved",
-        "detail": {"head": HEAD, "fixed": "10", "new": new, "dropped": None, "noticed_dropped": 1},
+        "detail": {
+            "head": HEAD,
+            "fixed": "10",
+            "new": [{"key": "edge", "text": "an edge", "redacted": False}],  # as it said them
+            "dropped": None,
+            "noticed_dropped": 1,
+        },
     }
     legacy = result("approved")
     assert outcome_of("reviewing", legacy, 0.0, verifying) is None
@@ -1138,8 +1322,22 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
     }
     capacity = outcome_of("reviewing", result("capacity", reset=None), 0.0, verifying)
     assert capacity is not None and capacity["outcome"] == "capacity"
-    dropped = result("findings", finding="k", findings=[{"key": "k", "text": "t"}], dropped=4)
+    one = [{"key": "k", "text": "t"}]
+    dropped = result("findings", finding="k", findings=one, dropped=4, redacted=True)
     assert outcome_of("reviewing", dropped, 0.0, full)["detail"]["dropped"] == 4  # type: ignore[index]
+    # A redacted verify report's evidence and new findings are its verdict, kept on the stay
+    # (bounded and masked as a full review's); one not marked redacted carries none.
+    long = ["x" * 3000] * 60
+    said = result("approved", fixed="1", new=new, noticed_dropped=0, evidence=long, redacted=True)
+    verdict = outcome_of("reviewing", said, 0.0, verifying)["detail"]["verdict"]  # type: ignore[index]
+    assert (verdict["verdict"], verdict["findings"], verdict["source"]) == (
+        "verify",
+        new,
+        "worker-output",
+    )
+    assert len(verdict["evidence"]) == 50 and len(verdict["evidence"][0]) == 2000
+    plain = result("approved", fixed="1", new=new, noticed_dropped=0, evidence=["ran"])
+    assert "verdict" not in outcome_of("reviewing", plain, 0.0, verifying)["detail"]  # type: ignore[index]
 
 
 TEMPLATES = {
@@ -1966,3 +2164,47 @@ def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
         brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
         assert brief["history"] == history
         assert "earlier build and fix rounds" in brief["text"]
+
+
+def test_the_agent_container_is_told_which_of_its_variables_and_files_are_secrets() -> None:
+    """The agent container names every secret it holds, by variable (lane secrets and a stored
+    credential set as one) and by file (a stored credential mounted), so its entry point
+    redacts their values from a review's answer (SY-REVIEW-VERDICT-RECORDED); the values
+    themselves are only ever referenced, and the other containers are told nothing."""
+    lane = replace(LANE, secrets=("DEPLOY_TOKEN",))
+    config = WorkerConfig(agents=AGENTS)
+    key = {"slot": "byos/claude/default", "secret": "s", "key": "k", "file": "creds.json"}
+    for credential, names, files in (
+        (
+            {**key, "path": "/home/agent/.claude/creds.json"},
+            "DEPLOY_TOKEN",
+            '["/home/agent/.claude/creds.json"]',
+        ),
+        (
+            {**key, "path": "/home/agent/a:b/creds.json"},
+            "DEPLOY_TOKEN",
+            '["/home/agent/a:b/creds.json"]',
+        ),
+        (
+            {**key, "file": "CLAUDE_CODE_OAUTH_TOKEN", "path": ""},
+            "DEPLOY_TOKEN,CLAUDE_CODE_OAUTH_TOKEN",
+            "[]",
+        ),
+    ):
+        chosen = {"agent": ["claude"], "secrets": [], "credential": credential}
+        pod = manifest("j", lane, config, 60, chosen=chosen)["spec"]["template"]["spec"]
+        containers = {c["name"]: c for c in [*pod["initContainers"], *pod["containers"]]}
+        told = {e["name"]: e.get("value") for e in containers["agent"]["env"]}
+        assert (told[SECRET_NAMES_ENV], told[SECRET_FILES_ENV]) == (names, files)
+        for other in ("clone", "push"):
+            assert SECRET_NAMES_ENV not in {e["name"] for e in containers[other]["env"]}
+
+
+def test_a_lone_surrogate_in_the_verdict_is_kept_as_a_replacement_character() -> None:
+    """A lone surrogate (escaped JSON can give one) is no UTF-8, so the item could not record
+    the transition carrying it: the verdict's entries keep U+FFFD in its place."""
+    from sortyard.lane.worker import _bounded
+
+    kept = _bounded(["a\ud800b", {"key": "k\udfff", "text": "t"}])
+    assert kept == ["a�b", {"key": "k�", "text": "t"}]
+    json.dumps(kept, ensure_ascii=False).encode()

@@ -280,6 +280,15 @@
    }
   },
   {
+   "valid": false,
+   "component": {
+    "id": "k",
+    "component": "Link",
+    "label": "x",
+    "route": "/overview/{id}"
+   }
+  },
+  {
    "valid": true,
    "component": {
     "id": "k",
@@ -708,12 +717,129 @@
    }
   },
   {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": [
+       "facts",
+       "verdict"
+      ]
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": true,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": []
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
    "valid": false,
    "component": {
-    "id": "k",
-    "component": "Link",
-    "label": "x",
-    "route": "/overview/{id}"
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": [
+       "facts",
+       ""
+      ]
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": [
+       "__proto__"
+      ]
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": "facts"
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
+   }
+  },
+  {
+   "valid": false,
+   "component": {
+    "id": "t",
+    "component": "Table",
+    "columns": [
+     {
+      "key": "verdict",
+      "header": "Verdict",
+      "kind": "text",
+      "within": [
+       "a",
+       "a",
+       "a",
+       "a",
+       "a",
+       "a",
+       "a",
+       "a",
+       "a"
+      ]
+     }
+    ],
+    "rows": {
+     "@path": "/rows"
+    }
    }
   },
   {

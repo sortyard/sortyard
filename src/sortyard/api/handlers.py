@@ -32,7 +32,8 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger
 from sortyard.kernel.capabilities import Lane
-from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.kernel.item import INPUT_SIGNAL, REVIEWING, VERDICTS, workflow_id
+from sortyard.lane.mask import masked
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -1286,7 +1287,51 @@ def load_item(req: Request) -> str:
 @handles("getItemTimeline")
 def get_item_timeline(req: Request) -> Reply:
     item_id = load_item(req)
-    return Reply(200, {"items": ledger.timeline(req.conn, req.workspace_id, item_id) or []})
+    events = ledger.timeline(req.conn, req.workspace_id, item_id) or []
+    return Reply(200, {"items": [_event_shown(event) for event in events]})
+
+
+def _event_shown(event: Any) -> Any:
+    """An item Event with the review verdict in its facts as `_verdict_shown` gives it."""
+    facts = event.get("facts") if isinstance(event, dict) else None
+    if not isinstance(facts, dict) or "verdict" not in facts:
+        return event
+    return {**event, "facts": {**facts, "verdict": _verdict_shown(facts["verdict"])}}
+
+
+def _verdict_shown(verdict: Any) -> Any:
+    """A review verdict (sortyard.lane.worker.review_verdict) as getItem and getItemTimeline
+    return it: the reviewer wrote it after running the branch's code, and its worker redacts only
+    the secrets it was named, so credential-shaped text in it is masked. It is what the chain view
+    shows of a review (SY-REVIEW-VERDICT-RECORDED), so unlike a stay's detail (`_ITEM_RUNS`) its
+    findings keep their `key`, `kind` and `text` as written (masked, but not judged as check names
+    by `_named`), as its approve keeps its evidence; anything else the reviewer wrote into a
+    finding is left out."""
+    if verdict is None:
+        return None
+    if not isinstance(verdict, dict):
+        return _masked(_named(_shown(verdict)))
+    shown = _named(_shown({key: inner for key, inner in verdict.items() if key != "findings"}))
+    if "findings" in verdict:
+        # a finding's text is the reviewer's prose, not a check name: `_named` would replace one
+        # that begins `checks failed: ` (SY-REVIEW-VERDICT-RECORDED)
+        shown["findings"] = _verdict_findings(verdict["findings"])
+    return _masked(shown)
+
+
+def _verdict_findings(value: Any) -> list[dict[str, str]]:
+    """A verdict's findings as `_verdict_shown` returns them: each one's `key`, `kind` and `text`
+    where they are strings (the item keeps them so, `sortyard.lane.worker.review_verdict`)."""
+    if not isinstance(value, list):
+        return []
+    return [
+        {part: found[part] for part in VERDICT_FINDING if isinstance(found.get(part), str)}
+        for found in value
+        if isinstance(found, dict)
+    ]
+
+
+VERDICT_FINDING = ("key", "kind", "text")  # what a verdict's finding shows
 
 
 # Every stay of an item (sortyard.item_run). `detail` is what the lane runtime recorded on the
@@ -1305,41 +1350,7 @@ _ITEM_RUNS = (
 
 
 MASK = "***"
-# Credential-shaped text a check can print: provider tokens by their prefixes, PEM private keys,
-# `Authorization: <scheme> <value>`, and `<name naming a credential>=<value>` / `: <value>`.
-# A detail holds whole job logs, so each pattern runs in time linear in the text: a scan over a
-# run of name or token characters starts only where the run starts (the lookbehinds) and does not
-# give back what it consumed (`++`, `{n,}+`), so no run is rescanned from each character in it.
-_CREDENTIAL_TEXT = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}+|github_pat_[A-Za-z0-9_]{20,}+|glpat-[A-Za-z0-9_-]{20,}+"
-    r"|sk-[A-Za-z0-9_-]{20,}+|xox[abposr]-[A-Za-z0-9-]{10,}+|(?:AKIA|ASIA)[A-Z0-9]{16})"
-    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
-)
-_CREDENTIAL_PAIR = re.compile(
-    r"(?i)(\bauthorization\b[\"']?\s*+[:=]\s*+[\"']?(?:(?:bearer|basic|token)\s+)?"
-    r"|\b(?:bearer|basic)\s++(?=[A-Za-z0-9._~+/-]{8})"
-    r"|(?<![A-Za-z0-9_.-])(?=[A-Za-z0-9_.-]*?(?:token|secret|password|passwd|credential|api[_-]?key))"
-    r"[A-Za-z0-9_.-]++[\"']?\s*+[:=]\s*+[\"']?)"
-    r"(?!\*\*\*)([^\s\"',;&]++)"
-)
-# A key naming a credential: its value is masked whatever it is.
-_CREDENTIAL_KEY = re.compile(r"token|secret|password|credential|api[_-]?key|bearer", re.I)
-
-
-def _masked(value: Any) -> Any:
-    """`value` (a stored detail) with every credential-shaped string in it replaced by MASK."""
-    if isinstance(value, str):
-        return _CREDENTIAL_PAIR.sub(lambda m: m.group(1) + MASK, _CREDENTIAL_TEXT.sub(MASK, value))
-    if isinstance(value, dict):
-        return {
-            key: MASK if _CREDENTIAL_KEY.search(str(key)) and value[key] else _masked(value[key])
-            for key in value
-        }
-    if isinstance(value, list):
-        return [_masked(inner) for inner in value]
-    return value
+_masked = masked  # sortyard.lane.mask: credential-shaped text, as worker output keeps it
 
 
 # Keys under which a detail holds text a check or probe printed, prose a worker wrote (a
@@ -1462,17 +1473,51 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(row["detail"] or {}))),
+            "detail": _masked(_named(_shown(_unreviewed(row["detail"] or {})))),
         }
         for row in rows
     ]
     return Reply(200, {"items": runs})
 
 
+# What a reviewer wrote of what it looked at: an approve's `checked` and a review's `evidence`
+# (a verify report's too, wherever its detail holds it), and the review verdict that carries
+# them. getItem and getItemTimeline return the verdict as the chain view shows it
+# (`_verdict_shown`); a stay's detail in listItemRuns withholds it, as it does a worker's prose.
+REVIEWED = frozenset({"checked", "evidence"})
+
+
+def _unreviewed(value: Any) -> Any:
+    """`value` (a stored detail) without `REVIEWED` and an object `verdict`, at any depth."""
+    if isinstance(value, dict):
+        return {
+            key: _unreviewed(inner)
+            for key, inner in value.items()
+            if key not in REVIEWED and not (key == "verdict" and isinstance(inner, dict))
+        }
+    if isinstance(value, list):
+        return [_unreviewed(inner) for inner in value]
+    return value
+
+
 _ITEM = (
     "SELECT i.id, i.project_id, i.milestone_id, i.title, i.risk_tier, s.lane, s.repository,"
     "       s.base, s.needs, s.spec, i.state, i.state_kind, i.owner, i.limit_text AS limit,"
     "       i.reason, i.entered_at, r.detail,"
+    # The verdict of the item's last closed review, kept on that reviewing stay's run: the last
+    # reviewing stay left with a verdict outcome (the Event of the run it went on to says which),
+    # whether or not its verdict was kept. One withheld (from a worker that redacts nothing)
+    # leaves none, so an earlier review's verdict is never shown as the latest.
+    "       (SELECT CASE WHEN jsonb_typeof(v.detail -> 'verdict') = 'object'"
+    "                    THEN v.detail -> 'verdict' END"
+    "          FROM sortyard.item_run AS v"
+    "          JOIN sortyard.item_run AS n ON (n.workspace_id, n.item_id, n.sequence)"
+    "            = (v.workspace_id, v.item_id, v.sequence + 1)"
+    "          JOIN sortyard.event AS e ON e.id = n.event_id"
+    "         WHERE (v.workspace_id, v.item_id) = (i.workspace_id, i.id)"
+    f"          AND v.state = '{REVIEWING}' AND n.from_state = '{REVIEWING}'"
+    f"          AND e.doc -> 'facts' ->> 'outcome' IN {tuple(VERDICTS)!r}"
+    "         ORDER BY v.sequence DESC LIMIT 1) AS review_verdict,"
     "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
     "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1) AS blocked_by,"
     "       ARRAY(SELECT l.item_id FROM sortyard.item_link AS l"
@@ -1649,6 +1694,7 @@ def get_item(req: Request) -> Reply:
             **found,
             "entered_at": entered.isoformat() if entered else None,
             "detail": found["detail"] or {},
+            "review_verdict": _verdict_shown(found["review_verdict"]),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

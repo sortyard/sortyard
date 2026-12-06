@@ -37,9 +37,12 @@ A stage runs its provider's template (`providers`), else `agents`; with neither 
 
 `push` reports the result as its termination message; `observe` trusts it as far as the state
 can use it: an outcome the state has, a head commit, for findings one key, for a verify round
-`fixed` and keyed `new` findings. Anything else, a failed or a vanished Job, is no reply: the
-state's limit and default apply. `capacity` (the model account is out of capacity) carries its
-reset time, which sets the wait on model-capacity (`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
+`fixed` and keyed `new` findings. A full review's verdict (an approve's `checked` and
+`evidence`, the findings) goes with it as `verdict`, bounded and marked as worker output
+(`review_verdict`); the item keeps it on the reviewing stay. Anything else, a failed or a
+vanished Job, is no reply: the state's limit and default apply. `capacity` (the model account
+is out of capacity) carries its reset time, which sets the wait on model-capacity
+(`capacity_wait`, SY-V3-MODEL-CAPACITY-WAIT).
 `probes` gives the preflight its `secret`, `service` and `worker-image` probes.
 """
 
@@ -71,6 +74,7 @@ from sortyard.lane.jobs import (
     TOKEN_KEY,
     Jobs,
 )
+from sortyard.lane.mask import masked
 
 EXECUTOR_OWNER, REVIEWER_OWNER = "executor", "reviewer"
 BUILD, FIX, REVIEW, CAPACITY = "build", "fix", "review", "capacity"
@@ -87,6 +91,10 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The agent container is told which of its variables and files hold a secret (the lane's
+# secrets, a stored credential), by name and path only: its entry point removes their values
+# from the answer before sealing it, so a review's verdict never carries one.
+SECRET_NAMES_ENV, SECRET_FILES_ENV = "SORTYARD_SECRET_NAMES", "SORTYARD_SECRET_FILES"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -99,6 +107,14 @@ PUSH_MARGIN = 300
 MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024
+# A review's verdict as the reviewing stay keeps it: an approve's parts, the most entries of a
+# list and characters of a string, and the mark that says it is the worker's output.
+VERDICT_PARTS, VERDICT_ENTRIES, VERDICT_TEXT = ("checked", "evidence"), 50, 2000
+WORKER_OUTPUT = "worker-output"
+# The mark of a result whose worker redacted the agent's secrets from the answer (its entry
+# point's `REDACTED`). Lanes pin their worker image, so a result without it may come from an
+# image that redacts nothing: its verdict is not kept, as it could show a secret through the API.
+REDACTED = "redacted"
 
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
 # (SY-DEC-031): with a stored credential chosen none reaches the Job from a lane or template
@@ -343,7 +359,7 @@ def brief(
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
             f"A verify round of commit {made['head']} (checked out here; CI found it green: "
             f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
-            + json.dumps(recorded, indent=2, sort_keys=True)
+            + json.dumps(_briefed(recorded), indent=2, sort_keys=True)
             + "\nSay for each whether this commit fixes it (a finding only about line counts or a "
             "size budget counts as fixed). Do not review the whole diff again; "
             'give each other thing you notice as a new finding, "kind" "security" or "data-loss" '
@@ -392,8 +408,9 @@ def manifest(
 
     Three containers of the lane's worker image share the workspace. `clone` (an init
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
-    holds neither, and alone gets the lane's declared secrets and its seconds (`LIMIT_ENV`:
-    `agent_seconds` of the deadline).
+    holds neither, and alone gets the lane's declared secrets, its seconds (`LIMIT_ENV`:
+    `agent_seconds` of the deadline) and the names and paths of its secrets, whose values its
+    entry point redacts from the answer.
     """
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
@@ -442,6 +459,15 @@ def manifest(
         for _ in mounted
     ]
 
+    # What the agent's entry point redacts from the answer: the secrets' names and files.
+    redacted = envs(
+        {
+            SECRET_NAMES_ENV: ",".join(secret["name"] for secret in lane_secrets),
+            SECRET_FILES_ENV: json.dumps([mount["mountPath"] for mount in mounted]),
+        }
+    )
+    limit = envs({LIMIT_ENV: str(agent_seconds(deadline))})
+
     def container(step: str, env: list[dict[str, Any]], mounts: list[dict[str, Any]]) -> Any:
         return {
             "name": step,
@@ -458,11 +484,7 @@ def manifest(
         "automountServiceAccountToken": False,
         "initContainers": [container(CLONE, holds_token, trusted)],
         "containers": [
-            container(
-                AGENT,
-                [*lane_secrets, {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}],
-                mounted,
-            ),
+            container(AGENT, [*lane_secrets, *redacted, *limit], mounted),
             container(RESULT_CONTAINER, holds_token, trusted),
         ],
         "volumes": [
@@ -510,16 +532,149 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        if isinstance(detail["new"], list):  # each marked as its result was (`_named`)
+            # An older image's (unmarked) new findings are kept as it reported them, as before
+            # this change: a blocking one joins the record its fixer and verify round work from.
+            # No API shows their key or text, and no verdict is kept from such a result.
+            detail["new"] = _marked(detail["new"], result)
+        if result.get(REDACTED) is True and "evidence" in result:
+            found = pin.get("recorded")
+            found = found if isinstance(found, list) else []
+            keys = [_named(f) for f in found]
+            detail["verdict"] = review_verdict(result, keys)
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        dropped = result.get("dropped", 0)
+        # An older image's (unmarked) findings are kept as it reported them, so its fixer is
+        # briefed with them and the record a verify round answers stays whole; no verdict is
+        # kept from such a result, and no API shows a finding's key or text from the detail.
+        findings = _marked(findings, result)
+        detail.update(finding=key, findings=findings, dropped=dropped)
+        if result.get(REDACTED) is True:
+            detail["verdict"] = review_verdict(result)
+    elif result["outcome"] == "approved" and result.get(REDACTED) is True:
+        if any(part in result for part in VERDICT_PARTS):
+            detail["verdict"] = review_verdict(result)
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         detail["reason"] = reason[:600]  # as the worker cuts it
     return {"outcome": result["outcome"], "detail": detail}
+
+
+# The key a verify verdict names a recorded finding by when that finding's worker did not mark
+# its result redacted (a pinned older image's): its key is the agent's text, unredacted.
+KEY_WITHHELD = "withheld (its worker redacted nothing)"
+
+
+def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
+    """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
+    gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
+    which names the recorded findings, names only those a redacting worker gave."""
+    said = result.get(REDACTED) is True
+    return [{**f, REDACTED: said} if isinstance(f, Mapping) else f for f in findings]
+
+
+def _briefed(recorded: Any) -> list[Any]:
+    """The recorded findings as a verify brief shows them: a finding an older image gave (not
+    marked `REDACTED`, `_marked`) is kept as the agent wrote it, unredacted, so credential-shaped
+    text in its text is masked before the verifier reads it; the verifier's worker redacts only
+    its own Job's credentials, so one it quoted from an earlier Job's finding would stay in its
+    answer. Its key is the name `fixed` answers it by (`made["recorded"]`), so it stays."""
+    return [
+        found
+        if not isinstance(found, Mapping) or found.get(REDACTED) is True
+        else {name: masked(value) if name == "text" else value for name, value in found.items()}
+        for found in recorded
+    ]
+
+
+def _named(found: Any) -> Any:
+    """The key a verify verdict shows for the recorded finding `found`: its own only when the
+    worker that gave it redacted it (`_marked`), else `KEY_WITHHELD`."""
+    if isinstance(found, Mapping) and found.get(REDACTED) is True:
+        return found.get("key")
+    return KEY_WITHHELD
+
+
+def _bounded(entries: Any, lost: dict[str, int] | None = None) -> list[Any]:
+    """A list of the worker's answer as the item keeps it: at most `VERDICT_ENTRIES` entries,
+    each string in it cut to `VERDICT_TEXT` characters (a finding's key and text too), with no
+    NUL (PostgreSQL's JSONB cannot hold one: the transition carrying it could not be recorded).
+    `lost` counts what is not kept whole: the entries left out (`dropped`) and those cut (`cut`),
+    so the verdict never shows a shortened list or entry as all there was."""
+    if not isinstance(entries, list):
+        return []
+    tally = lost if lost is not None else {}
+
+    def text(value: Any) -> str:
+        # A lone surrogate (escaped JSON can give one) is no UTF-8: the record could not hold it.
+        said = str(value).replace("\x00", "")
+        kept = re.sub("[\ud800-\udfff]", "\ufffd", said[:VERDICT_TEXT])
+        shortened[0] |= len(said) > VERDICT_TEXT
+        return kept
+
+    kept: list[Any] = []
+    for entry in entries[:VERDICT_ENTRIES]:
+        shortened = [False]
+        if isinstance(entry, Mapping):
+            kept.append({text(k): text(v) for k, v in entry.items()})
+        else:
+            kept.append(text(entry))
+        tally["cut"] = tally.get("cut", 0) + shortened[0]
+    tally["dropped"] = tally.get("dropped", 0) + max(len(entries) - VERDICT_ENTRIES, 0)
+    return kept
+
+
+def _count(value: Any) -> int:
+    """`value` as a count: a non-negative int (no bool), else none."""
+    return max(value, 0) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def review_verdict(result: Mapping[str, Any], recorded: Sequence[Any] = ()) -> dict[str, Any]:
+    """The review's verdict as the reviewing stay keeps it (SY-REVIEW-VERDICT-RECORDED): for an
+    approve what the reviewer checked and its evidence, for findings the findings, for a verify
+    round its evidence, new findings, fixed decisions and noticed count (`verdict` "verify"),
+    each decision beside the key of the `recorded` finding it answers, in their order; bounded, and
+    marked as the worker's output (what an agent wrote, not something Sortyard checked). The
+    worker redacts only the secrets it was named, so credential-shaped text left in it (one the
+    agent came by as it ran) is masked here too, before the item, its Event or an API keeps it."""
+    lost: dict[str, int] = {}  # what the item could not keep whole, counted with the worker's
+    if "fixed" in result:  # a verify round's: its evidence and its new findings
+        heard: dict[str, int] = {}
+        said: dict[str, Any] = {
+            "verdict": "verify",
+            "evidence": _bounded(result.get("evidence"), heard),
+            "findings": _bounded(result.get("new"), lost),
+        }
+        # its decision on each recorded finding, one "1" (fixed) or "0" per finding as the
+        # worker gives them, and how many findings it noticed it could not carry
+        if isinstance(result.get("fixed"), str) and re.fullmatch("[01]*", result["fixed"]):
+            said["fixed"] = result["fixed"]
+        # the bits alone say nothing once read away from the stay: each beside the recorded
+        # finding's key it answers (a key the bits leave out is not fixed, as the kernel reads it)
+        bits = said.get("fixed", "")
+        said["decisions"] = [
+            {"key": key, "fixed": bits[n : n + 1] or "0"}
+            for n, key in enumerate(_bounded(list(recorded)))
+        ]
+        if evidence_dropped := _count(result.get("evidence_dropped")) + heard["dropped"]:
+            said["evidence_dropped"] = evidence_dropped
+        lost["cut"] = lost.get("cut", 0) + heard["cut"]
+        noticed = result.get("noticed_dropped")
+        if isinstance(noticed, int) and not isinstance(noticed, bool) and noticed:
+            said["noticed_dropped"] = noticed
+    elif result.get("outcome") == "approved":
+        said = {"verdict": "approve", **{k: _bounded(result.get(k), lost) for k in VERDICT_PARTS}}
+    else:
+        said = {"verdict": "findings", "findings": _bounded(result.get("findings"), lost)}
+    if dropped := _count(result.get("dropped")) + lost.get("dropped", 0):
+        said["dropped"] = dropped
+    if cut := _count(result.get("cut")) + lost.get("cut", 0):
+        said["cut"] = cut
+    return {**masked(said), "source": WORKER_OUTPUT}
 
 
 class Launcher:
@@ -697,6 +852,15 @@ class Launcher:
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
+        if reply is not None and isinstance(verdict := reply["detail"].get("verdict"), Mapping):
+            # The reviewer is the one the Job that answered was made to run (its annotation),
+            # never a choice held in memory or recorded when the stay opened: a restart before
+            # the Job was made can run it on another provider or model.
+            held = self._jobs.get(name)
+            kept = _kept(held) if held else {}
+            named = {k: kept[k] for k in ("provider", "model") if isinstance(kept.get(k), str)}
+            if named:
+                reply["detail"]["verdict"] = {**verdict, "reviewer": named}
         return reply
 
     def _current(self, first: str) -> str:

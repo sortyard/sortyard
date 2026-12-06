@@ -633,7 +633,13 @@ def test_the_real_github_client_and_the_real_worker_use_the_fake_github_unchange
     # A reviewer's token reads; the scripted agent approves the head it was given.
     read = client.token(REPOSITORY, {"contents": "read", "pull_requests": "read"})
     status, reviewed = worker("review", "R-1", read.value)
-    assert status == 0 and reviewed == {"outcome": "approved", "head": built["head"]}
+    assert status == 0 and reviewed == {
+        "outcome": "approved",
+        "head": built["head"],
+        "checked": ["the change against the spec"],
+        "evidence": ["git diff: read"],
+        "redacted": True,
+    }
     # The git host takes a token as GitHub would: a read token does not push, and a token
     # the App never minted does not even clone.
     status, refused = worker("build", "R-2", read.value)
