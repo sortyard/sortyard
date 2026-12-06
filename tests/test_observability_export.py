@@ -1086,6 +1086,7 @@ def test_a_look_does_not_wait_on_the_sweep_of_the_open_jobs() -> None:
     assert deleted == ["secret", "secret"]
     release.set()
     telemetry.swept(5)
+    assert telemetry.settled(5)  # its labels read on the labelling thread
     assert held == [True]  # the looks ran and returned while the sweep was held
     assert (
         telemetry.job_outcomes.value(
@@ -1776,3 +1777,56 @@ def test_a_stalled_secret_delete_holds_no_other_jobs_delete(
     jobs.secrets.add(first)  # still there for the retry, which deletes it
     counted.delete_earlier(label, 4)
     assert not jobs.secrets
+
+
+def test_an_unthreaded_secret_waits_on_no_stalled_job_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no deleter thread free, a cleanup's Secret is deleted (then its Job) without
+    waiting on the Job's stalled telemetry read; the read, back later, still counts the Job,
+    its labels read off the cleanup's thread."""
+    from sortyard.services import kernel_telemetry
+
+    deleters = threading.BoundedSemaphore(1)
+    deleters.acquire()
+    monkeypatch.setattr(kernel_telemetry, "_DELETER_SLOTS", deleters)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-2"
+    reading, release = threading.Event(), threading.Event()
+
+    class Stalled(FakeJobs):
+        def status(self, job: str) -> JobStatus | None:
+            got = super().status(job)  # read before the Job goes; back only once released
+            reading.set()
+            release.wait(10)
+            return got
+
+    jobs = Stalled()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.secrets.add(name)
+    started = time.monotonic()
+    telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+    assert time.monotonic() - started < kernel_telemetry.READ_SECONDS
+    assert jobs.secrets_deleted == [name] and not jobs.jobs
+    release.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not telemetry.job_outcomes.value(
+        project="unknown",
+        lane="unknown",
+        stage="unknown",
+        outcome="failed",
+        reason="BackoffLimitExceeded",
+    ):
+        time.sleep(0.01)
+    assert telemetry.settled(5)
+    assert (
+        telemetry.job_outcomes.value(
+            project="unknown",
+            lane="unknown",
+            stage="unknown",
+            outcome="failed",
+            reason="BackoffLimitExceeded",
+        )
+        == 1
+    )

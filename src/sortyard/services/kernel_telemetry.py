@@ -475,8 +475,12 @@ class KernelTelemetry:
         return self._claim(self._ended, name)
 
     def ended(self, name: str, status: JobStatus, stay: Payload | None = None) -> None:
+        """Claim the Job `name` as ended now and count it on the labelling thread: its labels
+        (database reads) never run on the thread that saw it end, so none holds what that
+        thread does next (a Secret's delete, or a reader's slot a Secret's read waits for)."""
         if self._ended_claim(name):
-            self._count_ended(name, status, stay if stay is not None else _STAY.get())
+            held = stay if stay is not None else _STAY.get()
+            self._later(lambda: self._count_ended(name, status, held))
 
     def _count_ended(self, name: str, status: JobStatus, stay: Payload | None) -> None:
         where, stage = self._job_labels(name, stay)
@@ -580,9 +584,10 @@ class _CountedJobs:
         secret's (and no other's) until `READ_SECONDS` from the start, then goes all the same, its
         secret owed to the retry (and deleted with its owner Job by the cluster in any case), so
         a stalled Secret request keeps no Job (a cancelled worker) running. One with no thread is
-        deleted right before its Job goes. One whose first delete failed is tried once more right
-        before its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps it), so
-        the cleanup's retry, which lists Jobs, finds it and its secret again. A launch's retry
+        deleted right before its Job goes, which then waits on no read. One whose first delete
+        failed is tried once more right before its Job goes; when that fails too, the Job stays
+        (as `KubeJobs.delete` keeps it), so the cleanup's retry, which lists Jobs, finds it and
+        its secret again. A launch's retry
         recreates the secret only while its Job stands (it puts back what a running Job lacks), so
         once the Jobs' deletes are done (failed ones too: the Job may be gone though its ConfigMap
         stayed) each of their secrets is deleted once more: each is read (its metadata only)
@@ -606,18 +611,20 @@ class _CountedJobs:
         as a delete the cluster refused does, and is retried."""
         names = list(dict.fromkeys(names))
         first: Exception | None = None
+        back = threading.Condition()
+        # This cleanup's own secrets: each deleted on a thread of its own, side by side, so a
+        # stalled one holds only its own Job's delete (until the deadline), never another's.
+        # Started before anything else, owed ones included, so none takes their threads.
+        initial = self._start_deletes(names if secrets else [], back=back)
         with self._owing:
             owed = [n for n in self._owed if n not in names] if secrets else []
         # Secrets owed by earlier cleanups (other items' too) are deleted beside this one's work,
         # each on its own thread, and waited on only at its end: none holds this one's deletes.
         owing = self._start_deletes(owed)
-        back = threading.Condition()
-        # This cleanup's own secrets: each deleted on a thread of its own, side by side, so a
-        # stalled one holds only its own Job's delete (until the deadline), never another's.
-        initial = self._start_deletes(names if secrets else [], back=back)
         stay = _STAY.get()
         pending = list(reversed(names))  # popped from the end: read in order
         read: dict[str, tuple[str, JobStatus | None]] = {}
+        early: set[str] = set()  # deleted before their reads came back: counted by the reader
         cut = False
 
         def settled(name: str) -> bool:  # its secret's delete back, or never threaded
@@ -632,7 +639,7 @@ class _CountedJobs:
                         name = pending.pop()
                     got = self._read(name)
                     with back:
-                        if not cut:
+                        if not cut and name not in early:
                             read[name] = got
                             back.notify_all()
                             continue
@@ -660,8 +667,14 @@ class _CountedJobs:
         gone: list[str] = []
         while len(done) < len(names):
             with back:
+                # One whose secret found no thread waits for no read: its secret is deleted
+                # (then its Job) at once, so no telemetry read holds that revocation.
                 ready = [
-                    n for n in names if n not in done and settled(n) and (n in read or not readers)
+                    n
+                    for n in names
+                    if n not in done
+                    and settled(n)
+                    and (n in read or not readers or (secrets and n in initial.inline))
                 ]
                 left = deadline - time.monotonic()
                 waiting = readers or not all(settled(n) for n in names if n not in done)
@@ -672,6 +685,7 @@ class _CountedJobs:
                     cut = True
                     ready = [n for n in names if n not in done]
                 got = {n: read[n] for n in ready if n in read}
+                early.update(n for n in ready if n not in read)
                 revoked = {n for n in ready if initial.done.get(n, False) is None}
                 late = [n for n in ready if secrets and not settled(n)]
                 with self._owing:  # under `back`: one back from here on is owed no more
