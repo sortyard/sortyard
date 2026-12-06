@@ -108,6 +108,23 @@ test("a board URL for an unlisted (empty) project stays on its board, the picker
   expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("proj-b");
 });
 
+test("a project id the API refuses in a path opens its board as the fragment route", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  const fn = vi.fn(async (url: string) => {
+    if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+    if (url.endsWith("/item-projects"))
+      return new Response(JSON.stringify({ items: [{ project_id: "team/../project", counts: {} }] }), { status: 200 });
+    return new Response("{}", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fn);
+  render(<App />);
+  await screen.findByText("team/../project");
+  fireEvent.change(screen.getByLabelText("Project"), { target: { value: "team/../project" } });
+  expect(window.location.pathname).toBe("/console/");
+  expect(window.location.hash).toBe("#/v/board/team%2F..%2Fproject");
+  expect(sessionStorage.getItem("sortyard.project")).toBe("team/../project");
+});
+
 test("returning to the console root with a project picked opens its board", async () => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   sessionStorage.setItem("sortyard.project", "p1");

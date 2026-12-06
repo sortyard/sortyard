@@ -4,7 +4,7 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, test } from "vitest";
 import { CATALOG_ID } from "./registry";
 import { Surfaces } from "./Surfaces";
-import { formatAge } from "./components";
+import { formatAge, isValidComponent } from "./components";
 
 afterEach(cleanup);
 
@@ -209,5 +209,16 @@ describe("Board extra item fields", () => {
       group_by: "state",
     });
     expect(c.textContent).toContain("Blocked by: constructor (withdrawn), toString (abandoned)");
+  });
+
+  test("an ended_blockers array (no shape the catalog accepts) is invalid; a map is valid", () => {
+    const raw = {
+      id: "b",
+      component: "Board",
+      items: [{ id: "sy-q", title: "Q", state: "queued", blocked_by: ["sy-x"], ended_blockers: [["sy-x", "withdrawn"]] }],
+      group_by: "state",
+    };
+    expect(isValidComponent(raw)).toBe(false);
+    expect(isValidComponent({ ...raw, items: [{ ...raw.items[0], ended_blockers: { "sy-x": "withdrawn" } }] })).toBe(true);
   });
 });

@@ -58,10 +58,15 @@ export function routeFromHash(): Route {
 }
 // Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
 // A fixed screen chosen in the navigation is kept in the entry's state.
+// A path with a fragment (`/console/#/v/...`) keeps the query before its fragment.
 function clearRoute(path?: string, screen?: string) {
   const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
-  history.pushState(screen === undefined ? null : { screen }, "", (path ?? root) + window.location.search);
+  const [base, fragment] = (path ?? root).split(/#(.*)/s, 2);
+  history.pushState(screen === undefined ? null : { screen }, "", base + window.location.search + (fragment === undefined ? "" : `#${fragment}`));
 }
+// A segment the API refuses in a /console/ path once decoded (api.py console_file).
+export const refusedInPath = (segment: string) =>
+  /[%\\\0]/.test(segment) || segment.split("/").includes("..");
 // An item destination belongs to the Overview in the navigation.
 const viewOf = (r: Route) =>
   r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
@@ -169,9 +174,14 @@ export function Shell({
   }
 
   // The board of a project: the saved view routed `/board/{project_id}`, else the built-in `board`.
+  // Its URL is a path (`/console/v/board/<id>`) unless the API would refuse that path once decoded
+  // (api.py console_file: a `..` segment, `\`, NUL; a `%` may decode to any of them), as a project id
+  // such as `team/../project` would be: that board is the fragment route (`/console/#/v/board/<id>`),
+  // which the API never sees, so reloading or sharing it opens the same board.
   const boardPath = (id: string) => {
     const board = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id ?? "board";
-    return ["/console/v", board, id].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+    const tail = ["v", board, id].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+    return [board, id].some(refusedInPath) ? `/console/#/${tail}` : `/console/${tail}`;
   };
 
   // Leaving a view that reads one project (its board) for the Overview, as the navigation does.

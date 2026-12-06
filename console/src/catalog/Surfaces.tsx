@@ -5,7 +5,7 @@ import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { $defs } from "../../../spec/console-catalog.schema.json";
-import { FailedBindings, type FailedBinding } from "./components";
+import { ENDED_KEY, FailedBindings, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -20,15 +20,15 @@ import { catalog } from "./registry";
 // them: they are not read, and a reserved key inside one would discard the surface and its siblings.
 const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
 // A literal ended_blockers map is keyed by item ids, and an id such as `constructor` or `toString`
-// would be renamed below like any risky key, losing the blocker it names: such a map is passed on
-// as its [id, state] entries, which components.tsx reads back. An array is no shape the schema
-// accepts, so one sent as is is made invalid (false) rather than read as such entries.
+// would be renamed below like any risky key, losing the blocker it names: each key of such a map is
+// passed on prefixed with ENDED_KEY ("=", which no risky key starts with), and components.tsx strips
+// it again. The result is still a map the catalog accepts, so the check made where the Board renders
+// (isValidComponent) judges it as the saved view's own check did. Anything else (a binding, or an
+// array, which the catalog rejects) is passed on as sent.
 const endedBlockers = (v: unknown) =>
-  Array.isArray(v)
-    ? false
-    : typeof v === "object" && v !== null && !Object.hasOwn(v, "@path")
-      ? Object.entries(v)
-      : v;
+  typeof v === "object" && v !== null && !Array.isArray(v) && !Object.hasOwn(v, "@path")
+    ? Object.fromEntries(Object.entries(v).map(([k, x]) => [ENDED_KEY + k, x]))
+    : v;
 const boardItem = (e: unknown) =>
   typeof e !== "object" || e === null || Array.isArray(e)
     ? e

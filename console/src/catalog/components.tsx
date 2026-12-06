@@ -50,6 +50,8 @@ const strict = (shape: Shape) => z.object({ id: Id, component: z.string(), ...sh
 
 // An item as the API lists it (getProjectQueue): a field other than id and title may be null, and
 // the fields a card does not show (milestone_id, risk_tier, limit, ...) are allowed and not read.
+/** The prefix Surfaces.tsx gives each key of a literal ended_blockers map (see endedBlockers there). */
+export const ENDED_KEY = "=";
 const BoardItem = z
   .object({
     id: Text,
@@ -61,9 +63,9 @@ const BoardItem = z
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
     // A map never keyed `@path` (the schema's propertyNames): such an object is the binding.
-    // Surfaces.tsx passes a literal map on as its [id, state] entries (see endedBlockers there).
+    // Surfaces.tsx prefixes a literal map's keys with ENDED_KEY (see endedBlockers there).
     ended_blockers: z
-      .union([path, z.record(z.string().refine((k) => k !== "@path"), Text), z.array(z.tuple([z.string(), Text]))])
+      .union([path, z.record(z.string().refine((k) => k !== "@path"), Text)])
       .nullable()
       .optional(),
   })
@@ -785,11 +787,8 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   // A blocker that ended without merging (getProjectQueue's ended_blockers) is named with its state.
   const ended = (b: string): string => {
     const e = item.ended_blockers;
-    if (Array.isArray(e)) {
-      const hit = e.find((x): x is unknown[] => Array.isArray(x) && x[0] === b);
-      return hit ? literal(hit[1]) : "";
-    }
-    return typeof e === "object" && e !== null && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
+    if (e instanceof Map) return e.has(b) ? literal(e.get(b)) : "";
+    return typeof e === "object" && e !== null && !Array.isArray(e) && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
   };
   const body = (
     <Card className="flex flex-col gap-1 p-3">
@@ -886,7 +885,20 @@ export const Board = define(
 
 function renderBoard(p: Resolved, _build: Rendering["buildChild"], raw: Resolved): ReactNode {
   const field = p.group_by === "state_kind" ? "state_kind" : "state";
-  const items = records(p.items);
+  // A literal item's literal ended_blockers map came through Surfaces.tsx with ENDED_KEY before each
+  // key: it is read back as a Map of the ids as sent. A bound map (the data model's) is read as is.
+  const rawItems: unknown[] = Array.isArray(raw.items) ? raw.items : [];
+  const items = (Array.isArray(p.items) ? (p.items as unknown[]) : []).flatMap((x, j): Resolved[] => {
+    if (typeof x !== "object" || x === null || Array.isArray(x)) return [];
+    const r = rawItems[j] as Resolved | undefined;
+    const e = (x as Resolved).ended_blockers;
+    const sent = r?.ended_blockers;
+    const literalMap = typeof sent === "object" && sent !== null && !Array.isArray(sent) && !Object.hasOwn(sent, "@path");
+    if (!literalMap || typeof e !== "object" || e === null || Array.isArray(e)) return [x as Resolved];
+    const decoded = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(e)) if (k.startsWith(ENDED_KEY)) decoded.set(k.slice(ENDED_KEY.length), v);
+    return [{ ...(x as Resolved), ended_blockers: decoded }];
+  });
   const listed = records(p.columns).map((c) => ({ key: literal(c.value), title: literal(c.title) }));
   const columns = listed.map((c) => ({ ...c, items: [] as Resolved[] }));
   for (const item of items) {
