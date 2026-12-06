@@ -25,9 +25,10 @@ counts it does give are `usage`'s and no other model already has `usage`'s (then
 model's, and the one omitting counts a side model whose tokens are not there: unreadable, not a
 part recorded as the whole, as when more than one model gives no counts; unless the stream's
 init event names the model omitting counts: `usage` is then its, the others side models; and
-when the init event names a model `modelUsage` lists not, and no model listed has `usage`'s
-counts, `usage` is the init model's, kept beside the side models listed; a side model whose
-input and output counts happen to be `usage`'s contradicts no cache count of the init model's);
+when the init event names a model `modelUsage` lists not, `usage` is the init model's, kept
+beside the side models listed, even one whose counts happen to be `usage`'s; a side model whose
+input and output counts happen to be `usage`'s contradicts no cache count of the init model's;
+when the init event names the only model, a count of its own `usage` contradicts is unreadable);
 without `modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init`
 event names; the model named is the init event's when it is one of `modelUsage`'s (the
 session's main model, even when a side model wrote more output), otherwise the one with the
@@ -138,9 +139,9 @@ def _with_usage(
     ]
     matching = _main(matching, init, [name for name, _ in giving])
     short = [name for name, given in named if (name, given) not in giving]
-    if init is not None and named and init not in dict(named) and not short and not matching:
+    if init is not None and named and init not in dict(named) and not short:
         # The init event names the main model, which `usage` counts, and `modelUsage` lists it
-        # not, nor a model whose counts are `usage`'s: those listed are side models, and
+        # not: those listed are side models (one whose counts happen to be `usage`'s too), and
         # `usage` is the init event's model's, its tokens kept beside theirs.
         sides = [
             ModelTokens(model=name, **{mine: given.get(mine, 0) for mine, _ in MODEL_FIELDS})
@@ -156,7 +157,7 @@ def _with_usage(
             continue
         main = name in matching or len(named) == 1  # the only model is `usage`'s
         if len(named) == 1:
-            _agrees(name, given, aggregate)
+            _agrees(name, given, aggregate, init)
         omitted = [mine for mine in aggregate if mine not in given]
         if main and len(matching) > 1 and any(aggregate[mine] for mine in omitted):
             raise UsageUnreadable(
@@ -206,17 +207,10 @@ def _with_partial(
     given_usage = _counts(usage)
     caches = _caches(usage)
     named = _complemented(named, given_usage, init)
-    shared = [mine for mine in ("input_tokens", "output_tokens") if mine in given_usage]
-    if (
-        isinstance(usage, dict)
-        and init is not None
-        and init not in dict(named)
-        and not any(
-            all(given.get(m) == given_usage[m] for m in shared) for _, given in named if shared
-        )
-    ):
+    if isinstance(usage, dict) and init is not None and init not in dict(named):
         # The init event names the main model, which `usage` counts, and `modelUsage` lists it
-        # not, nor a model whose counts are `usage`'s: those listed are side models, and the
+        # not (a model whose counts happen to match `usage`'s is still a side model): those
+        # listed are side models, and the
         # main model's own counts are partial in `usage`: its tokens are not all there, and
         # the side models' sum is not the stay's.
         raise UsageUnreadable(
@@ -233,7 +227,7 @@ def _with_partial(
     for name, given in named:
         main = name in matching or len(named) == 1
         if len(named) == 1:
-            _agrees(name, given, {**given_usage, **caches})
+            _agrees(name, given, {**given_usage, **caches}, init)
         omitted = [mine for mine in caches if mine not in given]
         if main and len(named) > 1 and len(matching) > 1 and any(caches[m] for m in omitted):
             raise UsageUnreadable(
@@ -250,10 +244,19 @@ def _with_partial(
     return found
 
 
-def _agrees(name: str, given: dict[str, int], usage: dict[str, int]) -> None:
+def _agrees(
+    name: str, given: dict[str, int], usage: dict[str, int], init: str | None = None
+) -> None:
     """Raise when the only model's input and output counts `usage` gives are `usage`'s (it is
     then exactly `usage`'s model) and a cache count both give differs: one of the two cache
-    counts is wrong, and which is not there (neither is dropped for the other)."""
+    counts is wrong, and which is not there (neither is dropped for the other). When the init
+    event names the only model, `usage` is its own: any count both give that differs (input
+    or output as well as cache) leaves which is the stay's not there."""
+    if init == name and any(mine in usage and usage[mine] != v for mine, v in given.items()):
+        raise UsageUnreadable(
+            f"model {name[:80]!r}, the init event's, has a count `usage` contradicts: "
+            "which is the stay's is not there"
+        )
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
     if any(given.get(mine) != usage[mine] for mine in shared):
         return  # (a `usage` of cache counts alone is still the only model's: compared)

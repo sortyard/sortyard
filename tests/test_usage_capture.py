@@ -1649,11 +1649,16 @@ def test_claude_init_model_modelusage_omits_keeps_usage_beside_the_side_model() 
     }
     assert shares == {"claude-sonnet-4-5": (5, 7, 11, 13), "claude-haiku-4-5": (50, 90, 0, 0)}
     assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (55, 97, 11)
-    # Haiku's counts are `usage`'s: it is `usage`'s model, whatever the init event names.
+    # Haiku's counts happen to be `usage`'s: the init event still names Sonnet, `usage`'s
+    # model, and Haiku is a side model keeping its own counts beside Sonnet's.
     result["modelUsage"] = {"claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7}}
     got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
-    assert got is not None and [s.model for s in got.by_model] == ["claude-haiku-4-5"]
-    assert got.cache_read_tokens == 11
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    shares = {
+        s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens, s.cache_write_tokens)
+        for s in got.by_model
+    }
+    assert shares == {"claude-sonnet-4-5": (5, 7, 11, 13), "claude-haiku-4-5": (5, 7, 0, 0)}
 
 
 def test_claude_side_models_cache_count_is_no_contradiction_of_the_init_models_usage() -> None:
@@ -2199,7 +2204,10 @@ def test_a_price_table_version_or_date_past_the_label_limit_is_no_table() -> Non
     assert table.version == version
 
 
-@pytest.mark.parametrize("trailer", ["claude: session ended", "null", '"text"', "[1, 2]"])
+@pytest.mark.parametrize(
+    "trailer",
+    ["claude: session ended", "null", '"text"', "[1, 2]", '{"level": "info", "msg": "done"}'],
+)
 def test_a_line_that_is_no_event_after_claudes_result_hides_no_stuck_answer(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, trailer: str
 ) -> None:
@@ -2214,7 +2222,7 @@ def test_a_line_that_is_no_event_after_claudes_result_hides_no_stuck_answer(
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
 
 
-@pytest.mark.parametrize("message", ["null", "absent", "1"])
+@pytest.mark.parametrize("message", ["null", "absent", "1", '""', '" \\n"'])
 def test_an_earlier_shape_completion_with_no_message_pushes_no_fix(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, message: str
 ) -> None:
@@ -2233,3 +2241,42 @@ def test_an_earlier_shape_completion_with_no_message_pushes_no_fix(
     output = "\n".join(json.dumps(line) for line in lines)
     assert worker._answered(output) == ""
     assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+def test_claude_a_side_model_matching_a_partial_usage_is_no_unlisted_init_model() -> None:
+    """The init event names Sonnet, which modelUsage lists not; `usage` lacks its output count
+    and Haiku's input count happens to be `usage`'s: Sonnet's tokens are not all there, never
+    Haiku recorded as the stay."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "cache_read_input_tokens": 11},
+        "modelUsage": {"claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_the_only_model_named_by_init_contradicting_usage_is_unreadable(
+    partial: bool,
+) -> None:
+    """The init event names the only model, so `usage` is its own: an input count that
+    differs from `usage`'s leaves which is the stay's not there. Without the init event the
+    only model keeps its own counts."""
+    usage: dict[str, int] = {"input_tokens": 4, "cache_read_input_tokens": 11}
+    if not partial:
+        usage["output_tokens"] = 7
+    result = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert got is not None and got.input_tokens == 5
+    usage["input_tokens"] = 5  # agreeing: read
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and (got.input_tokens, got.cache_read_tokens) == (5, 11)
