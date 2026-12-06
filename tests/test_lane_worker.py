@@ -290,7 +290,7 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
 ):
     """the brief carries the limit of the stay the Job was launched for: the same figure as the
     Job's deadline, on every tier, and the configured deadline when the call names no limit.
-    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-036), so that what it committed when
+    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-037), so that what it committed when
     it is stopped is pushed before the Job's deadline ends the pod."""
     with world(WorkerConfig(agents=AGENTS, deadline=5400)) as w:
         launcher = w.launcher()
@@ -1485,7 +1485,7 @@ def _iso(at: float) -> str:
 @requires_postgres
 def test_no_failover_job_is_launched_with_too_little_of_the_stay_left(capacity_db: Any) -> None:
     """With under MIN_RUN seconds of the stay left, the dispatch is not handed to the next
-    credential: its agent would have no time to work and push in (SY-DEC-036). The capacity
+    credential: its agent would have no time to work and push in (SY-DEC-037). The capacity
     outcome stands, and the item waits as it would with no other credential."""
     with stored_world(capacity_db) as (w, store):
         w.stored["build"] = ("claude", "opus", None)

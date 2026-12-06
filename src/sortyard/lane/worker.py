@@ -31,7 +31,7 @@ is dispatched again. The Job's deadline is the stay's limit (`limit_seconds` of 
 brief too). The agent is given less (`agent_seconds`: the brief's `agent_seconds` and the
 agent's `SORTYARD_LIMIT_SECONDS`), `PUSH_MARGIN` before the deadline, and is stopped there by
 the entry point: what it committed is then pushed before the Job's deadline ends the pod, and
-the next build of the item continues from it (SY-DEC-036).
+the next build of the item continues from it (SY-DEC-037).
 
 A stage runs its provider's template (`providers`), else `agents`; with neither it ends at once.
 
@@ -90,12 +90,12 @@ WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
-# The seconds of a Job's deadline the agent is not given (SY-DEC-036): what the clone before it,
+# The seconds of a Job's deadline the agent is not given (SY-DEC-037): what the clone before it,
 # the commit of what it left when it is stopped, and the push after it have, so that a build
 # stopped at its limit is pushed before the Job's deadline kills the pod.
 PUSH_MARGIN = 300
 # The fewest seconds of a stay's limit a failover Job is launched with: under that the agent would
-# have no time to work in, and the stay's capacity outcome stands instead (SY-DEC-036).
+# have no time to work in, and the stay's capacity outcome stands instead (SY-DEC-037).
 MIN_RUN = 120
 # The outcome of a stage with no agent command, and how many choices are held for launch.
 UNRUNNABLE, PINNED = "unrunnable", 1024

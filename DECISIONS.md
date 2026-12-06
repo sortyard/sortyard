@@ -716,7 +716,7 @@ provenance; where they conflict, the amendment wins.
   that meets the limit returns to preflight like a build, as the ticket says, and preflight's
   `ready` leads to building. The item is built again from its base branch: the work of the fix
   round is lost and the pull request's branch is replaced by the new build. (Superseded by
-  SY-DEC-036: a build whose branch holds commits beyond the base continues from that branch, so
+  SY-DEC-037: a build whose branch holds commits beyond the base continues from that branch, so
   that work is kept.) **Follow-up option:**
   a `waiting` exit back to the stay the item came from (fixing or reviewing), which the loader
   would have to allow (today only a decision state may name `@origin`).
@@ -2426,7 +2426,220 @@ the entry's existing spec that this record requires before it is admitted.
 - **To reverse:** restore the `revoked_at` update in `renew_filer_token` — and accept
   that any holder renewing strands every other holder of the same token.
 
-## SY-DEC-036 — A build stopped at its limit keeps its work: pushed, and the next build continues it (2026-12-06)
+<a id="sy-dec-036"></a>
+
+## SY-DEC-036 — Sortyard is a deterministic work-execution substrate: deterministic subsystems, one API, the concierge and tuning outside the runtime (2026-12-04)
+
+- **Owner direction:** the owner, 2026-12-04, adopting the architecture evaluation of the same
+  day (Fable architecture evaluation, commissioned by the owner that morning): make the
+  deterministic-substrate framing the plan for Sortyard, and update the milestones, tasks and
+  sequencing around it. This record is that adoption. The evaluation's grounding was re-checked
+  against this repository at the adoption commit: `spec/openapi.json` declares 161 paths and 226
+  operations; `src/sortyard/api/permissions.py` holds 76 operations in its permission matrix, each with a registered handler.
+- **The standing claim, verbatim:** Sortyard provides **deterministic orchestration, state
+  transition, acceptance, and accounting around non-deterministic workers**. The word
+  "completely" is cut from every determinism claim: the workers are large language models, the
+  providers, GitHub and CI are outside the system, and people decide. Deterministic, and promised:
+  which transitions are legal (the state table in `src/sortyard/kernel/item_states.toml`, validated
+  by `src/sortyard/kernel/states.py`); when an item is dispatched (dependency and lane-slot rules
+  in `src/sortyard/kernel/scheduler.py`, admission order); admission and preflight verdicts given
+  probe results (`src/sortyard/kernel/admission.py`, `src/sortyard/kernel/preflight.py`); the
+  application of limits, retries and policy defaults; acceptance-gate evaluation given check and
+  review results; slot and credential-capacity accounting; and the ledger
+  (`src/sortyard/kernel/ledger.py`), from which every recorded decision can be re-derived.
+  Non-deterministic, and recorded rather than hidden: worker output, probe outcomes against live
+  external systems, provider behaviour, human decisions. For each, the system's obligation is
+  capture, so the platform can reproduce its decisions even though nobody reproduces a worker's
+  output. Today the ledger records each transition with its cause, the stay's detail (checks,
+  head, findings, provider and model where the lane runtime records them) and the item's
+  state-table version; the worker image digest and a context packet hash are not yet on the
+  transition events. Recording them is a standing requirement (API-first rule 8), not a shipped
+  guarantee.
+- **What this supersedes:** the incumbent-shaped product framing (Sortyard described as a
+  delivery platform assembled from general-purpose parts — a dashboard system, an integration
+  system, a scheduler that integrates with anything). It does not supersede SY-DEC-005's governing
+  scope (the workflow kernel plus the tracker view of company/HARNESS-V3.md, Postgres only); it
+  restates that scope as the product's architecture and names what is built next, in what order.
+  It also supersedes the Phase 0–6 sequence in MILESTONES.md as the forward plan; MILESTONES.md is
+  rewritten around this record's sequence in the same change, with the old phase map kept as
+  provenance.
+- **Subsystem disposition — keep and harden (exists, load-bearing):**
+  1. The kernel and the state table as data (`kernel/item_states.toml`, `kernel/states.py`,
+     `kernel/item.py`): stall-freedom validation is the differentiator; a running item replays
+     from the state-table version it started with.
+  2. The event ledger and audit log (`kernel/ledger.py`, the API store's AuditLog): named a
+     first-class subsystem. The database refuses direct item-state updates, so the workflow is the
+     only writer. Today an API request that changes an item (`requestItemChange`) writes its
+     audit entry and signals the workflow, and the workflow records its response as a separate
+     ledger event; one transaction for every mutation's audit entry and event is API-first
+     rule 4, a standing requirement still to be met everywhere.
+  3. Admission, preflight and lane capability declarations (`kernel/admission.py`,
+     `kernel/preflight.py`, `kernel/capabilities.py`): no build starts that cannot finish.
+  4. The item scheduler (dependencies plus lane slots, grants in Postgres under a lane lock):
+     kept narrow; it does not grow into a general scheduler.
+  5. The job runner (`src/sortyard/lane/jobs.py`): one Kubernetes Job per dispatch (the exception:
+     quota failover may launch a further Job for the same dispatch on another stored
+     credential, SY-DEC-031), launch idempotent by Job name, results read from the cluster
+     and the result container's termination
+     message, never from logs and never from a worker's self-report.
+  6. The credential store and capacity pool (`src/sortyard/secrets/kubernetes.py`,
+     `services/credential_pool.py`; SY-DEC-031, SY-DEC-035): the strongest subsystem; its
+     accounting extends to cost per item in Phase C of the new milestone sequence.
+  7. The tracker (kernel items, backlog entries, Tasks surface): kept, with one stated rule for
+     how the three models relate, written as the `sy-tracker-model-rule` item in Phase A. Today
+     the kernel item is the record of work and the backlog entry is its intake record before
+     admission; the Tasks API keeps standalone task records with no association to an item's
+     run, and how Tasks relate to items is left to that item.
+  8. The decision service (the `decision` state, the Decisions API, policy defaults that answer
+     at a limit): named as a subsystem; it is the mechanism by which a decision request is
+     answered, defaulted, or ignored.
+  9. Provider and executor integration (the generic agent argv door for build, fix and review,
+     provider templates and sign-in flows for Claude Code and Codex, the provider-config API):
+     providers are added by demand, not by list. This is a different subsystem from harness
+     definitions and tuning (items 14 and 15 below); the two are not merged.
+- **Subsystem disposition — build next, in this dependency order (MILESTONES.md carries the
+  phases and their exit evidence):**
+  10. Identity build-out: SY-DEC-028's eight build entries, unchanged and in their recorded
+      order (`sy-auth-adapter-boundary`, `sy-auth-token-adapter`,
+      `sy-principals-acting-identities`, `sy-credential-precedence`, `sy-two-party-audit`,
+      `sy-bootstrap-first-owner`, `sy-standing-start-authorization`, `sy-session-cutover`).
+      Identity gates every concierge claim: without principals, acting identities and two-party
+      audit, an API client that manages everything is an unaccountable superuser.
+  11. Spec honesty and the API contract: `spec/openapi.json` is reconciled with the runtime
+      permission matrix in `src/sortyard/api/permissions.py` — every declared operation is
+      either implemented or marked as design-only in the spec, and a contract test holds the
+      two counts together so the gap cannot silently reopen. Every POST operation carries
+      stated idempotency semantics in the spec (the Job-launch and ledger patterns, generalized
+      and written down).
+  12. Notifications and a durable outbox: the alert lifecycle from the spec (list, acknowledge,
+      resolve — today only `createAlert` is implemented), an outbox table written in the same
+      transaction as the ledger event it announces, delivery adapters behind the extension
+      boundary decided by `sy-notify-design-35` (channel port `sortyard.notify_channels`,
+      strict fakes per vendor), and a delivery record per attempt. The ledger guarantees
+      internal recording; the outbox is what carries "nothing fails silently" across the
+      process boundary. Meta-harness intent I60's parity condition applies to any switch-over
+      from the legacy notifications API.
+  13. Observability and cost accounting, alongside item 12: a metrics and tracing export from
+      the API and kernel services; time-in-state, admission refusal reasons, escalation causes,
+      fix rounds and hand-backs computed from the ledger; usage and spend per workspace, item
+      and acting identity per SY-DEC-029's six build entries, in their recorded order and with their
+      recorded dependencies (`sy-usage-capture`, `sy-usage-api`, `sy-budget-api`,
+      `sy-budget-need`, `sy-usage-identity`, which also waits on SY-DEC-028's principals and
+      two-party audit, and `sy-console-usage`), billed amounts and list-price equivalents kept
+      as separate totals as SY-DEC-029 requires. This is the
+      instrumentation that answers intent I105's open question — where the bottlenecks are —
+      with records instead of impressions.
+  14. The versioned definition registry: workflows, roles, policies, context recipes and
+      archetypes as versioned, API-managed definitions, with every running item pinning the
+      version of every definition it runs under (the state table already does this; the
+      registry makes it universal). This is MILESTONES Phase 5 pulled forward as a named
+      subsystem, and it is the prerequisite for any generalization beyond the delivery-item
+      state machine and for safe harness tuning.
+  15. Harness tuning as an external experiment-and-promotion pipeline, last: the eval runner
+      (`services/eval_runner.py`, today an entry point with no work loop) is built first;
+      tuning candidates are proposed and probed against evals outside the runtime, and are
+      promoted only as versioned definitions adopted through the API, per meta-harness intents
+      I16 (a candidate change needs a bounded effect, a measurable result and a reversible
+      adoption path) and I48 (self-improvement fed by an isolated quality loop). A tuning loop
+      never mutates live configuration, and never rewrites the guardrails it runs under.
+- **Cut or deferred, explicitly:**
+  - A general cron or recurring-work scheduler in the product: cut. Temporal schedules and
+    Kubernetes CronJobs cover recurrence; the live deployment's recurring jobs (the estate
+    follower, the credential keepers) are estate-gitops CronJobs, outside the product.
+  - General dashboard authoring through the API: deferred. Saved views stay A2UI v1.0 surfaces
+    whose bindings call only read operations (SY-DEC-023) until a customer, not the operator,
+    needs to author one.
+  - In-runtime self-tuning: cut permanently. It voids the determinism claim above.
+  - "A state machine for customer workflows at any level": cut as a claim. The shipped state
+    table is a software-delivery machine (admission validates that an item id is a safe git
+    branch name); generalization happens only through item 14, when a second workflow family
+    actually exists.
+  - Workflow authoring for arbitrary processes, competing with Temporal or Airflow: cut.
+    Temporal is already the durable-execution layer, behind `src/sortyard/engine/_temporal.py`
+    (SY-DEC-007); nobody rebuilds it.
+- **API-first rules (standing):**
+  1. Every console action is an API operation with a role in the permission matrix; there is
+     no UI-only capability.
+  2. Spec honesty (item 11) is a standing rule, not a one-time cleanup: the spec never claims
+     unbuilt surface as built.
+  3. No direct state writes: state changes arrive only as workflow signals or API requests;
+     the ledger's single-writer rule extends to every subsystem.
+  4. Every mutation writes its audit entry and event in the same transaction.
+  5. Every POST carries stated idempotency semantics.
+  6. Running work pins the version of every definition it runs under.
+  7. The concierge is an ordinary API client holding a role: no back doors, no shared operator
+     token. Its actions are attributable to an acting identity and auditable like anyone
+     else's, and its planning quality is scored the way company/HARNESS-V3.md §3.5 scores the
+     planner — specs reshaped, cancelled, or built with no change, and the repair share of
+     merges.
+  8. Transitions cite observed evidence (a check run, a Job result, a probe outcome), never a
+     worker's assertion.
+  9. Any tuning loop acts only through the API and through versioned definitions (item 15),
+     never inside the runtime.
+- **The platform gate (intent I105):** the delivery lane is currently slower than the legacy
+  platform it replaces (15 items merged against 76 escalations in the 72 hours recorded by
+  I105). Each phase of the new milestone sequence after Phase A opens when the Sortyard
+  delivery workflow has run 24 consecutive hours with zero hand-back events and zero stall
+  events in the ledger, in a window during which the lane was active — at least one item
+  dispatched; an idle lane does not pass. The two event classes are defined against the
+  kernel's state table, which has no hand-back transition and no ownerless state. **A
+  hand-back event** is an item that was dispatched into work and then left work without its
+  outcome — by escalation, or by ending with no change — where the recorded cause is an
+  environment or access failure: a prerequisite the item needed was not there when the work
+  ran. The class is defined over items and their recorded causes, not over any kind of work
+  product — it applies the same whether the item's outcome is a code change, a document
+  change, or anything else its workflow defines — and it is the class preflight exists to
+  catch before dispatch. (In the legacy conductor this was drive.py's hand_back() to the
+  self-heal lane; the kernel has no such transition, so the count is taken over escalation
+  causes and no-change outcomes in the ledger.) **A stall event** is an item passing a
+  state limit without its
+  recorded default firing, or a lane slot held past the limit of the Job holding it; the
+  state table is validated so every non-terminal state has an owner, a limit and a default,
+  so an unbounded stall is excluded by construction, and what is counted is limit overrun
+  without the default. Limits and defaults are properties of each workflow's state table,
+  which is data, so the clean-window rule is stated per workflow: it is recorded here for
+  the Sortyard delivery workflow, and other projects state theirs in their own workflow
+  definitions. The rule is stated against the state machine as it fully lands — state tables
+  as persisted, versioned definitions. Today the kernel runs one delivery state table
+  (`src/sortyard/kernel/item_states.toml`) with its records persisted in the Postgres
+  ledger, so the 24-hour clean window is measurable on the delivery workflow now;
+  per-workflow clean windows, each project stating its own limits, defaults and clean window
+  in its own workflow definition, become generally available when state tables are managed
+  definitions, which is Phase D of this record's sequence (item 14). There is no merge-count
+  minimum and no other calendar condition. Company/HARNESS-V3.md §5 is not borrowed for this
+  gate: it remains the pilot-lane verdict, unchanged, measured side by side against the
+  legacy system. (Amended 2026-12-04, owner decision recorded as meta-harness intent I109:
+  as first written, this gate borrowed §5's pilot measurement window — at least 14 days on
+  the kernel, the last 7 with the full release path, at least 20 merged items.) The
+  hand-back definition above was corrected the same day (intent I110): the class is defined
+  over items and their recorded causes, not over builds. Evidence for the judgement: a window is
+  verified only when every item that left work by escalation or with no change has its cause
+  on record and every lane-slot hold can be compared with its Job's limit; today a no-change
+  outcome carries no failure cause and Job deadlines and slot release times are not retained,
+  so a window missing that evidence is unverified, not clean, and recording it is part of
+  `sy-observability-export` (Phase C). Platform work that starves the
+  dogfood lane fails this record, however well it matches the
+  subsystem list.
+- **Agreement with existing records:** SY-DEC-005 (governing scope — restated, not replaced);
+  SY-DEC-007 (Temporal behind one engine module); SY-DEC-014 (observers sit outside the kernel
+  and talk to it through the API — the notification dispatcher follows the same pattern);
+  SY-DEC-023 (A2UI saved views, read bindings only); SY-DEC-028 (identity — its build entries
+  are Phase A, unchanged); SY-DEC-029 (usage and budgets — its build entries are Phase C);
+  SY-DEC-031 and SY-DEC-035 (credential capacity and renewal semantics — kept and hardened);
+  SY-DEC-034 (fix rounds stop on evidence). Meta-harness intents: I47 and I62 (one system at
+  the end state — Sortyard the runtime, meta-harness the definitions and doctrine repository
+  whose task blocks become Sortyard configuration), I60 (notifications parity), I99 (next
+  capabilities), I101 and I105 (throughput as the target; the platform gate above), I16 and I48
+  (tuning promotion discipline). The premise in projects/sortyard/INTENDED-USE.md (founder-owned,
+  2026-11-06) is unchanged and uncontradicted: a UI for everything for the operator and APIs for
+  everything for agents is this record's rule 1.
+- **To reverse:** supersede this record with a new SY-DEC that names the framing it restores
+  and re-sequences MILESTONES.md; the subsystem dispositions and the API-first rules stand
+  until then.
+
+<a id="sy-dec-037"></a>
+
+## SY-DEC-037 — A build stopped at its limit keeps its work: pushed, and the next build continues it (2026-12-06)
 
 - **Decision:** the agent of a worker Job is given `PUSH_MARGIN` (300) seconds fewer than the
   Job's deadline (half the deadline when that is shorter): `agent_seconds` in the brief,

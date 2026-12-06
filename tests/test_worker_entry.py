@@ -138,7 +138,7 @@ def test_the_agent_is_told_the_seconds_the_job_has_and_its_work_is_pushed_when_i
     assert (status, json.loads(text)) == (0, {"outcome": "built", "head": head})
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "3600"
 
-    # A brief that gives the agent fewer seconds than the Job (SY-DEC-036) tells it those.
+    # A brief that gives the agent fewer seconds than the Job (SY-DEC-037) tells it those.
     fewer = brief(make_remote(tmp_path / "fewer"), "build", agent_command(tmp_path, "commit:a"))
     status, text = run_worker(
         tmp_path / "job1", {**fewer, "limit_seconds": 3600, "agent_seconds": 3300}
@@ -198,7 +198,7 @@ def test_a_rebuild_continues_from_the_branch_an_earlier_dispatch_pushed(
     tmp_path: pathlib.Path,
 ) -> None:
     """A build of an item whose branch holds earlier work starts from that branch's head, is
-    told it continues that work, and adds to it (SY-DEC-036). One that adds nothing reports
+    told it continues that work, and adds to it (SY-DEC-037). One that adds nothing reports
     the earlier work as built: it is on the remote already, and nothing is pushed."""
     bare = make_remote(tmp_path)
     earlier = push_branch(tmp_path, bare, "earlier.txt")
@@ -228,7 +228,7 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     """A build whose agent command is stopped at its limit (it exits 124 itself, or the entry
     point stops it at the brief's agent_seconds) has what it committed pushed to the branch,
     and reports a failed result naming that head: no outcome, so the state's limit and default
-    apply. The next dispatch's build starts from the pushed head, not the base (SY-DEC-036)."""
+    apply. The next dispatch's build starts from the pushed head, not the base (SY-DEC-037)."""
     bare = make_remote(tmp_path)
     base = remote_head(bare, "main")
     stopped = brief(bare, "build", agent_command(tmp_path, "exit:124:out of time"))
@@ -1535,7 +1535,7 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
     tmp_path: pathlib.Path,
 ) -> None:
     """The entry point stops a command at its limit, even one that closed its standard output
-    (SY-DEC-036): SIGTERM, a grace in which the command commits what it has, and status 124
+    (SY-DEC-037): SIGTERM, a grace in which the command commits what it has, and status 124
     whatever the command then exits with."""
     argv, repo = _signals_agent(tmp_path, "commit")
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -1560,7 +1560,7 @@ def test_the_agents_seconds_count_from_the_clone_and_its_grace_fits_the_margin(
 ) -> None:
     """The agent's seconds count from when `clone` began (the time it left in the workspace,
     which `agent` takes out), and its grace is at most a fifth of the seconds of the deadline it
-    is not given (SY-DEC-036): a short failover Job still has time to stop and push."""
+    is not given (SY-DEC-037): a short failover Job still has time to stop and push."""
     (tmp_path / entry.CLOCK).write_text(repr(time.time() - 100))
     limit, grace = entry._budget({"limit_seconds": 3600, "agent_seconds": 3300}, tmp_path)
     assert limit is not None and 3190 < limit <= 3200 and grace == entry.STOP_GRACE

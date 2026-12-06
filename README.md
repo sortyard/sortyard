@@ -463,7 +463,7 @@ and an agent that stops itself at its limit exits 124 (as `timeout` does). Eithe
 committed is pushed to the work branch before the Job's deadline, and the Job reports a failed
 result naming the pushed head: the stay's limit and default apply as before. The item's next
 build starts from that branch instead of the base, and is told it is continuing earlier work;
-a build that then adds nothing reports that work as built (DECISIONS.md SY-DEC-036).
+a build that then adds nothing reports that work as built (DECISIONS.md SY-DEC-037).
 
 An agent whose model account is out of capacity says so, and the item waits for the account
 instead of failing (SORTYARD-258, SY-V3-MODEL-CAPACITY-WAIT): it exits 75 (EX_TEMPFAIL) with

@@ -8,7 +8,7 @@ GitHub token:
   twice. A bare clone goes to the state directory, which the agent's container does not mount;
   the agent's workspace is cloned from it. A build starts the work branch at the base branch's
   head, or, when the branch is on the remote already with commits beyond the base (an earlier
-  dispatch stopped at its limit pushed them: SY-DEC-036), at its head there: the build
+  dispatch stopped at its limit pushed them: SY-DEC-037), at its head there: the build
   continues that work, and is told so after the brief text (`CHANGES`, with those commits'
   subjects and diffstat); a fix starts it at its own head on the remote; a review checks out
   detached the commit the brief names (`head`: the one checking found green, fetched by its id
@@ -41,7 +41,7 @@ GitHub token:
   that head. A build or a fix whose command exited `LIMIT_STATUS` (stopped at its limit) has
   its commits pushed the same way, and then reports a failed result naming the pushed head: it
   is no outcome, so the state's limit and default apply as before, and the next build starts
-  from that head instead of the base (SY-DEC-036). For a review nothing is pushed: the agent's
+  from that head instead of the base (SY-DEC-037). For a review nothing is pushed: the agent's
   answer must end with one line holding a JSON object,
   `{"verdict":"approve","checked":[...],"evidence":[...]}`
   or `{"verdict":"findings","findings":[{"key":"...","text":"..."}]}`. The result is
@@ -167,7 +167,7 @@ ORIGIN, RECORD = "origin.git", "state.json"
 ANSWER_LIMIT, SENTINEL_LIMIT, REAP_SECONDS, POLL_SECONDS = 1 << 20, 8 << 20, 20.0, 0.2
 # The exit status of an agent command stopped at its limit (by itself or by the entry point, as
 # timeout(1) gives it), and the seconds a command told to stop (SIGTERM) has to commit what it
-# has and exit before it is killed (SY-DEC-036).
+# has and exit before it is killed (SY-DEC-037).
 LIMIT_STATUS, STOP_GRACE = "124", 60.0
 # In the workspace: when `clone` began (seconds since the epoch), until `agent` takes it.
 CLOCK = "agent-clock"
@@ -385,7 +385,7 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
 
 def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
     """Make the bare clone and the agent's workspace, and record where the agent starts."""
-    _put(work / CLOCK, repr(time.time()))  # the agent's seconds count from here (SY-DEC-036)
+    _put(work / CLOCK, repr(time.time()))  # the agent's seconds count from here (SY-DEC-037)
     mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     origin, workspace = state / ORIGIN, work / CLONE_DIR
     git("clone", "--quiet", "--bare", url, str(origin), cwd=state, url=url)
@@ -402,7 +402,7 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
     base = f"refs/heads/{brief['base']}"
-    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-036).
+    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-037).
     continued = mode == "build" and bool(seen) and _ahead(origin, base, seen)
     if mode == "build":
         start = seen if continued else f"refs/remotes/origin/{brief['base']}"
@@ -434,7 +434,7 @@ def _ahead(origin: pathlib.Path, base: str, head: str) -> bool:
 
 
 def _continued(brief: Mapping[str, Any], origin: pathlib.Path, base: str, head: str) -> str:
-    """What a build that continues earlier work is told after the brief (SY-DEC-036): that the
+    """What a build that continues earlier work is told after the brief (SY-DEC-037): that the
     branch holds it, its commits' subjects and its diffstat against the base, bounded and
     marked as data."""
     subjects, stat, diff = [], [], f"git diff {brief['base']}...HEAD"
@@ -861,7 +861,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
-    # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-036).
+    # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-037).
     stopped = status == LIMIT_STATUS and mode in ("build", "fix")
     if status != "0" and not stopped:
         raise WorkerError(f"the agent command exited {status[:40]}")
