@@ -355,10 +355,11 @@ class Tracer:
         kind: int = SPAN_KIND_INTERNAL,
         links: Sequence[tuple[str, str]] = (),
         vetted: bool = True,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Queue a finished span. One not `vetted` (of a request anyone could make, let into no
         workspace) is held in a share of its own, where a full share evicts only its own kind:
-        a flood of them never pushes out another span."""
+        a flood of them never pushes out another span. Returns the span a full share evicted,
+        if any (for `withdraw` to put back)."""
         record: dict[str, Any] = {
             "traceId": trace,
             "spanId": span,
@@ -374,19 +375,26 @@ class Tracer:
         if links:
             record["links"] = [{"traceId": t, "spanId": s} for t, s in links]
         box, cap = (self.outbox, OUTBOX) if vetted else (self.unvetted, UNVETTED_OUTBOX)
+        evicted = None
         with self._lock:
             if len(box) >= cap:
-                box.popleft()
+                evicted = box.popleft()
                 self.dropped.inc(service=self.service, why="outbox_full")
             box.append(record)
+        return evicted
 
-    def withdraw(self, trace: str, span: str) -> None:
+    def withdraw(self, trace: str, span: str, evicted: Mapping[str, Any] | None = None) -> None:
         """Take back a span still waiting in the outbox (of a count whose claim did not
-        commit); one already sent stays sent."""
+        commit); one already sent stays sent. The span its queueing `evicted` (when given) is
+        put back at the head, where it was, and is no longer counted dropped: a withdrawn span
+        never costs the outbox a span that stands."""
         with self._lock:
             for record in self.outbox:
                 if record["traceId"] == trace and record["spanId"] == span:
                     self.outbox.remove(record)
+                    if evicted is not None and len(self.outbox) < OUTBOX:
+                        self.outbox.appendleft(dict(evicted))
+                        self.dropped.inc(-1.0, service=self.service, why="outbox_full")
                     return
 
     def spans(self) -> list[dict[str, Any]]:

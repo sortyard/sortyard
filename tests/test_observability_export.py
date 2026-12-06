@@ -896,7 +896,7 @@ def test_a_job_its_cleanup_lists_as_failed_is_counted_with_its_reason_though_no_
 def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read() -> None:
     """Telemetry adds nothing to a cleanup's deletes: no read of a Job or a Secret (a stalled
     one would hold the revocation), no thread, no Secret deleted twice; each Job's Secret goes
-    first, then the Job, in the port's own order, and the failed one is counted all the same."""
+    first, then the Jobs, and the failed one is counted all the same."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     calls: list[tuple[str, str]] = []
@@ -927,14 +927,14 @@ def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read
     jobs.jobs[names[0]] = JobStatus(FAILED, reason="DeadlineExceeded")
     before = threading.active_count()
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    # Each Secret before its Job; the running Jobs deleted at once, the ended one (which runs
-    # nothing) last, once its outcome is owed.
+    # Every Secret before any Job; then the running Jobs, the ended one (which runs nothing)
+    # last, once its outcome is owed.
     one, two, three = names
     assert calls == [
         ("secret", one),
         ("secret", two),
-        ("job", two),
         ("secret", three),
+        ("job", two),
         ("job", three),
         ("job", one),
     ]
@@ -2060,3 +2060,90 @@ def test_a_stalled_ledger_recovery_holds_no_job_sweep(monkeypatch: pytest.Monkey
         assert swept.wait(5)
     finally:
         stalled.set()
+
+
+class _ClaimlessLedger(FakeLedger):
+    """A ledger whose Job claims fail (a write outage): its owed rows stay owed."""
+
+    outage = True
+
+    def execute(self, sql: str, params: Any = ()) -> _Row:
+        if self.outage and "job_counted" in sql and "RETURNING" in sql:
+            raise OSError("write outage")
+        return super().execute(sql, params)
+
+
+def test_an_owed_job_whose_claim_fails_is_counted_once_when_a_claim_succeeds() -> None:
+    """Each sweep during a write outage counts nothing of a Job owed in the ledger (its row
+    stays owed); the first sweep whose claim commits counts it, once."""
+    ledger = _ClaimlessLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    ledger.jobs_owed[("ws-a", name)] = ("ws-a", name, "ITEM-9", "fixing", FAILED, "Deadline")
+    telemetry = KernelTelemetry()
+    for _ in range(3):
+        telemetry.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    assert ledger.jobs_owed
+    ledger.outage = False  # the outage ends
+    telemetry.recount_jobs(connect)
+    telemetry.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(**WHERE, stage="building", outcome="failed") == 1
+    assert not ledger.jobs_owed
+
+
+def test_a_job_a_cleanup_owes_whose_claim_fails_is_left_to_the_sweep() -> None:
+    ledger = _ClaimlessLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    telemetry.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    ledger.outage = False  # the outage ends
+    telemetry.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+def test_a_withdrawn_span_puts_back_the_span_it_evicted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telemetry, "OUTBOX", 2)
+    tracer = Tracer("sortyard-kernel", Registry(), None)
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    for n in range(2):
+        tracer.span("kept", trace="a" * 32, span=f"{n:016x}", start=start, end=start, attributes={})
+    evicted = tracer.span(
+        "rolled back", trace="a" * 32, span="f" * 16, start=start, end=start, attributes={}
+    )
+    assert evicted is not None and evicted["spanId"] == "0" * 16
+    tracer.withdraw("a" * 32, "f" * 16, evicted)
+    assert [s["spanId"] for s in tracer.spans()] == [f"{n:016x}" for n in range(2)]
+    assert tracer.dropped.value(why="outbox_full") == 0
+
+
+def test_a_cleanup_whose_job_delete_fails_still_deletes_every_secret() -> None:
+    """A running Job's delete that fails (its ConfigMap's, say) holds no later Secret's delete:
+    every Secret is deleted, and the cleanup still fails."""
+    label = item_label("ws-a", "ITEM-9")
+    names = [f"sy-{label}-{n}" for n in (1, 2, 3)]
+
+    class Refusing(FakeJobs):
+        def delete_job(self, name: str) -> None:
+            if name == names[0]:
+                raise JobsError("DELETE configmaps answered 503")
+            super().delete_job(name)
+
+    telemetry, jobs = KernelTelemetry(), Refusing()
+    for name in names:
+        jobs.jobs[name] = JobStatus(RUNNING)
+    jobs.jobs[names[2]] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    with pytest.raises(JobsError):
+        counted.delete_earlier(label, 5)
+    assert sorted(jobs.secrets_deleted) == sorted(names)
+    assert list(jobs.jobs) == [names[0]]

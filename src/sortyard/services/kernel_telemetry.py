@@ -547,7 +547,7 @@ class KernelTelemetry:
         tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
         trace = trace_id(str(tenant), str(item))
         span = span_id(str(tenant), str(item), str(int(sequence) - 1))
-        self.tracer.span(
+        evicted = self.tracer.span(
             f"stay {left}",
             trace=trace,
             span=span,
@@ -566,7 +566,8 @@ class KernelTelemetry:
             },
             error=cause in ("limit", "default"),
         )
-        undo.append(lambda: self.tracer.withdraw(trace, span))
+        # Its withdrawal puts back the span it evicted from a full outbox (a committed one).
+        undo.append(lambda: self.tracer.withdraw(trace, span, evicted))
 
     def jobs(self, jobs: JobsPort) -> JobsPort:
         self._counted_jobs = _CountedJobs(jobs, self)
@@ -786,7 +787,9 @@ class KernelTelemetry:
         with connect() as conn:
             rows = conn.execute(_JOBS_OWED, (_UNCOUNTED_READ,)).fetchall()
         for tenant, name, item, state, phase, reason in rows:
+            # Its row is owed: a claim that fails leaves it to the next sweep, uncounted here.
             stay: Payload = {"_connect": connect, "tenant": tenant, "item": item, "state": state}
+            stay = {**stay, "_owed": {str(name)}}
             try:
                 self._count_ended(str(name), JobStatus(str(phase), reason=reason), stay)
             except Exception:
@@ -824,7 +827,11 @@ class KernelTelemetry:
         # Claimed in the database so a restarted kernel seeing the Job again counts it no more,
         # and counted before the claim commits: a process that stops first leaves it unclaimed
         # (its count gone with it), so no claim outlives a count never published. A claim that
-        # fails (the database unreachable) still counts it: a count is not lost.
+        # fails (the database unreachable) of a Job the ledger holds no owed row for still
+        # counts it: a count is not lost. One whose row is owed (written by a cleanup, or read
+        # back by the sweep) is not counted, and its count is taken back when the claim's
+        # commit fails: the row stays owed, so the next sweep counts it, once.
+        owed = name in stay.get("_owed", ())
         counted = False
         try:
             with stay["_connect"]() as conn:
@@ -836,7 +843,9 @@ class KernelTelemetry:
                 counted = True
         except Exception:
             log.debug("no claim of the Job %s", name, exc_info=True)
-            if not counted:
+            if owed and counted:
+                self.job_outcomes.inc(-1.0, **labels)
+            elif not owed and not counted:
                 self.job_outcomes.inc(1.0, **labels)
 
 
@@ -929,20 +938,43 @@ class _CountedJobs:
         time), and only then are those Jobs, which run nothing, deleted: a kernel that stops
         before counting them leaves them to the next sweep, never lost with the deleted Jobs.
         Their labels are read only after the calling step returns, as for every Job seen to
-        end."""
+        end.
+
+        Each delete is tried whatever the one before it did (a Job's ConfigMap delete that
+        fails holds no other Secret's delete): every Secret first, then the running Jobs; the
+        first error is raised once all are tried, so the cleanup still fails (and is retried).
+        A Job any Secret's delete failed for is not deleted: it is retried whole."""
+        listed = self._inner.earlier_listed(item, dispatch)
+        failed: list[Exception] = []
+        revoked: set[str] = set()
+        for name, _ in listed:
+            try:
+                self._inner.delete_secret(name)
+                revoked.add(name)
+            except Exception as error:
+                failed.append(error)
         ended: list[tuple[str, JobStatus]] = []
-        for name, status in self._inner.earlier_listed(item, dispatch):
-            self._inner.delete_secret(name)
-            if status is None:
-                self._inner.delete_job(name)
-            else:
+        for name, status in listed:
+            if name not in revoked:
+                continue
+            if status is not None:
                 ended.append((name, status))
+                continue
+            try:
+                self._inner.delete_job(name)
+            except Exception as error:
+                failed.append(error)
         try:
             self._telemetry.owe_ended(ended)
         except Exception:  # telemetry never fails the cleanup it watches
             log.exception("telemetry of the Jobs of %s", item)
         for name, _ in ended:
-            self._inner.delete_job(name)
+            try:
+                self._inner.delete_job(name)
+            except Exception as error:
+                failed.append(error)
+        if failed:
+            raise failed[0]
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

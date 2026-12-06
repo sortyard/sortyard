@@ -227,8 +227,10 @@ class KubeJobs:
         name = job["metadata"]["name"]
         created = self._call("POST", f"{self._batch}/jobs", job, absent=409)
         current = created or self.get(name)
-        if current is None or job_phase(current)[0] != RUNNING:
-            return created is not None  # ended (or gone again): nothing is put back
+        # Ended, or decided ended while its pods still end (a cleanup that listed it so may be
+        # deleting it now, its Secret revoked first), or gone again: nothing is put back.
+        if current is None or decided_phase(current)[0] != RUNNING:
+            return created is not None
         owner = {"apiVersion": "batch/v1", "kind": "Job", "name": name}
         owner |= {"uid": current["metadata"]["uid"], "controller": True, "blockOwnerDeletion": True}
         labels = dict(job["metadata"].get("labels") or {})

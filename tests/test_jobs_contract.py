@@ -393,3 +393,15 @@ def test_the_vendored_fragment_names_its_source_and_version() -> None:
         "io.k8s.api.core.v1.Secret",
     } <= set(document["definitions"])
     assert "io.k8s.api.core.v1.ConfigMap" in document["definitions"]
+
+
+def test_a_late_launch_puts_no_secret_back_for_a_job_whose_failure_is_decided() -> None:
+    """A Job whose failure is decided (FailureTarget) is one a cleanup deletes as ended, its
+    Secret revoked first: a launch retry meanwhile does not bring the Secret back."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
+        cluster.failing("sy-one-1", "DeadlineExceeded")
+        jobs.delete_secret("sy-one-1")
+        assert jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100") is False
+        assert "sy-one-1" not in cluster.names("secret")
