@@ -25,6 +25,7 @@ win over it (`byok`: api, `byos`: subscription), the parser's value then kept in
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Iterable, Mapping
 from decimal import MAX_EMAX, MIN_EMIN, Decimal, localcontext
 from typing import Any
@@ -62,8 +63,16 @@ def _exactly(value: Decimal, currency: str | None) -> dict[str, Any]:
     """An amount as the record keeps it: never rounded (a cost below the millionth, one
     cache-read token at list price, say, is kept, not made zero). `amount` is the nearest JSON
     number; when that is not the amount itself (more digits than a float holds), `exact` keeps
-    the amount as its decimal text, which totals read."""
-    made: dict[str, Any] = {"amount": float(value), "currency": currency}
+    the amount as its decimal text, which totals read. An amount past the largest float (tokens
+    at an accepted rate can reach it) has `amount` the largest float, never infinity, which JSON
+    cannot hold: `exact` keeps it."""
+    try:
+        amount = float(value)
+    except OverflowError:
+        amount = math.inf
+    if not math.isfinite(amount):
+        amount = math.copysign(sys.float_info.max, amount)
+    made: dict[str, Any] = {"amount": amount, "currency": currency}
     if Decimal(repr(made["amount"])) != value:
         made["exact"] = str(value)
     return made

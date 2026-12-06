@@ -173,7 +173,7 @@ def _with_partial(
     other; a count neither gives is not there, unreadable."""
     given_usage = _counts(usage)
     caches = _caches(usage)
-    named = _complemented(named, given_usage)
+    named = _complemented(named, given_usage, init)
     matching = [
         name
         for name, given in named
@@ -212,9 +212,11 @@ def _taken(named: list[tuple[str, dict[str, int]]], usage: dict[str, int], main:
 
 
 def _complemented(
-    named: list[tuple[str, dict[str, int]]], given_usage: dict[str, int]
+    named: list[tuple[str, dict[str, int]]], given_usage: dict[str, int], init: str | None = None
 ) -> list[tuple[str, dict[str, int]]]:
-    """`named` with the one model lacking an input or output count given `usage`'s."""
+    """`named` with the one model lacking an input or output count given `usage`'s. When
+    another model's counts agree with `usage`'s too, the stream's init event names the main
+    model, which `usage` counts: the lacking model takes them when it is that one."""
     lacking = [
         name for name, given in named if "input_tokens" not in given or "output_tokens" not in given
     ]
@@ -227,6 +229,7 @@ def _complemented(
         for name, given in named
         if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
     ]
+    agreeing = _main(agreeing, init)
     name = lacking[0]
     given = dict(named)[name]
     if name not in agreeing or any(

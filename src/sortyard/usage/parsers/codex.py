@@ -23,13 +23,16 @@ Two shapes are read:
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
 in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
-when it fits there (kept apart otherwise), decided turn by turn on each turn's own counts
-(a running total less the one before), never on the sum. A usage object of all zeros is
-Codex's default when it has no token usage data: it is no usage, not a stay of zero tokens;
-a stay where some turns give it and others measured usage is unreadable, as a stay where some
-turns give no usage is. Codex writes no
-model in these events (None: the worker names the launcher's choice) and no cost; billing is
-`unknown`, since nothing in the output says whether it ran on an API key or a ChatGPT plan.
+when it fits there (kept apart otherwise), decided turn by turn on each turn's own counts (a
+running total less the one before), never on the sum. When Codex dropped events (its `error`
+warning that its event stream "lagged"), a turn may be missing, its counts then merged into the
+next one's: the cache writes cannot be placed turn by turn, so a lagged stay with any cache
+writes is unreadable (without writes the split is the same however turns combine). A usage
+object of all zeros is Codex's default when it has no token usage data: it is no usage, not a
+stay of zero tokens; a stay where some turns give it and others measured usage is unreadable, as
+a stay where some turns give no usage is. Codex writes no model in these events (None: the
+worker names the launcher's choice) and no cost; billing is `unknown`, since nothing in the
+output says whether it ran on an API key or a ChatGPT plan.
 """
 
 from __future__ import annotations
@@ -86,6 +89,31 @@ def _stay(totals: list[list[int]]) -> list[int]:
     return stay
 
 
+def _lagged(events: list[dict[str, Any]]) -> bool:
+    """Whether Codex warned that it dropped events (an `error` event or `error` item whose
+    message says its event stream lagged): a turn's events may be missing."""
+    for event in events:
+        item, error = event.get("item"), event.get("error")
+        said = [
+            event.get("message"),
+            item.get("message") if isinstance(item, dict) else None,
+            error.get("message") if isinstance(error, dict) else None,
+        ]
+        if any(isinstance(text, str) and "lagged" in text for text in said):
+            return True
+    return False
+
+
+def _whole(totals: list[list[int]], lagged: bool) -> list[int]:
+    """`_stay`, refusing a lagged stream whose cache writes may be split on merged turns."""
+    if lagged and totals and totals[-1][2]:
+        raise UsageUnreadable(
+            "Codex dropped events and the stay wrote to the cache: a missing turn's writes "
+            "cannot be placed turn by turn"
+        )
+    return _stay(totals)
+
+
 def _parsed(split: list[int], model: str | None) -> ParsedUsage:
     uncached, cached, written, output = split
     return ParsedUsage(
@@ -137,7 +165,7 @@ class CodexParser:
             # Each turn's usage is the thread's running total (0.172.0 fills it from the
             # cumulative token usage): the last turn's is the stay's, never a sum of them;
             # whether cache writes fit in uncached input is decided on each turn's own counts.
-            return _parsed(_stay(measured), model)
+            return _parsed(_whole(measured, _lagged(events)), model)
         msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
@@ -174,4 +202,4 @@ class CodexParser:
         if not any(running[-1]):
             return None
         running = [total for total in running if any(total)]  # Codex's default: no data
-        return _parsed(_stay(running), model)
+        return _parsed(_whole(running, _lagged(events)), model)

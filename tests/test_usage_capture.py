@@ -1236,3 +1236,67 @@ def test_codex_cache_writes_fit_inside_uncached_input_turn_by_turn(shape: str) -
     got = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
     assert got is not None
     assert (got.input_tokens, got.cache_write_tokens, got.output_tokens) == (50 + 190, 110, 2)
+
+
+@pytest.mark.parametrize("shape", ["current", "earlier"])
+def test_a_lagged_codex_stream_that_wrote_to_the_cache_is_unreadable(shape: str) -> None:
+    """Codex dropped events: a turn may be missing, its counts merged into the next turn's,
+    where its separately counted cache writes would wrongly fit. Without writes, how turns
+    combine changes nothing: the stay is still read."""
+    lag = {"type": "error", "message": "in-process app-server event stream lagged; dropped 2"}
+
+    def stream(writes: int) -> str:
+        total = {"input_tokens": 250, "cached_input_tokens": 0,
+                 "cache_write_input_tokens": writes, "output_tokens": 2}  # fmt: skip
+        if shape == "current":
+            lines: list[dict[str, Any]] = [
+                {"type": "thread.started", "thread_id": "t"},
+                lag,
+                {"type": "turn.started"},
+                {"type": "turn.completed", "usage": total},
+            ]
+        else:
+            lines = [
+                {"id": "0", "msg": {"type": "task_started"}},
+                lag,
+                {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+                {"id": "0", "msg": {"type": "task_complete"}},
+            ]
+        return "\n".join(json.dumps(line) for line in lines)
+
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", stream(110), 0)
+    got = CodexParser().parse("codex", stream(0), 0)
+    assert got is not None and (got.input_tokens, got.output_tokens) == (250, 2)
+
+
+def test_claude_init_model_lacking_a_count_takes_usages_beside_a_matching_side_model() -> None:
+    """`usage` lacks output; the init model lacks its output count and a side model's counts
+    agree with `usage`'s too: the init event names `usage`'s model, so it takes `usage`'s."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 3},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None
+    shares = {s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens) for s in got.by_model}
+    assert shares == {"claude-sonnet-4-5": (5, 7, 11), "claude-haiku-4-5": (5, 3, 0)}
+
+
+def test_a_charge_past_the_largest_float_is_kept_exactly() -> None:
+    """2e308 USD at an accepted rate: `amount` is the largest float, never infinity, and the
+    record (tokens and charge) is kept, `exact` holding the charge."""
+    table = _table("1e308")  # a million input tokens
+    answer = parsed(model="m", input_tokens=2_000_000, output_tokens=0, cache_read_tokens=0)
+    usage = captured(StrictUsageParser("claude", b"x", answer), "x", table)
+    assert usage is not None and usage["input_tokens"] == 2_000_000
+    assert Decimal(usage["list_equivalent"]["exact"]) == Decimal("2e308")
+    assert usage["cost"]["amount"] == usage["list_equivalent"]["amount"] < float("inf")
+    assert totals([usage])["billed"]["USD"] == Decimal("2e308")
