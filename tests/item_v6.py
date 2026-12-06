@@ -1,0 +1,581 @@
+"""The item workflow as it ran on state-table version 6 (before SY-DEC-034): a frozen copy.
+
+Copied unchanged (but for this docstring) from src/sortyard/kernel/item.py at commit e28aae7.
+tests/test_item_workflow.py replays its recorded histories under the current code.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from datetime import datetime, timedelta
+from typing import Any
+
+from sortyard.engine import Context, Engine, LimitPassed, Registry, StepFailed
+from sortyard.kernel.states import (
+    ORIGIN,
+    Default,
+    State,
+    StateTable,
+    from_record,
+    parse_duration,
+    shipped,
+    to_record,
+)
+
+ITEM_WORKFLOW = "sortyard.item"
+OWNER_STEP = "sortyard.item.owner"
+DECIDE_STEP = "sortyard.item.decide"
+RECORD_STEP = "sortyard.item.record"
+INPUT_SIGNAL = "sortyard.item.input"
+
+# What a step may take for one attempt. An owner step dispatches work and returns; work that
+# takes long reports back through `send_outcome`, inside the state's limit.
+STEP_TIMEOUT = timedelta(seconds=60)
+
+Payload = Mapping[str, Any]
+Owner = Callable[[Payload], Payload | None]
+Decide = Callable[[Payload], Payload | None]
+Record = Callable[[Payload], None]
+
+
+def workflow_id(tenant: str, item: str) -> str:
+    """The workflow id of one item of one tenant.
+
+    The tenant's length leads it: a tenant id and an item id may both contain every character
+    an id allows, so no separator alone could keep `a:b` + `c` apart from `a` + `b:c`.
+    """
+    return f"item:{len(tenant)}:{tenant}:{item}"
+
+
+def register(
+    registry: Registry,
+    *,
+    owners: Mapping[str, Owner],
+    decide: Decide,
+    record: Record,
+    table: StateTable | None = None,
+) -> None:
+    """Put the item workflow and its three steps on a worker's registry.
+
+    `owners` maps an owner name from the state table to the function that does that owner's
+    work. It gets the call (item, tenant, state, owner, dispatch, attempt, cause, action,
+    detail, limit_seconds: what is left of the stay's limit) and returns `{"outcome": ...,
+    "detail": {...}}`, or nothing when the outcome will arrive as an input. `decide` gets the
+    question and returns `{"answer": ..., "reverse": ...}` or nothing. `record` gets every
+    transition event and must persist it; the item does not move on until it has. It may be
+    called more than once for a transition; the item and the event's sequence identify it.
+
+    Every owner `table` names (the shipped table unless given) must be in `owners`: a worker
+    that cannot do a state's work is refused here, not found out by an item waiting in it.
+    """
+    table = table or shipped()
+    missing = sorted(
+        {state.owner for state in table.states.values() if state.owner and not state.decision}
+        - set(owners)
+    )
+    if missing:
+        raise ValueError(f"no owner registered for {missing}")
+
+    def owner_step(call: Payload) -> Payload | None:
+        owner = owners.get(call["owner"])
+        if owner is None:
+            raise LookupError(f"no owner {call['owner']!r} is registered on this worker")
+        return owner(call)
+
+    # Owners and the recorder are retried until they succeed; the state's limit bounds an
+    # owner. The decision step gets one attempt: a decision answers in the pass that asks.
+    registry.step(OWNER_STEP, timeout=STEP_TIMEOUT)(owner_step)
+    registry.step(RECORD_STEP, timeout=STEP_TIMEOUT)(record)
+    registry.step(DECIDE_STEP, timeout=STEP_TIMEOUT, max_attempts=1)(decide)
+    registry.workflow(ITEM_WORKFLOW)(item_workflow)
+
+
+def _is_answer(candidate: Any, state: State) -> bool:
+    """A decision answer counts only if it names one of the state's answers and says how to
+    reverse it."""
+    if not isinstance(candidate, Mapping):
+        return False
+    answer, reverse = candidate.get("answer"), candidate.get("reverse")
+    named = isinstance(answer, str) and answer in state.next
+    return named and isinstance(reverse, str) and bool(reverse.strip())
+
+
+async def start_item(
+    engine: Engine,
+    item: str,
+    *,
+    tenant: str,
+    risk_tier: str = "medium",
+    table: StateTable | None = None,
+    decision_default: Payload | None = None,
+) -> str:
+    """Start the workflow of one item and return its workflow id.
+
+    The item runs on `table` (the shipped one unless given) for its whole life, as checked
+    now. `decision_default` is the item's own answer for decisions policy does not cover:
+    `{"answer": ..., "reverse": ...}`; one that no decision state of the table could give is
+    refused here.
+    """
+    table = table or shipped()
+    for state in table.states.values():
+        if state.limit and state.limit.by_tier and risk_tier not in state.limit.by_tier:
+            raise ValueError(f"state {state.name!r} has no limit for risk tier {risk_tier!r}")
+    if decision_default is not None and not any(
+        _is_answer(decision_default, state) for state in table.states.values() if state.decision
+    ):
+        raise ValueError("decision_default must name an answer of the table and how to reverse it")
+    identifier = workflow_id(tenant, item)
+    await engine.start(
+        ITEM_WORKFLOW,
+        identifier,
+        {
+            "item": item,
+            "tenant": tenant,
+            "risk_tier": risk_tier,
+            "table": to_record(table),
+            "decision_default": dict(decision_default) if decision_default else None,
+        },
+    )
+    return identifier
+
+
+async def send_outcome(
+    engine: Engine,
+    identifier: str,
+    *,
+    state: str,
+    outcome: str,
+    detail: Payload | None = None,
+    dispatch: int | None = None,
+) -> None:
+    """Report an owner's outcome for the state the item is in.
+
+    An outcome for another state is ignored, and so is one that arrived before the item
+    entered the state. Pass the `dispatch` number the owner was called with to have a late
+    report from an earlier stay in the same state ignored too.
+    """
+    await engine.signal(
+        identifier,
+        INPUT_SIGNAL,
+        {
+            "kind": "outcome",
+            "state": state,
+            "dispatch": dispatch,
+            "outcome": outcome,
+            "detail": dict(detail or {}),
+        },
+    )
+
+
+async def send_request(
+    engine: Engine, identifier: str, *, request_id: str, answer: str, reason: str, by: Payload
+) -> None:
+    """Ask the item's workflow for a change: that its next decision be `answer`.
+
+    The request is a question, not a write. The workflow takes the item to its decision state
+    and the decision service answers; the request, the answer and its source are recorded.
+    """
+    await engine.signal(
+        identifier,
+        INPUT_SIGNAL,
+        {
+            "kind": "request",
+            "request": {"id": request_id, "answer": answer, "reason": reason, "by": dict(by)},
+        },
+    )
+
+
+def _request(received: Any) -> dict[str, Any] | None:
+    """The request an input carries, if it is one the workflow can read."""
+    if not isinstance(received, Mapping) or received.get("kind") != "request":
+        return None
+    request = received.get("request")
+    if not isinstance(request, Mapping) or not isinstance(request.get("answer"), str):
+        return None
+    return dict(request)
+
+
+def _apply_default(state: State, default: Default, retries_used: dict[str, int]) -> str:
+    """The state the declared default sends the item to; counts the retries it spends."""
+    used = retries_used.pop(state.name, 0)
+    if default.kind == "retry" and used < default.retries:
+        retries_used[state.name] = used + 1
+        return state.name
+    return default.to or state.name  # redispatch names no state: it stays
+
+
+def _limit_for(state: State, tier: str, detail: Payload, now: datetime) -> timedelta | None:
+    """The time the item may stay in `state`: none for a queue, a decision and an end."""
+    limit = state.limit
+    if limit is None or state.terminal or state.decision:
+        return None
+    if limit.by_tier:  # by risk tier, and the time bound of repeat-finding
+        return limit.by_tier.get(tier) or min(limit.by_tier.values())
+    if limit.kind == "by-need":
+        with suppress(TypeError, ValueError):  # the need's end (`until`, with its offset:
+            if isinstance(until := detail.get("until"), str):  # SY-DEC-017), else the duration
+                return max(datetime.fromisoformat(until) - now, timedelta(0))
+            return parse_duration(str(detail.get("limit")))  # it sets; else the limit's own
+    return limit.duration
+
+
+def _outcome(reply: Any) -> tuple[str, dict[str, Any]] | None:
+    """The outcome and detail of an owner's reply or an outcome input, if it carries one."""
+    if not isinstance(reply, Mapping) or not isinstance(reply.get("outcome"), str):
+        return None
+    detail = reply.get("detail")
+    return reply["outcome"], dict(detail) if isinstance(detail, Mapping) else {}
+
+
+def _verified(recorded: list[Any], detail: Payload) -> tuple[tuple[str, Any], Any]:
+    """A verify round's outcome, judged here (SY-DEC-024): approved only when `fixed` has a "1"
+    for each recorded finding, in their order, and no `new` finding is security or data loss;
+    such a one blocks and joins `recorded`. Other new ones are noticed, not blocking."""
+    fixed, new = str(detail.get("fixed") or ""), list(detail.get("new") or [])
+    blocking = [found for found in new if found.get("kind") in BLOCKING]
+    keys, named = {f["key"] for f in recorded}, {f["key"] for f in blocking}
+    fresh = [found for found in blocking if found["key"] not in keys]
+    unfixed = [f for n, f in enumerate(recorded) if fixed[n : n + 1] != "1" or f["key"] in named]
+    recorded += fresh  # a new one leads below, so the repeat-finding limit sees it first
+    kept = {"head": detail.get("head"), "dropped": detail.get("dropped", 0)}
+    notes = {**detail, "noticed": [found for found in new if found not in blocking]}
+    if blocks := fresh + unfixed:
+        return ("findings", {**kept, "finding": blocks[0]["key"], "findings": blocks}), notes
+    return ("approved", kept), notes
+
+
+CHECKING, REVIEWING = "checking", "reviewing"
+LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
+VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
+REQUESTED = "@request"
+NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
+PERSON_OWNER = "person"  # the owner of a state only a person's decision request leaves
+
+
+class _Inputs:
+    """The item's input signals, in arrival order: outcomes for the current stay, and requests.
+
+    Requests are kept until the workflow can put them to a decision, each once (by its id).
+    Outcomes are for one stay: on entering a new stay the ones that already arrived are
+    dropped, since they answer an earlier one; on resuming a stay they are kept.
+    """
+
+    def __init__(self, ctx: Context, take_requests: bool) -> None:
+        self._ctx, self._take_requests = ctx, take_requests
+        self._kept: list[Any] = []
+        self._seen: set[str] = set()
+        self.requests: list[dict[str, Any]] = []
+
+    def _new_request(self, received: Any) -> dict[str, Any] | None:
+        request = _request(received) if self._take_requests else None
+        if request is None or str(request.get("id")) in self._seen:
+            return None
+        self._seen.add(str(request.get("id")))
+        return request
+
+    def enter(self, resuming: bool) -> None:
+        arrived = [*self._kept, *self._ctx.drain_signals(INPUT_SIGNAL)]
+        self._kept = []
+        for received in arrived:
+            request = self._new_request(received)
+            if request is not None:
+                self.requests.append(request)
+            elif resuming and _request(received) is None:
+                self._kept.append(received)
+
+    async def next(
+        self, state: State, dispatch: int, deadline: datetime | None
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The next outcome the state knows, for this stay, or (`REQUESTED`, a request);
+        nothing once the deadline passes.
+
+        Inputs for another state or another stay, inputs that are not understood and outcomes
+        the state does not know are passed over: the item keeps waiting, inside its limit.
+        """
+        while True:
+            if self.requests:
+                return REQUESTED, self.requests.pop(0)
+            if self._kept:
+                received = self._kept.pop(0)
+            else:
+                remaining = None if deadline is None else deadline - self._ctx.now()
+                if remaining is not None and remaining <= timedelta(0):
+                    return None
+                try:
+                    received = await self._ctx.wait_signal(INPUT_SIGNAL, timeout=remaining)
+                except TimeoutError:
+                    return None
+            if (
+                isinstance(received, Mapping)
+                and received.get("kind") == "outcome"
+                and received.get("state") == state.name
+                and received.get("dispatch") in (None, dispatch)
+            ):
+                outcome = _outcome(received)
+                if outcome is not None and outcome[0] in state.next:
+                    return outcome
+            request = self._new_request(received)
+            if request is not None:
+                return REQUESTED, request
+
+
+async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
+    table = from_record(arg["table"])
+    item, tenant, tier = arg["item"], arg["tenant"], arg["risk_tier"]
+    who = {"item": item, "tenant": tenant}
+    item_default: Any = arg.get("decision_default")
+
+    state = table.state(table.initial)
+    origin: State | None = None
+    detail: dict[str, Any] = {}
+    retries_used: dict[str, int] = {}
+    findings: list[str] = []
+    rounds = 0  # stays entered with a finding since a person last decided
+    recorded: list[Any] | None = None  # the full review's findings, once it gave a verdict (v4)
+    table_answered: list[list[Any]] = []  # the questions the table has answered
+    attempt: dict[str, int] = {}
+    # The last decision: what was asked and what was answered. Cleared when an owner's
+    # outcome moves the item on, so only a decision that comes straight back repeats.
+    last_decision: list[Any] | None = None
+    # How the item came to enter `state`; written into the transition event.
+    move: dict[str, Any] = {"from_state": None, "from_kind": None, "cause": "start"}
+    sequence = 0
+    deciders = [candidate for candidate in table.states.values() if candidate.decision]
+    inputs = _Inputs(ctx, take_requests=bool(deciders))
+    # The stay a request interrupted (state, dispatch, deadline), and the one to resume next.
+    interrupted: tuple[str, int, datetime | None] | None = None
+    resume: tuple[str, int, datetime | None] | None = None
+    # The work a decision sent the item to, and its detail, held until the scheduler grants a slot.
+    then: tuple[str, dict[str, Any]] | None = None
+
+    while True:
+        entered = ctx.now()
+        sequence += 1
+        resumed = resume is not None and resume[0] == state.name
+        if resume is not None and resumed:
+            _, dispatch, deadline = resume
+            limit = None if deadline is None else max(deadline - entered, timedelta(0))
+        else:
+            attempt[state.name] = attempt.get(state.name, 0) + 1
+            dispatch = sequence
+            limit = _limit_for(state, tier, detail, entered)
+            deadline = None if limit is None else entered + limit
+        resume = None
+        if not state.decision and not state.terminal:
+            # A decision is a pass, not a stay: inputs wait for the stay that follows it.
+            inputs.enter(resuming=resumed)
+        if table.version > 3 and state.name == REVIEWING:  # its review's record, on the stay
+            detail = {**detail, "recorded": recorded}  # None: this stay is the full review
+        await ctx.step(
+            RECORD_STEP,
+            {
+                **who,
+                "sequence": sequence,
+                "state": state.name,
+                "state_kind": state.kind,
+                "lifecycle": state.lifecycle,
+                "owner": state.owner,
+                "limit": state.limit.text if state.limit else None,
+                "limit_seconds": None if limit is None else limit.total_seconds(),
+                "deadline": None if deadline is None else deadline.isoformat(),
+                "reason": state.reason,
+                "dispatch": dispatch,
+                "attempt": attempt[state.name],
+                "resumed": resumed,
+                "detail": detail,
+                "entered_at": entered.isoformat(),
+                "table_version": table.version,
+                # What the move into the state was: `move` gives those it has.
+                **dict.fromkeys(("outcome", "default", "action", "decision", "request")),
+                **move,
+            },
+        )
+        if state.terminal:
+            return {**who, "state": state.name, "transitions": sequence}
+        declared_limit, default = state.limit, state.default
+        assert declared_limit is not None and default is not None
+        here = {"from_state": state.name, "from_kind": state.kind}
+
+        if state.decision:
+            question = {
+                **who,
+                "state": origin.name if origin else None,
+                "cause": move["cause"],
+                **{key: move.get(key) for key in ("outcome", "default", "action", "request")},
+                "detail": detail,
+            }
+            try:
+                reply = await ctx.step(DECIDE_STEP, question)
+            except (StepFailed, LimitPassed):
+                reply = None
+            candidates: list[tuple[str, Any]] = [
+                ("policy", reply),
+                ("item", item_default),
+                # The loader checked that the table's own default qualifies.
+                ("table", {"answer": default.answer, "reverse": default.reverse}),
+            ]
+            source, chosen = next(c for c in candidates if _is_answer(c[1], state))
+            answer: str = chosen["answer"]
+            reverse: str = chosen["reverse"]
+            requested = question["cause"] == "request"
+            asked = [question["state"], question["cause"], question["outcome"], detail]
+            bounded = table.version > 1  # a version 1 table keeps its rules, so its history replays
+            again = (key := [*asked[:3], question["action"]]) in table_answered
+            again = again or question["cause"] == "rounds"
+            escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
+            # A request is a deliberate act, paced by whoever sends it: never a repetition.
+            if not requested and (escalate or last_decision == [*asked, answer]):
+                # The same question, straight after the same answer, would go round again; and
+                # the table may not answer this one itself. Wait on a different answer instead.
+                assert default.on_repeat is not None
+                source, answer = "escalation" if escalate else "repeat", default.on_repeat
+                reverse = "Close the need, or send the item a decision with a different answer."
+            if answer == default.on_repeat and (bounded or source == "repeat"):
+                detail = {"need": NEED, "question": question}  # what a person must answer
+            elif isinstance(chosen.get("detail"), Mapping):
+                detail = dict(chosen["detail"])
+            if not requested:
+                last_decision = [*asked, answer]
+                table_answered += [key] if source == "table" else []
+                # A decision starts progress over: the findings seen before it no longer count.
+                findings.clear()
+            elif source == "policy":
+                rounds = 0  # a person's request was granted: the round budget starts again
+            target = state.next[answer]
+            move = {
+                **here,
+                "cause": "decision",
+                "decision": {
+                    "question": question,
+                    "answer": answer,
+                    "reverse": reverse,
+                    "source": source,
+                },
+            }
+            back = origin if origin is not None else table.state(table.initial)
+            if target == ORIGIN and requested and interrupted is not None:
+                # The request changed nothing: the stay it interrupted carries on.
+                resume = interrupted
+            interrupted = None
+            state = back if target == ORIGIN else table.state(target)
+            slotless = origin and (origin.queue or origin.owner == PERSON_OWNER)
+            work = not state.queue and state.owner not in (None, PERSON_OWNER)
+            if table.version > 2 and slotless and work:
+                # It holds no slot (a person's stay gave it back, or none was granted yet): the
+                # work waits in the queue for the scheduler's grant.
+                then, state = (state.name, detail), table.state(table.initial)
+            continue
+
+        if inputs.requests and deciders:
+            # A request waiting from before: put it to the decision before any work is
+            # dispatched for this stay. A stay that was being resumed keeps its place.
+            origin = state
+            interrupted = (state.name, dispatch, deadline) if resumed else None
+            move = {**here, "cause": "request", "request": inputs.requests.pop(0)}
+            state = deciders[0]
+            continue
+
+        # Evidence of repetition: the item enters with a finding it entered with before; or
+        # it enters with a finding once more than its round budget allows.
+        repeated, cause, unknown = False, "limit", None
+        if (
+            not resumed
+            and declared_limit.kind == "repeat-finding"
+            and isinstance(detail.get("finding"), str)
+        ):
+            repeated = detail["finding"] in findings
+            findings.append(detail["finding"])
+            rounds += 1
+            if 0 < declared_limit.rounds < rounds:
+                repeated, cause = True, "rounds"
+
+        outcome: tuple[str, dict[str, Any]] | None = None
+        left = None if deadline is None else deadline - ctx.now()
+        call = {
+            **who,
+            "state": state.name,
+            "owner": state.owner,
+            "dispatch": dispatch,
+            "attempt": attempt[state.name],
+            "cause": move["cause"],
+            "action": move.get("action"),
+            "detail": detail,
+            # What is left of the stay's limit: work the owner starts need not outlive it.
+            "limit_seconds": None if left is None else left.total_seconds(),
+            "deadline": None if deadline is None else deadline.isoformat(),
+        }
+        if resumed:
+            # The owner was dispatched before the request; its outcome is still awaited.
+            outcome = await inputs.next(state, dispatch, deadline)
+        elif not repeated:
+            try:
+                reply = await ctx.step(OWNER_STEP, call, limit=left)
+            except (LimitPassed, StepFailed) as error:
+                cause = "owner-failed" if isinstance(error, StepFailed) else cause
+            else:
+                outcome = _outcome(reply)
+                if outcome is not None and outcome[0] not in state.next:
+                    # Not an outcome this state has. Keep it for the record and wait out the
+                    # limit for one that is.
+                    cause, unknown, outcome = "unknown-outcome", outcome[0], None
+                if (
+                    outcome is None
+                    and table.version > 4
+                    and state.name == CHECKING
+                    and deadline
+                    and left
+                ):
+                    # The end of a checking stay: the owner is asked once, as a limit, for what
+                    # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
+                    # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
+                    # where it was; no answer, or one this state has no outcome for, leaves the
+                    # limit to the default.
+                    outcome = await inputs.next(
+                        state, dispatch, deadline - min(STEP_TIMEOUT / 2, left)
+                    )
+                    if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
+                        with suppress(LimitPassed, StepFailed):
+                            ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                            ask["limit_seconds"] = rest.total_seconds()
+                            outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                        if outcome is not None and outcome[0] not in state.next:
+                            outcome = None
+                if outcome is None:
+                    outcome = await inputs.next(state, dispatch, deadline)
+        at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
+        if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
+            outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
+
+        origin = state
+        if outcome is not None and outcome[0] == REQUESTED:
+            interrupted = (state.name, dispatch, deadline)
+            move = {**here, "cause": "request", "request": outcome[1]}
+            state = deciders[0]
+            continue
+        if outcome is None:
+            move = {
+                **here,
+                "cause": cause,
+                "outcome": unknown,
+                "default": default.text,
+                "action": default.action,
+            }
+            state = table.state(_apply_default(state, default, retries_used))
+        else:
+            retries_used.pop(state.name, None)
+            if table.version > 3 and state.name == REVIEWING and outcome[0] in VERDICTS:
+                if recorded is None:  # the item's one full review: its findings are the record
+                    recorded = list(outcome[1].get("findings") or [])
+                else:  # what else it noticed is kept on the reviewing stay's run as it closes
+                    outcome, here["left_detail"] = _verified(recorded, outcome[1])
+                if outcome[1].get("dropped"):  # findings it could not carry: the record is not
+                    recorded = None  # whole, so the item's next review is a full one again
+            move = {**here, "cause": "outcome", "outcome": outcome[0]}
+            if state.queue and then:  # granted: on to the work the decision held
+                (after, detail), then = then, None
+            else:
+                after, detail = state.next[outcome[0]], outcome[1]
+            state = table.state(after)
+            if not state.decision:
+                last_decision = None

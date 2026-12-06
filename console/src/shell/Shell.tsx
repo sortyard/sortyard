@@ -14,7 +14,7 @@ import {
   type Session,
 } from "./session";
 
-function initialTheme(): "light" | "dark" {
+export function initialTheme(): "light" | "dark" {
   return localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
 }
 

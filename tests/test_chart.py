@@ -1694,6 +1694,37 @@ def test_the_credential_workspace_reaches_the_api_when_set() -> None:
     assert env["SORTYARD_CREDENTIAL_WORKSPACE"]["value"] == "ws-estate"
 
 
+def test_browser_sign_in_reaches_the_api_only_with_a_public_url() -> None:
+    """kernel.auth: the API's SORTYARD_AUTH_* settings, the client id and secret from the
+    operator's Secret (optional keys: while it is missing the API runs with sign-in off), and
+    nothing at all without a public URL."""
+
+    def api_env(*sets: str) -> dict[str, Any]:
+        docs = render(*RELEASE, *sets)
+        return env_of(container_of(named(docs, "Deployment", "sy-sortyard-api"), "api"))
+
+    assert not [k for k in api_env() if k.startswith("SORTYARD_AUTH_")]
+    env = api_env(
+        "--set", "kernel.auth.publicUrl=https://sortyard-api.example.ts.net",
+        "--set", "kernel.auth.workspace=ws-estate",
+        "--set", "kernel.auth.oidc.issuer=https://accounts.google.com",
+        "--set", "kernel.auth.oidc.existingSecret=sortyard-auth-oidc",
+        "--set-string", 'kernel.auth.oidc.evidence=\\{"rule": "amr_mfa"\\}',
+    )  # fmt: skip
+    assert env["SORTYARD_AUTH_PUBLIC_URL"]["value"] == "https://sortyard-api.example.ts.net"
+    assert env["SORTYARD_AUTH_WORKSPACE"]["value"] == "ws-estate"
+    assert env["SORTYARD_AUTH_OIDC_ISSUER"]["value"] == "https://accounts.google.com"
+    for name, key in (
+        ("SORTYARD_AUTH_OIDC_CLIENT_ID", "client-id"),
+        ("SORTYARD_AUTH_OIDC_CLIENT_SECRET", "client-secret"),
+    ):
+        ref = env[name]["valueFrom"]["secretKeyRef"]
+        assert ref == {"name": "sortyard-auth-oidc", "key": key, "optional": True}
+    assert env["SORTYARD_AUTH_OIDC_CLIENT_SECRET_REQUIRED"]["value"] == "true"
+    assert "SORTYARD_AUTH_OIDC_EVIDENCE" in env
+    assert "value" not in env["SORTYARD_AUTH_OIDC_CLIENT_SECRET"]
+
+
 SIGN_IN_IMAGE = "registry.test/worker@sha256:" + "c" * 64
 
 

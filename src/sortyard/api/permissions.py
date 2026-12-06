@@ -56,10 +56,11 @@ _OPERATIONS = [
     # The token's own workspace, role and scope: outside the workspace path, because the
     # token names its workspace.
     Operation("getSession", "GET", "/v1/session", frozenset(ROLES), None),
-    # A filer token exchanges itself for a fresh one of the same binding (the old one is
-    # revoked in the same transaction). No other role renews: operators sign in again.
+    # A filer token exchanges itself for a fresh one of the same binding; the old one is
+    # not revoked and lives until its own expiry (SY-DEC-035). No other role renews:
+    # operators sign in again.
     Operation("renewSession", "POST", "/v1/session/renew", frozenset({"filer"}), None),
-    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Four reads of the projection and one
+    # Work: the kernel's tracker view (HARNESS-V3 §3.2). Reads of the projection and one
     # request; nothing here writes item state (admission creates an item with none).
     _op(
         "listItemProjects",
@@ -83,6 +84,12 @@ _OPERATIONS = [
         "getItemTimeline",
         "GET",
         "/items/{item_id}/timeline",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
+        "listItemRuns",
+        "GET",
+        "/items/{item_id}/runs",
         "admin operator viewer filer conductor grooming-agent",
     ),
     _op(

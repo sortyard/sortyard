@@ -1,7 +1,8 @@
 """Contract tests: spec/openapi.json run against the implementation.
 
 - Static: every operation the API service routes is an operation of the spec with the same
-  method, path, roles (``x-sortyard-roles``) and capability; the Phase 1 surface (tasks, lanes,
+  method, path, roles (``x-sortyard-roles``) and capability, and every spec operation it does
+  not route is marked ``x-sortyard-status: design``; the Phase 1 surface (tasks, lanes,
   policy read paths, decision-log read) is all routed.
 - Live: every routed operation is called by every role. A role outside the operation's
   ``x-sortyard-roles`` gets 403; a role inside never gets 401/403 (its token scoped to the
@@ -29,7 +30,8 @@ from tests.pg import requires_postgres
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 OPENAPI = json.loads((SPEC / "openapi.json").read_text())
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
-METHODS = {"get", "post", "patch", "put", "delete"}
+# Every operation method of an OpenAPI 3.1 Path Item Object.
+METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 PROBLEM = "application/problem+json"
 ROLES = [
     "admin",
@@ -121,6 +123,18 @@ def test_every_routed_operation_is_the_spec_operation() -> None:
         assert (op.method, op.path) == (method, path), op.operation_id
         assert op.roles == frozenset(spec_op["x-sortyard-roles"]), op.operation_id
         assert op.capability == spec_op.get("x-sortyard-capability"), op.operation_id
+
+
+def test_the_implemented_set_is_the_spec_s_unmarked_operations() -> None:
+    """SY-DEC-036 item 11: the matrix routes exactly the operations the spec does not mark
+    ``x-sortyard-status: design``; a design-marked operation is not routed."""
+    unmarked = {i for i, (_, _, op) in SPEC_OPS.items() if "x-sortyard-status" not in op}
+    marked = {i for i, (_, _, op) in SPEC_OPS.items() if op.get("x-sortyard-status") == "design"}
+    assert unmarked | marked == set(SPEC_OPS), "x-sortyard-status is design or absent"
+    implemented = set(permissions.OPERATIONS)
+    assert sorted(unmarked - implemented) == [], "declared, not implemented, not marked design"
+    assert sorted(implemented & marked) == [], "implemented, yet marked design"
+    assert implemented == unmarked
 
 
 def test_the_phase_1_surface_is_routed() -> None:
@@ -363,6 +377,7 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listItems", "viewer", 200),
     ("getItem", "conductor", 200),
     ("getItemTimeline", "viewer", 200),
+    ("listItemRuns", "grooming-agent", 200),
     ("requestItemChange", "operator", 202),
     ("admitItem", "grooming-agent", 201),
     ("createBacklogEntry", "grooming-agent", 201),
@@ -430,6 +445,260 @@ def test_the_scenario_covers_every_routed_operation() -> None:
     assert {op for op, _, _ in SCENARIO} == set(permissions.OPERATIONS)
 
 
+def persisted(api: Api) -> dict[str, str]:
+    """What the store holds, table by table (a digest of each), to tell a replay's effects."""
+    with api.db() as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'sortyard'"
+                " AND table_type = 'BASE TABLE' ORDER BY 1"
+            ).fetchall()
+        ]
+        return {
+            table: conn.execute(
+                f"SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), ''))"
+                f" FROM sortyard.{table} AS t"
+            ).fetchone()[0]  # type: ignore[index]
+            for table in tables
+        }
+
+
+def settled(doc: Any) -> Any:
+    """An object without the time it was last written, at any depth."""
+    if isinstance(doc, dict):
+        return {k: settled(v) for k, v in doc.items() if k != "updated_at"}
+    if isinstance(doc, list):
+        return [settled(v) for v in doc]
+    return doc
+
+
+def stored_rows(api: Api) -> dict[str, list[str]]:
+    """Every row the store holds, table by table, as JSON (``updated_at`` included)."""
+    with api.db() as conn:
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'sortyard'"
+                " AND table_type = 'BASE TABLE' ORDER BY 1"
+            ).fetchall()
+        ]
+        return {
+            table: sorted(
+                json.dumps(row[0], sort_keys=True, default=str)
+                for row in conn.execute(f"SELECT to_jsonb(t) FROM sortyard.{table} AS t")
+            )
+            for table in tables
+        }
+
+
+# Where a request is recorded as one of its own (spec/NOTES.md, `converges`).
+EVENT_TABLES = {"event", "audit_log"}
+
+# Per table, the rows a request took away and the rows it left (a rewritten row is both).
+Effect = dict[str, tuple[list[str], list[str]]]
+
+
+def effect(before: dict[str, list[str]], after: dict[str, list[str]]) -> Effect:
+    """What a request changed in the store, between two stored_rows() snapshots."""
+    out: Effect = {}
+    for table in sorted(set(before) | set(after)):
+        gone = list(before.get(table, []))
+        new = []
+        for row in after.get(table, []):
+            if row in gone:
+                gone.remove(row)
+            else:
+                new.append(row)
+        if gone or new:
+            out[table] = (gone, new)
+    return out
+
+
+def settle_row(row: str) -> str:
+    return json.dumps(settled(json.loads(row)), sort_keys=True)
+
+
+def added(eff: Effect) -> dict[str, int]:
+    """Rows a request added, net, table by table."""
+    return {t: len(new) - len(gone) for t, (gone, new) in eff.items() if len(new) != len(gone)}
+
+
+def converged(first: Effect, replay: Effect) -> list[str]:
+    """How a converging replay did other than record itself again, or []: the only rows it
+    rewrote are ones the first request wrote, and only their ``updated_at``; the only rows it
+    added are event rows, as many in each event table as the first request added there."""
+    problems = []
+    for table in sorted(set(first) | set(replay)):
+        gone, new = replay.get(table, ([], []))
+        fresh = [settle_row(r) for r in new]
+        written = [settle_row(r) for r in first.get(table, ([], []))[1]]
+        for row in gone:
+            was = settle_row(row)
+            if was not in fresh:
+                problems.append(f"{table}: changed or removed {row}")
+                continue
+            fresh.remove(was)
+            if was not in written:
+                problems.append(f"{table}: moved updated_at on a row the first left alone {row}")
+        if fresh and table not in EVENT_TABLES:
+            problems.append(f"{table}: added {fresh}")
+        if table in EVENT_TABLES and len(fresh) != added(first).get(table, 0):
+            problems.append(f"{table}: added {len(fresh)}, the first {added(first).get(table, 0)}")
+    return problems
+
+
+def repeated(first: Effect, replay: Effect) -> list[str]:
+    """How a repeating replay did other than the first request's effect again, or []: it adds
+    rows of its own, as many to each table as the first did."""
+    problems = []
+    if not added(replay):
+        problems.append(f"added no row: {sorted(replay)}")
+    if added(replay) != added(first):
+        problems.append(f"added {added(replay)}, the first {added(first)}")
+    return problems
+
+
+def test_the_store_checks_refuse_a_replay_beyond_its_declaration() -> None:
+    """converged() and repeated() on hand-made snapshots: a converging replay that changes a
+    field, moves updated_at on a row the first left alone, adds a row outside the event
+    tables or records itself twice is refused; a repeating replay that adds nothing is."""
+
+    def row(**doc: Any) -> str:
+        return json.dumps(doc, sort_keys=True)
+
+    entry = row(id="bl-1", rank=1, updated_at="t1")
+    other = row(id="bl-2", rank=2, updated_at="t0")
+    ev = [row(id=f"ev-{n}", kind="rank") for n in range(3)]
+    start = {"backlog_entry": [row(id="bl-1", rank=0, updated_at="t0"), other], "event": []}
+    ranked = {"backlog_entry": [entry, other], "event": ev[:1]}
+    first = effect(start, ranked)
+
+    def replay(entries: list[str], events: list[str], **more: list[str]) -> list[str]:
+        return converged(first, effect(ranked, {"backlog_entry": entries, "event": events, **more}))
+
+    assert replay([row(id="bl-1", rank=1, updated_at="t2"), other], ev[:2]) == []
+    assert replay([row(id="bl-1", rank=5, updated_at="t2"), other], ev[:2])
+    assert replay([entry, row(id="bl-2", rank=2, updated_at="t2")], ev[:2])
+    assert replay([entry, other], ev[:3])
+    assert replay([entry, other], ev[:1])
+    assert replay([entry, other], ev[:2], lane=[row(id="lane-x")])
+    tokens = {"token": [row(id="tok-1")], "audit_log": [row(id="a-1")]}
+    issued = effect({"token": [], "audit_log": []}, tokens)
+    assert (
+        repeated(
+            issued,
+            effect(
+                tokens,
+                {
+                    **tokens,
+                    "token": [row(id="tok-1"), row(id="tok-2")],
+                    "audit_log": [row(id="a-1"), row(id="a-2")],
+                },
+            ),
+        )
+        == []
+    )
+    assert repeated(issued, effect(tokens, tokens))
+    assert repeated(issued, effect(tokens, {**tokens, "audit_log": [row(id="a-1"), row(id="a-2")]}))
+
+
+# A replay under the same key with another body, for the operations that compare the body:
+# (the other body, the status, the reason code).
+DIFFERENT: dict[str, tuple[Any, int, str | None]] = {
+    "admitItem": ({**BODIES["admitItem"], "title": "Another title"}, 409, "different_item"),
+    "createBacklogEntry": (
+        {**BODIES["createBacklogEntry"], "title": "Another title"},
+        409,
+        "different",
+    ),
+    "admitBacklogEntry": ({"repository": "example/other", "needs": ["x"]}, 200, None),
+}
+
+
+def check_replay(
+    api: Api,
+    op_id: str,
+    role: str,
+    path: str,
+    body: Any,
+    first: Response,
+    before_first: dict[str, list[str]],
+) -> None:
+    """A POST, replayed, does what its x-sortyard-idempotency states (spec/NOTES.md), in its
+    answer and in what the store holds afterwards, set against what the first request did
+    (``before_first``: stored_rows() before it)."""
+    method, _, op = SPEC_OPS[op_id]
+    if method != "POST":
+        return
+    declared = op["x-sortyard-idempotency"]
+    case = declared.get("by_state", {}).get(body.get("state") if isinstance(body, dict) else None)
+    replay, status = (case or declared)["replay"], (case or declared)["status"]
+    rows_before = stored_rows(api)
+    first_effect = effect(before_first, rows_before)
+    signalled = list(api.signals.sent) if api.signals else []
+    again = api.call(method, path, role, body)
+    replay_effect = effect(rows_before, stored_rows(api))
+    signals = api.signals.sent[len(signalled) :] if api.signals else []
+    check_response(op_id, again)
+    assert str(again.status) == status, (op_id, declared, again.status, again.body)
+    changed = sorted(replay_effect)
+    if replay != "repeats":
+        assert signals == [], (op_id, "a replay signalled a workflow", signals)
+    if replay == "refused":
+        # Refused with its reason, and nothing changed.
+        assert again.body.get("reason_code"), (op_id, again.body)
+        assert changed == [], (op_id, "a refused replay changed", changed)
+    elif replay == "returns-existing":
+        # The stored object, and nothing changed.
+        assert again.body == first.body, (op_id, first.body, again.body)
+        assert changed == [], (op_id, "a returning replay changed", changed)
+    elif replay == "converges":
+        # Recorded again (an event, updated_at), the object otherwise as the first left it,
+        # in the answer and in the store.
+        assert settled(again.body) == settled(first.body), (op_id, first.body, again.body)
+        problems = converged(first_effect, replay_effect)
+        assert problems == [], (op_id, "a converging replay", problems)
+    else:  # repeats: a new effect each time, kept
+        assert again.status == first.status and again.body != first.body, (op_id, again.body)
+        problems = repeated(first_effect, replay_effect)
+        assert problems == [], (op_id, "a repeating replay", problems)
+        if op_id == "requestItemChange":
+            # Its effect is outside the store: the item's workflow is signalled again, with
+            # a request of its own.
+            assert len(signals) == 1 and signals[0] != signalled[-1], (op_id, signals)
+    if op_id in DIFFERENT:
+        other, other_status, reason = DIFFERENT[op_id]
+        held = persisted(api)
+        r = api.call(method, path, role, other)
+        check_response(op_id, r)
+        assert r.status == other_status, (op_id, r.status, r.body)
+        if reason is None:
+            assert r.body == first.body, (op_id, first.body, r.body)
+        else:
+            assert r.body.get("reason_code") == reason, (op_id, r.body)
+        assert persisted(api) == held, (op_id, "a replay with another body changed the store")
+
+
+def check_create_replay_after_edits(api: Api) -> None:
+    """createBacklogEntry, replayed once the entry was updated and ranked, answers the entry
+    as it now stands (not its first answer) and changes nothing; another body is refused."""
+    entry = BODIES["createBacklogEntry"]
+    current = api.ws("GET", f"/backlog/{entry['id']}", "grooming-agent")
+    assert current.status == 200, current.body
+    assert current.body["title"] == BODIES["updateBacklogEntry"]["title"], current.body
+    for body, status in ((entry, 200), ({**entry, "title": "Another title"}, 409)):
+        before = persisted(api)
+        again = api.ws("POST", "/backlog", "grooming-agent", body)
+        check_response("createBacklogEntry", again)
+        assert again.status == status, (again.status, again.body)
+        if status == 200:
+            assert again.body == current.body, (current.body, again.body)
+        else:
+            assert again.body.get("reason_code") == "different", again.body
+        assert persisted(api) == before, "a createBacklogEntry replay changed the store"
+
+
 @requires_postgres
 def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     flow = claude = ""
@@ -445,9 +714,13 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
             continue
         if op_id in RETARGET:
             path = path.replace(*RETARGET[op_id])
+        rows = stored_rows(api) if method == "POST" else {}
         r = api.call(method, path, role, body)
         assert r.status == expect, (op_id, r.status, r.body)
         check_response(op_id, r)
+        check_replay(api, op_id, role, path, body, r, rows)
+        if op_id == "rankBacklogEntry":
+            check_create_replay_after_edits(api)
         if op_id == "startCodexSignIn":
             flow = r.body["flow_id"]
         if op_id == "startClaudeSignIn":
@@ -469,16 +742,28 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
             notes[PREFIX + "authorize-url"] = "https://claude.ai/oauth/authorize?x=1"
         method, _, _ = SPEC_OPS[op_id]
         path = target(op_id)[0].replace("flow-contract", claude)
+        rows = stored_rows(api)
         r = api.call(method, path, "admin", BODIES.get(op_id))
         assert r.status == 200, (op_id, r.status, r.body)
         check_response(op_id, r)
+        check_replay(api, op_id, "admin", path, BODIES.get(op_id), r, rows)
     # The entry the loop admits is dropped by then: admit one of its own.
     fresh = {**BODIES["createBacklogEntry"], "id": "bl-in"}
     created = api.ws("POST", "/backlog", "operator", fresh)
     assert created.status == 201, created.body
+    rows = stored_rows(api)
     admitted = api.ws("POST", "/backlog/bl-in/admit", "operator", BODIES["admitBacklogEntry"])
     assert admitted.status == 201, admitted.body
     check_response("admitBacklogEntry", admitted)
+    check_replay(
+        api,
+        "admitBacklogEntry",
+        "operator",
+        f"/v1/workspaces/{WS}/backlog/bl-in/admit",
+        BODIES["admitBacklogEntry"],
+        admitted,
+        rows,
+    )
     # The landing needs a task that reached merging, on its own chain.
     api.insert("task", task("task-m", state="todo", lane_id="lane-m"))
     api.insert(
@@ -493,6 +778,7 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     )
     eb = api.doc("execution_binding", "eb-1") or {}
     api.insert("execution_binding", {**eb, "id": "eb-m", "task_id": "task-m"})
+    tasks = f"/v1/workspaces/{WS}/tasks"
     chain = api.ws(
         "POST",
         "/tasks/task-m/claim",
@@ -505,7 +791,13 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
         {"state": "in_review"},
         {"state": "merging"},
     ):
-        assert api.ws("POST", "/tasks/task-m/advance", "conductor", body).status == 200
+        rows = stored_rows(api)
+        advanced = api.ws("POST", "/tasks/task-m/advance", "conductor", body)
+        assert advanced.status == 200, advanced.body
+        check_replay(
+            api, "advanceTask", "conductor", f"{tasks}/task-m/advance", body, advanced, rows
+        )
+    rows = stored_rows(api)
     landing = api.ws(
         "POST",
         "/integrators/integrator-default/landings",
@@ -514,6 +806,22 @@ def test_every_operation_succeeds_as_the_spec_says(api: Api) -> None:
     )
     assert landing.status == 202, landing.body
     check_response("instructIntegrator", landing)
+    check_replay(
+        api,
+        "instructIntegrator",
+        "conductor",
+        f"/v1/workspaces/{WS}/integrators/integrator-default/landings",
+        {"task_id": "task-m", "chain_id": chain.body["id"]},
+        landing,
+        rows,
+    )
+    # The task lands: its advance into done, replayed, finds it done.
+    rows = stored_rows(api)
+    done = api.ws("POST", "/tasks/task-m/advance", "conductor", {"state": "done"})
+    assert done.status == 200, done.body
+    check_replay(
+        api, "advanceTask", "conductor", f"{tasks}/task-m/advance", {"state": "done"}, done, rows
+    )
 
 
 @requires_postgres

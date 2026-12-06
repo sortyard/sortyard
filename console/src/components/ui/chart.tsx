@@ -38,7 +38,7 @@ export function ChartContainer({
     <ChartContext.Provider value={config}>
       <div
         data-slot="chart"
-        className={cn("w-full text-xs [&_.recharts-cartesian-grid_line]:stroke-slate-200", className)}
+        className={cn("w-full text-xs [&_.recharts-cartesian-grid_line]:stroke-slate-200 dark:[&_.recharts-cartesian-grid_line]:stroke-slate-700", className)}
         style={{ ...vars, ...style } as CSSProperties}
         {...props}
       >
@@ -86,7 +86,7 @@ export function ChartTooltipContent({
               style={{ background: entry?.color ?? item.color }}
               aria-hidden="true"
             />
-            <span className="flex-1 text-slate-500">{entry?.label ?? null}</span>
+            <span className="flex-1 text-slate-500 dark:text-slate-400">{entry?.label ?? null}</span>
             <span className="font-mono font-medium tabular-nums text-slate-900">{valueFormatter(item.value)}</span>
           </div>
         );
