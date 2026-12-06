@@ -557,6 +557,7 @@ def test_a_job_that_failed_unobserved_is_counted_when_the_kernel_deletes_it() ->
         counted.delete_earlier(label, 2**31)
 
     telemetry._record(record, connect)(_transition(5, start))
+    assert telemetry.settled(5)
     assert not jobs.jobs
     assert (
         telemetry.job_outcomes.value(
@@ -667,6 +668,7 @@ def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
     assert name in jobs.secrets_deleted
     jobs.away = False
     owner(stay)  # the retry reads it, then deletes it
+    assert telemetry.settled(5)
     assert not jobs.jobs
     assert (
         telemetry.job_outcomes.value(
@@ -1032,3 +1034,53 @@ def test_a_stalled_label_read_holds_no_look() -> None:
     assert held and all(held)
     assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2
     assert telemetry.owner_calls.value(**WHERE, owner="look:worker") == 2
+
+
+@pytest.mark.parametrize("step", ["launch", "record"])
+def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> None:
+    """A cleanup deletes every ended Job it reads (a cancelled worker stops) while the
+    database read of the first one's labels is stalled: the labels come after the call."""
+    reading, release = threading.Event(), threading.Event()
+
+    class Stalled(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if "transition_counted" not in sql and "r.sequence - 1" not in sql:
+                reading.set()  # a label read
+                release.wait(5)
+            return super().execute(sql, params)
+
+    telemetry, ledger, jobs = KernelTelemetry(), Stalled(), FakeJobs()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    first, second = (f"sy-{label}-{n}" for n in (3, 4))
+    jobs.jobs[first] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.jobs[second] = JobStatus(FAILED, reason="DeadlineExceeded")
+    ledger.stages.update({3: "building", 4: "fixing"})
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    done = threading.Event()
+
+    def run() -> None:
+        if step == "launch":
+            stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+            launcher = telemetry._owner(
+                "worker-launcher", lambda s: counted.delete_earlier(label, 5), connect
+            )
+            launcher(stay)
+        else:
+            start = datetime(2026, 12, 5, tzinfo=UTC)
+            ledger.runs[("ITEM-9", 5)] = start
+            telemetry._record(lambda t: counted.delete_earlier(label, 2**31), connect)(
+                _transition(5, start)
+            )
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        assert reading.wait(5)  # a label read is stalled
+        time.sleep(0.2)
+        assert not jobs.jobs  # both Jobs deleted while it is
+    finally:
+        release.set()
+    assert done.wait(5)
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2

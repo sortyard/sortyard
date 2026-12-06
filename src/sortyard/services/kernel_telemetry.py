@@ -279,7 +279,9 @@ class KernelTelemetry:
                 record(transition)
             finally:
                 _STAY.reset(token)
-                self._ended_after(held, self._claim_ended(held))
+                ended = self._claim_ended(held)
+                # Labelled on the labelling thread: no later step waits on these reads.
+                self._later(lambda: self._ended_after(held, ended))
                 self._recorded_once(transition, connect)
 
         return wrapped
@@ -512,11 +514,14 @@ class _CountedJobs:
         such Job) or `unread`.
 
         Its full status reads its pods too; when that read fails, the Job's own conditions
-        still say how it ended and why. Telemetry never fails the call it watches."""
+        still say how it ended and why. Inside an owner call, a look or a record step, an ended
+        Job is counted (its labels read) only after that call returns, so no label read comes
+        before the delete of this Job or of the next one in a cleanup. Telemetry never fails
+        the call it watches."""
         try:
             status = self._inner.status(name)
             if status is not None and status.phase != RUNNING:
-                self._telemetry.ended(name, status)
+                self._telemetry.seen_ended(name, status)
             return "gone" if status is None else "running" if status.phase == RUNNING else "ended"
         except Exception:
             log.debug("status of %s", name, exc_info=True)
@@ -527,7 +532,7 @@ class _CountedJobs:
             phase, reason = job_phase(job)
             if phase == RUNNING:
                 return "running"
-            self._telemetry.ended(name, JobStatus(phase, reason=reason))
+            self._telemetry.seen_ended(name, JobStatus(phase, reason=reason))
             return "ended"
         except Exception:
             log.debug("conditions of %s", name, exc_info=True)
