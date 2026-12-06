@@ -143,10 +143,14 @@ def _said(notice: dict[str, Any]) -> list[str]:
 
 def _lagged(events: list[dict[str, Any]]) -> bool:
     """Whether Codex warned that it dropped events (a notice, `_notices`, whose message or
-    nested `error.message` says its event stream lagged): a turn's events may be missing.
-    Never an agent's own message, nor a log line's (which may say "lagged" itself)."""
+    nested `error.message` says its event stream lagged, "stream lagged"): a turn's events may
+    be missing. Never an agent's own message, nor a log line's (which may say "lagged" itself),
+    nor a notice that something else lagged (a read replica's lag drops no event of Codex's)."""
     return any(
-        "lagged" in text for event in events for notice in _notices(event) for text in _said(notice)
+        "stream lagged" in text
+        for event in events
+        for notice in _notices(event)
+        for text in _said(notice)
     )
 
 
@@ -369,6 +373,13 @@ class CodexParser:
                     )
                 shut = True
                 continue
+            if kind == "turn_aborted":
+                # The open task was aborted (interrupted): it never completed, so a completion
+                # after it is no answer of that task's, and its tokens may be short in its
+                # counts (a request cut off may never have been counted).
+                raise UsageUnreadable(
+                    "a task was aborted: it never completed, its counts are not its turns'"
+                )
             if shut and kind in ("task_started", "task_complete"):
                 # A task event after the session ended belongs to no task of that session (a
                 # count after it is outside every task: checked below like any other).

@@ -1322,7 +1322,9 @@ def _own_completion(lines: Sequence[str]) -> bool:
     its submission, so nothing ties them) carries another answer than the started task's,
     which never completed: its `last_agent_message` is neither a verdict nor a fix's stuck
     line. A `session_configured` between them (another session, its ids numbered afresh), or
-    a `shutdown_complete` (the session ended before the completion came), ties them neither."""
+    a `shutdown_complete` (the session ended before the completion came), or a `turn_aborted`
+    (the started task was aborted: a completion after it is no answer of that task's), ties
+    them neither."""
     ended = json.loads(lines[-1]).get("id")
     if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
         return False
@@ -1332,10 +1334,15 @@ def _own_completion(lines: Sequence[str]) -> bool:
         except (ValueError, RecursionError):
             continue
         msg = _legacy_msg(event)
-        if msg is not None and msg.get("type") in ("session_configured", "shutdown_complete"):
+        if msg is not None and msg.get("type") in (
+            "session_configured",
+            "shutdown_complete",
+            "turn_aborted",
+        ):
             # A session began, or the session ended, after the task last started: Codex
             # numbers each session's submissions afresh, so that task's id ties nothing to
-            # this completion (one after the shutdown is no answer of that session's).
+            # this completion (one after the shutdown is no answer of that session's). A task
+            # aborted after it started ended there: a later completion is no answer of its.
             return False
         if msg is not None and msg.get("type") in ("task_started", "task_complete"):
             return msg.get("type") == "task_started" and event.get("id") == ended

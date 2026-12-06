@@ -3586,3 +3586,40 @@ def test_a_current_format_turn_after_earlier_shape_counts_is_unreadable(turn: li
     with pytest.raises(UsageUnreadable):
         CodexParser().parse("codex", output, 0)
     assert capture("codex", output, 0) is None
+
+
+def test_an_earlier_shape_completion_after_an_abort_is_no_verdict() -> None:
+    """Submission 0 started, then `turn_aborted`, then a completion for id 0: the task was
+    aborted, so the completion's approval is no verdict and its stuck line no answer."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    started = {"id": "0", "msg": {"type": "task_started"}}
+    aborted = {"id": "0", "msg": {"type": "turn_aborted", "reason": "interrupted"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    crossed = _legacy([started, aborted, done])
+    assert worker._answered(crossed) == ""
+    assert worker._legacy_unfinished(crossed)
+    assert worker._answered(_legacy([started, done])) == approve
+
+
+def test_an_earlier_shape_aborted_task_records_no_usage() -> None:
+    """`turn_aborted` before the task's `task_complete`: the task never completed, so no usage
+    is recorded from its counts."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    aborted = json.dumps({"id": "0", "msg": {"type": "turn_aborted", "reason": "interrupted"}})
+    crossed = "\n".join([*lines[:-1], aborted, lines[-1]])
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", crossed, 0)
+    assert capture("codex", crossed, 0, model="gpt-5-codex") is None
+    assert CodexParser().parse("codex", "\n".join(lines), 0) is not None
+
+
+def test_a_codex_warning_that_a_replica_lagged_drops_no_usage() -> None:
+    """A Codex warning saying a read replica lagged says nothing of Codex's own event stream:
+    the otherwise complete usage is still recorded."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    warning = {"id": "0", "msg": {"type": "warning", "message": "read replica lagged by 3s"}}
+    plain = CodexParser().parse("codex", "\n".join(lines), 0)
+    warned = CodexParser().parse(
+        "codex", "\n".join([*lines[:-1], json.dumps(warning), lines[-1]]), 0
+    )
+    assert plain is not None and warned == plain
