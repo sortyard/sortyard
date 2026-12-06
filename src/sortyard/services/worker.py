@@ -1118,10 +1118,34 @@ def _legacy_unfinished(answer: str) -> bool:
     if not isinstance(msg, Mapping):
         return False
     return (
-        msg.get("type") != "task_complete"
+        _lagged(answer)  # dropped events: the task's own final answer may be among them
+        or msg.get("type") != "task_complete"
         or not _own_completion(lines)
         or not _said(msg.get("last_agent_message"))
     )
+
+
+def _lagged(answer: str) -> bool:
+    """Whether the command's output holds Codex's warning that it dropped events (a notice,
+    top-level or in an earlier-shape `msg`, saying its event stream lagged), wherever it is:
+    a trimmed trailer (`_events`) still says the stream before it is not whole."""
+    for line in answer.split("\n"):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        msg = event.get("msg")
+        for notice in (event, msg):
+            if (
+                isinstance(notice, Mapping)
+                and notice.get("type") in _CODEX_NOTICES
+                and isinstance(notice.get("message"), str)
+                and "lagged" in notice["message"]
+            ):
+                return True
+    return False
 
 
 def _said(message: object) -> TypeGuard[str]:
@@ -1172,6 +1196,10 @@ def _answered(answer: str, verdict: bool = True) -> str:
     if isinstance(msg, Mapping) and msg.get("type") == "task_complete":  # Codex, earlier shape
         if not _own_completion(lines):
             return ""  # another submission's completion: the started task's answer is not it
+        if verdict and _lagged(answer):
+            # Codex dropped events: the started task's own final completion (or a later task)
+            # may be among them, so the completion visible is not proven the review's answer.
+            return ""
         said = msg.get("last_agent_message")
         # A completion with no message of its own (null, missing, empty, blank) gave no answer:
         # an earlier message in the stream is not proven final, so it is neither a verdict nor

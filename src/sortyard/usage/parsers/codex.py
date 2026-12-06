@@ -177,6 +177,24 @@ def _parsed(split: list[int], model: str | None) -> ParsedUsage:
     )
 
 
+def _covered(total: list[int], before: list[int], given: Any) -> None:
+    """Check an earlier-shape count's interval against its own `last_token_usage`: the running
+    total less the measured one before is the interval whose cache writes `_split` places on
+    its own counts. When that interval holds writes and its count gives a last usage other
+    than it, the snapshots are sparse (the total covers more requests than the last one, a
+    count between them not written): the writes would be placed on the sum of requests,
+    where one request's writes counted apart fit in another's input. Unreadable. Without
+    writes the split is the same on a sum: nothing to check."""
+    interval = [now - then for now, then in zip(total, before or [0, 0, 0, 0], strict=True)]
+    if given is None or not interval[2] or not any(interval):
+        return
+    if _counts(given) != interval:
+        raise UsageUnreadable(
+            "a token count's total covers more than its last usage: its cache writes cannot "
+            "be placed request by request"
+        )
+
+
 def _named(event: dict[str, Any]) -> bool:
     """Whether the earlier-shape event names its submission: a non-empty string id."""
     return isinstance(event.get("id"), str) and bool(event["id"])
@@ -308,6 +326,8 @@ class CodexParser:
                         "gave no token count of its own"
                     )
                 if open_task:
+                    own_last = found.get("last_token_usage") if isinstance(found, dict) else None
+                    _covered(total, last, own_last)
                     own, last = True, total
                 elif total != last:
                     # A count outside every task that moves the running total: its tokens are

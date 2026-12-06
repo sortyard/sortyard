@@ -2418,3 +2418,56 @@ def test_a_review_shaped_log_hides_no_fixs_stuck_answer(
     assert worker._answered(output, verdict=False) == stuck
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize("where", ["after", "before"])
+def test_an_earlier_shape_lag_notice_leaves_the_completion_no_verdict(
+    where: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex warned that it dropped events: the started task's own final completion may be
+    among them, so the approval visible is no verdict, and a fix is not pushed past it (a
+    stuck line seen is still the fix's answer)."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    lag = {"id": "0", "msg": {"type": "error", "message": "event stream lagged; dropped 2"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    lines: list[dict[str, Any]] = [{"id": "0", "msg": {"type": "task_started"}}]
+    lines += [done, lag] if where == "after" else [lag, done]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    unlagged = "\n".join(json.dumps(line) for line in lines if line is not lag)
+    assert worker._answered(unlagged) == approve
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    output = output.replace(json.dumps(approve)[1:-1], json.dumps(stuck)[1:-1])
+    assert worker._answered(output, verdict=False) == stuck
+    (tmp_path / "s").mkdir()
+    result = _legacy_fix_pushes_nothing(tmp_path / "s", monkeypatch, output)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+
+
+def test_an_earlier_shape_count_covering_more_than_its_last_usage_with_writes_is_unreadable() -> (
+    None
+):
+    """A count's total less the one before covers two requests, its `last_token_usage` one:
+    the writes of the merged requests would be placed on their sum. Without writes, or with
+    a last usage that is the whole interval, the stay is read."""
+
+    def stream(writes: int, last_input: int) -> str:
+        total = {"input_tokens": 250, "cached_input_tokens": 0,
+                 "cache_write_input_tokens": writes, "output_tokens": 2}  # fmt: skip
+        last = {**total, "input_tokens": last_input}
+        info = {"total_token_usage": total, "last_token_usage": last}
+        return _legacy(
+            [
+                {"id": "0", "msg": {"type": "task_started"}},
+                {"id": "0", "msg": {"type": "token_count", "info": info}},
+                {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}},
+            ]
+        )
+
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", stream(110, 200), 0)
+    got = CodexParser().parse("codex", stream(110, 250), 0)
+    assert got is not None and got.cache_write_tokens == 110
+    got = CodexParser().parse("codex", stream(0, 200), 0)
+    assert got is not None and got.input_tokens == 250
