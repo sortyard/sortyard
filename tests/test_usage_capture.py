@@ -815,3 +815,61 @@ def test_claude_two_models_matching_usage_do_not_both_take_its_cache_counts() ->
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert capture("claude", json.dumps(line), 0) is None
+
+
+def test_claude_two_models_matching_usage_whose_cache_counts_are_zero_keep_their_usage() -> None:
+    """Two models match `usage`'s input and output counts and omit their cache counts, and
+    `usage`'s are 0: either way each model's are 0, so nothing is ambiguous."""
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (10, 14, 0)
+    assert capture("claude", json.dumps(line), 0) is not None
+
+
+@pytest.mark.parametrize("omitted", ["input_tokens", "output_tokens"])
+def test_claude_a_usage_lacking_a_count_keeps_the_models_counts(omitted: str) -> None:
+    usage = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}
+    del usage[omitted]
+    line = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (5, 7, 11)
+
+
+def test_claude_a_usage_lacking_a_count_and_no_models_is_unreadable() -> None:
+    line = {"type": "result", "usage": {"input_tokens": 5}}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+
+
+def test_claude_the_only_model_takes_usages_cache_counts_even_when_its_counts_differ() -> None:
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 4,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.cache_read_tokens, got.cache_write_tokens) == (5, 11, 13)

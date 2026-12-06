@@ -7,10 +7,12 @@ The CLI ends its output with one result object, a line of JSON:
 
 Fields: tokens from `modelUsage`, each model's share kept apart (a stay that used a second
 model for small tasks has that model's tokens, priced at its own price), read even when `usage`
-is absent (a cache count a model omits is then 0); `usage` counts the main model alone (input
+is absent or lacks an input or output count (a cache count a model omits is then 0, or, for
+the only model, `usage`'s when it gives one); `usage` counts the main model alone (input
 tokens there exclude cache reads and writes, as the record's do), so a model whose counts are
 `usage`'s takes the cache counts it omits from there (unless another model's counts are
-`usage`'s too: which model `usage`'s cache counts are is then not there, unreadable), and
+`usage`'s too and `usage`'s omitted cache counts are not 0: which model they are is then not
+there, unreadable; the only model is `usage`'s even when its counts differ), and
 when one model in `modelUsage` gives no input or output count (a cost only, say), it takes
 `usage`'s and the others keep theirs, if
 the counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is
@@ -68,6 +70,21 @@ def _aggregate(usage: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _caches(usage: Any) -> dict[str, int]:
+    """The cache counts a `usage` lacking an input or output count gives: the only model's
+    (`usage` counts the main model, and the only one is it) when it omits its own."""
+    if not isinstance(usage, dict):
+        return {}
+    return {
+        mine: count(usage, theirs)
+        for mine, theirs in (
+            ("cache_read_tokens", "cache_read_input_tokens"),
+            ("cache_write_tokens", "cache_creation_input_tokens"),
+        )
+        if theirs in usage
+    }
+
+
 def _with_usage(
     named: list[tuple[str, dict[str, int]]], aggregate: dict[str, int]
 ) -> tuple[list[ModelTokens], str | None]:
@@ -93,8 +110,9 @@ def _with_usage(
         if "input_tokens" not in given or "output_tokens" not in given:
             lacking.append((name, given))
             continue
-        main = name in matching
-        if main and len(given) < len(aggregate) and len(matching) > 1:
+        main = name in matching or len(named) == 1  # the only model is `usage`'s
+        omitted = [mine for mine in aggregate if mine not in given]
+        if main and len(matching) > 1 and any(aggregate[mine] for mine in omitted):
             raise UsageUnreadable(
                 f"model {name[:80]!r} omits cache counts and more than one model's counts are "
                 "`usage`'s: which one `usage`'s cache counts are is not there"
@@ -139,17 +157,24 @@ class ClaudeCodeParser:
         cost = result.get("total_cost_usd")
         named = _by_model(result)
         sole: str | None = None
-        if not isinstance(usage, dict):
+        partial = isinstance(usage, dict) and not (
+            "input_tokens" in usage and "output_tokens" in usage
+        )
+        if not isinstance(usage, dict) or partial:
             if not named:
-                if "total_cost_usd" not in result:
+                if "total_cost_usd" not in result and not partial:
                     return None  # a result with no usage at all: nothing to read
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
             if any(
                 "input_tokens" not in given or "output_tokens" not in given for _, given in named
             ):
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
+            caches = _caches(usage) if len(named) == 1 else {}
             found = [
-                ModelTokens(model=name, **{mine: given.get(mine, 0) for mine, _ in MODEL_FIELDS})
+                ModelTokens(
+                    model=name,
+                    **{mine: given.get(mine, caches.get(mine, 0)) for mine, _ in MODEL_FIELDS},
+                )
                 for name, given in named
             ]
         else:
