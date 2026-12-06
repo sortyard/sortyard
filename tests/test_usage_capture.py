@@ -698,3 +698,84 @@ def test_a_list_equivalent_below_the_millionth_is_kept_not_zero() -> None:
     assert made["list_equivalent"]["amount"] == pytest.approx(1e-7)
     assert made["cost"]["amount"] == pytest.approx(1e-7)
     assert totals([made])["list_equivalent"] == {"USD": Decimal("0.0000001")}
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        [{"type": "turn.started"}, {"type": "turn.failed", "error": {"message": "stream cut"}}],
+        [{"type": "turn.started"}],
+    ],
+)
+def test_codex_turns_before_one_that_failed_or_never_completed_are_no_subtotal(
+    ending: list[dict[str, object]],
+) -> None:
+    lines = [
+        {"type": "thread.started"},
+        {"type": "turn.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 30, "output_tokens": 4}},
+        *ending,
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 1)
+    assert capture("codex", output, 1) is None
+
+
+def test_claude_a_cost_only_side_model_does_not_take_the_main_models_usage() -> None:
+    """`usage` is the complete main model's own counts: the cost-only model is a side model
+    whose tokens are not in the output, not a second copy of the main model's."""
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 70,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 0,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {
+                "inputTokens": 5,
+                "outputTokens": 70,
+                "cacheReadInputTokens": 11,
+                "cacheCreationInputTokens": 0,
+            },
+            "claude-haiku-4-5": {"costUSD": 0.001},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+
+
+def test_claude_more_than_one_cost_only_model_is_unreadable_not_the_usage_alone() -> None:
+    line = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 70},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"costUSD": 0.01},
+            "claude-haiku-4-5": {"costUSD": 0.001},
+            "claude-opus-4-5": {"inputTokens": 1, "outputTokens": 2},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+
+
+def test_claude_the_only_model_omitting_its_cache_counts_takes_the_usage_ones() -> None:
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.cache_read_tokens, got.cache_write_tokens, got.model) == (
+        11,
+        13,
+        "claude-sonnet-4-5",
+    )

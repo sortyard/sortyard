@@ -7,7 +7,9 @@ Two shapes are read:
   and the turns are summed. The worker keeps only the end of a long output: the turns are all
   there only when `thread.started`, Codex's first event, is. Turns without it are a cut
   output, whose sum would be a part of the stay's usage: unreadable, not recorded as the whole,
-  as is a stay where some completed turns give usage and others none;
+  as is a stay where some completed turns give usage and others none, and one where a turn
+  failed (`turn.failed`) or was started (`turn.started`) and never completed: that turn's
+  tokens were used but are in no `turn.completed`;
 - earlier (`{"id":..., "msg":{"type":"token_count","info":{"total_token_usage":{...}}}}`): the
   running total, of which the last is read.
 
@@ -87,6 +89,12 @@ class CodexParser:
         if turns and len(turns) != len(completed):
             raise UsageUnreadable(
                 "a completed turn has no usage: the other turns' sum is not the stay's"
+            )
+        started = sum(1 for e in events if e.get("type") == "turn.started")
+        unfinished = any(e.get("type") == "turn.failed" for e in events) or started > len(completed)
+        if turns and unfinished:
+            raise UsageUnreadable(
+                "a turn failed or never completed: the completed turns' sum is not the stay's"
             )
         if turns and not any(e.get("type") == "thread.started" for e in events):
             raise UsageUnreadable(

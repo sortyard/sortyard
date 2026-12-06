@@ -7,11 +7,16 @@ The CLI ends its output with one result object, a line of JSON:
 
 Fields: tokens from `modelUsage`, each model's share kept apart (a stay that used a second
 model for small tasks has that model's tokens, priced at its own price), read even when `usage`
-is absent; `usage` counts the main model alone (input tokens there exclude cache reads and
-writes, as the record's do), so when one model in `modelUsage` gives a cost but no counts, it
-takes `usage`'s counts and the other models keep theirs; when more give none, the tokens are
-`usage`'s alone; the model named is the one with the most output
-tokens; `wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
+is absent (a cache count a model omits is then 0); `usage` counts the main model alone (input
+tokens there exclude cache reads and writes, as the record's do), so a model whose counts are
+`usage`'s takes the cache counts it omits from there, and when one model in `modelUsage` gives
+no input or output count (a cost only, say), it takes `usage`'s and the others keep theirs, if
+the counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is
+that model's, and the one omitting counts a side model whose tokens are not there: unreadable,
+not a part recorded as the whole, as when more than one model gives no counts); without
+`modelUsage` the tokens are `usage`'s; the model
+named is the one with the most output tokens; `wall_seconds` from `duration_ms` (a duration
+that is not a finite number is none);
 `total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
 billing is `unknown` (its cost is `unclassified` until a run binding says otherwise).
@@ -37,22 +42,19 @@ MODEL_FIELDS = (
 )
 
 
-def _by_model(result: dict[str, Any]) -> tuple[list[ModelTokens], list[str]]:
-    """Each model's tokens in `modelUsage` that gives its input and output counts, and the
-    names of those that do not (only a cost, say): their tokens are not there."""
+def _by_model(result: dict[str, Any]) -> list[tuple[str, dict[str, int]]]:
+    """Each model in `modelUsage` with the counts it gives (a field it omits is not there:
+    only a cost, say, gives none)."""
     models = result.get("modelUsage")
     if not isinstance(models, dict):
-        return [], []
-    found, lacking = [], []
+        return []
+    found = []
     for name, used in models.items():
         if not isinstance(used, dict):
             raise UsageUnreadable(f"the usage of model {str(name)[:80]!r} is not an object")
-        if "inputTokens" not in used or "outputTokens" not in used:
-            lacking.append(str(name))
-            continue
-        counts = {mine: count(used, theirs, 0) for mine, theirs in MODEL_FIELDS}
-        found.append(ModelTokens(model=str(name), **counts))
-    return found, lacking
+        given = {mine: count(used, theirs) for mine, theirs in MODEL_FIELDS if theirs in used}
+        found.append((str(name), given))
+    return found
 
 
 def _aggregate(usage: dict[str, Any]) -> dict[str, int]:
@@ -62,6 +64,42 @@ def _aggregate(usage: dict[str, Any]) -> dict[str, int]:
         "cache_read_tokens": count(usage, "cache_read_input_tokens", 0),
         "cache_write_tokens": count(usage, "cache_creation_input_tokens", 0),
     }
+
+
+def _with_usage(
+    named: list[tuple[str, dict[str, int]]], aggregate: dict[str, int]
+) -> tuple[list[ModelTokens], str | None]:
+    """The models' tokens when `usage` is there, and the model named when none gives counts.
+    `usage` counts the main model. A model giving its input and output counts keeps them; a
+    cache count it omits is `usage`'s when its counts are `usage`'s (it is the main model), 0
+    otherwise. At most one model may give no input or output count, and it takes `usage`'s
+    only when the counts it does give are `usage`'s and no model giving its own already has
+    `usage`'s (then `usage` is that model's, and the one omitting counts a side model): otherwise
+    tokens used are not in the output, and the others' sum is not the stay's."""
+    found, lacking = [], []
+    for name, given in named:
+        if "input_tokens" not in given or "output_tokens" not in given:
+            lacking.append((name, given))
+            continue
+        main = all(aggregate[mine] == value for mine, value in given.items())
+        filled = {mine: given.get(mine, aggregate[mine] if main else 0) for mine in aggregate}
+        found.append(ModelTokens(model=name, **filled))
+    if not lacking:
+        return found, None
+    if len(lacking) > 1:
+        raise UsageUnreadable("more than one model gives no counts: their tokens are not there")
+    name, given = lacking[0]
+    if any(aggregate[mine] != value for mine, value in given.items()):
+        raise UsageUnreadable(
+            f"model {name[:80]!r} gives counts that are not `usage`'s: its others are not there"
+        )
+    if any(all(getattr(m, mine) == value for mine, value in aggregate.items()) for m in found):
+        raise UsageUnreadable(
+            f"`usage` counts another model: the tokens of model {name[:80]!r} are not there"
+        )
+    if not found:
+        return [], name  # the one model: its tokens are `usage`'s
+    return [*found, ModelTokens(model=name, **aggregate)], None
 
 
 def _seconds(duration: Any) -> float | None:
@@ -82,28 +120,32 @@ class ClaudeCodeParser:
         result = results[-1]
         usage = result.get("usage")
         cost = result.get("total_cost_usd")
-        found, lacking = _by_model(result)
-        aggregate: dict[str, int] | None = None
-        if not found or lacking:  # `usage` is read only when modelUsage leaves tokens out
-            if not isinstance(usage, dict):
-                if "total_cost_usd" not in result and not found:
+        named = _by_model(result)
+        sole: str | None = None
+        if not isinstance(usage, dict):
+            if not named:
+                if "total_cost_usd" not in result:
                     return None  # a result with no usage at all: nothing to read
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
-            aggregate = _aggregate(usage)
-        if found and len(lacking) == 1 and aggregate is not None:
-            # `usage` counts the main model: the one model modelUsage gives no counts for
-            found = [*found, ModelTokens(model=lacking[0], **aggregate)]
-        elif lacking:
-            found = []
+            if any(
+                "input_tokens" not in given or "output_tokens" not in given for _, given in named
+            ):
+                raise UsageUnreadable("the result object has no usage for the tokens it costs")
+            found = [
+                ModelTokens(model=name, **{mine: given.get(mine, 0) for mine, _ in MODEL_FIELDS})
+                for name, given in named
+            ]
+        else:
+            found, sole = _with_usage(named, _aggregate(usage))
         models = tuple(sorted(found, key=lambda each: -each.output_tokens))
         model: str | None
         if models:
             counts = {mine: sum(getattr(m, mine) for m in models) for mine, _ in MODEL_FIELDS}
             model = models[0].model
         else:
-            assert aggregate is not None
-            counts = aggregate
-            model = lacking[0] if len(lacking) == 1 else None  # sparse: still the model named
+            assert isinstance(usage, dict)
+            counts = _aggregate(usage)  # `usage` is the stay's: the one model's, or unnamed
+            model = sole
         return ParsedUsage(
             provider=PROVIDER,
             model=model,
