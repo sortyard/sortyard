@@ -869,7 +869,7 @@ def test_each_secret_of_a_cleanup_is_deleted_once() -> None:
         jobs.jobs[name] = JobStatus(SUCCEEDED)
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert not jobs.jobs
-    assert sorted(jobs.secrets_deleted) == names
+    assert sorted(set(jobs.secrets_deleted)) == names
 
 
 def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
@@ -904,7 +904,7 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     # The unread third went all the same; the first, whose Secret could not be deleted, stays
     # (as the refused second does), so the retry lists it and deletes its Secret then.
     assert sorted(jobs.jobs) == [first, second]
-    assert jobs.secrets_deleted == [second, third]
+    assert jobs.secrets_deleted == [second, third, third]  # the third's again once it went
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert first in jobs.earlier(label, 4)
@@ -1286,9 +1286,10 @@ def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> 
     assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2
 
 
-def test_a_secret_a_launch_retry_recreates_during_a_cleanup_goes_before_its_job() -> None:
+def test_a_secret_a_launch_retry_recreates_while_its_job_stands_goes_after_the_job() -> None:
     """A cleanup deletes the Secrets first and then waits on its reads while the Jobs stand: a
-    launch's retry in that time recreates a missing Secret, and it is deleted before its Job."""
+    launch's retry in that time, up to the moment the Job goes, recreates a missing Secret; it
+    is deleted once the Job is gone, and no Secret is read in the deletion loop."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     first, second = (f"sy-{label}-{n}" for n in (3, 4))
@@ -1300,12 +1301,17 @@ def test_a_secret_a_launch_retry_recreates_during_a_cleanup_goes_before_its_job(
                 self.launch({"metadata": {"name": first}}, brief={}, token=str, stamp="")
             return super().status(name)
 
+        def secret_minted(self, name: str) -> str | None:
+            raise AssertionError("a Secret read in the deletion loop")
+
         def delete_secret(self, name: str) -> None:
             calls.append(("secret", name))
             super().delete_secret(name)
 
         def delete_job(self, name: str) -> None:
             calls.append(("job", name))
+            if name == second:  # a launch's retry, right before the Job goes
+                self.secrets.add(second)
             super().delete_job(name)
 
     jobs = Retried()
@@ -1314,6 +1320,8 @@ def test_a_secret_a_launch_retry_recreates_during_a_cleanup_goes_before_its_job(
         jobs.secrets.add(name)
     telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
     assert not jobs.jobs and not jobs.secrets
-    assert calls.count(("secret", first)) == 2  # once first, once more as it was put back
-    assert calls.count(("secret", second)) == 1  # it stayed gone: not deleted twice
-    assert calls.index(("secret", first), 2) < calls.index(("job", first))
+    for name in (first, second):
+        assert calls.index(("secret", name)) < calls.index(("job", name))
+        assert calls.index(("job", name)) < calls.index(
+            ("secret", name), calls.index(("secret", name)) + 1
+        )

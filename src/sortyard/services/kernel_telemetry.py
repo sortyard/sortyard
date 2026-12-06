@@ -555,11 +555,14 @@ class _CountedJobs:
         before its end was seen).
 
         Every per-job secret goes first, before any Job is read or labelled, so no token's
-        revocation waits on telemetry. Right before its Job goes, each secret is looked for
-        again (by its metadata): one a launch's retry recreated while the Job stood, or whose
-        first delete failed, is deleted then, and one that stayed gone is not deleted twice.
-        When that delete fails, the Job stays (as `KubeJobs.delete` keeps it), so the
-        cleanup's retry, which lists Jobs, finds it and its secret again. Then
+        revocation waits on telemetry. One whose first delete failed is tried once more right
+        before its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps
+        it), so the cleanup's retry, which lists Jobs, finds it and its secret again. A
+        launch's retry recreates the secret only while its Job stands (it puts back what a
+        running Job lacks), so once the Jobs are gone each of their secrets is deleted once
+        more, by name and unread (gone already is no error): one recreated while its Job
+        stood, up to the moment it went, goes then, and no secret call (no read at all) holds
+        any Job's delete. Then
         the Jobs are read by at most `_READERS` threads of this cleanup (and `_READERS_ALL` of
         the process's cleanups at once), and each Job is deleted as soon as its own read is
         back, or when `READ_SECONDS` from the start have passed, whichever comes first: a
@@ -617,6 +620,7 @@ class _CountedJobs:
             readers += 1
         deadline = time.monotonic() + READ_SECONDS
         done: set[str] = set()
+        gone: list[str] = []
         while len(done) < len(names):
             with back:
                 ready = [n for n in names if n in read and n not in done]
@@ -637,33 +641,26 @@ class _CountedJobs:
                     log.warning("deleting the Job %s before its read came back", name)
                 elif verdict == "unread":
                     log.warning("deleting the Job %s unread: its end goes uncounted", name)
-                if secrets and not self._secret_gone(name, revoked):
-                    try:  # its first delete failed, or a launch's retry put it back while
-                        self._inner.delete_secret(name)  # the Job stood: deleted before it goes
+                if secrets and name not in revoked:
+                    try:  # its first delete failed: once more, before the Job goes
+                        self._inner.delete_secret(name)
                     except Exception as error:  # the Job stays, so the retry lists it again
                         first = first or error
                         continue
                 try:
                     self._inner.delete_job(name)
+                    gone.append(name)
                 except Exception as error:
                     first = first or error
         with back:
             cut = True
+        for name in gone if secrets else ():
+            try:  # what a launch's retry put back while its Job stood: no Job puts it back now
+                self._inner.delete_secret(name)
+            except Exception as error:  # owned by the deleted Job: its collector removes it too
+                first = first or error
         if first is not None:
             raise first
-
-    def _secret_gone(self, name: str, revoked: set[str]) -> bool:
-        """Whether the per-job secret of `name`, deleted first, is still gone as its Job is
-        about to be: the Job stood while its read was waited on, and a launch's retry in that
-        time recreates the secret it finds missing (a live token a deleted Job would leave).
-        Read from its metadata only; a failed read counts it as there, so it is deleted."""
-        if name not in revoked:
-            return False
-        try:
-            return self._inner.secret_minted(name) is None
-        except Exception:
-            log.debug("secret of %s", name, exc_info=True)
-            return False
 
     def delete(self, name: str) -> None:
         self._delete_read([name])
