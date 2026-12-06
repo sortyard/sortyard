@@ -100,8 +100,7 @@ def test_nested_objects_are_typed_models() -> None:
     assert isinstance(task.priority, models.TaskPriority)
     assert task.priority.tier == "high"
     wf = models.Workflow.from_dict(load(SPEC / "workflow.schema.json")["examples"][0])
-    assert isinstance(wf.stages[0], models.WorkflowStage)
-    assert isinstance(wf.stages[0].role, models.VersionedRef)
+    assert isinstance(wf.adopted_by, models.Actor)
 
 
 def test_absent_and_null_are_distinct() -> None:

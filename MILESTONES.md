@@ -94,6 +94,22 @@ on protected routes (SY-DEC-028 item 8's acceptance); the spec/implementation co
 in CI with zero unmarked design-only operations; every POST in the spec carrying idempotency
 semantics; the tracker-model record merged.
 
+## Phase A′ — Definitions in the database (opens directly after Phase A, ahead of the platform gate; SY-DEC-040)
+
+Owner intent I112 asked for this by name: the state table and the decision policy become
+definitions a workspace or a project adopts, versioned in Postgres, not files in the image.
+`sy-definitions-registry-store`: state tables and decision policies as immutable versions in
+workspace and project scope, with the image's files as the default. `sy-definitions-registry-api`:
+read, check and adopt through the API, with roles in the permission matrix.
+`sy-definitions-pinning`: admission resolves the item's project's table and policy (project,
+then workspace, then image) and the item keeps them for its life. `sy-console-definitions`: the
+console screen that views and edits them. Then the rules still in `item.py` become table keys
+(SY-DEC-040, amended 2026-12-06).
+
+**Exit evidence:** an operator changes a project's state table in the console and saves; the
+project's next item runs under it with no release; items already running are untouched; each
+item's timeline names the definition scope and version it runs under.
+
 ## Phase B — Notifications and the durable outbox (gated: platform gate; depends: Phase A)
 
 `sy-notify-outbox`: an outbox table written in the same transaction as the ledger event it
@@ -134,14 +150,13 @@ list-price equivalents as separate totals (SY-DEC-029).
 
 ## Phase D — Versioned definition registry (gated: platform gate; depends: Phases A–C)
 
-`sy-definitions-registry-store`: workflows, roles, policies, context recipes and archetypes
-stored as versioned definitions in Postgres, each version immutable, each adoption an audited
-API write. `sy-definitions-registry-api`: the definitions are readable and adoptable through
-the API with roles in the permission matrix; the state table and lane capability files become
-registry definitions with their current contents as version 1. `sy-definitions-pinning`: every
-running item records the version of every definition it runs under, and a definition change
-never alters in-flight behaviour (the state table already behaves this way; this item makes it
-universal and tested).
+The state table and the decision policy are in the registry already (Phase A′, SY-DEC-040).
+This phase takes the same three steps for the rest: roles, context recipes and archetypes
+stored as versioned definitions in the same registry (`sortyard.workflow`), each version
+immutable, each adoption an audited API write; readable and adoptable through the API with
+roles in the permission matrix; lane capability files become registry definitions with their
+current contents as version 1; every running item records the version of every definition it
+runs under, and a definition change never alters in-flight behaviour.
 
 **Exit evidence:** the shipped state table is served from the registry as a pinned version;
 adopting a new policy version through the API changes the behaviour of newly admitted items
@@ -171,9 +186,11 @@ measured on the dogfood lane, and rolled back by re-adoption — with every step
   read-bound surfaces (SY-DEC-023); the already-filed `sy-console-views-write` item is
   superseded by SY-DEC-036 and is not part of this sequence.
 - In-runtime self-tuning: **cut permanently** (Phase E is external by design).
-- "A state machine for customer workflows at any level" as a claim: **cut**. Generalization
-  waits for Phase D and a second workflow family that actually exists.
-- Workflow authoring for arbitrary processes: **cut**; Temporal is rented, not rebuilt.
+- "A state machine for customer workflows at any level" as a claim: **narrowed** (SY-DEC-040,
+  I112). User-configurable state machines and job graphs per workspace and project are in
+  scope; the claim that Sortyard runs any process stays cut.
+- Workflow authoring for arbitrary processes: **cut**; a definition holds no code and no
+  expressions, and Temporal is rented, not rebuilt.
 
 ## Standing hardening (not a phase)
 

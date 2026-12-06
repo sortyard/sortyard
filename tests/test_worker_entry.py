@@ -1335,6 +1335,26 @@ def test_a_review_reads_the_commit_checking_found_green_and_says_moved_if_the_br
         assert (status, json.loads(text)["outcome"]) == (1, "failed")
 
 
+def test_a_verify_round_has_the_last_reviews_commit_though_no_branch_holds_it(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-DEC-041: the brief's `since` (the commit the last review gave its verdict on) is
+    fetched by its id when a rebase left it on no branch, so the reviewer can diff against it;
+    one the remote does not have is no failure."""
+    bare = make_remote(tmp_path)
+    old = push_branch(tmp_path, bare, "feature.txt")
+    git("update-ref", f"refs/heads/{BRANCH}", remote_head(bare, "main") or "", cwd=bare)
+    green = push_branch(tmp_path, bare, "fix.txt")
+    git("update-ref", "refs/keep/old", old, cwd=bare)  # on no branch, still on the remote
+    review = brief(bare, "review", agent_command(tmp_path, "review"), head=green, since=old)
+    status, text = run_worker(tmp_path / "job", review)
+    assert (status, json.loads(text)["head"]) == (0, green)
+    git("cat-file", "-e", f"{old}^{{commit}}", cwd=tmp_path / "job" / "state" / "origin.git")
+    gone = {**review, "since": "f" * 40}
+    status, text = run_worker(tmp_path / "job-gone", gone)
+    assert (status, json.loads(text)["head"]) == (0, green)
+
+
 def verify_answer(fixed: dict[str, Any], new: list[Any], **over: Any) -> str:
     said = {"verdict": "verify", "fixed": fixed, "new": new, "evidence": ["pytest: 3 passed"]}
     return "I checked each.\n" + json.dumps({**said, **over})

@@ -266,10 +266,13 @@ kubectl exec deployment/sortyard-api -- sortyard-api --declare-owner ws-acme \
   --issuer https://accounts.google.com --email owner@example.com   # or --subject
 ```
 
-It prints a single-use claim code (24 hours by default, `--claim-ttl`, at most 7 days). The
-owner chooses "I have an owner claim code" on the sign-in screen, enters it and signs in; the
-sign-in must be from that issuer and carry that email as verified (or be that subject). Five
-presentations by another account spend the code. Further people join by invite.
+The declaration lives 24 hours by default (`--claim-ttl`, at most 7 days). The owner just
+presses "Sign in with ..." on the console: a sign-in from that issuer carrying that email as
+verified (or being that subject) claims the workspace, while it still has no owner. Anyone
+else who signs in meanwhile gets nothing and is told the workspace is waiting for its owner
+(not which account). The command also prints a single-use claim code. It is optional: "I have
+an owner claim code" on the sign-in screen presents it with the same match, and five
+presentations by another account spend it. Further people join by invite.
 
 ### Backlog
 

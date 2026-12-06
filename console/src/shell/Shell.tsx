@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/badge";
+import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
 import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
@@ -20,13 +21,18 @@ export function initialTheme(): "light" | "dark" {
 
 // An internal Link renders as `#/<view>/...` (text.tsx routeHref); the first segment names a nav view.
 // A malformed percent escape is shown as typed and has no view: `bad` keeps the failure, so a
-// recognised prefix (`#/overview/%`) does not open a view.
+// recognised prefix (`#/overview/%`) does not open a view. `#/items/<id>` (the schema's `/items/{id}`,
+// what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
+// Table row link there keeps showing the Overview.
+const ITEM_ROUTE = "items";
 interface Route {
   segments: string[];
   path: string;
   bad: boolean;
   /** A fixed screen chosen in the navigation: shown whatever saved view the console root is. */
   screen?: string;
+  /** The id in `items/<id>` (one encoded segment), else undefined. */
+  item?: string;
 }
 // The route is the fragment's (`#/overview`), else the path after /console/ (`/console/v/board`,
 // `/console/board`: views have real paths, which the API answers with the page).
@@ -42,7 +48,12 @@ export function routeFromHash(): Route {
   // A history entry made by choosing a fixed screen remembers it, so Back and Forward restore it.
   const saved: unknown = (history.state as { screen?: unknown } | null)?.screen;
   const screen = path === "" && typeof saved === "string" && NAV_ITEMS.some((n) => n.id === saved) ? saved : undefined;
-  return screen === undefined ? { segments: s, path, bad: false } : { segments: s, path, bad: false, screen };
+  // `items/<id>`: one encoded segment after `items` (an escaped "/" stays in the id).
+  const item = s.length === 2 && s[0] === ITEM_ROUTE && s[1] !== "" ? s[1] : undefined;
+  const r: Route = { segments: s, path, bad: false };
+  if (screen !== undefined) r.screen = screen;
+  if (item !== undefined) r.item = item;
+  return r;
 }
 // Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
 // A fixed screen chosen in the navigation is kept in the entry's state.
@@ -50,7 +61,9 @@ function clearRoute(path?: string, screen?: string) {
   const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
   history.pushState(screen === undefined ? null : { screen }, "", (path ?? root) + window.location.search);
 }
-const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
+// An item destination belongs to the Overview in the navigation.
+const viewOf = (r: Route) =>
+  r.bad ? undefined : NAV_ITEMS.find((n) => n.id === (r.item !== undefined ? "overview" : r.segments[0]));
 
 export function Shell({
   session,
@@ -164,6 +177,8 @@ export function Shell({
     if (!names.every((n) => Object.hasOwn(known, n))) return null;
     return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
   };
+  // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
+  const itemId = noView || target || chosen ? undefined : route.item;
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -271,6 +286,15 @@ export function Shell({
               // A different view (or workspace) is a new page: nothing loaded for the previous one is shown,
               // and its surface never reads with the new route's parameters.
               <ViewPage key={`${session.workspace_id} ${target.viewId}`} workspaceId={session.workspace_id} target={target} />
+            ) : itemId !== undefined ? (
+              <div className="flex flex-col gap-2">
+                <h1 className="text-xl font-semibold">
+                  Item <span className="break-all"><InertText value={itemId} /></span>
+                </h1>
+                <a href="#/overview" className="text-sm underline">
+                  Back to Overview
+                </a>
+              </div>
             ) : active === "settings" ? (
               <Settings session={session} />
             ) : (

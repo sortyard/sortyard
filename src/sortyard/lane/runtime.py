@@ -189,6 +189,7 @@ def build(
         config=config,
         clock=clock,
         credentials=credentials,
+        reviewed=items.reviewed_head,
     )
     scheduler = Scheduler(connect, lanes, table)
     # The merge adapter's refusal count lives in the merging stay's saved detail.

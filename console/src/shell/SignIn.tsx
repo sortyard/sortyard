@@ -9,8 +9,9 @@ const PRIMARY =
 const LINK = "self-start text-sm text-slate-600 underline dark:text-slate-400";
 
 // People sign in through the identity provider: a form post to the API, which sends the browser
-// there and back (sortyard.api.signin) and keeps the session as a cookie. A first owner adds the
-// claim code they were given. Pasting an API token is for break-glass only, behind a link; it is
+// there and back (sortyard.api.signin) and keeps the session as a cookie. A declared first owner
+// just signs in: the matching sign-in claims the workspace. A claim code, if they were given one,
+// is optional, behind a link. Pasting an API token is for break-glass only, behind a link; it is
 // the only way in when no identity provider is configured, and stays reachable while the
 // console is still asking whether one is.
 export function SignIn({

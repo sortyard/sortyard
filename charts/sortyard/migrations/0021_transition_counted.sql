@@ -1,4 +1,4 @@
--- 0020 — each recorded transition is exported once (sy-observability-export).
+-- 0021 — each recorded transition is exported once (sy-observability-export).
 --
 -- The kernel service counts a transition (its count, its time in state and its span) when the
 -- ledger holds its run row. It claims the transition here, in the transaction that reads the

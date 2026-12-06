@@ -4,6 +4,7 @@
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { $defs } from "../../../spec/console-catalog.schema.json";
 import { FailedBindings, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
@@ -15,6 +16,13 @@ import { catalog } from "./registry";
 // for Link to fall back on, and anything nested deeper than the limit is cut to null. Link
 // components are found only in the message's component lists: the data model (`value`,
 // `dataModel`) is data, not components, and is passed on untouched.
+// A Board item's fields beyond the ones a card reads are dropped here, before the processor walks
+// them: they are not read, and a reserved key inside one would discard the surface and its siblings.
+const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
+const boardItem = (e: unknown) =>
+  typeof e !== "object" || e === null || Array.isArray(e)
+    ? e
+    : Object.fromEntries(Object.entries(e).filter(([k]) => BOARD_ITEM_KEYS.has(k)));
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
 // Keys the processor would coerce or call (valueOf, toString, ...) are renamed with the reserved ones.
@@ -46,6 +54,7 @@ function defang(v: unknown, depth: number, inComponent = false): unknown {
   if (within && isBinding(o)) return o;
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
+    else if (isLink && k === "items" && (o.component === "Board" || o.component === undefined) && Array.isArray(x)) own(out, k, defang(x.map(boardItem), depth + 1, true));
     // Inside a component's props only a data binding may use a reserved key; any other reserved key
     // would make the processor discard the whole surface, so it is renamed and the prop is simply
     // malformed. The component's own keys are left as sent: `@catalogId` routes it to a catalog, and

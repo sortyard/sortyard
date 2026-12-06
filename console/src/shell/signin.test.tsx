@@ -56,13 +56,21 @@ test("the sign-in screen offers the identity provider; the token field is break-
   expect(screen.getByLabelText("API token")).toBeTruthy();
 });
 
-test("a first owner adds the claim code to the same sign-in", async () => {
+test("a claim code is optional, behind a link, on the same sign-in", async () => {
   mockApi();
   render(<App />);
   fireEvent.click(await screen.findByText("I have an owner claim code"));
   const field = screen.getByLabelText("Owner claim code") as HTMLInputElement;
   expect(field.name).toBe("claim");
   expect(field.closest("form")?.getAttribute("action")).toBe("/v1/auth/start");
+});
+
+test("a sign-in waiting on another account's owner claim says so, without the address", async () => {
+  mockApi();
+  window.history.replaceState(null, "", "/console/?sign_in_error=owner_pending");
+  render(<App />);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("This workspace is waiting for its owner to sign in with a different account.");
 });
 
 test("with no identity provider configured, the token field is shown", async () => {

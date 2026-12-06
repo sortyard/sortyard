@@ -341,3 +341,28 @@ test("row-link segment boundaries survive: an escaped slash is not a separator",
   expect(two.segments).toEqual(["overview", "a", "b/c"]);
   window.location.hash = "";
 });
+
+test("an item route opens an item-specific destination, ids with a slash included", async () => {
+  mockApi();
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  window.location.hash = "#/items/group%2FITEM-1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  expect((await screen.findByRole("heading", { name: /Item group\/ITEM-1/ })).textContent).toContain("group/ITEM-1");
+  expect(screen.queryByRole("status")).toBeNull();
+  window.location.hash = "";
+});
+
+test("a Table row link under /overview keeps the Overview, not an item destination", async () => {
+  mockApi();
+  render(<App />);
+  await signIn();
+  await screen.findByText("operator");
+  window.location.hash = "#/overview/p1";
+  fireEvent(window, new HashChangeEvent("hashchange"));
+  await waitFor(() => expect(screen.getByRole("region", { name: "Overview" })).toBeTruthy());
+  expect(screen.queryByRole("heading", { name: /Item p1/ })).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+  window.location.hash = "";
+});
