@@ -968,6 +968,36 @@ def test_claude_an_undated_init_model_is_its_dated_model_usage_name() -> None:
     ]
 
 
+def test_claude_a_dated_init_model_listed_undated_is_priced_by_its_dated_name() -> None:
+    """The init event names `claude-sonnet-4-5-20250929` and `modelUsage` lists the undated
+    alias: the model run is the dated one, priced by its own entry, never the alias's."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5-20250929"}
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "usage": {"input_tokens": 1_000_000, "output_tokens": 0},
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 1_000_000, "outputTokens": 0}},
+    }
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    got = ClaudeCodeParser().parse("claude", output, 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+    assert [m.model for m in got.by_model] == ["claude-sonnet-4-5-20250929"]
+    entry = (
+        '[[price]]\nprovider = "anthropic"\nmodel = "{}"\ninput = "{}"\noutput = 0\n'
+        'cache_read = 0\ncache_write = 0\ncurrency = "USD"\nas_of = "2026-12-06"\n'
+        'source = "s"\n'
+    )
+    table = parse_table(
+        'version = "v"\n'
+        + entry.format("claude-sonnet-4-5", "3")
+        + entry.format("claude-sonnet-4-5-20250929", "7")
+    )
+    usage = record(got, table)
+    assert usage["model"] == "claude-sonnet-4-5-20250929"
+    assert usage["list_equivalent"]["amount"] == 7  # the dated entry's, not the alias's 3
+
+
 def test_claude_a_partial_usage_gives_its_cache_counts_to_the_model_its_counts_match() -> None:
     """`usage` lacks its output count and there are two models omitting their cache counts:
     the one whose input count is `usage`'s takes its cache counts, the other 0, none dropped."""
@@ -1727,6 +1757,24 @@ def test_a_claude_error_result_gives_no_verdict(mode: str) -> None:
                 worker._verdict(worker._answered(output), HEAD)
         else:
             assert worker._stuck(worker._answered(output, verdict=False)) == "why"
+
+
+def test_an_earlier_shape_shutdown_after_the_completion_hides_no_answer() -> None:
+    """`shutdown_complete` after the task's `task_complete` ends the session and carries no
+    answer: the completion is still the last event read, its stuck answer or verdict kept."""
+    start = {"id": "0", "msg": {"type": "task_started"}}
+    shutdown = {"id": "1", "msg": {"type": "shutdown_complete"}}
+    stuck = json.dumps({"outcome": "stuck", "reason": "why"})
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": stuck}}
+    output = _legacy([start, _legacy_total(1, "0"), done, shutdown])
+    assert not worker._legacy_unfinished(output)
+    assert worker._stuck(worker._answered(output, verdict=False)) == "why"
+    approve = json.dumps({"verdict": "approve", "head": HEAD})
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    output = _legacy([start, done, shutdown])
+    assert worker._answered(output) == approve
+    # A shutdown with no completion before it still leaves the task unfinished.
+    assert worker._legacy_unfinished(_legacy([start, shutdown]))
 
 
 def test_a_codex_cleanup_log_with_a_msg_object_drops_no_earlier_shape_usage() -> None:

@@ -416,6 +416,20 @@ def _same_model(init: str | None, named: list[tuple[str, dict[str, int]]]) -> st
     return same[0] if len(same) == 1 else init
 
 
+def _dated_name(
+    dated: str | None, init: str | None, named: list[tuple[str, dict[str, int]]]
+) -> tuple[list[tuple[str, dict[str, int]]], str | None]:
+    """`named` with the model `modelUsage` lists undated under the init event's dated name
+    (`claude-sonnet-4-5-20250929`, not `claude-sonnet-4-5`), and the init model by it: the
+    dated name is the model run, priced by its own entry (an alias may later name another
+    model, or be priced apart); the table falls back to the undated entry when it has none."""
+    if dated is None or init is None or dated == init or not re.search(r"-\d{8}$", dated):
+        return named, init
+    if re.sub(r"-\d{8}$", "", dated) != init or dated in dict(named):
+        return named, init
+    return [(dated if name == init else name, counts) for name, counts in named], dated
+
+
 def _init_model(objects_: list[dict[str, Any]]) -> str | None:
     """The model the stream-json `system` `init` event names, the last one before the result
     (the session the result ends), when it names one."""
@@ -549,6 +563,7 @@ class ClaudeCodeParser:
         cost = result.get("total_cost_usd")
         named = _by_model(result)
         init = _same_model(_init_model(read[:last]), named)
+        named, init = _dated_name(_init_model(read[:last]), init, named)
         sole: str | None = None
         matched: str | None = None  # partial `usage`: the one model whose counts are its
         aggregate: dict[str, int] = {}  # `usage`'s counts, when it gives them all

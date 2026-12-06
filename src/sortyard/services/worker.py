@@ -1059,7 +1059,9 @@ CLAUDE_SESSION_EVENTS = (
     "autocompact_state",
     "tool_use_summary",
 )
-_LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count")  # earlier-shape events carrying no answer
+# Earlier-shape events carrying no answer: a notice, a token count, the shutdown that ends
+# the session after its last task completed.
+_LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count", "shutdown_complete")
 
 
 def _codex_event(event: object) -> bool:
