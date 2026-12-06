@@ -1416,55 +1416,61 @@ class _CountedJobs:
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """The jobs port's own cleanup: one listing, then each listed Job deleted, its per-job
-        Secret first, as the port does it. Telemetry adds no read and no delete to it: a Job
-        the listing shows ended (its stay timed out before any look saw it) is counted from the
-        listing's own conditions, outcome and reason.
+        Secret first, as the port does it. Telemetry adds no read to it: a Job the listing
+        shows ended (its stay timed out before any look saw it) is counted from the listing's
+        own conditions, outcome and reason.
 
-        Every Secret is deleted, and every running Job with it, before telemetry writes
-        anything: no ledger write ever holds a running Job's delete or any Secret's. Then the
-        ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited for a bounded
-        time), and only then are those Jobs, which run nothing, deleted: a kernel that stops
-        before counting them leaves them to the next sweep, never lost with the deleted Jobs.
-        Their labels are read only after the calling step returns, as for every Job seen to
-        end.
+        Each Job is taken in turn: its Secret deleted and, when it runs, the Job deleted at
+        once after it, so a Secret delete that stalls holds no other Job's cancellation behind
+        a queue of Secret deletes. Only then are the ended Jobs' outcomes written owed to the
+        ledger (`owe_ended`, waited for a bounded time), and only then are those Jobs, which
+        run nothing, deleted: a kernel that stops before counting them leaves them to the next
+        sweep, never lost with the deleted Jobs. No ledger write ever holds a running Job's
+        delete. Their labels are read only after the calling step returns, as for every Job
+        seen to end.
 
-        Each delete is tried whatever the one before it did (a Job's ConfigMap delete that
-        fails holds no other Secret's delete): every Secret first, then the running Jobs; the
-        first error is raised once all are tried, so the cleanup still fails (and is retried).
-        A Job any Secret's delete failed for is not deleted: it is retried whole. Its outcome,
-        when the listing shows it ended, is still written owed and counted now: the cluster may
-        expire the Job before the retry lists it again."""
+        A launch retry can put back a Job's Secret between that Secret's delete and the Job's
+        (while the outcomes are written, say): so once each Job's delete has been tried, its
+        Secret is deleted again, whether the Job's delete (its ConfigMap's, say) succeeded or
+        failed. A Secret that is gone already is no error, and nothing is read for it.
+
+        Each delete is tried whatever the one before it did; the first error is raised once
+        all are tried, so the cleanup still fails (and is retried). A Job its first Secret
+        delete failed for is not deleted: it is retried whole. Its outcome, when the listing
+        shows it ended, is still written owed and counted now: the cluster may expire the Job
+        before the retry lists it again."""
         listed = self._inner.earlier_listed(item, dispatch)
         failed: list[Exception] = []
-        revoked: set[str] = set()
-        for name, _ in listed:
+
+        def attempt(call: Callable[[str], None], name: str) -> bool:
             try:
-                self._inner.delete_secret(name)
-                revoked.add(name)
+                call(name)
+                return True
             except Exception as error:
                 failed.append(error)
+                return False
+
+        def delete_revoked(name: str) -> None:
+            attempt(self._inner.delete_job, name)
+            # Whatever the Job's delete did: a Secret a launch retry put back goes too.
+            attempt(self._inner.delete_secret, name)
+
+        revoked: set[str] = set()
         ended: list[tuple[str, JobStatus]] = []
         for name, status in listed:
+            if attempt(self._inner.delete_secret, name):
+                revoked.add(name)
             if status is not None:
                 ended.append((name, status))
-                continue
-            if name not in revoked:
-                continue
-            try:
-                self._inner.delete_job(name)
-            except Exception as error:
-                failed.append(error)
+            elif name in revoked:
+                delete_revoked(name)
         try:
             self._telemetry.owe_ended(ended)
         except Exception:  # telemetry never fails the cleanup it watches
             log.exception("telemetry of the Jobs of %s", item)
         for name, _ in ended:
-            if name not in revoked:
-                continue
-            try:
-                self._inner.delete_job(name)
-            except Exception as error:
-                failed.append(error)
+            if name in revoked:
+                delete_revoked(name)
         if failed:
             raise failed[0]
 

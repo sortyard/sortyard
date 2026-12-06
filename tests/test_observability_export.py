@@ -898,10 +898,12 @@ def test_a_job_its_cleanup_lists_as_failed_is_counted_with_its_reason_though_no_
     assert telemetry.job_outcomes.value(outcome="succeeded") == 0
 
 
-def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read() -> None:
-    """Telemetry adds nothing to a cleanup's deletes: no read of a Job or a Secret (a stalled
-    one would hold the revocation), no thread, no Secret deleted twice; each Job's Secret goes
-    first, then the Jobs, and the failed one is counted all the same."""
+def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> None:
+    """Telemetry adds no read to a cleanup's deletes (a stalled one would hold the revocation)
+    and no thread; each Job's Secret goes first and a running Job right after it, before the
+    next Job's Secret (a Secret delete that stalls holds no other Job's cancellation); the
+    ended Job goes last, once its outcome is owed; each Secret is deleted again after its Job,
+    and the failed one is counted all the same."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     calls: list[tuple[str, str]] = []
@@ -932,16 +934,17 @@ def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read
     jobs.jobs[names[0]] = JobStatus(FAILED, reason="DeadlineExceeded")
     before = threading.active_count()
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    # Every Secret before any Job; then the running Jobs, the ended one (which runs nothing)
-    # last, once its outcome is owed.
     one, two, three = names
     assert calls == [
         ("secret", one),
         ("secret", two),
-        ("secret", three),
         ("job", two),
+        ("secret", two),
+        ("secret", three),
         ("job", three),
+        ("secret", three),
         ("job", one),
+        ("secret", one),
     ]
     assert not jobs.jobs and not jobs.secrets
     assert threading.active_count() <= before + 1  # the labeller at most
@@ -949,7 +952,31 @@ def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
 
-def test_each_secret_of_a_cleanup_is_deleted_once() -> None:
+def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:
+    """A launch retry that puts a Job's Secret back after the cleanup revoked it (while the
+    ended Jobs' outcomes are written, here) leaves no Secret behind: each Job's Secret is
+    deleted again once its Job's delete is tried."""
+    label = item_label("ws-a", "ITEM-9")
+    ended, running = (f"sy-{label}-{n}" for n in (1, 2))
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.jobs[running] = JobStatus(RUNNING)
+    jobs.secrets |= {ended, running}
+    owe = telemetry.owe_ended
+
+    def owe_while_retried(listed: Any) -> None:
+        jobs.secrets |= {ended, running}  # a concurrent launch retry put them back
+        owe(listed)
+
+    telemetry.owe_ended = owe_while_retried  # type: ignore[method-assign,assignment]
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert not jobs.jobs
+    assert ended not in jobs.secrets
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+def test_each_secret_of_a_cleanup_is_deleted_before_and_after_its_job() -> None:
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     jobs = FakeJobs()
@@ -958,7 +985,7 @@ def test_each_secret_of_a_cleanup_is_deleted_once() -> None:
         jobs.jobs[name] = JobStatus(SUCCEEDED)
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert not jobs.jobs
-    assert sorted(jobs.secrets_deleted) == names  # none of them twice
+    assert sorted(jobs.secrets_deleted) == sorted(names * 2)
 
 
 def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (
@@ -2168,14 +2195,16 @@ def test_a_withdrawn_span_puts_back_the_span_it_evicted(monkeypatch: pytest.Monk
 
 
 def test_a_cleanup_whose_job_delete_fails_still_deletes_every_secret() -> None:
-    """A running Job's delete that fails (its ConfigMap's, say) holds no later Secret's delete:
-    every Secret is deleted, and the cleanup still fails."""
+    """A running Job's delete that fails (its ConfigMap's, say) holds no later Secret's delete,
+    nor its own Secret's delete after it (a launch retry may have put it back): every Secret
+    is deleted, and the cleanup still fails."""
     label = item_label("ws-a", "ITEM-9")
     names = [f"sy-{label}-{n}" for n in (1, 2, 3)]
 
     class Refusing(FakeJobs):
         def delete_job(self, name: str) -> None:
             if name == names[0]:
+                self.secrets.add(name)  # put back by a launch retry before the Job's delete
                 raise JobsError("DELETE configmaps answered 503")
             super().delete_job(name)
 
@@ -2186,7 +2215,9 @@ def test_a_cleanup_whose_job_delete_fails_still_deletes_every_secret() -> None:
     counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     with pytest.raises(JobsError):
         counted.delete_earlier(label, 5)
-    assert sorted(jobs.secrets_deleted) == sorted(names)
+    assert sorted(set(jobs.secrets_deleted)) == sorted(names)
+    assert jobs.secrets_deleted.count(names[0]) == 2  # again after its failed Job delete
+    assert not jobs.secrets
     assert list(jobs.jobs) == [names[0]]
 
 
