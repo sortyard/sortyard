@@ -1828,3 +1828,24 @@ def test_the_observability_export_is_wired_into_the_api_and_the_kernel(
         assert env["SORTYARD_METRICS_TOKEN"]["valueFrom"] == {
             "secretKeyRef": {"name": "scrape", "key": "token"}
         }
+
+
+def test_the_adopted_rules_level_is_a_value_set_on_the_api() -> None:
+    """SY-DEC-040, amended: the highest rules level the registry adopts is a deployment setting,
+    so a later level is adopted by a pin change. Empty, the API gets no variable and adopts every
+    level its image reads."""
+    on = keyed(render("--set", "definitions.adoptLevel=8"))
+    api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    assert api_env["SORTYARD_ADOPT_LEVEL"]["value"] == "8"
+    zero = keyed(render("--set", "definitions.adoptLevel=0"))
+    assert (
+        env_of(container_of(zero[("Deployment", "sy-sortyard-api")], "api"))[
+            "SORTYARD_ADOPT_LEVEL"
+        ]["value"]
+        == "0"
+    )  # an explicit ceiling, kept: it adopts nothing
+    keyed(render("--set", "definitions=null"))  # an absent map renders
+    off = keyed(render())
+    assert "SORTYARD_ADOPT_LEVEL" not in env_of(
+        container_of(off[("Deployment", "sy-sortyard-api")], "api")
+    )

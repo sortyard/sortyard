@@ -11,6 +11,13 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+# The definition registry (SY-DEC-040).
+definitions:
+  # The highest rules level a stored state table may be adopted at. Empty: every level the
+  # image reads. A new level is read by one release and adopted by the next: until the release
+  # that reads it is the rollback floor, pin this to the level before it.
+  adoptLevel: ""
+
 api:
   replicas: 1
   port: 8080

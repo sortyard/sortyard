@@ -4025,11 +4025,10 @@ carries it, without building it in this slice:
 Built as owner-directed in "Amended 2026-12-06: the rules in code move into the table" above.
 The item workflow reads its rules from the table from rules level 9 (`sortyard.kernel.item.Rules`,
 `rules_of`); up to level 8 `rules_of` gives exactly the rules the code held, each from the
-version that brought it, so running items replay unchanged. The level 9 table
-(`tests/item_states_v9.toml`, shipped by the next release, below) is version 8 with those rules
-written as keys (`review`, `probe`, `history` and `[history]`,
+version that brought it, so running items replay unchanged. The shipped table is level 9
+(from the second release, below): version 8 with those rules written as keys (`review`, `probe`, `history` and `[history]`,
 `progress`, `slot = "release"`, and on the decision state `not-by-table` and `always-person`;
-the file says what each does). Proved equal: the version 8 table
+`src/sortyard/kernel/item_states.toml` says what each does). Proved equal: the version 8 table
 and the level 9 table give the same rules (the round budget's cause aside, which no table from
 version 7 can raise), the whole item-workflow suite runs on level 9 unchanged, and the #178,
 #170, red-unchanged, stuck, blocking-verify and probe traces give the same stays, calls,
@@ -4048,9 +4047,25 @@ adopts level 9 tables with rule values of their own. Below level 9 a top-level `
 ignored, as the releases before ignored every top-level key they did not read. The commit
 that first shipped level 9 (04e382e) was never installed: its pin was refused, and on
 2026-12-06 the estate held no level 9 table or pin. It must not be installed while 854cd7f is a
-rollback target. The next release also has the worker pack a verify report by the item's own
-blocking kinds (today it marks an overflow as `security`). The loader already refuses, at level 9,
-a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
+rollback target.
+
+The second release (sy-level9-adopt, 2026-12-06, with 3bbed37 as the rollback floor) ships the
+level 9 table and adopts level 9 tables with rule values of their own, so a project changes
+which finding kinds block, the progress guard, the probe and the history. The level the
+registry adopts is a deployment setting, `SORTYARD_ADOPT_LEVEL` (chart `definitions.adoptLevel`;
+empty adopts every level the image reads): a later level is read by one release and adopted by
+moving the setting once that release is the rollback floor, which is a pin change, not a second
+code release. A refusal under the setting names it; a setting that is no level adopts nothing.
+A level 9 review call carries the table's blocking kinds (sent to the record and the owner,
+kept out of what decisions read, so the workflow replays alike on the release before), and the
+worker packs a verify report by them: findings of other kinds are ordinary, and the overflow
+slot is marked with the item's first blocking kind, not `security`. The workflow blocks on the
+overflow slot whatever kind it is marked. The blocking kinds a table may name are a subset of
+`security` and `data-loss`: a lane's worker image is pinned on its own, and one before this
+release keeps only those kinds on a finding, so another kind would reach the workflow bare and
+pass. A later level adds kinds together with the image that carries them.
+
+The loader refuses, at level 9, a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
 with no decision state; each decision state's `not-by-table` and `always-person` apply to that
 state only, and an `unchanged-by` outcome spends a head only for the state that names it.
 
@@ -4637,3 +4652,2465 @@ together, as definition keys with these defaults, before the other preventions.
   spec change) still need the fixer's stuck (SY-DEC-034) and a person.
 - **To reverse:** drop `reviewed` from the launcher in `sortyard.lane.runtime`; the brief is
   then the SY-DEC-024 one.
+
+<a id="sy-dec-042"></a>
+
+## SY-DEC-042 — Notifications: a channel port outside the kernel, one-tap answers that move work forward or hold it, the console for anything destructive (2026-12-06)
+
+- **Context:** SORTYARD item `sy-notify-design-34`, continued as `sy-notify-design-35` and
+  `sy-notify-design-36` (design; origin: owner intent I99, Sortyard's next capabilities). The
+  record was drafted as SY-DEC-031 and then SY-DEC-034 and is renumbered after main's
+  SY-DEC-034..038; where SY-DEC-036 (item 12) and MILESTONES.md Phase B name the design
+  "decided by `sy-notify-design-35`", they mean this record. Today a person learns that an item waits on them only by looking: the
+  escalation Event of SY-DEC-015 is written to the ledger and shown in the tracker view, and
+  the person answers with `requestItemChange` (an operator token, or a session after
+  SY-DEC-028). The escalated state frees its slot and is withdrawn at its limit if nobody
+  answers (SY-DEC-019), so an unread escalation loses work. **Starting decision** (origin:
+  harness, the build coordinator's default, not the owner's words; kept, no evidence changed
+  it): one-tap answers that move work forward or hold it (approve, retry, answer a question,
+  hold) are accepted from a channel verified and bound to the member; anything destructive or
+  security-related (withdraw, credential changes, role changes, overriding a gate) opens the
+  console and needs a fresh second factor. Doc-only: this record changes no code; its "Build
+  entries" section is applied to the backlog by the build lead after the merge.
+- **Extension boundary, port and strict fake, in one place** (the detail is in the points):
+  - **Boundary:** a *notification channel adapter*, in the style of the credential store and
+    SY-DEC-028's auth providers: the port `sortyard.notify.ports.NotifyChannel` defined in
+    `sortyard.notify` (outside the counted `engine`, `kernel` and `lane` packages, SY-DEC-010
+    and SY-DEC-026), adapters discovered as Python entry points in the group
+    **`sortyard.notify_channels`**, enabled by name in configuration
+    (`notify.channels`, `SORTYARD_NOTIFY_CHANNELS`, plus each adapter's own settings, its
+    secrets by reference to the credential store). Neither the kernel, the API nor the
+    dispatcher's core imports a vendor SDK; an architecture-boundary test enforces it.
+  - **Port signature:**
+    `send(address: Address, notification: Notification) -> DeliveryRef`,
+    `receive(request: InboundRequest) -> Answer` and
+    `edit(ref: DeliveryRef, update: NotificationUpdate | Notification) -> None` (a
+    `Notification` is the `fill` that puts the content into a content-free message, (2).5),
+    plus a static
+    `capabilities: ChannelCapabilities(buttons: bool, inbound: bool, edit: bool)`, (1).2;
+    `receive` is called only on an adapter with `inbound`, `edit` only with `edit`. The
+    `Address` given to `send` carries the binding's delivery `material` (for Web Push the
+    subscription's `p256dh` and `auth`, (1).1), handed to the dispatcher only with the
+    delivery row it has claimed ((5).2, (5).4). `Answer`
+    carries `(notification_id, answer, address, interaction)`: the item's three fields plus
+    the vendor's identifier of the press, so a vendor retry is told from a new tap ((4).4).
+  - **Strict fakes:** one contract-verified fake per vendor API, under
+    `tests/contracts/<vendor>/` with the vendor's published API description (or protocol
+    test vectors) vendored beside it, as `tests/contracts/github/` holds GitHub's: `smtp`,
+    `slack`, `telegram`, `webpush`, (6).
+- **Choice:**
+
+  **(1) The channel port.**
+  1. Types (all a core caller sees; defined in `sortyard.notify.ports`):
+     - `Address(channel: str, value: str, material: Mapping[str, str])`: what the adapter
+       sends to and what it reads back from a verified inbound request. `value` is the
+       identity of the address (what a binding is unique on, (3).1); `material` is the
+       per-address delivery material the adapter needs to send to it and that is not the
+       identity, stored with the binding and empty for a channel that needs none. Per
+       built-in adapter: email, the mailbox (lower-cased, as verified); Slack,
+       `"<team_id>/<user_id>"`; Telegram, the user's numeric id (`from.id`, never the
+       `@username`, which can change hands); Web Push, the subscription's endpoint URL, with
+       `material` the subscription's `p256dh` public key and `auth` secret (RFC 8291 §2.1:
+       the sender cannot encrypt without both). An `Address` that `receive` builds carries
+       an empty `material`; the API compares addresses on `(channel, value)` only.
+     - `Notification(id, item, question, answers[], link, expires)`: `id` an opaque random
+       128-bit value, unique per (notification, address) so that an answer names exactly one
+       recipient; `item` (workspace, project, item id, title, state, reason); `question` (the
+       escalation's question or the state's reason, plain text, marked as data), with the
+       item's project, item id, title, state and reason and the question filled **only in
+       the `Notification` given to `edit` as a `fill`**, on a channel with `inbound` and
+       `edit` whose current `one_tap` is true, and empty in every `Notification` given to
+       `send`, whose `item` carries only the workspace name ((2).5); `answers[]`,
+       each `(answer, label, mode)` with `mode` `one_tap` or `console` ((4).3); `link`, the
+       console URL of the item's decision (with the answer preselected for a `console`
+       button) in a `fill`, and in a `send` the opaque console route
+       `/notify/<notification id>?answer=<answer>`, which names no project or item and which
+       the console resolves to the item's decision only for a session of the notification's
+       own principal who may see the item when it is opened (anyone else sees not-found);
+       `expires` ((4).4).
+     - `DeliveryRef(channel, ref)`: the vendor's id for what was sent (SMTP `Message-ID`,
+       Slack `channel` + `ts`, Telegram `chat_id` + `message_id`, the push service's
+       `Location`), stored on the delivery row so the message can be edited when `edit` is
+       true.
+     - `NotificationUpdate(notification_id, link)`: that an ended group's message is
+       closed; an adapter that applies it removes the buttons and shows the fixed text
+       "This question is closed; open Sortyard to see what was decided" with `link`, and
+       never adds a button. It carries **no outcome**: not the answer, not who gave it, not
+       whether it expired or the item moved on ((2).4).
+     - `Answer(notification_id, answer, address)`: built by the adapter only from a request
+       whose vendor signature it has verified; `address` is the identity *the vendor* says
+       acted (the Slack user who clicked, the Telegram user of the callback), never a value
+       taken from the button payload. `Answer` also carries `interaction`, which names the
+       press itself: an opaque string, the same for every vendor delivery (retry) of one press
+       and different for a new press, taken by the adapter from the vendor's own identifier of
+       that interaction; an adapter refuses to build an `Answer` without one. Which vendor
+       field it is (or how it is derived from the signed request) is each inbound adapter's
+       build entry; the API's use of it is (4).4.
+     - `InboundRequest(headers, body, received_at)`: the raw HTTP request, so the adapter can
+       verify a signature over the exact bytes.
+  2. `send` delivers or raises `DeliveryFailed(reason, retryable: bool)`; it never blocks on
+     an answer. `edit` applies a `NotificationUpdate`, or a `Notification` (the `fill`,
+     rendered in place as `send` would render it, raising no new device notification), to
+     the message a `DeliveryRef` names,
+     or raises `DeliveryFailed` the same way (a message the vendor no longer has is a
+     permanent failure, closed and not retried); the dispatcher calls it only on an adapter
+     whose `capabilities.edit` is true, with a ref that adapter returned from `send`, (2).4.
+     `receive` returns a verified `Answer` or raises `SignatureRefused(reason)` or
+     `NotAnAnswer` (an inbound request that is not a button press, such as a Telegram text
+     message); an adapter with `inbound = false` raises `NotInteractive`, and its
+     notifications carry only `console` buttons (links). What "verified" means per vendor:
+     - **Slack:** the signing-secret signature (`X-Slack-Signature`, `v0` HMAC-SHA256 over
+       `v0:<X-Slack-Request-Timestamp>:<body>`), compared in constant time, the timestamp
+       within five minutes; `user.id` and `team.id` from the payload are the address.
+     - **Telegram:** the webhook's `X-Telegram-Bot-Api-Secret-Token` header equal to the
+       secret set with `setWebhook`, compared in constant time; `callback_query.from.id` is
+       the address. Telegram signs nothing else; the secret header is the whole of its
+       verification, which is why (4).5 bounds what an answer can do.
+     - **Email (SMTP)** and **Web Push** have no vendor inbound path and **cannot establish
+       an acting identity**: nothing the vendor gives says who pressed. A MAC over the
+       intended address and action proves only that the bearer holds the link, and an email
+       link travels with a forwarded message (and is fetched by scanners); a push
+       notification's action runs in whatever browser holds the subscription. So both
+       adapters have `inbound = false` (`receive` raises `NotInteractive`), carry no MAC'd
+       action, and every button they render, one-tap answers included, opens `link`: the
+       console, where the answer is given by **the signed-in session** of whoever opens it
+       (a one-tap answer there needs a session, not a fresh second factor, (4).5). A
+       forwarded email or a shared browser therefore gives the reader the console's sign-in
+       page, never an action audited as the addressee. Their bindings deliver only; they
+       create no acting identity ((4).1).
+  3. **Binding an address uses the same methods, and ends in the starting principal's
+     session.** A principal starts a binding in a console session (which already carries an
+     asserted second factor, SY-DEC-028 (1).3); the API creates a binding notification (kind
+     `bind`, one answer `confirm`, expiring in minutes). For email, Slack and Web Push it is
+     sent to the claimed address with `send`; for Telegram, which cannot message a user who
+     has not started the bot, the console shows a deep link
+     `https://t.me/<bot>?start=<notification id>` and the bot's `/start` update comes back
+     through `receive`. **A Web Push endpoint is an untrusted destination until it is
+     checked, and it is checked before anything is sent to it.** The subscription's
+     endpoint URL comes from the browser of the session that starts the binding, so a
+     session (or a script in it) can supply any URL, and the dispatcher, which sends the
+     `bind` push before possession is established, would otherwise make a request of the
+     session's choosing from inside the deployment's network. So the API operation that starts a binding, for a
+     Web Push endpoint, refuses (422 `push_endpoint_refused`) unless the endpoint is `https`, on port
+     443, with no userinfo, and its host is in `notify.webpush.push_services`, an allow-list
+     of push-service hosts (shipped with the browser vendors' documented push services;
+     a deployer may narrow it or add a self-hosted one), and the `bind` row is written only
+     for an endpoint that passed. The adapter checks again at every `send` (the API's check
+     and the claim are not the network): the host still in the allow-list, every resolved
+     address public (no loopback, private, link-local, unique-local, multicast or
+     cloud-metadata address), the connection made to the address it checked (no second
+     resolution), redirects never followed, and a response body never read beyond the
+     status and the `Location` it needs; a refused endpoint is a permanent failure marking
+     the binding `failing` ((3).1). The `bind` push itself carries only the fixed text and
+     `link` ((2).5). *Rejected:* proving possession before the first push (the push is the
+     only proof Web Push has); an address filter alone with no allow-list (DNS rebinding
+     defeats a check made apart from the connection, and any public host could still be
+     made a target of the dispatcher's requests); trusting the endpoint because the
+     browser produced it (the session's page or an extension controls what is submitted).
+     **Possession** is proven per channel: for Slack and Telegram by
+     `receive` returning `Answer(confirm)` for that notification from that address (for
+     Telegram, the address is the one the vendor reports); for email and Web Push, which
+     have no inbound path, by the `bind` message's link, which opens the console and is
+     redeemed there by the session (its notification id, 128 random bits, is the secret).
+     **Acceptance** is always the starting principal's own act: the binding goes live only
+     when that principal, in a console session, accepts the proven address the console
+     shows them (for Telegram, the vendor-reported id and name), so neither a forwarded
+     email link nor the dispatcher alone can make a binding live. **Accepting a binding that
+     creates an acting identity takes the step-up:** a live Slack or Telegram binding of a
+     principal who may answer items is an acting identity that answers them and starts runs
+     on the principal's credentials ((4).1), a security-related grant, so
+     `acceptAddressBinding` for it requires a second factor within
+     `notify.step_up_max_age` and otherwise refuses with 401 `step_up_required`, enforced by
+     the API as every operation of (4).5 is; the session that started the binding an hour
+     ago does not carry it. Accepting a delivery-only binding (email, Web Push, or a
+     principal with no answer right, (4).1) creates no identity and needs only the session.
+     **The confirmation has its own path, not the item-answer path.** Starting a binding
+     writes a `pending` binding (no acting identity, no rights) and its `bind` notification
+     with one `pending` delivery to the claimed address (none for Telegram). The dispatcher
+     sends `bind` deliveries like any other ((5).2): a `bind` notification is the only kind
+     that may be sent to a `pending` address, and an item notification never is. The
+     dispatcher passes every verified `Answer` to one API operation,
+     `submitNotificationAnswer`, which branches on the notification's kind: a `bind`
+     notification takes the evidence branch (unexpired, unused, binding still `pending`,
+     started by a principal still a member, answer `confirm`, the answering address equal to
+     the claimed one, or for Telegram recorded as the address the vendor reported and
+     refused if another principal holds it), which moves the binding from `pending` to
+     `proven` and **does nothing else**: it creates no acting identity and makes nothing
+     live. The principal's acceptance in their session (`acceptAddressBinding`, a session
+     operation the `notifier` role cannot call) makes a `proven` binding live and, for a
+     channel with `inbound`, creates its acting identity ((4).1); for email and Web Push the
+     session's redemption of the link proves and accepts in one step. An `item`
+     notification goes to the checks of (4).2. Neither branch can do the other's work: a
+     `confirm` is never an item answer, and an item answer never needs or makes a binding.
+  4. Built-in adapters: **email (SMTP**, STARTTLS or implicit TLS, credentials by
+     reference), **Slack** (a bot token; `chat.postMessage` to the user's direct message,
+     `chat.update` to mark stale; interactivity request URL), **Telegram** (Bot API:
+     `sendMessage` with an inline keyboard, `editMessageText` for `edit` (the outcome text
+     with no inline keyboard, so text and buttons change in one call; `editMessageReplyMarkup`
+     alone cannot change the text), `answerCallbackQuery`, webhook with a secret token) and **Web Push** (RFC 8030 push, RFC 8291 `aes128gcm`
+     payload encryption, RFC 8292 VAPID; actions in the console's service worker). Each is
+     one module under `sortyard.notify.adapters` registered under the entry-point group; a
+     deployer adds others (Matrix, Teams, SMS) the same way.
+
+  **(2) What is sent.**
+  1. Two event kinds, each read from the ledger ((5)):
+     - `escalation`: an item enters `escalated`, with its question and need. **The trigger
+       is the state-entry Event, not SY-DEC-015's escalation Event.** On main a person-owned
+       stay records two Events in two transactions: the transition Event, written with the
+       item row by `Ledger.record` (`record_item_transition`), and then, for a stay that is
+       not resumed, the escalation Event `Ledger.escalate` appends after it
+       (`src/sortyard/lane/runtime.py`, `src/sortyard/kernel/ledger.py`), whose id is the
+       transition Event's id with `-escalation` appended and whose facts are the
+       transition's detail plus `person_must_answer`. The transition Event exists whenever
+       the stay does (a crash between the two transactions leaves no escalation Event), it
+       is the one written with the item row the API reads, and it carries the question and
+       need in its detail; so the canonical stay key is **the transition Event's `seq`**
+       ((2).3), and the escalation Event is only a second announcement of the same stay
+       that resolves to it.
+     - `decision`: an item enters any state whose table `owner` is `person` other than
+       `escalated` (none in the shipped table today; it covers a future person-owned state,
+       such as a manual-approval gate, without a dispatcher change). The `decision` state
+       itself, whose owner is the decision service and which the policy, the item's default
+       or the table answer at once, is **not** notified.
+     Event kinds are a closed list in `sortyard.notify`; a later kind (a spent budget of
+     SY-DEC-029, a red main of SY-DEC-014) is added by its own item, not here.
+  2. **Buttons are the answers a request could actually be granted**, not the decision state's
+     full list: `requestItemChange` answers 202 when it has delivered the signal, and an answer
+     the policy does not grant is not acted on. The API therefore computes, for an item in a
+     person-owned state and **for each recipient** (not for the caller, which for the
+     dispatcher is the `notifier` service account), `answerable`: the decision state's answers
+     (today `resume`, `rebuild`, `recheck`, `wait`, `withdraw`) for which the workflow's own
+     decision would apply exactly that answer to a request from that recipient, that is
+     `Policy.decide` on the question the workflow would ask (state, cause `request`, the
+     requested answer, the recipient's role), falling back as the workflow does to the item's
+     default and the table's default, and kept only when the result equals the requested
+     answer and the recipient's current rights and project scope (SY-DEC-021, SY-DEC-028
+     (2).2) allow answering the item. **The role bridge:** a request from a person (session or
+     channel) carries the principal's workspace role, `owner`, `admin`, `member` (written so
+     for `role=member`) or `viewer`, in `request.by.role`, the key the policy's `role` already
+     matches; a channel never carries `operator`, which stays the role of operator tokens
+     (bootstrap and break-glass, SY-DEC-028 (1).6). The shipped policy grants requests only to
+     `operator` today, so a person's tap would be granted nothing: `sy-notify-answer-api`
+     adds shipped rules granting the one-tap answers to `owner`, `admin` and `member` and
+     `withdraw` to `owner` and `admin` (through the console, (4).5), and a deployer's policy
+     file narrows or widens the person grants as it does the operator's. **Until SY-DEC-028's
+     workspace roles ship**, a person is bound by the kernel's human roles of today (`admin`,
+     `operator`, `viewer`, `filer`), and SY-DEC-033 has the owner sign in as a workspace-wide
+     `operator`. The bridge then maps the binding of the principal a channel is bound to:
+     `admin` is carried as `admin`, a person's `operator` binding as `member` (with that
+     binding's project scope), `viewer` as `viewer`, and `filer` is offered no answers. A
+     console session keeps its binding's role as today, so a person operator's console
+     withdraw stays what the shipped policy grants it (with the step-up of (4).5); only a
+     channel request is mapped, and a channel still never carries `operator`. `answerable` is
+     computed at sending for the buttons and again at the answer ((4).2); the workflow's
+     bound ((4).2) is what guarantees the outcome. **An answer is offered only if it ends the
+     stay:** its `next` target, with `@origin` resolved to the state the item came to the
+     decision from, must not be the person-owned state the item is in. On main, `resume`
+     from `escalated` targets `@origin`, which is `escalated` itself: it would return the
+     item to the same stay with its original deadline, the question unanswered and the
+     unanswered withdrawal of SY-DEC-019 still armed. So `resume` is **not offered in an
+     escalated stay**; there "approve / carry on" is the answer that sends the work on,
+     `recheck` (check the branch as it is) or `rebuild`, and a later person-owned state
+     whose approval is a real answer (a manual-approval gate) brings its own answer and
+     label with it. Each offered answer gets a label (rebuild as "Rebuild", recheck as
+     "Approve / recheck", wait as "Hold", resume, where it ends the stay, as "Carry on",
+     withdraw as "Withdraw…") and the `mode` of (4).3. An escalation question whose answers are named options offers
+     those options, each mapped to one of these answers ("answer a question"). The
+     notification also carries the console link, always.
+  3. **Dedup per item and state:** one notification per (item, state, stay) per recipient
+     address, the stay named by the ledger `seq` of the transition Event that entered the
+     state ((2).1), never by the escalation Event's. **Every discovery path resolves to that
+     key:** the SSE stream and `listEvents` deliver both Events, and the dispatcher passes
+     either `seq` to `prepareNotifications`; the API resolves an escalation Event to its
+     transition Event (same item, the id without its `-escalation` suffix) and prepares for
+     that `seq`, so whichever of the two arrives first prepares the group and the other is
+     answered 200 with the same group; an escalation Event whose transition Event is not the
+     open stay's entering Event prepares nothing, and a capacity escalation (an episode id,
+     no person-owned state) never resolves to a stay. Reconciliation (`listUnpreparedStays`,
+     (5).2) returns the open stay's entering transition `seq` from the item record, and the
+     outbox row of (5).6 is written in the transition Event's transaction and names that
+     `seq`; no path keys on the escalation Event.
+     **A stay is logical:** it begins with the Event that enters the person-owned state from
+     another state and ends when the item is in another state with no return to the
+     interrupted stay pending, or when a new entering Event begins a new stay. A request
+     interrupts the stay with a decision pass (the item workflow's decision is a pass, not a
+     stay, `src/sortyard/kernel/item.py`), and when the request changes nothing the
+     interrupted stay carries on with its deadline: that is **the same logical stay**,
+     whatever the pass recorded on the timeline. The API keeps, per item, the open logical
+     stay's entering `seq`; an Event that records a pass or the resumption of an interrupted
+     stay is not an entering Event, and `prepareNotifications` for it answers that no stay
+     began there and prepares nothing. The
+     notification group's id is fixed by that key (`notify-<digest of item, state and
+     seq>`), as SY-DEC-014 fixes a triage item's id by its run, so a restarted dispatcher, or
+     two, re-reading the stream prepare one group (the API answers 200 to the same prepare, (5).2). A
+     request the table answers that resumes the same stay writes no new Event (SY-DEC-015) and
+     so sends nothing. A *new* stay in the same state (a second escalation) sends again: it is
+     a new question.
+  4. When the logical stay ends ((2).3; a decision pass that resumes the stay ends nothing),
+     the group expires at once ((4).4: the API refuses an answer whose stay has ended, and
+     the workflow refuses one that reaches it late, (4).2).
+     **The edit crosses the port as its own delivery work:** when a group ends (answered,
+     expired, or the logical stay ended), the API, in the transaction that ends it, writes
+     an `edit` delivery row, `pending`, beside each `sent` delivery whose channel has `edit`,
+     carrying the stored `DeliveryRef` and the `NotificationUpdate`, which says only that
+     the question is closed and links the console ((1).1). The dispatcher claims `edit` rows exactly as it claims `send`
+     rows ((5).2: lease, attempts, outcome under the lease) and calls the adapter's
+     `edit(ref, update)`; the buttons are removed. A channel without `edit` (email, Web
+     Push) gets no edit row; its stale buttons open the console, which shows the item as it
+     is. A closing edit of a message that never held content (no `fill` was ever claimed for
+     its delivery, (2).5) not applied by its bound is closed, not retried for ever; a stale
+     button still acts on nothing ((4).2). A closing edit of a delivery that **may hold
+     content** ((2).5) removes content, so it is a content-removal edit like the `redact`
+     and `strip` edits of (2).5: written as a pair, not closed by that bound, kept to their
+     deadline of their own ((2).5).
+     **An edit discloses nothing a recipient did not already have.** A claim hands the
+     dispatcher a row's content, and the vendor call follows it by up to a lease; no check
+     at the claim can cover a member's project access revoked in that interval, and the
+     API cannot recall what the dispatcher already holds. So the edit is built to carry no
+     decision: the recipient learns only that the question they were sent is closed, which
+     the removed buttons and a stale press (answered with the fixed `closed` or `expired`
+     text of (4).4, which also carries no outcome) would tell them anyway; what was decided and by whom is shown only in the console, under the
+     reader's visibility when they read it. *Rejected:* an outcome-bearing edit ("granted
+     by <name>: rebuild") re-checked at claim (the claim-to-call window above leaks it to a
+     member who just lost the project); re-checking in the dispatcher just before the
+     vendor call (narrows the window, does not close it, and the dispatcher is not the
+     authority on access); no edit at all (stale buttons stay pressable-looking on the
+     channels that can remove them).
+  5. **What a sent message discloses, and the window after a recipient loses access.** A
+     claim hands the dispatcher what it is to send, and the vendor call follows the claim;
+     access lost between the two cannot be seen by the claim's check, and no vendor message
+     can be unseen once delivered. The record therefore puts item content in a vendor call
+     only where it can always be taken back, and orders the taking back after it:
+     - **The first message carries no item content, on every channel.** An item `send`
+       row's claim gives the dispatcher the notification id, the workspace name, the answer
+       labels and the opaque `link` of (1).1, and no project, item id, title, state, reason
+       or question; the adapter renders the fixed text "A Sortyard item needs your answer"
+       with every answer as a `console` button (a link). For email, Web Push and a channel
+       whose `one_tap` is false ((4).6) that content-free message is the whole
+       notification, on every vendor surface: the question is shown only inside the
+       console, under the reader's visibility when it is opened. **The Web Push service
+       worker never fetches item content and never puts it in a notification:** it shows
+       the payload's fixed text and opens `link` on a click, nothing more. A browser
+       notification is rendered by the operating system outside the console's session (on
+       a lock screen, in a notification centre and its history, mirrored to paired
+       devices), stays there after the session ends or the member loses access, and Web
+       Push has no `edit` to take it back, so a question fetched into it would be content
+       outside the console that no redaction reaches. So a forwarded email, a mail store, a
+       push service or a device's notification history, an ambiguous or duplicated send, or
+       a member who has lost access holds no item content from a `send`. **A claimed `send`
+       is therefore safe to deliver after the recipient loses access**: it carries nothing
+       of the item (not even which project or item), and the only claim that ever carries
+       item content is a `fill`, whose window and removal are bounded below.
+     - **Content arrives only as an edit to a message whose `DeliveryRef` is recorded.** On
+       a channel with `inbound` and `edit` (Slack, Telegram) whose current `one_tap` is
+       true, recording a `send` row's `sent` outcome with its `DeliveryRef` writes, in that
+       transaction, a `fill` `edit` row: the dispatcher, on claiming it, calls
+       `edit(ref, notification)` with the full `Notification` (the item's title, reason and
+       question, the answers with their modes, (1).1), and the adapter replaces the
+       content-free message in place. A `fill` row is claimed under every check of an item
+       `send` row ((5).2), the recipient's access, binding, preference, channel and
+       `one_tap` included, and its claim carries `send_window` (below). Because the `DeliveryRef`
+       is on record before any content is given to the dispatcher, **an ambiguous outcome
+       never leaves content unredactable**: a `send` whose outcome is lost carried none (a
+       resend at worst leaves a second content-free message with a console link), and a
+       `fill` whose outcome is lost targets a ref the API already holds, so the redaction
+       below edits it whether or not the fill was reported. An edit raises no new device
+       notification on either vendor (Slack `chat.update`, Telegram `editMessageText`), so
+       the only push-visible text is the fixed content-free one; the strict fake channel
+       refuses a `send` carrying item content ((6).3), and each adapter's build entry
+       confirms the vendor's no-notification-on-edit behaviour (Build entries 6 and 7).
+     - **A hard deadline on the vendor call, on no wall clock.** Every `fill` claim returns
+       `notify.send_window` (default **2 seconds**, shorter than the lease) as a duration, and
+       the dispatcher measures it on its **monotonic clock from the moment it issued the
+       claim request**, which precedes the claim transaction in real time: it does not begin
+       the vendor call once `send_window` has elapsed since that moment, aborts any vendor
+       call not answered within `notify.call_timeout` (default 15 seconds, also monotonic,
+       from the call's start), and reports the attempt abandoned (`retryable`), so the row is
+       claimed again and rechecked; a slow request or response only shortens its window.
+       **A `fill` claim is the access check made just before the call, not a reservation
+       taken ahead of it.** The dispatcher claims a `fill` row only when an adapter worker is
+       free to begin that vendor call at once, one row per claim (never a batch of fills
+       queued behind each other), so the API's locked eligibility check of the claim (the
+       recipient's membership and project scope, the binding, the preference and the
+       channel's `one_tap`, below) is at most `send_window` (2 seconds by default) older
+       than the moment the call begins; a worker that cannot begin within it abandons the
+       attempt, and the next claim checks access again. A revocation that commits before a
+       fill's claim closes it `ineligible`; one that commits after can only meet a call
+       that was cleared by the API at most `send_window` earlier, the same position as a
+       message already on the wire when the change is made.
+       **No bound of this record is a wall-clock reading, the dispatcher's or the
+       database's:** neither the fill's deadline nor the time the edit that must follow it
+       may begin is stored or compared as a timestamp, so a dispatcher or database clock that
+       is slow, fast or stepped forward or back moves neither. The content of a `fill` claim
+       reaches the vendor, if at all, within `send_window` plus `call_timeout` of the claim,
+       which `notify.vendor_settle` (default 60 seconds, required to exceed `call_timeout` by
+       at least `notify.settle_margin`, default 30 seconds, the allowance for a monotonic
+       clock's rate error over the window and for the vendor's own queueing) bounds: every
+       fill attempt lands, if at all, within **`notify.fill_hold`** = `send_window` plus
+       `vendor_settle` of its claim, in elapsed time.
+       **The durations a fill runs on are the claim's, not anyone's configuration at the
+       time of the call.** The `fill` claim response carries `send_window`, `call_timeout`
+       and the resulting `fill_hold` as the API computed them from the settings it held at
+       that claim; the dispatcher enforces the claim's `send_window` and `call_timeout`,
+       never its own configured values, and the API refuses to start or reload with
+       `vendor_settle` less than `call_timeout` plus `settle_margin`. So a reload of either
+       service between a claim and its call changes nothing about that attempt.
+       **The elapsed clock counts suspension.** "Monotonic clock" in this record means a
+       clock that never steps **and keeps counting while the host is suspended**: on Linux,
+       where the image runs, `CLOCK_BOOTTIME` (`time.clock_gettime(time.CLOCK_BOOTTIME)`),
+       **not** `CLOCK_MONOTONIC`, which is what Python's `time.monotonic()` reads and which
+       stops while the host sleeps. A dispatcher suspended after its pre-call check and
+       resumed later would otherwise see a few seconds elapsed where minutes or hours have
+       passed, begin or finish the fill call after the trailing edit of (below) has landed,
+       and restore the content the edit removed. The dispatcher reads `CLOCK_BOOTTIME` for
+       every bound of this record (the fill's `send_window` and `call_timeout`, the trailing
+       row's `fill_hold`) and refuses to start where it is not available; the API reads the
+       same clock for the one elapsed bound it keeps (an access change's wait for
+       in-flight fills, below) and refuses to start without it, so a suspended API host
+       answers that change late, never early. Both clocks run
+       while only the process is stopped (`SIGSTOP`, a cgroup freezer, scheduler
+       starvation), so such a stop is counted either way. A stop that falls between the
+       pre-call check and the moment the request leaves the process is not prevented by any
+       check made before it, so the dispatcher **reads the clock again when the call returns
+       or is aborted**: if more than `send_window` plus `call_timeout` has elapsed since it
+       issued the claim request, the attempt may have reached the vendor after its window,
+       and the dispatcher reports it `overran` (whatever the vendor answered). The API, in
+       the transaction that records `overran`, treats it as a fill landing now: for every
+       content-removal row already written for the delivery ((2).5 below) it writes a new
+       trailing row of the same edit, so a removal that the late fill may have overtaken is
+       applied again after it. **An `overran` report is never dropped:** the API accepts it
+       for the attempt's claim whatever has happened to the row since (its lease lapsed, it
+       was claimed again, closed `ineligible` or its delivery redacted), since the late
+       landing is a fact about the vendor, not about the row; the dispatcher keeps an
+       unrecorded `overran` in memory and retries it, claims nothing while one is
+       unrecorded (it reports itself not ready), and on shutdown waits for it to be
+       recorded before it exits.
+       **An `overran` is applied by the process that made the late call, whatever the
+       channel's state.** The channel may have been drained in the meantime (its removal
+       rows applied, recorded `drained`, and deleted from both lists), so no other
+       dispatcher may hold its adapter. But the dispatcher reporting `overran` made the call
+       with that adapter and still holds it: **a dispatcher never unloads an adapter, on a
+       reload or otherwise, while it holds an unrecorded attempt or an unrecorded `overran`
+       of its channel, or an open trailing row bound to it (below)**, and it holds the
+       adapter's secrets in memory for that long. When the channel is recorded `drained`
+       **or `drained_reopened`** (any state in which it is absent from both lists), the API,
+       in the transaction that records the `overran` (which locks the channel's state row),
+       writes the new trailing rows **bound to the reporting dispatcher instance** (claimable
+       only by it) and records the channel `drained_reopened`; the dispatcher claims and
+       applies them, each after its whole `fill_hold`, before it reports ready again or exits
+       on shutdown. Every late report is handled so, the first and each later one, from the
+       same instance or another: a second `overran` arriving while the channel is already
+       `drained_reopened` binds its rows to its own reporter, never leaves them unbound or
+       bound to the first. Other dispatchers treat `drained_reopened` as `drained` for the
+       configuration check (it stops none of them), and the API records the channel `drained`
+       again only in a transaction that leaves **no content-removal row of the channel open
+       and no delivery of it that may hold content** (the same condition that drains a
+       `draining` channel, above), whichever instance a row is bound to; the state is
+       derived under the channel row's lock from the channel's open rows and from its
+       deliveries that may hold content, never from the rows of one report and never from
+       the open-row count alone, so one instance finishing cannot end the state while
+       another's bound rows are still open, and **a row closed `redact_failed` never drains
+       a channel**: it closes the row, but its delivery still may hold content (no trailing
+       row of it was applied or closed `gone`). On a `drained_reopened` channel such a
+       close keeps the channel `drained_reopened` (the bound instance's duty for that row
+       ends, so it may report ready, but the state does not), and the API raises an
+       operator alert, written to the AuditLog, naming the channel and each delivery still
+       holding content (whether a delivery still may hold content is read at its current
+       landing count, below, so another reporter's row applied earlier for the same
+       delivery does not clear it); on a `draining` channel the close keeps it `draining`, every
+       dispatcher keeping its adapter, with the same alert. Either is settled only by an
+       operator: the channel's name put back in (or kept in) `notify.draining_channels`
+       with a re-run of its removal sweep (the recording of `draining` writes a new `strip`
+       pair, with a new `notify.redact_deadline` and attempt count, for every delivery that
+       may hold content, the failed ones included), or named in `notify.abandon_drain`,
+       which closes its open rows `redact_abandoned` and records each delivery that may
+       still hold content **`content_abandoned`** at its current landing count (written to
+       the AuditLog with the delivery, recipient and count), the only record besides an
+       applied or `gone` row that ends "may hold content"; the channel is recorded `drained`
+       in that transaction. The abandonment accepts only the content landed by then: an
+       `overran` recorded afterwards for an abandoned delivery raises its count, so it may
+       hold content again, its new trailing rows are bound and applied as above, and the
+       channel returns to `drained` only when they clear it or a new abandonment names it.
+       Should the reporting process die before applying them,
+       the rows stay open on a channel no adapter is loaded for: the API raises an operator
+       alert naming the channel and writes it to the AuditLog, and the channel's name put
+       back in `notify.draining_channels` (the API then records it `draining` and any
+       dispatcher applies the rows) or in `notify.abandon_drain` (closed
+       `redact_abandoned`, recorded) settles it. *Rejected:* binding only the rows of an
+       `overran` that finds the channel `drained` (the second late report, finding it
+       `drained_reopened`, would write rows no loaded adapter is bound to claim, and the
+       first instance's rows being applied would record the channel `drained` with those
+       rows still open); deriving `drained` from the open-row count alone (a reporter's
+       trailing row closed `redact_failed` on a message still holding content would count
+       as settled, and the last other row applied would record the channel `drained`, letting
+       it leave both lists and its adapter be unloaded with that content unremoved and no
+       record accepting it); treating `redact_failed` as an acceptance of the content (it is
+       a failure raised to operators, not their decision; only `notify.abandon_drain`
+       records the acceptance); refusing an `overran` for a
+       drained channel (the late content would stay with no removal written); re-recording
+       the channel `draining` (every dispatcher whose lists no longer name it would stop or
+       turn not ready, halting every channel's notifications for one late call); holding
+       `drained` until every fill claim of the channel has reported (a dispatcher killed with
+       a claim open never reports, so a drain would never end without an abandon). What is left is a process killed outright after a late
+       landing and before its `overran` is recorded (or, on a drained channel, before its
+       bound trailing rows are applied); the record accepts it, as it accepts the pause. What no check can see is a host or virtual machine whose
+       clock does not advance while it is paused and is not corrected on resume; the
+       dispatcher is deployed only where the guest clock catches up on resume (a Kubernetes
+       pod is never suspended; a VM live migration under `kvmclock` resumes with
+       `CLOCK_BOOTTIME` advanced), and how the chart states that requirement is Build entry
+       4's open point. *Rejected:* `CLOCK_MONOTONIC` / `time.monotonic()` (stops during
+       host suspend, so a suspended dispatcher undercounts its window and its fill can
+       land after the edit that should follow it); a wall clock (steps); relying on the
+       pre-call check alone (a stop after it is unbounded).
+     - **Claims and access changes serialize on the same guard rows as taps.** The claim of
+       an item `send` or `fill` row locks the binding, the recipient's membership (role and
+       project scope) and the API's recorded channel setting `SELECT … FOR SHARE` and runs
+       its eligibility checks under those locks, as an answer submission does ((4).2);
+       every operation that removes a member, narrows their role or project scope, revokes
+       or removes a binding, or records a channel removed or turned to `one_tap = false`
+       first writes the guard row it changes (an `UPDATE`, which waits for any claim holding
+       its share lock to commit) and only then, in a later statement of the same
+       transaction, runs the sweep below. Under read committed either the change commits
+       first and the claim's locked re-read closes the row `ineligible`, or the claim commits
+       first and the sweep sees it claimed; no claim can read the old access and escape a
+       sweep that should have covered it.
+     - **An access change completes only once no fill cleared before it can still begin.**
+       The commit of the guard row stops every later claim, but a `fill` claimed just
+       before it may begin its vendor call up to `send_window` after its claim request. So
+       the operation that removes a member, narrows their role or project scope, or revokes
+       or removes a binding is **not complete at its commit**: after the commit, and only if
+       its sweep found a `fill` **attempt** of the recipient's deliveries that its own
+       claimant has not reported (read from the `delivery_attempt` records of (5).2, not
+       from the row's current state: an attempt whose lease lapsed, early or not, and was
+       closed `lease_lapsed`, or whose row was since claimed again, returned to `pending`
+       or closed `ineligible` by this very sweep, still counts, since its dispatcher may
+       still be inside its `send_window` and begin the call), the API waits
+       `send_window` (the longest any such attempt was handed, recorded on the attempt) plus
+       `notify.clock_margin`
+       (default 1 second, the allowance for the rate difference between the API's and the
+       dispatcher's elapsed clocks over the window), measured on the API's `CLOCK_BOOTTIME`
+       from the commit, or until every such attempt has been reported by its own claimant
+       (whichever is sooner),
+       and only then answers the request, records the change **effective** in the AuditLog
+       (the commit time and the effective time both) and shows it done in the console. The
+       wait is bounded by `send_window` (2 seconds by default) and never by a vendor or by a
+       dispatcher that does not report. Every claim's request was issued before its claim
+       transaction committed, which precedes the guard row's commit, so by the effective
+       point every such fill has begun its call or will never begin it (its window measured
+       on the dispatcher's boot clock has passed): **no vendor call carrying content begins
+       after an access change is effective.** What a call begun before that point carries is
+       a message already on the wire when the change takes effect, removed by the trailing
+       redaction below; a dispatcher stopped between its pre-call check and the request
+       leaving the process is the `overran` case above. The console reads, answer
+       submissions and claims refuse the recipient from the commit; only the operation's
+       answer and its "effective" record wait. *Rejected:* answering at the commit (a fill
+       cleared just before it could begin its call after the requester was told access was
+       gone); holding the commit itself until in-flight fills report (rejected below: it
+       waits on a vendor or on a dispatcher that never reports); a dispatcher-side re-check
+       before the call (below); waiting only for a `fill` row currently claimed and
+       unreported (a forward step of the database clock lapses a lease early and the row
+       returns to `pending`, then this sweep closes it, so no wait is taken while the
+       lapsed claim's dispatcher may still begin its call within its window); bounding which
+       unreported attempts count by their database claim time (the same clock step would
+       exclude the very attempt at risk; the wait is bounded by `send_window` in any case,
+       so an attempt of a dispatcher that died long ago costs an access change at most that
+       bound).
+     - **Redaction on access loss, ordered after the content.** The sweep, for the
+       recipient's deliveries (the binding revoked or removed, or the principal's for items
+       they may no longer see) on a channel with `edit`: closes every `pending` `fill` row
+       `ineligible`; writes a `redact` `edit` row, carrying the fixed closed notice of
+       (2).4's `NotificationUpdate`, for every delivery whose `DeliveryRef` is recorded
+       (filled or not, the fill reported or not); and marks every claimed, unreported `send`
+       row `redact_on_report`, so that recording its `sent` outcome writes a `redact` row and
+       no `fill`. A `redact` row is **not** subject to the recipient's membership or binding
+       (it removes content; it discloses none), and needs only the stored `DeliveryRef`,
+       which the channel's bot can edit whatever the binding's state.
+     - **An edit of a delivery never overtakes any fill that may still land, and the wait is
+       elapsed time, not a due timestamp.** A fill attempt can reach the vendor after its
+       outcome is reported: an attempt the dispatcher abandoned at `call_timeout` and
+       reported `retryable`, one whose lease lapsed, or an earlier attempt of a fill whose
+       later attempt was reported `sent`, may each still be applied up to `fill_hold` after
+       its claim. So the bound is kept per delivery, not per unreported claim: each delivery
+       records **`fill_claimed`**, set by its first `fill` claim in the claim's transaction
+       (which locks the delivery row) and cleared by no outcome (not `sent`, not
+       `retryable`, not a lapsed lease), and **`fill_hold_granted`**, the longest
+       `fill_hold` any of its fill claims was handed (as a duration, computed from the
+       settings the API held at that claim, above), raised by each fill claim in the same
+       transaction and never lowered, so a reload that shortens `send_window` or
+       `vendor_settle` after a fill was claimed under the longer values cannot shorten the
+       wait that must follow that fill. Every `redact`, `strip` (below) or closing edit row
+       is written in a transaction that locks the same delivery row, and a `fill` row is
+       never claimed once any such row exists for its delivery (it is closed `ineligible`),
+       so every fill claim of the delivery precedes that write in real time. When
+       `fill_claimed` is set the edit is written twice: one row claimable at once, and a
+       **trailing** row, also claimable at once, whose claim carries as its hold the
+       greater of the delivery's `fill_hold_granted` and the current `fill_hold` (read at
+       that claim, so a fill claimed under any earlier configuration is covered) as a
+       duration, and a lease of that hold plus `call_timeout` plus the ordinary lease; below,
+       "`fill_hold`" of a trailing row means that hold. The
+       dispatcher that claims the trailing row waits `fill_hold` on its monotonic clock from
+       the moment it received the claim response (after the row's write, so after every
+       fill claim of the delivery) and only then begins the edit call. A crash, a retry or a
+       lapsed lease (one lapsed early by a database clock stepped forward among them) is a
+       new claim that waits the whole `fill_hold` again, never a remainder, so a failure can
+       lengthen the wait and nothing can shorten it. Whatever order the vendor applies every
+       fill attempt and the first edit, the trailing edit lands after all of them. Each
+       delivery keeps a **landing count**, raised by one, under the delivery row's lock, by
+       every `fill` claim of it and by every `overran` recorded for it (each a landing that
+       may put content in the message); every trailing row records the count at its write,
+       and a `content_abandoned` record records the count it accepts. A delivery **may hold
+       content** from its first `fill` claim until a trailing row **written at its current
+       landing count** is applied or closed `gone` (its content then **cleared**), or until
+       `notify.abandon_drain` records it `content_abandoned` **at its current landing
+       count** (the content accepted, not cleared); a row closed `redact_failed` ends
+       neither, and a later landing undoes both: an `overran` recorded after a delivery was
+       cleared or abandoned raises its count, so it **may hold content again** until a
+       trailing row written by that report (or later) is applied or `gone`, or a new
+       `notify.abandon_drain` accepts the new count. A trailing row written before the
+       latest landing ends nothing, whether applied or not (it may have landed before the
+       late fill), nor does an abandonment recorded before it (it accepted content that
+       was there then, not content that landed after); the count, not a clock, orders
+       them, since it moves only under the delivery row's lock. A delivery with no `fill`
+       claim never held content. *Rejected:* `content_abandoned` as a delivery-wide terminal
+       marker (an `overran` after the abandonment writes new trailing rows, and should they
+       close `redact_failed` the delivery would still read as accepted, so the channel would
+       be recorded `drained` with content no operator accepted); clearing a delivery by any
+       of its trailing rows applied (on a `drained_reopened` channel one reporter's row,
+       written before a second reporter's late landing, applied, and the second's row closed
+       `redact_failed`, would read as cleared with the late content left); *also rejected:* a due time on the database clock (a
+       claim's database reading plus `send_window` plus `vendor_settle`, the trailing row
+       claimable from it): the fill is bounded in the dispatcher's elapsed time and the due
+       time in database wall time, so a forward step of the database clock after the claim
+       makes the trailing edit due, and applied, before a fill still in flight lands;
+       retaining only `fill_claimed` and computing the hold from the configuration at the
+       time the edit is written (a reload between the fill claim and the edit would hand the
+       trailing row a shorter hold than the fill was granted).
+     - **A content-removal edit keeps its own deadline.** A `redact` or `strip` row, or a closing
+       edit of a delivery that may hold content (each row of a pair), is **not** closed by
+       the notification's `expires`, the group's end, the closing edit's bound of (2).4 or the
+       per-delivery attempt limit of (5).2, any of which could otherwise close the trailing
+       row before its hold ends or before it lands. It is retried with backoff until it is
+       applied, or until the vendor answers that the message no longer exists (closed
+       `gone`: nothing is left to read), or until it has **both** passed
+       `notify.redact_deadline` (default 7 days) after it was written **and** recorded at
+       least `notify.redact_min_attempts` (default 20) attempts that reached the vendor's
+       answer or the claim's `call_timeout` and failed, each for a trailing row only after
+       its whole hold elapsed; a row that meets both is closed `redact_failed`, written to the
+       AuditLog with the delivery and recipient, and raised to the deployment's owners and
+       admins as an operator alert; its delivery still may hold content, so a channel with
+       such a delivery is never recorded `drained` until an operator re-runs its sweep or
+       abandons it (the drain rule below). The deadline is a database wall-clock reading and the
+       attempt count is not, so a database clock stepped forward (or a dispatcher outage
+       that let the days pass unclaimed) cannot close a removal row, the trailing one
+       included, before it has been tried after its hold; a claim made before the row met
+       both conditions is carried through its wait and its call, never cut off by them. Only
+       a row's own `gone`, applied or `redact_failed` closes it: the first row of a pair
+       answered `gone` does not close the trailing row, which still waits and tries (the
+       vendor answers `gone` again if the message is truly gone). A blocked bot, a revoked
+       vendor token or a vendor outage is retried, not taken as `gone`. *Rejected:* closing
+       removal rows by the notification's `expires` or the ordinary retry limit (they end
+       before the trailing hold, so the removal could expire before it was due); a deadline
+       on wall time alone (a forward clock step or an outage closes it untried).
+     - **A channel taken out of service keeps its adapter until its content is removed.**
+       `notify.channels` names the channels that send; an adapter is loaded from the same
+       entry-point group for a second list, `notify.draining_channels`, and a channel is
+       taken out of service by moving its name from the first to the second, not by
+       deleting it. For a draining channel the dispatcher loads the adapter and its
+       secrets but uses it only for `redact`, `strip` and closing `edit` rows: it claims no
+       `send`, `fill` or `bind` row for it, and passes any press its inbound endpoint
+       verifies to the API, which answers `console_only` ((4).6). The API records the
+       channel `draining` when it reads it there (the recording that runs the removal sweep:
+       its `pending` fills closed, its claimed unreported `send` rows marked
+       `strip_on_report`, its `valid` answer authorizations cancelled ((4).2), and a `strip`
+       pair for every delivery of the channel whose `DeliveryRef` is recorded and that may
+       hold content, **whatever its group's state**: open, used, expired or its stay ended,
+       since a group's closing edit may still be pending, retrying or abandoned when the
+       channel leaves service), and `drained` once no content-removal row of it is open and
+       none of its deliveries may hold content.
+       **A channel removed from configuration directly is drained, not dropped.** The API
+       records every channel it reads in `notify.channels` as `enabled`. When it reads its
+       configuration (at start and on reload) and a channel it records `enabled` is named in
+       neither list, it records the channel `draining` in that transaction exactly as if it
+       had been moved to `notify.draining_channels` (the same sweep), or `drained` at once
+       when none of its deliveries may hold content and no content-removal row of it is open.
+       The dispatcher reads the API's channel records, not only its own lists, at start, on
+       every reload of its configuration and on every claim cycle: **any** channel the API
+       records `enabled` or `draining` (anything but `drained`, whether or not it holds
+       content at that moment) that the dispatcher's configuration names in neither list
+       stops the dispatcher at start and fails a reload (the running adapters are kept,
+       never unloaded by a reload), naming the channel and its open rows, as an unknown
+       adapter name does (Build entry 1), whichever of the API and the dispatcher reads the
+       new configuration first; found on a claim cycle (another API replica re-recorded it
+       during a rollout), it marks the dispatcher not ready and raises an operator alert. The
+       check is on the record's state and not on "holds content now", because an `enabled`
+       channel with nothing filled yet can gain content from a `fill` claimed by a replica
+       still on the old configuration while the new one runs without the adapter, after
+       which no running dispatcher could apply the sweep's removal rows. So a channel leaves
+       both lists only in the order enabled → `notify.draining_channels` (or the API's own
+       direct-removal sweep above) → `drained`; the only way past the check is `notify.abandon_drain`
+       naming the channel, which closes its open rows `redact_abandoned` and records each
+       of its deliveries that may still hold content (one whose removal row closed
+       `redact_failed` included) `content_abandoned` at its current landing count, each written to the AuditLog: an explicit, recorded acceptance that the content landed so far stays (a later `overran` makes the delivery hold content again, (2).5) (for a vendor
+       workspace or bot that no longer exists). A channel may leave both lists once the API
+       records it `drained`. *Rejected:* trusting the deployer to move a channel through
+       `notify.draining_channels` (a channel deleted from `notify.channels` directly would
+       unload its adapter with content left in its messages and no sweep run); checking
+       only at dispatcher start, or only for channels holding content at that moment (a
+       reload, or a fill claimed by an old replica during a rollout, would leave content no
+       running dispatcher can remove).
+     - **Turning a channel's `one_tap` off strips its content too** ((4).6): the
+       transaction that records it closes the channel's `pending` `fill` rows and writes a
+       `strip` `edit` pair (for an open group the content-free rendering above, the question
+       still open and answered in the console; for an ended group the closed notice of
+       (2).4) for every delivery of the channel whose `DeliveryRef` is recorded and that may
+       hold content, **whatever its group's state**, ordered as above and kept to the same
+       deadline. **The selection is "may hold content", not "filled" and not "open":** a
+       delivery is stripped whether its fill was applied, is claimed, was reported
+       `retryable` after an abandoned call (its row back to `pending` and closed by this very
+       transaction) or lapsed, because any fill attempt begun may still land within
+       `fill_hold` and the row's status cannot say whether one did; and whether its group is
+       open or has ended, because a group's closing edit may not have been applied yet (still
+       retrying, or for a delivery that never held content, closed by its bound), and an
+       ended group's message is as readable as an open one's. A claimed, unreported `send` row of the
+       channel is marked `strip_on_report`, so recording its `sent` outcome writes no
+       `fill` (its content-free message needs no strip). The drain sweep of a channel
+       taken out of service selects the same way. *Rejected:* stripping only deliveries
+       with a claimed or applied fill (a fill reported `retryable` after a timed-out call is
+       neither, yet its vendor call may still be applied after the setting changes);
+       stripping only deliveries of open groups (a group ended while its closing edit was
+       unapplied would keep its content in the channel after the setting changed or the
+       channel was drained).
+     **The residual, recorded:** on Slack and Telegram, a member who loses access may read a
+     message filled before the change is effective (above), including one filled by a
+     `fill` **claimed** before its commit (the claim committed first under the guard rows'
+     share locks, so the sweep found it claimed; its vendor call begins, if at all, before
+     the change is effective, since the operation waits out the `send_window` of every
+     fill attempt its claimant has not reported, a lapsed one included, and
+     lands up to `fill_hold` after the claim), until its `redact` edit is applied, which is one claim cycle for
+     a reported fill and at most `fill_hold` after the redaction is written for any attempt
+     that may still land, retried with backoff up to `notify.redact_deadline`. No `fill`
+     claimed after the change commits carries content (its locked re-read closes it
+     `ineligible`), and no `send` ever does; so the exposure is bounded in elapsed time by
+     `fill_hold` plus one claim cycle and ends with the trailing `redact` applied after the
+     late fill. That is the same exposure as a message read just before the revocation,
+     which no revocation recalls (the dispatcher-side re-check before the call is rejected
+     below). *Rejected* as well: holding the revoking transaction until every claimed
+     fill's hold has passed (an admin's removal of a member would wait on a vendor, and a
+     dispatcher that never reports would block it). A vendor that applies a request
+     more than `vendor_settle` after the dispatcher abandoned it is outside what any sender
+     can order, and a message a vendor will not let the bot edit for the whole deadline
+     (the bot blocked, the workspace gone) or a drain the deployer abandons stays readable;
+     the record accepts these, each recorded in the AuditLog and raised to the operators.
+     *Rejected:* sending content in the first message and redacting by the recorded ref (a
+     send whose outcome is lost leaves content at the vendor with no ref to edit, and Slack
+     and Telegram offer no idempotency key or bot-side search to find it again); content-free
+     messages on Slack and Telegram for good (a one-tap answer to a question the presser
+     cannot read is a blind answer); a dispatcher-side access re-check before the vendor
+     call (the dispatcher is not the authority on access, and the API's check made at the
+     claim is already at most `send_window` before the call begins; a second round trip
+     would move the check later by one network round trip and leave the same form of
+     window between it and the call); a `send_window` of tens of seconds with fills
+     claimed in batches ahead of free workers (the access check could then be half a
+     minute older than the call that discloses the content); a fill deadline
+     stored as a database timestamp and compared with the dispatcher's wall clock (a
+     dispatcher clock behind the database's would begin a vendor call after that deadline
+     and land a fill after the trailing redaction; NTP alone bounds the offset only by operations' discipline, and a stepped
+     clock breaks it at once); one redact row
+     claimed at once with no second pass (an in-flight fill landing after it would restore
+     the content); a second pass only for a fill claimed and unreported (an attempt
+     reported `retryable` after an abandoned call, then closed by the sweep, may still land
+     after the first redaction); redactions under the delivery's ordinary expiry and
+     attempt limit (the trailing pass, held `fill_hold`, could be closed before its hold
+     ends, and a vendor outage near `expires` would leave content for good); unloading a
+     channel's adapter with its removal from `notify.channels` (its redactions could never
+     be applied); refusing for ever to start with an undrained channel missing (a deleted
+     vendor workspace would stop every channel's notifications; the abandon is explicit and
+     audited instead); an unordered claim and sweep (a claim reading the old membership
+     while the sweep reads the row as still `pending` would let content through
+     unredacted); holding every send until the next revocation sweep (delays every
+     notification for a rare case and still cannot close the window); no redaction (a
+     message filled in the window, and every earlier one, would stay readable to a removed
+     member for good); the Web Push service worker fetching the question into the browser
+     notification (the operating system keeps it outside the console session, on lock
+     screens and in notification history, where no edit or redaction reaches).
+  6. **The failure scenarios the review raised, each closed by a rule of this record** (a
+     map, not new rules; each names the test that holds it):
+     - *A claimed delivery, and the recipient loses project access before the vendor
+       call.* A `send` carries no item content on any channel ((1).1, (2).5), so
+       delivering it after the loss discloses nothing, and its `link` resolves to not-found
+       for anyone who may not see the item. Only a `fill` carries the title, reason and
+       question; its claim and the access change serialize on the guard rows ((2).5), so a
+       fill claimed after the change is closed `ineligible`, and one claimed before it is
+       removed by the sweep's trailing `redact`, which waits that fill's `fill_hold` and
+       lands after it (the residual of (2).5). The fill's claim is that access check, taken
+       one row at a time when a worker can call at once, so the call begins at most
+       `send_window` (2 seconds by default) after access was last confirmed. Tests: Build entry 3 (a `redact` due after
+       an in-flight fill is applied after it) and Build entry 4 (claim and revocation
+       ordering).
+     - *The vendor accepts a Slack or Telegram message but its outcome (and so its
+       `DeliveryRef`) is lost.* What was accepted was a content-free `send`; content is
+       written only by a `fill` row, which exists only once the `send` row's `sent`
+       outcome and `DeliveryRef` are recorded, and which edits that recorded ref; a `fill`
+       whose own outcome is lost targets a ref the API already holds, so the `redact` or
+       `strip` edits it whether or not the fill was reported. An orphaned first message
+       stays content-free for good and is never filled. Test: Build entry 3 (a crash after
+       an ambiguous send leaves two content-free messages and no item content; a `fill`
+       only by `edit` of a recorded ref).
+     - *A channel set `one_tap = false` still discloses content.* The setting is a content
+       setting, not only a button setting ((4).6): no `fill` row is written or claimed for
+       the channel (the claim locks and re-reads the recorded setting), so its messages
+       stay the content-free text, and recording the setting strips every delivery that
+       may hold content, whatever its group's state ((2).5). Tests: Build entries 4, 6 and
+       7 (with `one_tap = false` the message stays content-free).
+     - *A dispatcher suspended between its pre-call check and the vendor call restores a
+       removed fill.* Every elapsed-time bound is read on `CLOCK_BOOTTIME`, which counts
+       suspension, never `CLOCK_MONOTONIC`; the clock is read again when the call returns
+       and an attempt past `send_window` plus `call_timeout` is reported `overran`, which
+       writes a new trailing removal after it ((2).5), a report the dispatcher retries until
+       it is recorded, claiming nothing meanwhile, and the API records for the claim
+       whatever has become of the row. Tests: Build entry 3 (the fake boot clock moved on
+       and the fake `CLOCK_MONOTONIC` not: the fill is never sent; an `overran` refused at
+       first is retried and recorded for a row closed since).
+     - *A reopened drain's trailing row closes `redact_failed` and the channel is recorded
+       `drained` with content left.* A channel is recorded `drained` only when no
+       content-removal row of it is open **and** no delivery of it may hold content, and a
+       row closed `redact_failed` leaves its delivery holding content, so the channel stays
+       `drained_reopened` (or `draining`) with an operator alert naming the delivery, until
+       a re-run sweep removes the content or `notify.abandon_drain` records it
+       `content_abandoned` ((2).5). Whether a delivery still holds content is read at its
+       landing count: only a trailing row written at or after its latest landing (a fill
+       claim or a recorded `overran`) clears it, so one reporter's row applied for the same
+       delivery before another's late landing clears nothing. Test: Build entry 3 (two
+       reporters' rows for one delivery, the second written by a later `overran`, the
+       second closed `redact_failed` and the first applied, leave the channel
+       `drained_reopened`).
+     - *An `overran` lands after `notify.abandon_drain` accepted a delivery's content.* The
+       abandonment accepts the content at the delivery's landing count; the `overran` raises
+       the count, so the delivery may hold content again, its bound trailing rows are
+       written and the channel is recorded `drained_reopened`, and should they close
+       `redact_failed` the channel stays there with an operator alert until a re-run sweep
+       or a new abandonment ((2).5). Test: Build entry 3 (an abandoned delivery, then an
+       `overran` whose trailing row closes `redact_failed`: the channel stays
+       `drained_reopened` and is not reported `drained`).
+     - *A deployer's table maps a one-tap answer name to a destructive transition.* The
+       one-tap class is a set of transitions in the item's pinned table, not of answer
+       names; a tap or a stale session carries a `bound` of the one-tap pairs that table
+       satisfies, the workflow applies nothing outside it (`outside_bound`), and adopting
+       a table needs a fresh second factor ((4).3, (4).5). Test: Build entry 4 (an item
+       pinned to a table with `resume = "withdrawn"` is not withdrawn by a tap).
+
+  **(3) Who receives it.**
+  1. Each principal binds **verified addresses per channel** ((1).3): any number per channel,
+     each an `address_binding(id, principal_id, workspace_id, channel, address, verified_at,
+     revoked_at)`. An address is bound to at most one principal in an installation (a second
+     binding of the same address is refused, not moved), so an inbound answer names one
+     person. A binding is removed by its principal, by a workspace owner or admin (on removal
+     from the workspace, SY-DEC-028 (2).3, every binding goes with the membership), and only
+     by them. When the address stops answering (a hard bounce, a Slack user deactivated, a
+     Telegram bot blocked, a push subscription 404 or 410) the delivery outcome the
+     dispatcher reports marks the binding **`failing`**: nothing more is sent to it, the
+     principal is told in the console's in-app list and by their other live bindings, and
+     they remove or re-verify it. A reported failure never revokes a binding or its acting
+     identity ((5).5).
+  2. Each principal chooses, **per event kind, which channels** deliver it
+     (`notify_preference(principal_id, workspace_id, event_kind, channels[])`); the default
+     is no channel (opt-in), and the console's in-app list always shows them.
+  3. Recipients of an event are the workspace's human principals who may answer the item
+     (SY-DEC-028 (2).4: owner, admin and `role=member` within their project scope per
+     SY-DEC-021; a `viewer` receives the notification, if they choose, with no buttons, only
+     the link, through a delivery-only binding, (4).1). The run binding's principal (SY-DEC-028 (3).4) is always among them when they
+     still hold the right. The system principal and acting identities other than channels
+     receive nothing.
+
+  **(4) How an answer acts.**
+  1. **Two-party:** each live binding of a channel with `inbound` (Slack, Telegram) is an
+     acting identity of its principal (SY-DEC-028 (2).1 and (2).5: `kind = "channel"`,
+     created when the principal accepts the binding, (1).3, revoked with it), with the
+     rights set `{answer_one_tap, start_stages}` **intersected with the principal's rights at
+     acceptance**, `answer_one_tap` held only by a principal who may answer items (SY-DEC-028
+     (2).4: owner, admin, `role=member`) and `start_stages` being SY-DEC-028 (2).4's "Start
+     build, fix, review stages". The identity is never created wider than its principal
+     (SY-DEC-028 (2).2 refuses that, rather than clipping it later). A principal who holds
+     neither right (a `viewer`; a `filer` before SY-DEC-028's roles ship) gets a
+     **delivery-only binding**: live for sending, with no acting identity, so a press from
+     it is refused as a press from an address with no acting identity. A principal whose
+     role later grows re-accepts the binding (with the step-up of (1).3) to get an identity;
+     one whose role shrinks loses the rights at once through the intersection below. Email
+     and Web Push bindings create no acting identity ((1).2). Effective rights are computed as SY-DEC-028 says,
+     `principal_rights ∩ identity_rights`, at the moment of the answer, never at sending: a
+     principal who lost the right since cannot answer.
+     **A tap that starts work binds the run as SY-DEC-028 (3).4 says.** `rebuild` is a retry
+     in that record's sense: the new stage run is bound, when the workflow creates it, to
+     (the channel identity, the tapping principal), whoever started the item's earlier runs;
+     a tap by another principal than the stored binding's therefore binds to the tapper and
+     uses their credentials, never the earlier principal's personal one. Credential
+     resolution is SY-DEC-028 (3).3 under that binding: the workspace's shared credentials
+     the principal may use, or their own personal credential (an acting identity of the
+     principal may use it, (3).6), within the effective rights; an unusable pin stops the
+     stage before it starts with its named reason, as for a console retry. `recheck`, `wait`
+     and `resume` start no stage run of their own and leave the stored binding as it is;
+     the transitions that follow inherit it ((3).4). `answerable` ((2).2) offers `rebuild`
+     only to a recipient whose effective rights through the channel include `start_stages`
+     (so never to a `viewer`), and the outbox row carries the binding to the workflow with
+     the request. A console answer binds the same way, with the session's identity.
+  2. **The answer becomes `requestItemChange`, inside the API.** The dispatcher passes the
+     verified `Answer` to one new API operation, `submitNotificationAnswer` (the dispatcher's
+     service-account token, `notifier` role, may call it; nothing else may; a `bind`
+     notification's answer takes the confirmation branch of (1).3 instead). The API, in one
+     database transaction: finds the notification by `notification_id`; refuses it unless it
+     is unexpired, of a group still open (neither in flight nor used), sent to exactly `answer.address`,
+     whose binding is live and belongs to the principal, the item still in the group's state
+     **and logical stay** (the entering Event's `seq` of (2).3), the channel still enabled
+     with its current `one_tap` setting true ((4).6), with `answer.answer` among the
+     recipient's `one_tap` answers and in its `answerable` set recomputed now ((2).2), and
+     the press not already recorded ((4).4); records the press; marks
+     the whole group **in flight** (one answer at a time; later presses are answered "an
+     answer is being applied", the fixed `busy` reply of (4).4); and writes the request to an **outbox row** (request id, item,
+     answer, reason `"<label> from <channel>"`, `by` with the principal's role, the stay, and
+     the bound below), committed with the group's use or not at all. The workflow signal is
+     sent **only after commit**, from that row, and retried from it until the engine accepts
+     it (by the API answering the call and, after a crash, by a drain of unsent rows when the
+     API starts and on a timer); the row is marked sent when the engine accepts the signal. So
+     a rolled-back transaction sends nothing, a committed one is delivered at least once, and
+     the workflow's existing once-per-request-id rule (`_Inputs` in the item workflow) makes
+     a repeated signal a no-op. The request carries three fields an operator's request does
+     not, and the item workflow honours them (a small change to the counted `kernel`
+     package, made by `sy-notify-answer-api`):
+     - **`stay`:** the stay it answers. The workflow puts the request to a decision only
+       while the item is in that stay; a request that arrives, or is still queued, after the
+       stay ended is recorded on the timeline as not granted (`stale`) and changes nothing,
+       so a tap can never act on a later stay or a later escalation of the same item.
+     - **`bound`:** the set of transitions the tap may produce, `{(answer.answer, target)}`,
+       the answer with the target its one-tap pair names ((4).3), checked at submission
+       against the item's pinned table. Whatever source the decision step takes (a policy
+       rule that maps the request to another answer, the item's default, the table's
+       default, the repeat or escalation rules), the workflow resolves the resulting answer
+       to its target in the pinned table, and when that pair (answer and target) is not in
+       `bound`, or the target is terminal, it applies no answer: the interrupted stay
+       resumes as for a request that changed nothing, and the timeline records the request
+       as not granted (`outside_bound`, with the answer and target the decision would have
+       taken). The table cannot change under a queued tap: an item's pinned table changes
+       only by a migration at the end of a stay (SY-DEC-040), which the `stay` check above
+       already refuses. A tap therefore cannot end in `withdraw`, a gate override or any
+       console-only transition, whatever the policy file, the defaults or the adopted table
+       say.
+     - **`authorization`:** the id of the tap's **authorization record**, written by the API
+       in the submitting transaction beside the outbox row, `valid`, with the tap's
+       `expires`, principal, binding and acting identity. The checks at submission hold only
+       for that moment; what governs is the moment the workflow applies the answer. **A tap
+       accepted but not yet applied is cancelled by any of these, committed before it is
+       applied:** the binding revoked, `failing` or removed, or its acting identity revoked;
+       the principal removed from the workspace, or their role or project scope narrowed so
+       that `answer_one_tap` (or, for `rebuild`, `start_stages`) or the item's scope is lost
+       ((4).1); the tap's channel removed from `notify.channels` or its `one_tap` turned off
+       ((4).6). These are decided in commit order (below). **Expiry is not on that list and is
+       not decided in commit order:** a tap is refused as expired when the consume statement
+       of its authorization reads the clock at or after its effective deadline, and the record
+       promises nothing about the time the consume commits (below, "Expiry is decided at the
+       consume's clock reading"). Each API operation that makes one of
+       the first three changes cancels, **in its own transaction**, every `valid`
+       authorization of that binding, identity or principal (`valid` → `cancelled`, with the
+       reason); a channel setting takes effect when the API records the setting it reads
+       (at start and on reload, (4).6), and that transaction cancels the channel's `valid`
+       authorizations. Expiry needs no writer.
+       **Creation and cancellation serialize on guard rows.** Each authorization depends on
+       four rows: the binding, its acting identity, the principal's membership (which holds
+       the role and project scope) and the API's recorded setting of the channel. The
+       submitting transaction locks all four (`SELECT … FOR SHARE`) and runs every check of
+       (4).2 that reads them *under those locks*, then inserts the `valid` record; every
+       operation that makes one of the changes above first writes the guard row it changes
+       (an `UPDATE`, which takes the row lock and waits for any submission holding its share
+       lock to commit) and only then, in a later statement of the same transaction, runs the
+       `valid` → `cancelled` update. Under PostgreSQL's read-committed level each statement
+       reads what was committed before it began, so either the change commits first and the
+       submission's locked re-read sees it and refuses the tap, or the submission commits
+       first and the change's cancel statement sees and cancels its record; no record can be
+       created after a cancellation that should have covered it. The same order holds for a
+       change whose writer is not entry 2 (a role narrowed by SY-DEC-028's operations): it
+       writes the membership row before cancelling.
+       **Consumption is one durable, repeatable result per request.** Before applying a
+       tapped answer the workflow's decision step consumes the record through an activity,
+       in one statement keyed by the request id: a `valid`, unexpired record becomes
+       `applied` with `consumed_by` = the request id; an expired `valid` record becomes
+       `cancelled` with reason `expired` in the same statement (unexpired and expired as
+       defined below); and the statement returns
+       the record's resulting state, so a retry of the same activity for the same request
+       (its completion lost after the update committed) reads `applied` with its own
+       request id, or the stored `cancelled` reason, and returns the same result. **The
+       answer has won when the `applied` update commits:** from then no change can cancel it
+       (only a `valid` record is cancelled), and the workflow applies it once the activity
+       result is in its history, however many retries that takes. A record `applied` by
+       another request id is refused as `cancelled` (`consumed`), which cannot happen with
+       one request per authorization but is not left undefined. If the result is not
+       `applied` the workflow applies no answer, the interrupted stay resumes, and the
+       timeline records the request as not granted (`cancelled`, with the stored reason).
+       So exactly one of a cancelling change of the list above and the answer wins, in commit
+       order (both write the record's row, and the row lock orders them), and a queued hold
+       can never apply after the change that should have stopped it. Expiry is the one cause
+       outside that order, decided by a clock reading as the next paragraph defines.
+       **Expiry is decided at the consume's clock reading; the record makes no promise about
+       commit time.** No SQL statement can compare a deadline with its own commit time: the
+       consume statement reads the database clock, and its commit follows. So the rule is
+       stated on the reading, which is what can be implemented and tested, and nowhere does
+       this record say that expiry cancels a tap "until it is applied" or "until the
+       `applied` update commits". The rule: the consume runs as its own transaction of that
+       one statement and treats the record as expired when the statement's
+       `clock_timestamp()` is at or after the **effective deadline**, `expires −
+       notify.consume_margin` (default 60 seconds); a `valid` record read before it becomes
+       `applied`, one read at or after it becomes `cancelled` `expired`, and whichever the
+       statement wrote is the durable result the retries described above return. A consume that
+       fails or times out commits nothing, and its retry reads the clock again, so a retry
+       at or after the effective deadline cancels the record. The submission check of (4).2
+       and the outbox drain of an unsent row compare the same effective deadline with their
+       own clock reading, so no path accepts what consumption would refuse. What expiry
+       guarantees is therefore exactly: **no tap whose consume read the clock at or after
+       `expires − notify.consume_margin` is applied.** It does not guarantee that the
+       workflow applies an accepted tap before `expires` (the workflow applies it when the
+       activity result is in its history, as for any answer), and nothing in this record
+       relies on that: the API ends the group, writes its `edit` rows and refuses presses at
+       `expires` by its own clock ((2).4, (4).4) whatever is in flight, which tells the
+       recipients only that the question is closed; the margin makes the reading that
+       accepts a tap fall at least `notify.consume_margin` before the `expires` the
+       notification and the console show. What a stale application can never do is act on
+       a later stay ((4).2 `stay`) or produce a console-only answer (`bound`); those are
+       decided by the workflow, not by a clock. *Rejected:* `now()`
+       (the transaction's start time, which makes the gap unbounded by the statement); a
+       statement timeout offered as a bound on commit time (a timeout bounds the
+       statement, not the commit that follows it, so the bound could not be relied on or
+       tested);
+       deciding expiry in the workflow from its own timer (it would put the notification's
+       deadline into the counted `kernel` and race the record the same way); claiming
+       commit-time exactness (PostgreSQL offers no commit-time predicate, so the claim
+       could not be tested).
+       **A cancellation settles an undispatched tap itself.** The transaction that cancels a
+       record whose outbox row the engine has not yet accepted also, in that transaction,
+       marks the outbox row `settled` (never sent again), stores the press's result as
+       refused `cancelled` with the reason ((4).4), and returns the group to open, so its
+       held `pending` deliveries ((5).2) become claimable again and other recipients' taps
+       are taken; if the notification's own `expires` (not the effective deadline below) has
+       passed the group ends instead, as (2).4 says. The outbox drain does the same for a
+       row whose record has passed its effective deadline unsent: cancel with `expired`,
+       settle, and **return the group to open unless the notification's `expires` has
+       passed** at the drain's clock reading, ending it only then. The effective deadline
+       decides only whether this one tap may still be applied; it does not end the question
+       for the other recipients, whose held `pending` deliveries become claimable again and
+       whose console answer stays open until `expires` (a tap in that last
+       `consume_margin` is refused `expired`, as any submission past the effective deadline
+       is, and its reply links the console). *Rejected:* ending the group when the drain
+       settles an expired unsent tap (it would close the question up to `consume_margin`
+       before `expires` and close every other recipient's held delivery unsent). A signal the engine accepted just before the row
+       was settled reaches the workflow, whose consume step returns `cancelled`; reading
+       back that refusal for a record already settled changes nothing. So no cancellation
+       leaves a group in flight waiting for a workflow outcome that will not come. A console
+       request carries no `authorization` (its session is checked when it is made, and a
+       step-up's outcome by `bound`).
+     **The group is used only by an answer that ends the stay.** When the workflow records
+     the request's outcome on the timeline, the API reads it back: granted, the stay ends and
+     the group ends with it ((2).4); not granted (`outside_bound`, a policy that grants
+     nothing), the logical stay goes on (through the decision pass and back, (2).3) and the
+     group **returns to open** (as it does for a tap recorded `cancelled` while its
+     notifications are unexpired, or settled by its cancellation before dispatch, above),
+     so a later press by any
+     recipient (a retry after a refused carry-on) is still taken until `expires`. A request
+     never leaves a group used while the item waits in the same stay.
+     The decision policy sees it as a request from the principal's role, exactly as from the
+     console. The AuditLog entry
+     and ledger Event record `actor` = the channel acting identity, `on_behalf_of` = the
+     principal (SY-DEC-028 (4)), the notification id, the channel and the delivery ref; the
+     dispatcher's service account is recorded in the entry's detail as the transport, not as a
+     party, since it relays an answer the vendor verified and decides nothing (this reads
+     SY-DEC-028 (4).1, "machine tokens are actor only", as applying to what a machine does on
+     its own account; no field is added). **The channel is never answered with what was
+     decided.** The API reads the outcome back from the timeline, as SY-DEC-014's observer
+     reads its requests back, but only to use or reopen the group (above) and to show it in
+     the console and the in-app list, under the reader's visibility when they read it; the
+     reply a press gets on the channel is one of the fixed, outcome-free replies of (4).4.
+  3. **Which answers are one-tap.** The class is a data file in the API,
+     `src/sortyard/api/notify_answers.toml`, **default deny**: an answer is `one_tap` only if
+     listed. Shipped list: `resume`, `rebuild`, `recheck`, `wait` (approve, retry, answer a
+     question by a mapped option, hold). Everything else is `console`: `withdraw`, and any
+     answer a later table adds until it is classified. Credential changes, role changes,
+     invites, standing start authorizations and overriding a gate are not item answers and
+     are never offered in a notification at all; the console is their only door.
+     **The class is of transitions, not of answer names.** Since SY-DEC-040 an item runs on
+     the state table its project adopted and pinned at admission, and an adopted table may
+     map any answer name to any state: `resume = "withdrawn"`, or `recheck = "merging"`
+     (past the review and checks gates), passes the registry's validation. A list of names
+     would let such a table turn a one-tap `resume` into a withdrawal or a gate override
+     with no second factor. So each entry of the data file is a pair, the answer and the
+     transition it must take: `resume → @origin`, `rebuild → building`,
+     `recheck → checking`, `wait → waiting`, matched against the decision state's `next` in
+     **the item's pinned table**, and the target must also be a non-terminal state of that
+     table (or `@origin`). An answer whose target in the pinned table differs from its pair,
+     or is terminal, is `console` for that item, whatever its name: it gets a console
+     button, `submitNotificationAnswer` refuses a tap of it with `console_only`, and a
+     session request for it needs a fresh second factor ((4).5). A project that renames
+     `building` therefore loses one-tap `rebuild` until the data file lists its pair; that
+     is the default-deny direction. The pairs, not the names, are what `bound` carries
+     ((4).2) and what the workflow checks against the transition it would take, so a table
+     cannot widen the class and a policy cannot reach a transition outside it. *Rejected:*
+     the answer name alone (a configured table re-points it, above); a per-table `one_tap`
+     flag on the transition (the table's author, a project admin, would then decide what
+     skips step-up, and a table adopted without a fresh second factor could mark
+     `withdraw` one-tap); a structural rule alone ("any non-terminal target") (it admits
+     `recheck → merging`, a gate override with a non-terminal target).
+     **The rule keys main's rules level 9 put in the table** ("Amended 2026-12-06: rules
+     level 9, every path rule of `item.py` a table key": `review`, `probe`, `history`,
+     `progress`, `slot = "release"`, and on a decision state `not-by-table` and
+     `always-person`) do not change what a tap can do. A one-tap pair is checked against
+     the decision state's `next` in the pinned table, and those keys choose no answer's
+     target: they decide what an owner is handed, what blocks a verify round and whether
+     the table may answer a decision itself, for every route into the state alike, so a
+     table that loosens them (an empty `review.blocking`, a decision state without
+     `always-person`) loosens the state for a console answer and an owner's outcome as much
+     as for a tap, and is itself an adoption under a fresh second factor (below). Until
+     the second step of that amendment, the registry adopts a level 9 table only with the
+     image's rule values, so these keys cannot yet differ from the shipped ones at all.
+     And because an
+     adopted table or decision policy decides what each answer does, **adopting either
+     through the registry (SY-DEC-040's `adoptDefinitionVersion` and the console's Settings > Workflows page) is a
+     gate-override-class operation**: it needs a fresh second factor ((4).5), like the
+     other operations that change what a person may make Sortyard do.
+  4. **Single-use and expiring.** A group is used by its first answer the workflow grants,
+     from any recipient ((4).2); later presses change nothing and get the fixed `closed`
+     reply below.
+     **A press is answered on the channel only with a fixed, outcome-free reply.** The reply
+     `submitNotificationAnswer` gives (and the dispatcher passes to the vendor, the Slack
+     response or Telegram's `answerCallbackQuery`) is one of a closed set of codes with
+     fixed text, none of which carries an answer, a name, a policy reason or whether a
+     request was granted: `received` ("Your answer was received; open Sortyard to see the
+     outcome", for a tap accepted into the outbox), `busy` ("Another answer is being
+     applied; open Sortyard or try again shortly", the group in flight), `closed` ("This
+     question is closed; open Sortyard to see what was decided", the group used or its stay
+     ended), `expired`, `console_only` ((4).6, with the link), and `refused` ("This answer
+     can't be given from here; open Sortyard", for every refusal about the press itself: an
+     address with no live binding or acting identity, an answer not in the recipient's
+     one-tap or `answerable` set, a lost right). The reason of a refusal is recorded in the
+     AuditLog and the press record, not sent. **The stored result of a press is that reply
+     code, fixed when the press is checked and never updated with the workflow's outcome**,
+     so a vendor's retry of a press, however late and whoever holds the old message then,
+     gets back `received`, never "granted" or who answered. Who answered, with what, and
+     whether it was granted is read only in the console, under the reader's visibility at
+     the time, so an old button pressed by a member who has since lost the item's project
+     (or by anyone holding their device) learns no more than the removed buttons say: the
+     question is closed. *Rejected:* "already answered by <name> (<answer>)" for a later
+     press and "granted" / "not granted: <reason>" for the tapper (both disclose the outcome
+     to whoever presses an old button, past the reader's current visibility; re-checking
+     visibility before replying has the claim-to-call window of (2).4 and a stored result
+     returned to a retry would bypass it); a stored result updated with the outcome (a
+     retried press would then carry it). `expires` is the earliest of: the logical stay ending ((2).3), the state's own
+     limit (escalated: 24h, SY-DEC-015), and `notify.answer_ttl` (default 24h); a press after
+     it is refused as expired. **Presses are deduplicated apart from the group's use.** A
+     group can reopen ((4).2), so its state cannot tell a vendor's retry of a refused press
+     from a deliberate new tap. `submitNotificationAnswer` records each press by
+     `(channel, answer.interaction)`, unique, with the result it gave, in the transaction
+     that checks it; a press already recorded returns that stored reply code and does nothing
+     else, whether the group is now open, in flight or used. So a retried refused press is
+     never taken as a new answer after the group reopens, a retried granted press never acts
+     twice, and a new tap, which carries a new `interaction`, is checked as (4).2 says. The
+     `bind` branch of (1).3 records presses the same way. Which vendor identifier is the
+     `interaction` is each inbound adapter's build entry ((1).1).
+  5. **No fresh second factor for a one-tap answer; a fresh one for every console answer.**
+     A one-tap answer rests on the binding: the address was bound in a session with an
+     asserted second factor and confirmed by possession of the address, and the one-tap
+     classes can at worst move an item a step on or hold it, which a person can undo with
+     the next answer (each table answer records how to reverse it). Requiring a sign-in per
+     tap would make the channel a link to the console and lose the point of it. A
+     `console`-mode button opens `link`; the console accepts that answer only from a session
+     whose `second_factor.at` is within `notify.step_up_max_age` (default 5 minutes) and,
+     when it is older, asks the auth adapter for a new sign-in and requires the new
+     assertion's second factor (SY-DEC-028 (1).3). **That needs a port change, assigned
+     here:** SY-DEC-028 (1).2 defines `begin(redirect_uri, state)` with no way to ask for a
+     fresh sign-in. `sy-auth-adapter-boundary` (Build entry 10) adds an optional argument,
+     `begin(redirect_uri, state, reauth: Reauth | None = None)`, `Reauth(max_age,
+     requested_at)`, by which core asks the adapter for a sign-in that re-authenticates the
+     user with a second factor no older than `max_age`; `complete` returns the `Assertion` as
+     today, and core accepts it as step-up evidence only if `second_factor.asserted`,
+     `second_factor.at` is at or after `requested_at` (bound to that request by `state`) and
+     its `at_source` is `factor` (below), so an adapter that ignored the request cannot pass
+     a stale factor off as fresh.
+     **Freshness is judged only on the time a second factor was presented, never on a
+     token's issuance time or a bare authentication time.** Main's OIDC evidence code fills `second_factor.at` from `auth_time` and, when
+     the token has none, from `iat` (`_auth_time`, `src/sortyard/auth/evidence.py`); `iat`
+     is when the token was minted, which a refresh or a silent re-issue moves forward
+     without anyone presenting a factor, so a fallback `at` would let an old sign-in pass as
+     a fresh one. **Nor is a generic authentication time enough.** `auth_time` says when the
+     issuer last authenticated the user, not that a second factor was presented then: an
+     issuer may re-prompt for a password while honouring a remembered device or an earlier
+     MFA of its own session, and still report `amr` with `mfa` and a new `auth_time`, so an
+     old factor would pass as fresh. Step-up therefore needs evidence that **the second
+     factor itself was presented in that authentication**. `SecondFactor` gains
+     `at_source: Literal["factor", "auth_time", "issued_at"] | None`, set by whoever fills
+     `at`:
+     - `factor` only when the issuer's configured **step-up rule** establishes that the
+       factor was presented in the authentication `at` names: an issuer-specific rule in the
+       adapter's evidence configuration, beside SY-DEC-028 (1).3's evidence rule and refused
+       at configuration when the issuer's table row offers none, of one of two kinds: an
+       `acr` (or Entra authentication-context) value **exactly equal** to one the deployer
+       has configured the issuer to emit only for an authentication that presents a second
+       factor every time, requested in the re-authentication (`acr_values` or a claims
+       request) and present in the returned token, together with SY-DEC-028's factor
+       evidence; or a provider API that reports the time of the factor's own use for this
+       session (the adapter's call, made by core's request, never a token claim). A
+       remembered-device or "MFA within the session" policy does not qualify, and the
+       configuration names the issuer policy it relies on;
+     - `auth_time` when only the authentication time was read (the `auth_time` claim, or
+       the token adapter's configured `second_factor_at_claim`, which main's token adapter
+       documents as when the sign-in happened, `src/sortyard/auth/token.py`, and which may
+       not be set to `iat`);
+     - `issued_at` when the evidence code fell back to `iat`.
+     **Every freshness check of this record (the `reauth` acceptance above, the
+     `notify.step_up_max_age` window below, the step-up of (1).3) accepts only an `at` whose
+     `at_source` is `factor`; `auth_time`, `issued_at` or absent is no time at all: not
+     fresh.** An issuer with no step-up rule configured cannot satisfy step-up: the
+     operations that need it answer 403 `step_up_unavailable`, naming the missing
+     configuration, rather than falling back to a weaker time, and the deployment's
+     destructive and security-related actions stay with the operator token's flagged path
+     (SY-DEC-028 (4).3) until it configures one. A session's
+     `second_factor.at` stays as SY-DEC-028 records it for display and audit; only its
+     use as step-up evidence is narrowed. A provider that returns no `auth_time` to a
+     re-authentication request, or no step-up rule's evidence with it, therefore cannot
+     satisfy step-up (OIDC Core requires `auth_time` when `max_age` is requested, and the
+     step-up rule supplies what `auth_time` alone does not). An adapter
+     with no browser flow (the token-verifying adapter) raises `NotInteractive` as it does
+     for `begin` today; its sessions are refreshed by `complete(bearer_token)` with a new
+     token, which counts as step-up under the same rule (its `at_source` must be `factor`,
+     which for a token adapter means its configuration names a step-up `acr` the issuer
+     emits only when the factor was presented, beside the authentication-time claim, never
+     `iat`: a token reissued from a refresh token keeps its old `auth_time` and is not
+     fresh), and its client obtains a re-authenticated token from its issuer. *Rejected:* removing the `iat` fallback from
+     the evidence code (it changes what SY-DEC-028's sessions record for every sign-in, for
+     a rule only step-up needs); accepting `iat` when `reauth` was requested (a provider that
+     ignored `max_age` and silently re-issued would pass); requiring step-up by a fresh
+     `Assertion` with `issued_at` after `requested_at` (the same flaw: issuance is not
+     authentication); accepting a fresh `auth_time` with SY-DEC-028's factor evidence (the
+     evidence may describe a factor the issuer remembered from an earlier authentication,
+     so the time and the factor need not belong to the same ceremony); falling back to the
+     session's sign-in factor when an issuer has no step-up rule (that is the stale factor
+     step-up exists to refuse). How each provider is asked (OIDC `prompt=login`
+     and `max_age`, issuer-specific claims challenges, re-authentication in a token issuer's
+     SDK) is that entry's open point, not settled here. This step-up rule applies to every
+     destructive or security-related action of the list in (4).3, whether it was reached
+     from a notification or not, and **the API enforces it, not the console**: the human
+     operations themselves (`requestItemChange` with an answer whose transition in the
+     item's pinned table is not a one-tap pair of the data file, (4).3, the credential, role,
+     invite, removal, standing-authorization and gate-override operations,
+     `adoptDefinitionVersion` (a state table or decision policy, (4).3), and
+     `acceptAddressBinding` when it creates an acting identity, (1).3)
+     refuse a session whose `second_factor.at` is older than
+     `notify.step_up_max_age` with 401 and a `step_up_required` problem, whatever client
+     calls them; the console only reacts to that refusal by running the re-authentication.
+     Service-account tokens cannot call these operations at all; an operator token
+     (bootstrap and break-glass, SY-DEC-028 (4).3) is not a session and keeps its own
+     flagged path, which this record does not widen. It adds to SY-DEC-028 and amends none of
+     its decisions; the one interface change, the optional `reauth` argument of `begin`, is
+     backward compatible (a call without it behaves as SY-DEC-028 says). The subscription sign-ins and `byos` removal that SY-DEC-033 opens to a workspace-wide
+     operator are credential operations, so they need the same fresh second factor from an
+     operator's session as from an admin's; SY-DEC-033's role matrix is unchanged.
+     **Step-up is enforced on the applied outcome, not only on the requested answer.** A
+     policy rule, the item's default or the table's default can turn a requested `resume`
+     into `withdraw` ((4).2), so checking the request alone would let a stale session reach
+     a destructive answer. Every `requestItemChange` from a human session therefore carries
+     the same `bound` as a tap: with a fresh second factor (within
+     `notify.step_up_max_age`), `bound` is every transition; without one, the request must
+     name an answer whose transition in the item's pinned table is a one-tap pair of the
+     data file ((4).3; else 401 `step_up_required`, above) and `bound` is the one-tap pairs
+     that table satisfies. When the workflow's decision would apply a transition outside
+     `bound` (an answer re-pointed by the adopted table included) it
+     applies none, the stay resumes, and the timeline records `outside_bound` with
+     `step_up_required` and the answer it would have taken; the console reads that back and
+     offers the re-authentication, after which the person's request is sent again with
+     the full bound. A console session and a channel tap are thus bounded by the same
+     workflow check; only a session with a fresh second factor can end in `withdraw`.
+  6. **Per channel, a deployer can narrow further:** `notify.channels.<name>.one_tap = false`
+     makes every button of that channel a console link **and keeps item content out of
+     it** (for a deployment that does not trust a channel's vendor; email and Web Push are
+     console links always, (1).2). It is a content setting, not only a button setting: the
+     adapter's `send` never carries content on any channel, and the `fill` is the only path
+     by which a Slack or Telegram message gains the title, reason or question, so with
+     `one_tap` false the channel's messages stay the content-free message of (2).5, exactly
+     as an email's, no `fill` row is written or claimed for it (the claim of (5).2 locks
+     and re-reads the recorded setting), and recording the setting closes its
+     `pending` fills and writes a `strip` edit, ordered after any fill in flight, for every
+     message of the channel whose `DeliveryRef` is recorded and that may hold content,
+     whatever its group's state ((2).5). The setting is
+     configuration the API reads (not a secret: the API still holds no channel secret and
+     imports no adapter), and it is **enforced at the answer, on existing notifications
+     too**: `submitNotificationAnswer` refuses a tap from a channel whose current `one_tap`
+     is false, or which is no longer in `notify.channels`, with `console_only` (the channel
+     is answered with the console link), whatever modes the notification was prepared or
+     sent with; the claim of (5).2 renders a not-yet-sent notification's buttons with the
+     current setting. The API records the channel settings it reads (at start and on
+     reload) in the database (the guard row that claims and taps lock, (2).5, (4).2), and
+     that transaction cancels the `valid` authorizations of a
+     channel removed or turned off, so a tap accepted before the change and not yet applied
+     is not applied either ((4).2, `authorization`). Turning it off therefore stops forged
+     or genuine taps at once, without waiting for sent messages to expire. There is no setting to widen the one-tap class
+     beyond the data file.
+
+  **(5) The dispatcher is a service outside the kernel, reading the event stream through the
+  API** (SY-DEC-014 pattern).
+  1. `sortyard-notify`, its own Deployment (`notify.enabled`), in the package
+     `sortyard.notify` (port, types, dispatcher loop, inbound HTTP endpoint, adapters): not in
+     the counted packages and not in `src/sortyard/services`, which keeps only its entry
+     point, so SY-DEC-014's recorded exception stays the only one.
+  2. It reads `streamEvents` (SSE, the ledger `seq` as the event id) filtered to the
+     escalation and person-state transitions, resuming after the highest `seq` among the
+     notification groups prepared (read back through the API), so it keeps no state of its
+     own; a gap is re-read with `listEvents`. **That cursor is only the fast path; discovery
+     does not rest on it.** Ledger positions are assigned at insert and may become visible
+     out of order (`charts/sortyard/migrations/0001_domain_and_ledger.sql`, the `event`
+     table), so an Event with a lower `seq` can commit after a higher one was read and
+     prepared, and a resume or gap re-read after that higher `seq` would skip it for good.
+     **The API therefore reconciles by state:** `listUnpreparedStays` (a `notifier`
+     operation) returns, from the API's own records in one snapshot, every item now in an
+     open logical stay of a person-owned state ((2).3) whose entering Event has no prepared
+     group, with that Event's `seq`. The dispatcher calls it at start, after every stream
+     reconnect and on a timer (`notify.reconcile_interval`), and prepares each with the same
+     idempotent `prepareNotifications`. An Event that became visible late is found by the
+     next reconciliation for as long as its stay is open; one whose stay has already ended
+     needs no notification (its group would expire at once, (2).4). The bound on how late
+     such a notification is sent is the reconcile interval. **These routes are a prerequisite, not a
+     given:** main declares `listEvents` and `streamEvents` in `spec/openapi.json` and
+     `spec/PERMISSIONS.md` but the running API registers neither. `sy-notify-answer-api`
+     serves both from the ledger (ordered by `seq`, `streamEvents` resuming from
+     `Last-Event-ID`, `listEvents` paging by `after`), authorized as `spec/PERMISSIONS.md`
+     lists plus the `notifier` role, and the dispatcher is not enabled before they are on
+     main ((5).4, Build entries); at start the dispatcher refuses to run, naming the route,
+     when the API answers it 404, so a deployment can never run with no event source. For each event it asks the API to **prepare**
+     the group (`prepareNotifications(item, seq)`, idempotent, (2).3). The API, not the
+     dispatcher, decides what is prepared: it refuses unless the item is now in a
+     person-owned state entered by the Event at that `seq`, and computes the recipients from
+     its own records ((3): roles, scope, preferences, live bindings) and each one's
+     `answerable` ((2).2); in the same transaction it writes the group, one notification per
+     recipient address and **one delivery row per notification, `pending`**. The dispatcher
+     names only (item, seq); it cannot add a recipient, an address or an answer.
+     **Sending is driven by the delivery rows, not by the event:** the dispatcher loops over
+     `pending` deliveries (`claimDeliveries`, which gives each claimed row a lease, an
+     attempt count and a lease id, so two dispatchers never hold the same row at once and a
+     crashed one's rows return to `pending` when the lease lapses), calls `send`, and records
+     the outcome under the lease (`sent` with the `DeliveryRef`, or the failure). A claimed
+     row is returned with its target `Address`, including the binding's delivery `material`
+     ((1).1), so the adapter can encrypt a Web Push message; the material is given only for
+     a row the caller holds the lease on, never listed otherwise.
+     **Every claim is an attempt with its own record.** The delivery row is the job (its
+     kind, target, current state and attempt count); each claim also appends a
+     `delivery_attempt` record (delivery, attempt number, lease id, claimed at, finished at,
+     outcome `sent` with the `DeliveryRef`, `retryable`, `permanent` or `lease_lapsed`, and
+     the error), written once and closed once: the outcome recorded under the lease closes
+     it, and a lease that lapses unrecorded has its attempt closed `lease_lapsed` by the
+     claim that takes the row next (or by the closing of the row). A `fill` attempt also
+     records the `send_window` its claim was handed and whether **its own claimant has
+     reported** it: a report sent under a lease that has since lapsed is still recorded on
+     its attempt (`reported_late`, the outcome kept, the row not changed by it, except an
+     `overran`, which acts as (2).5 says), so an access change's wait ((2).5) can tell an
+     attempt whose dispatcher may still begin its call from one that has finished. The row's attempt count
+     and last error are a summary of those records, never the only trace of an attempt.
+     **Eligibility is checked again at every claim, not only at prepare:** `claimDeliveries`
+     hands out a row only if, at that moment, it would still be prepared, and closes it
+     `ineligible` with the reason otherwise, never returning it to the dispatcher; an item
+     `send` or `fill` claim runs these checks under `FOR SHARE` locks on the binding, the
+     membership and the recorded channel setting, so it serializes with the access changes
+     and their sweep ((2).5). For an item `send` row (and a `fill` row, which also needs the
+     channel's current `one_tap` true and no `redact`, `strip` or closing edit row of its
+     delivery): the recipient still a member who may see the item (role and project
+     scope, SY-DEC-021), the binding live (not `pending`, `proven`, `failing` or revoked),
+     the principal's preference still choosing that channel for the event kind, the channel
+     still enabled, the group not used and its logical stay not ended, and the
+     notification unexpired; the notification's answers and each answer's mode are recomputed then
+     (current `answerable` and the channel's current `one_tap`, (4).6), so what is sent is
+     what the recipient may do now. **A group in flight is not a reason to close:** while a
+     tap is being applied ((4).2) the group may still reopen, so an item `send` row of an
+     in-flight group is neither handed out nor closed; it stays `pending` (its attempt count
+     unchanged) and is claimable again when the group returns to open, and is closed only
+     when the group is used or its stay ends (`ineligible`) or the notification expires
+     (`expired`). For a `bind` row: the binding still `pending` and its
+     starter still a member. For an `edit` row: the recipient still a member who may see the
+     item now (role and project scope, SY-DEC-021, the same visibility check as a `send`
+     row) and the binding not revoked; the edit carries no outcome ((2).4), so this check
+     only stops writing to a removed member's message at all, and a revocation after the
+     claim can at worst let a closed-question notice through. A `redact` or `strip` row, or a closing edit of a delivery that may hold content
+     ((2).5), is the exception: it is handed out (a trailing row with its `fill_hold`) whatever the recipient's
+     membership and binding, and whether or not its channel is draining, since it only
+     removes content (a `fill` row is checked as a `send` row, above). A `fill` row is claimed one at a time and only when a worker can begin its call at once, and every `fill` claim carries `send_window` (default 2 seconds) as a duration ((2).5), and the
+     dispatcher never begins a vendor call once it has elapsed on its monotonic clock
+     since the claim request; an item `send` claim carries no
+     item content, so it needs none. A retry, after a failure
+     or a lapsed lease, is a new claim and is checked again, so a row queued before a
+     member's removal discloses nothing after it. A crash
+     after preparing and before sending leaves the rows `pending` and they are sent on
+     resume; an event re-read finds the group prepared and adds nothing. **An ambiguous
+     outcome** (a crash or timeout after `send` began, so the vendor may or may not have the
+     message) is resent once the lease lapses, with the same notification id and, where the
+     vendor offers it, the same idempotency handle (the same SMTP `Message-ID`, the Web Push
+     `Topic`), so a duplicate is at worst a second content-free message with console links
+     ((2).5); it cannot act twice because the group is single-use ((4).4), and it leaves no
+     item content at the vendor without a recorded ref, because content is only ever sent
+     by a `fill` to a recorded ref. An ambiguous `fill` is retried on the same ref while
+     eligible, and redacted on that ref when not ((2).5). Attempts per delivery are bounded, and a
+     delivery still unsent at `expires` is closed `expired`. A retryable failure is retried
+     with backoff until `expires`, except a content-removal row (`redact`, `strip`, or a closing edit of a delivery
+     that may hold content), which neither the attempt bound nor `expires` closes: it is
+     retried until applied, `gone`, or `notify.redact_deadline` after it is written ((2).5); a permanent one marks the binding `failing` per (3).1 and
+     never revokes it. `bind` deliveries of (1).3 and the `edit` rows of (2).4 go through the
+     same rows (`claimDeliveries` returns each row's kind, `send` or `edit`, and an `edit`
+     row's purpose: `fill`, `close`, `redact` or `strip`, (2).4, (2).5).
+  3. It serves the inbound endpoint `/notify/<channel>/inbound` (the vendors' webhook and
+     interactivity URLs, for adapters with `inbound` only; email and Web Push have none,
+     (1).2), calls the adapter's `receive`, and passes the `Answer` to
+     `submitNotificationAnswer`. It holds the channel secrets; the API holds none and
+     imports no adapter.
+  4. It authenticates to the API with a service-account token of a new machine role
+     `notifier` (SY-DEC-028 (1).6), granted: read events and items; read the delivery rows
+     and the bound address of each (not preferences or other principals' records), and the
+     address's delivery `material` (the Web Push subscription keys, (1).1) only for a row
+     it has claimed and holds the lease on; prepare
+     a group for an (item, seq) and list unprepared open stays ((5).2); claim deliveries (`send` and `edit`) and record
+     their outcomes, a permanent failure marking a binding `failing` and nothing else
+     ((3).1); submit a verified answer, whose `bind` branch only records possession evidence
+     on a `pending` binding ((1).3). Not granted: `requestItemChange`, any admission,
+     `acceptAddressBinding` or any other write that makes, revokes or removes a binding or
+     an acting identity, preferences, choosing recipients. These are the checks
+     `sy-notify-addresses-api` and `sy-notify-answer-api` test. Its sends are pre-run machine actions attributed to
+     the workspace's system principal (SY-DEC-028 (4).2). **There is no interim token:** the
+     dispatcher is not deployed until the `notifier` role exists (`sy-notify-dispatcher`
+     depends on it); an operator token, which can call `requestItemChange` and so withdraw,
+     is never issued to it.
+  5. **Blast radius, recorded honestly.** The dispatcher holds the vendor secrets, so a
+     compromised dispatcher (or a leaked vendor secret) is trusted for exactly one claim, "the
+     vendor says this address pressed this button", and the API can neither confirm nor
+     refute that claim. The delivery rows it records are not evidence the API relies on: an
+     answer is accepted on the notification the API itself prepared, whether or not a
+     `sent` outcome was recorded. What it can do: forge, for an item now in a person-owned
+     state, a one-tap answer from any recipient the API itself chose for that stay (any
+     opted-in, bound principal who may answer it), and fabricate or suppress delivery
+     outcomes (so people are not told), including reporting a permanent failure that marks
+     a binding `failing` (sending to it stops until its principal re-verifies it: more
+     suppression, not more authority), and recording possession evidence on a binding a
+     principal started, which goes live only when that principal accepts it in a session
+     ((1).3). What it cannot do, because the API and the workflow check it: answer an item
+     not in a person-owned state or a stay that has ended, name a recipient or address the
+     API did not choose, act as a principal without a live Slack or Telegram binding (email
+     and Web Push answers are console sessions it never sees, (1).2), produce any answer
+     outside the one-tap bound (no withdraw, whatever the policy says), answer a group
+     twice, change a credential or a role, make a binding live, create, revoke or remove a
+     binding or an acting identity, or call any other operation. A rebuild it forges starts
+     a run bound to the forged-for principal's channel identity, within that principal's
+     effective rights and credentials ((4).1), never wider. Every forged answer is on the
+     timeline and the AuditLog, attributed to the channel identity, and reversible by the
+     next answer. The residual risk, a forged approve or retry, is accepted for the one-tap
+     class; a deployment that does not accept it sets `one_tap = false` per channel ((4).6).
+     There is no email or push MAC key to hold: those channels answer through the console.
+  6. **SY-DEC-036's outbox is this record's durable trigger and delivery trail, not a second
+     mechanism beside it.** SY-DEC-036 (item 12) and MILESTONES.md Phase B give
+     `sy-notify-outbox`: an outbox row written in the same transaction as the ledger Event it
+     announces, and a delivery record per attempt. This record uses both, and adds no table
+     of its own for either:
+     - **Trigger.** The outbox row for an Event that enters a person-owned state names only
+       (kind, item, seq), never recipients, addresses or answers, so writing it puts no
+       notification logic where the Event is written. `listUnpreparedStays` ((5).2) returns
+       the undrained outbox rows whose logical stay is still open, and `prepareNotifications`
+       drains the row in the transaction that writes the group. **A row whose stay has ended
+       has its own terminal drain, in the API:** the API's outbox drain (the one that resends
+       request rows, (4).2, run at start and on a timer) finds every undrained trigger row
+       whose logical stay is no longer open and drains it with nothing prepared ((2).4),
+       recording `drained_ended`; `prepareNotifications` for such a row, if the dispatcher
+       still asks, does the same. So a row whose Event was skipped by the stream cursor and
+       whose stay ended before any reconciliation is still drained, by a path that needs no
+       call from the dispatcher, and every row reaches a terminal state. Because the row
+       commits with its Event, the out-of-order visibility of ledger `seq` ((5).2) cannot
+       lose one: an Event that is visible has its row. The `streamEvents` cursor stays the fast path. Until
+       `sy-notify-outbox` is on main the API reconciles from its own item records as (5).2
+       says, so the dispatcher's entries do not wait on it to be built, only to be enabled
+       with the outbox's guarantee.
+     - **Delivery trail.** The delivery rows and their `delivery_attempt` records of (5).2
+       are the outbox's delivery records: the row holds the target (binding and address),
+       the attempt count, the last error and the time `sent`, as MILESTONES.md Phase B
+       lists, and **every attempt keeps its own record** (attempt number, lease, times,
+       outcome and error, a lapsed lease closed `lease_lapsed`), appended and never
+       overwritten, so the trail per attempt that SY-DEC-036 asks for survives the row's
+       reuse across claims; `edit` and `bind` rows are rows of the same table with attempts
+       of the same kind. "Nothing fails silently" holds per row: an undrained
+       outbox row, a delivery closed `expired`, `ineligible` or failed, and a binding marked
+       `failing` are each visible through the API and in the console's in-app list.
+     - **Alerts.** The alert lifecycle (list, acknowledge, resolve) that SY-DEC-036 puts with
+       the outbox is not an event kind of this record ((2).1); an alert delivered through a
+       channel is a later kind, added by its own item through the same port and rows.
+
+  **(6) Strict fakes: one contract-verified fake per vendor API, under
+  `tests/contracts/<vendor>/`.**
+  1. Each fake is an HTTP (or SMTP) server the real adapter is run against, strict as
+     `tests/fake_github.py` is: it refuses a request its vendored contract does not allow,
+     answers only the shapes the contract documents, and fails the test on an unknown field,
+     a missing required one or an unsigned call. A contract test holds the fake (and the
+     adapter's requests through it) to the vendored description:
+     - `tests/contracts/smtp/`: an SMTP server fake (RFC 5321 dialogue, STARTTLS, AUTH;
+       RFC 5322 message checks: `Message-ID`, `Date`, `From` matching the configured sender,
+       a `List-Unsubscribe` header pointing at the preference page) recording messages.
+     - `tests/contracts/slack/`: Slack's published Web API description (the `chat.postMessage`,
+       `chat.update`, `conversations.open` operations vendored) and the interactivity payload
+       shape; the fake also signs interaction requests with a test signing secret, so
+       `receive` is tested against real `v0` signatures, a stale timestamp and a bad one.
+     - `tests/contracts/telegram/`: the Bot API methods used (`sendMessage`,
+       `editMessageText`, `answerCallbackQuery`, `setWebhook`) and the `Update` /
+       `CallbackQuery` shapes as documented, vendored as a schema; the fake sends updates with
+       and without the secret header, and enforces `callback_data` at most 64 bytes.
+     - `tests/contracts/webpush/`: a push service fake that requires a valid RFC 8292 VAPID
+       JWT, decrypts the RFC 8291 `aes128gcm` body with the test subscription's private key
+       (the RFCs' test vectors vendored), and answers 201, 404 and 410 on demand.
+  2. Each fake records where its contract came from (URL and date) in the directory's
+     README; refreshing it is a change like any other. Where a vendor sandbox exists, the
+     same contract test may also run against it in the slow suite (`slow.yml`), never in the
+     gate.
+  3. A **strict fake channel adapter** (`tests/fake_notify_channel.py`) for the dispatcher's
+     and API's tests: it refuses to build an `Answer` without a valid signature, records
+     every `send` and `edit`, accepts a send to a `pending` address only for a `bind`
+     notification, and fails a test that sends an item notification to a `pending`,
+     `failing`, revoked or unknown address. It is configured with a `capabilities` value and
+     holds to it: it refuses `receive` when `inbound` is false (raising `NotInteractive`)
+     and `edit` when `edit` is false, refuses an `edit` whose `DeliveryRef` it did not
+     return from `send` or whose `NotificationUpdate` adds a button, fails a test whose
+     `send` carries an item's title, reason or question (content arrives only by a `fill`
+     edit, (2).5), and records each applied update against its message in the order
+     applied, so a test can assert that a `redact` landed after a fill. Every `Answer` it builds carries an `interaction`, and it can
+     replay one press (same `interaction`) or make a new one, so (4).4's press record is
+     tested. It can be told to fail a send or an edit retryably, permanently,
+     or ambiguously (raise after recording), so the dispatcher's recovery of (5).2 is
+     tested. The vendor fakes of (6).1 check the same `edit` calls against the vendored
+     contract (`chat.update`, `editMessageText`), and each fake records the message as the
+     vendor would then show it, so a test checks that the update's `text` is shown and no
+     button is left.
+
+- **Rejected options:**
+  - *(1) Vendor SDKs in the dispatcher's core, or a fixed list of channels:* ties core to
+    vendors and breaks the no-estate-dependency rule SY-DEC-028 follows; the port plus entry
+    points keeps SDKs out and lets a deployer add a channel.
+  - *(1) A `receive` that returns the button payload's address:* a forwarded message or a
+    group chat would let anyone act as the addressee; the address must be the one the vendor
+    verified.
+  - *(1) MAC'd one-tap links for email and actions for Web Push:* the MAC binds the intended
+    address, not the person who presses; a forwarded email or a shared browser would act,
+    audited as the addressee. Those channels open the console, where the session acts.
+  - *(1) An `edit` capability flag with no operation, the dispatcher reaching the vendor
+    itself to edit:* the dispatcher's core would need vendor code; `edit(ref, update)` on the
+    port keeps it in the adapter, and the fake can hold the dispatcher to it.
+  - *(1) A binding made live by the vendor's confirm alone:* it would let a compromised
+    dispatcher (or a forwarded email link) create an acting identity; acceptance is the
+    starting principal's act in a session.
+  - *(1) A separate binding method on the port:* binding is a notification answered with
+    `confirm`; reusing `send`/`receive` keeps the port to two methods and the verification in
+    one place.
+  - *(1) Accepting any binding with the session that started it:* a live Slack or Telegram
+    binding is an acting identity that answers items and starts runs on the principal's
+    credentials; a stale or stolen session could grant one, so accepting a binding that
+    creates an identity takes the step-up of (4).5.
+  - *(1) An `Answer` with no interaction identifier:* the group reopens after a refused
+    answer, so the API could not tell a vendor's retry of that press from a new tap; the
+    port carries the vendor's identifier of the press, the adapter supplies it.
+  - *(1) Keeping the Web Push subscription keys out of the port, the adapter fetching them
+    itself:* the adapter would need a route to the API's binding records, outside the
+    boundary; `Address.material` carries them with the claimed row only.
+  - *(1) Putting the Web Push keys in `Address.value`:* the value is what a binding is unique
+    on and what the API compares; secret material does not belong in an identity.
+  - *(1) Accepting a Telegram username or an email display name as the address:* both are
+    mutable or spoofable; numeric ids and verified mailboxes are not.
+  - *(2) Notifying every entry to the `decision` state:* the decision service answers it at
+    once almost always; people would be told about questions already answered.
+  - *(2) Showing all of the decision state's answers as buttons:* `requestItemChange` accepts
+    an answer the policy will not grant, so a button would do nothing visible; only
+    `answerable` answers are shown.
+  - *(2) Offering `resume` as "approve" in an escalated stay:* it targets `@origin`, which is
+    `escalated` itself, so the item returns to the same stay, deadline and unanswered
+    withdrawal; only answers that end the stay are offered.
+  - *(2) Closing a group whenever the item leaves the state:* a request that is not granted
+    passes through a decision and resumes the same stay; the group would close with the item
+    still waiting and no button left. The logical stay governs closure.
+  - *(2) Keying the stay by SY-DEC-015's escalation Event:* it is written in a second
+    transaction after the state-entry Event, may be missing after a crash and is not written
+    with the item row the API reconciles from; one key, the transition Event's `seq`, with
+    the escalation Event resolved to it, keeps SSE, reconciliation and the outbox on one
+    group.
+  - *(2) Dedup per (item, state) alone:* silences a second escalation of the same item, a new
+    question; the stay is part of the key.
+  - *(2) Dedup in the dispatcher's memory or its own store:* lost on restart, or a second
+    store outside the API; a fixed group id answered 200 on repeat needs neither.
+  - *(3) Opt-out notifications (every channel on by default):* sends to addresses a member
+    bound for one purpose; opt-in per event kind.
+  - *(3) Workspace-level channels (a shared Slack channel as the recipient):* an answer from a
+    shared channel names no accountable principal; recipients are principals, by their own
+    bound addresses. A team channel may be added later as a `console`-only, no-buttons
+    recipient.
+  - *(4) The dispatcher calling `requestItemChange` itself:* it would need a role that can
+    withdraw (the shipped policy grants an operator's withdraw), and the one-tap class would
+    be enforced only by the dispatcher, outside the API; the API enforces it instead.
+  - *(4) Checking the one-tap class only on the requested answer, in the API:* the policy may
+    map a request to another answer and the item's or table's default applies when no rule
+    matches, so an allowed tap could end in `withdraw`; the workflow bounds the outcome.
+  - *(4) The API predicting the outcome and refusing a tap it would not like, with no bound
+    in the workflow:* the policy file, the item's default and the item's state can change
+    between the API's check and the workflow's decision; only the workflow knows the answer
+    it applies, so the bound is checked there (the API's check stays, for the buttons and an
+    early refusal).
+  - *(4) Sending the workflow signal inside the database transaction:* a signal cannot be
+    rolled back, so a rolled-back use would still act, and a signal lost after commit would
+    leave a used group that did nothing; the outbox row is sent after commit and resent
+    until accepted, and request ids make it idempotent.
+  - *(4) A request with no stay:* the workflow keeps a request until it can be decided, so a
+    tap delayed past the stay would act on a later stay; the stay is part of the request.
+  - *(4) Step-up checked on the requested answer only:* a policy rule or a default can turn
+    an allowed `resume` into `withdraw`; the human request carries a `bound` the workflow
+    checks on the outcome, as a tap does.
+  - *(4) A group used by the first accepted request:* a request the workflow does not grant
+    leaves the item in its stay with no button left to press; the group is used only by a
+    granted answer and reopens otherwise.
+  - *(4) A rebuild tap running under the item's stored binding:* SY-DEC-028 (3).4 binds a
+    retry to whoever authorizes it; running another principal's personal credential on a
+    tap would break (3).6.
+  - *(4) Channel identities with `{answer_one_tap}` only:* a tapped rebuild would start a run
+    its acting identity has no right to start; the set names `start_stages` and stays
+    narrower than the principal's.
+  - *(4) Every inbound binding granting `{answer_one_tap, start_stages}`:* a viewer's binding
+    would create an identity with rights its principal lacks, which SY-DEC-028 (2).2
+    refuses; the set is intersected at acceptance and a principal with neither right gets a
+    delivery-only binding.
+  - *(4) `one_tap = false` applied only when buttons are rendered:* a notification prepared
+    or sent before the change would still act, and its item content would stay in the
+    channel; the API checks the current setting at the answer, writes no `fill` for the
+    channel and strips every recorded message that may hold content, whatever its group's
+    state ((2).5).
+  - *(4) Checking a tap's authorization only at submission:* the request can wait in the
+    outbox and the workflow after the check, so a revoked binding, a removed member, a
+    disabled channel or an expired notification would still act; the authorization record
+    is cancelled by those changes and consumed by the workflow, in commit order, with
+    expiry decided at the consume statement's clock reading against `expires` less a
+    margin.
+  - *(4) Having the workflow recompute the principal's rights and channel settings itself:*
+    it would put membership, roles and configuration into the counted `kernel`; the API
+    cancels the record when they change and the workflow only consumes it.
+  - *(4) Deduplicating vendor retries by the group's state:* a reopened group would take a
+    retry of the refused press as a new tap; presses are recorded by their interaction.
+  - *(5) A permanent delivery failure revoking the binding:* a compromised dispatcher could
+    remove people's acting identities by reporting failures; it marks the binding
+    `failing`, and only a person removes it.
+  - *(5) Assuming the event routes exist:* main declares them but serves neither, so a
+    dispatcher passing against its fake could run with no event source; the routes are
+    built by `sy-notify-answer-api` and gate the dispatcher's enablement.
+  - *(4) Step-up checked by the console only:* the API is public to every client; an
+    unchecked operation would let any script skip it, so the API refuses without a fresh
+    second factor.
+  - *(4) A separate `confirmAddressBinding` operation for the dispatcher:* the dispatcher
+    cannot tell a `bind` answer from an item answer without reading the notification; one
+    operation that branches on the stored kind keeps the routing in the API.
+  - *(2) `answerable` for the caller's role:* the caller is the dispatcher's service account,
+    not the recipient; it is computed per recipient, through the role bridge of (2).2.
+  - *(5) The dispatcher creating groups and choosing recipients:* a compromised dispatcher
+    could notify, and then answer for, anyone about anything in a person-owned state; the
+    API prepares groups from its own records and the dispatcher names only (item, seq).
+  - *(5) Sending straight from the event, with dedup only on group creation:* a crash between
+    creating the group and sending would skip the notification for good, and two
+    dispatchers would both send; delivery rows with leases make sending resumable and
+    single-holder.
+  - *(5) An interim operator token for the dispatcher:* it can call `requestItemChange` and so
+    withdraw, which voids the blast radius of (5).5; the dispatcher waits for its role.
+  - *(4) Recording the dispatcher's service account as the actor:* the answer is the
+    principal's, given through their channel; SY-DEC-028's two parties are the channel
+    identity and the principal.
+  - *(4) A fresh second factor for every one-tap answer:* every tap becomes a sign-in, the
+    channel adds nothing over the console link; the one-tap class is bounded to answers a
+    person can undo, which is what the starting decision accepts.
+  - *(4) One-tap withdraw (with a confirm step in the channel):* withdraw ends the item and
+    frees its slot; it is the destructive answer the starting decision sends to the console,
+    and a confirm step in the same channel is the same factor twice.
+  - *(4) A deployer switch to make withdraw or other answers one-tap:* the data file is
+    default deny and narrowed per channel only; a widening switch would make the weakest
+    install the default (as SY-DEC-028 rejected a second-factor waiver).
+  - *(5) The dispatcher inside the kernel service, or the vendor webhooks in the API:* the
+    kernel's budget (SY-DEC-026) and its rule of no vendor code; the API would hold vendor
+    secrets and SDKs. The SY-DEC-014 pattern (an API client outside the counted packages)
+    keeps both out.
+  - *(5) Resuming after the highest prepared `seq` alone, or re-reading a fixed window below
+    it:* `seq` is assigned at insert and may become visible out of order, and a slow
+    transaction can outlast any window; reconciliation by open stay finds every stay still
+    open, whatever order its Event became visible in.
+  - *(5) Closing a delivery whose group is in flight:* a tap that is then not granted
+    reopens the group with the question still waiting, and the other recipients' messages
+    would be lost; such rows wait `pending` until the group reopens or ends.
+  - *(5) One mutable delivery row as the only record of its attempts:* an attempt count and
+    a last error lose every earlier outcome; each claim appends its own attempt record.
+  - *(5) Checking a delivery's eligibility only at prepare:* a queued or retried row would
+    reach a removed member, a revoked binding or a channel no longer chosen; the claim
+    checks again.
+  - *(5) The dispatcher polling `listEvents`:* the SSE stream exists; polling stays only as
+    the gap repair.
+  - *(5) A notification outbox or delivery table of this record's own, beside
+    `sy-notify-outbox`'s:* two trails for one delivery would disagree; SY-DEC-036 already
+    decided the outbox, and (5).6 uses it as the trigger and the delivery record.
+  - *(5) Writing the notification group (recipients, addresses, answers) in the transaction
+    of the Event itself:* it would put recipient choice, preferences and `answerable` where
+    the Event is written, inside the kernel's path; the outbox row names only (kind, item,
+    seq), and the API prepares the group from it ((5).6).
+  - *(6) Mocks of the vendor client in unit tests only:* they agree with the adapter by
+    construction; a fake held to the vendor's published description catches a wrong field or
+    endpoint, as the GitHub and Kubernetes fakes do.
+- **Agrees with:** SY-DEC-010 and SY-DEC-026 (`sortyard.notify` and the API are outside
+  `engine`, `kernel`, `lane`; the only counted lines are the item workflow's `stay` and
+  `bound` checks of (4).2, made by `sy-notify-answer-api` and measured for the verdict as
+  SY-DEC-026 says, not gated; this record adds none); SY-DEC-014 (an API client service; fixed
+  ids for idempotence; answers read back from the timeline); SY-DEC-015 and SY-DEC-019 (the
+  state-entry Event of a person-owned stay is the trigger and SY-DEC-015's escalation
+  Event that follows it resolves to the same stay, (2).1 and (2).3, a person answers by decision request, the
+  unanswered escalation is still withdrawn at its limit by policy, and the notification
+  expires with it); SY-DEC-021 (recipients and answers keep project scope); SY-DEC-028
+  (channels are acting identities with rights intersected with the principal's at
+  acceptance, never wider, and none for a principal with no answer right; two-party audit;
+  a fresh second factor to accept a binding that creates an identity; adapters by entry point; a tapped rebuild binds its run to the tapper as (3).4
+  says for a retry, and uses credentials by (3).3 and (3).6; the step-up rule of (4).5 is an
+  addition, amending none of its points, and its one interface change, an optional
+  `reauth` argument to (1).2's `begin`, is backward compatible and assigned to
+  `sy-auth-adapter-boundary` as Build entry 10); SY-DEC-031 (a capacity failover happens inside the stay and a capacity wait
+  is not person-owned, so neither notifies anyone; a spent-credential notice would be a later
+  event kind); SY-DEC-032 (an item it creates for an error group is notified like any other
+  item when it escalates or enters a person-owned state; the error source is a separate port
+  and sends nothing itself); SY-DEC-033 (the role bridge maps today's `operator` binding of a
+  person for channel requests, and its sign-in and removal operations take the step-up of
+  (4).5); SY-DEC-034 (a fixer's `stuck` and a `no-progress` cause always escalate to a
+  person: those escalations are notified like any other, the cause and reason in the
+  notification's `question`, and a tapped `recheck` or `rebuild` is a person's decision,
+  which starts SY-DEC-034's record over as any decision does; nothing here counts rounds);
+  SY-DEC-036 (the dispatcher is outside the runtime's kernel and talks only to the API, rule
+  1's "APIs for everything for agents" holds for every operation added here, and item 12's
+  outbox is used as (5).6 says); SY-DEC-037 and SY-DEC-038 (no overlap: neither adds a
+  person-owned state or an event kind); SY-DEC-040 (an item's adopted and pinned state table
+  can re-point any answer, so the one-tap class is of answer-to-transition pairs checked
+  against the pinned table, and adopting a state table or decision policy takes the step-up
+  of (4).5, (4).3; a pinned table changes only at a stay's end, which the tap's `stay`
+  already bounds, (4).2); SY-DEC-041 (no overlap).
+- **Not here:** digests and quiet hours, escalation chains (notify a second person after a
+  delay), free-text replies in a channel (the console takes those), a team channel recipient,
+  other event kinds (spend, red main), mobile apps.
+- **To reverse:** nothing here is built. `notify.enabled=false` stops the dispatcher and
+  all sending (open `redact` and `strip` rows wait for it, under their own deadline); moving a channel
+  from `notify.channels` to `notify.draining_channels` stops its sends and keeps its
+  redactions until the API records it `drained`, and deleting it from both lists drains it
+  the same way ((2).5); emptying the one-tap data file makes every button
+  a console link.
+
+
+### Build entries
+
+Applied to the backlog by the build lead after the merge. Project `sortyard`. Order: 1, then
+2, then 3 and 4 (either order), then 5 to 8 (any order), then 9; entry 10 (an amendment
+to SY-DEC-028's `sy-auth-adapter-boundary`) lands before 2 and 4. **Entry 2 lands first among
+the API entries because it owns the first slice of the answer path its tests need:** the
+`notifier` machine role with its initial grants, `submitNotificationAnswer` with its `bind`
+branch only, and `claimDeliveries` and outcome recording (with the attempt records of (5).2)
+for `bind` rows. Entry 4 extends that role, that operation (the `item` branch) and those
+delivery operations (item `send` and `edit` rows); it adds no second role or route. Every entry depends on
+SY-DEC-028's `sy-principals-acting-identities` (acting identities of `kind = "channel"`) and
+`sy-two-party-audit` for the attribution of (4).2; the step-up rules of entries 2 and 4 also
+depend on
+`sy-auth-adapter-boundary`, with entry 10's amendment (the `reauth` argument of `begin`,
+(4).5), and `sy-session-cutover` (sessions carry `second_factor.at` and its `at_source`, (4).5).
+Entry 3 is built against the strict fake API and runs with no interim token ((5).4): its
+chart keeps `notify.enabled=false` until entry 2's `notifier` role, entry 4's operations and the
+served `listEvents` and `streamEvents` routes ((5).2) are on main. Entries 3 and 4 use
+SY-DEC-036's `sy-notify-outbox` (MILESTONES.md Phase B) as (5).6 says: they are built
+without it (the API reconciles from its item records), and the dispatcher's chart is not
+enabled in the dogfood deployment before `sy-notify-outbox` is on main, which Phase B's exit
+evidence (an escalation producing an outbox row) requires anyway. Each entry's existing spec in the backlog predates this record;
+**the amendments below are edits to that spec, applied before the entry is admitted**. Detail
+a build entry settles is listed as its open points; this record does not settle it.
+
+1. **`sy-adapters-loader`**: *One loader for entry-point adapters.* **Spec amendments:** add
+   the group `sortyard.notify_channels` to the groups the loader discovers (beside
+   `sortyard.credential_stores`, `sortyard.auth_providers`, `sortyard.usage_parsers`); a
+   group may enable **several** adapters at once by a list of names (`notify.channels`),
+   not only one selected by name, and the loader refuses to start when a named adapter is
+   missing; it reads a static `capabilities` attribute from each adapter without
+   instantiating vendor clients, and checks a channel adapter defines `send`, `receive`
+   and `edit` (the port of (1)); the architecture-boundary test covers `sortyard.notify`
+   (no vendor SDK imported outside `sortyard.notify.adapters`); **a second list,
+   `notify.draining_channels`, whose adapters are loaded the same way (secrets included)
+   for content-removal edits only** ((2).5), a name in both lists refused at start, and a channel the API records `enabled` or
+   `draining` with content still to remove refused at start when neither list names it
+   ((2).5). Acceptance
+   addition: two channel adapters enabled together are both loaded; an unknown name stops
+   start-up naming it; an adapter named only in `notify.draining_channels` is loaded.
+   Open points: whether third-party adapters must declare a port version.
+2. **`sy-notify-addresses-api`**: *Address bindings and preferences.* **Spec amendments:**
+   bindings per (3).1 (one principal per address per installation; refused, not moved;
+   states `pending`, `proven`, `live`, `failing`, revoked); binding started only from a
+   session, writing a `pending` binding (no acting identity) with its `bind` notification
+   and a `pending` delivery row for the dispatcher ((1).3, (5).2), a Web Push binding
+   storing the subscription's `p256dh` and `auth` as the binding's delivery `material`
+   ((1).1); **the `notifier` machine role** (SY-DEC-028 (1).6) with its initial grants:
+   `claimDeliveries` and outcome recording under a lease for `bind` rows, each claim
+   appending a `delivery_attempt` record and returning the target `Address` with its
+   `material` only for the claimed row ((5).2, (5).4), and **`submitNotificationAnswer`
+   with its `bind` branch only** (an `item` notification refused until entry 4 adds that
+   branch); possession through that `bind` branch for Slack and Telegram (called by the
+   `notifier` role with a verified `Answer(confirm)`; it requires a `pending` binding and
+   the claimed address or, for Telegram, records the vendor-reported one, and only moves it
+   to `proven`), or the session's redemption of the `bind` link for email and Web Push;
+   **`acceptAddressBinding`**, a session operation of the starting principal only, makes a
+   binding live and, for Slack and Telegram only, creates the acting identity of
+   `kind = "channel"` with rights `{answer_one_tap, start_stages}` intersected with the
+   principal's rights at acceptance ((4).1), revoked with the binding; a principal with
+   neither right (a viewer) gets a **delivery-only binding** with no acting identity;
+   email and Web Push bindings get none; **accepting a binding that creates an acting
+   identity requires a second factor within `notify.step_up_max_age`, else 401
+   `step_up_required`, enforced by the API** ((1).3, (4).5), while accepting a
+   delivery-only binding needs only the session; a permanent delivery failure
+   reported by the `notifier` role marks a binding `failing` (no more sends, the principal
+   told) and never revokes it or its identity ((3).1); preferences per event kind and
+   channel, opt-in ((3).2); the `notifier` role reads only delivery rows and their
+   addresses, never preferences, and writes nothing here but possession evidence and
+   `failing`; removal and revocation only by the principal (and removal by owner and
+   admin); removal from a workspace removes its bindings; **every operation that revokes,
+   removes or marks `failing` a binding or its identity, removes a member or narrows a role
+   or scope cancels, in its own transaction, the `valid` answer authorizations of that
+   binding, identity or principal** ((4).2), once entry 4 has made them, **writing the
+   changed guard row (binding, identity or membership) before the cancel statement**, and
+   settling any cancelled tap whose outbox row was not yet accepted (outbox row `settled`,
+   press result refused, group reopened or, if its `expires` passed, ended), as (4).2 orders it; **the
+   same operations, after writing the guard row and in that transaction, run the sweep of
+   (2).5: close the recipient's `pending` `fill` rows, write a `redact` `edit` row for every
+   delivery on an edit-capable channel with a recorded `DeliveryRef` (fill reported or
+   not) to the binding revoked or removed, or to the principal for an item they may no
+   longer see (twice when the delivery's `fill_claimed` is set, the second a trailing row held
+   `fill_hold` on the claiming dispatcher's monotonic clock, whatever any fill attempt
+   reported), and mark
+   claimed, unreported `send` rows `redact_on_report`** ((2).5); **such an operation is
+   answered, recorded effective in the AuditLog and shown done only after every `fill`
+   attempt of the recipient's deliveries that its own claimant has not reported (read
+   from the `delivery_attempt` records, a `lease_lapsed` attempt and one whose row the
+   sweep just closed included, not from the rows' current state) has reported or the
+   longest `send_window` they were handed plus `notify.clock_margin` (default 1 second, new) has elapsed on the API's
+   `CLOCK_BOOTTIME` since its commit**, whichever is sooner, so no vendor call carrying
+   content begins after the change is effective ((2).5); **a Web Push binding is started only for an endpoint
+   that passes the destination check** (`https`, port 443, no userinfo, host in
+   `notify.webpush.push_services`; else 422 `push_endpoint_refused`, and no `bind` row
+   written, (1).3). Any spec text that binds an
+   address by entering it (no confirmation), keys a Telegram binding by username, confirms
+   a binding through the item-answer checks, makes a binding live without the principal's
+   session, accepts a channel binding without step-up, gives a channel identity a right its
+   principal lacks, or revokes one on a delivery failure is removed. Acceptance test:
+   `tests/test_notify_addresses.py` (bind, prove and accept; proof from another address
+   refused; a proof for a live or revoked binding refused; a proven binding not accepted
+   creates no acting identity; `acceptAddressBinding` by the `notifier` role or another
+   principal refused; a forwarded email `bind` link redeemed in another principal's session
+   refused; a `confirm` sent as an item answer, or an item answer to a `bind` notification,
+   refused; a second principal binding the same address refused; Telegram binding records
+   the vendor-reported id; a reported permanent failure marks `failing` and leaves the
+   acting identity; removal revokes the acting identity; an email binding has no acting
+   identity; a viewer's Slack binding is live and delivery-only, with no acting identity,
+   and a press from it refused; a member's channel identity holds both rights; accepting a
+   Slack binding with an old second factor refused `step_up_required` and accepted after
+   re-authentication, while accepting an email binding needs only the session; a repeated
+   `bind` press (same interaction) returns its stored result; a Web Push endpoint on a
+   host outside the allow-list, on `http`, another port or with userinfo (an internal
+   address such as `https://169.254.169.254/` among them) refused with no `bind` row
+   written; a member removed, or narrowed out of an item's project, gets a `redact` row
+   for each Slack or Telegram message of that item with a recorded ref, a send claimed
+   before the removal and reported `sent` after it gets one (and no `fill`) when reported,
+   a fill claimed before the removal gets a trailing `redact` held `fill_hold`, a fill attempt reported `retryable` after an abandoned call and then
+   closed by the removal still gets that second `redact`, and a fill whose outcome was
+   never reported is still redacted on its ref; a removal that waits on a claim's share lock sweeps the row that claim took, and a
+   claim that waits on a removal closes its row `ineligible`; a removal whose sweep finds a
+   claimed, unreported `fill` is answered only after that fill reports or its 2 s
+   `send_window` plus `clock_margin` has elapsed on the fake boot clock, with the
+   AuditLog holding its commit and effective times, a removal made after the fake
+   database clock is stepped forward so a fill's lease lapsed early (its attempt closed
+   `lease_lapsed`, its row `pending` and closed by the sweep) waits the same way until
+   that attempt's late report or the window, and a removal that finds no unreported
+   attempt is answered at its commit; the `notifier` role cannot
+   read preferences or make, revoke or remove bindings; a claimed Web Push `bind` row
+   returns the subscription's `material` and an unclaimed row never does; a lapsed lease
+   leaves a `lease_lapsed` attempt record beside the next claim's). Open points: binding expiry
+   values, the API shapes, re-verification after a long time, the re-acceptance flow when
+   a principal's role grows.
+3. **`sy-notify-dispatcher`**: *The `sortyard-notify` service.* **Spec amendments:** the
+   service per (5): package `sortyard.notify` (not `services`, which holds only its entry
+   point), Deployment `notify.enabled`, reads `streamEvents` resuming from the prepared
+   groups' highest `seq` as the fast path only, and **reconciles by state** through
+   `listUnpreparedStays` at start, after every stream reconnect and every
+   `notify.reconcile_interval`, preparing each open stay it returns ((5).2), so an Event
+   that becomes visible below the cursor is still found; no state of its own; **depends on `sy-notify-answer-api` for the
+   served `listEvents` and `streamEvents` routes** ((5).2) and refuses to start, naming
+   the route, when the API answers it 404; event kinds `escalation` and `decision`
+   (person-owned states other than `escalated`; the `decision` state never) per (2).1; it
+   asks the API to prepare a group by (item, seq) only and never chooses recipients,
+   addresses or answers ((5).2); it sends from `pending` delivery rows claimed under a lease,
+   records each outcome under the lease (each claim an attempt with its own record,
+   (5).2), passes the claimed row's `Address` with its `material` to `send`, resends an
+   ambiguous one after the lease lapses
+   with the same notification id and vendor idempotency handle, bounds attempts and closes
+   unsent rows at `expires` ((5).2); `bind` deliveries and `edit` rows go through the same
+   rows ((1).3, (2).4), an `edit` row calling the adapter's `edit(ref, update)` only on an
+   adapter with `capabilities.edit`, a `fill` row calling `edit(ref, notification)` with
+   the full `Notification` and every other `edit` row with its `NotificationUpdate`; a
+   `fill` vendor call never begun once the claim's `send_window` has elapsed on the
+   dispatcher's monotonic clock from the moment it issued the claim request, and aborted
+   after the claim's `call_timeout` on the same clock (both durations taken from the claim
+   response, never from the dispatcher's own configuration), never by comparing any timestamp with a wall clock; **the
+   monotonic clock is `CLOCK_BOOTTIME`, which counts host suspension, never
+   `CLOCK_MONOTONIC` or `time.monotonic()`**, and the dispatcher refuses to start without
+   it; a `fill` attempt whose call returned or was aborted more than `send_window` plus
+   `call_timeout` after its claim request is reported `overran` ((2).5); a trailing content-removal
+   row's edit begun only after its `fill_hold` has elapsed on the same clock from the
+   claim response, a new claim of it waiting the whole hold again ((2).5); a permanent failure is reported, marking the binding
+   `failing`, never revoking it ((3).1); the inbound endpoint exists only for adapters with
+   `inbound`;
+   `notifier` machine role per (5).4 and **no interim operator token** (not deployed before
+   the role exists); the inbound endpoint calls `receive` and only ever
+   `submitNotificationAnswer`, never `requestItemChange`; the strict fake channel adapter of
+   (6).3. Remove any spec text that puts the dispatcher in the kernel service, has it call
+   `requestItemChange`, gives it an operator token, has it create groups or pick recipients,
+   sends straight from the event, dedups by (item, state) alone, or relies on the `seq`
+   cursor alone to discover events, or keeps a delivery or outbox table of its own beside
+   `sy-notify-outbox`'s ((5).6). Acceptance test:
+   `tests/test_notify_dispatcher.py`, against the strict fake API (`tests/fake_kernel_api.py`,
+   extended) and the fake channel (one escalation sends once per address on its chosen
+   channels; a crash after preparing and before sending sends on restart; a crash after an
+   ambiguous send resends once with the same notification id and the fake vendor then
+   holds two content-free messages and no item content; a `fill` is sent only by `edit` on
+   a ref the fake API recorded; two dispatchers prepare one
+   group and never hold the same delivery at once; a second escalation of the item sends
+   again; leaving the state expires the group and its `edit` rows call `edit` with the
+   stored ref, and no edit is asked of an adapter without `edit`; a permanent delivery
+   failure marks the binding `failing`; start-up refused when the API serves no
+   `streamEvents`; a `bind` delivery reaches a `pending` address and an item notification never
+   does; nothing is sent for the `decision` state; an Event committed with a `seq` below
+   one already prepared is prepared by the next reconciliation; a row the fake API closes
+   `ineligible` at claim is never sent; a row held back while its group is in flight is
+   sent after the group reopens; an escalation Event read before its transition Event
+   prepares the same one group; a Web Push send is given the subscription's keys; a
+   claimed `fill` row whose `send_window` has elapsed on the dispatcher's monotonic clock
+   since it issued the claim (the fake monotonic clock moved on) is never sent and is
+   reported for a new claim, and with the dispatcher's wall clock set an hour behind or
+   ahead of the fake API's the same claim is still never sent after its window; with the
+   fake API's database clock stepped forward an hour after a fill claim, the trailing
+   `redact` still waits its whole `fill_hold` and lands after the in-flight fill, so the
+   fake vendor ends showing the closed notice; a `redact` due after an in-flight fill is applied
+   after it, so the fake vendor ends showing the closed notice; a `redact` row is applied by `edit` even after the
+   recipient's binding was removed; a `redact` row is applied after the notification's
+   `expires` and after the attempt bound a `send` row would have; a channel moved to
+   `notify.draining_channels` gets no `send` or `fill` but its open `redact` rows are
+   applied; a dispatcher started with neither list naming a channel the fake API reports
+   `draining` with open rows refuses to start, naming it, and starts once
+   `notify.abandon_drain` names it; a dispatcher whose lists name neither a channel the
+   fake API records `enabled` with a delivery that may hold content refuses to start,
+   naming it; a dispatcher whose lists name neither a channel the fake API records
+   `enabled` with nothing filled refuses to start too, and a reload dropping such a channel
+   is refused with the adapter kept; with the fake boot clock moved on and the fake
+   `CLOCK_MONOTONIC` not (a host suspend), a claimed `fill` is never sent; the dispatcher
+   claims a `fill` row only with an adapter worker free and one row per claim, and a fill
+   whose worker cannot begin within the claim's 2 s `send_window` is abandoned, its next
+   claim after a revocation closed `ineligible`; a fill call the
+   fake holds past `send_window` plus `call_timeout` is reported `overran`, and an
+   `overran` the fake API refuses at first is retried until recorded, the dispatcher
+   claiming nothing and reporting not ready meanwhile, and recorded for a claim whose row
+   has since been closed `ineligible`, writing the new trailing `redact`; an `overran`
+   reported after its channel was recorded `drained` and deleted from both lists is
+   recorded, the channel recorded `drained_reopened`, and the new trailing `redact`, bound
+   to the reporting instance, is applied by that instance with the adapter it kept (a
+   reload meanwhile does not unload it) before it reports ready, another dispatcher whose
+   lists name neither list's channel staying ready; a second `overran` from another
+   instance recorded while the channel is `drained_reopened` gets its rows bound to that
+   instance, and the first instance's rows being applied leaves the channel
+   `drained_reopened` until the second's are applied too; on a `drained_reopened` channel
+   with two reporters' trailing rows for one delivery, the second written by a later
+   `overran` and closed `redact_failed` (the fake vendor still showing content) and the
+   first then applied, the channel stays `drained_reopened` (the first row, written at an
+   earlier landing count, clears nothing), an
+   operator alert names the channel and the delivery, a dispatcher dropping the channel
+   from both lists is not told it is `drained`, and only a re-run sweep that applies the
+   new `strip` or `notify.abandon_drain` (the delivery recorded `content_abandoned` in
+   the AuditLog at its landing count) records it `drained`; a delivery recorded
+   `content_abandoned` and then reported `overran` makes the channel `drained_reopened`
+   again, and its new trailing row closed `redact_failed` keeps it there with an alert
+   until a re-run sweep or a second abandonment; a `draining` channel whose only open row closes
+   `redact_failed` stays `draining`, its adapter kept; a fill claimed
+   with the claim's `send_window` and `call_timeout` and the dispatcher's configuration
+   then reloaded with other values still runs on the claim's). **Content-removal edits** (`redact`, `strip`, and a closing edit of a delivery that
+   may hold content) are claimed at once (a trailing row then held `fill_hold`), retried
+   past `expires` and the attempt bound until applied, `gone`, or both
+   `notify.redact_deadline` (default 7 days, new) after they are written and
+   `notify.redact_min_attempts` (default 20, new) failed attempts, each of a trailing row
+   after its whole hold, then closed `redact_failed` and raised to operators; the dispatcher loads
+   `notify.draining_channels` for them ((2).5). The dispatcher never begins a vendor call for a
+   claimed `fill` row after its `send_window`, measured on its monotonic clock from its
+   claim request ((2).5). It never unloads an adapter, on a reload or otherwise, while it
+   holds an unrecorded attempt or `overran` of that channel or an open trailing row bound
+   to it, and it applies trailing rows bound to it (an `overran` on a `drained` channel)
+   before it reports ready or exits ((2).5). Open
+   points: backoff values, lease
+   length and attempt limit, SSE reconnect, the reconcile interval, the `notifier` role's exact operation list in
+   `spec/PERMISSIONS.md`, how a `redact_failed` alert reaches owners and admins, the
+   redaction backoff values, how the chart states that the dispatcher runs only where its
+   boot clock advances across a pause (a node never suspended; a VM whose guest clock
+   catches up on resume) and how a platform without `CLOCK_BOOTTIME` is refused, how an
+   operator re-runs the removal sweep of a channel already recorded `draining` whose
+   removal failed (a channel kept in `notify.draining_channels` is not re-read as a
+   change), and how the `redact_failed` alert for a draining channel is repeated until
+   settled.
+4. **`sy-notify-answer-api`**: *`answerable`, `submitNotificationAnswer` and step-up.* **Spec
+   amendments:** `answerable` computed **per recipient** ((2).2): the workflow's own
+   decision (policy, then item default, then table default) for a request of that answer
+   from the recipient's role, kept only when it applies that answer and the recipient's
+   current rights and scope allow it; `getItem` shows the caller's own; the **role bridge**:
+   a person's request (session or channel) carries the principal's workspace role in
+   `request.by.role` and never `operator`, and the shipped `decision_policy.toml` gains
+   rules granting `resume`, `rebuild`, `recheck`, `wait` to `owner`, `admin` and `member`,
+   and `withdraw` to `owner` and `admin`; until SY-DEC-028's roles ship, a channel request
+   maps the bound principal's kernel binding (`admin` as `admin`, a person's `operator`,
+   SY-DEC-033, as `member` with its scope, `viewer` as `viewer`, `filer` none) while a
+   console session keeps its binding's role; the `notifier` role (made by entry 2) extended
+   with these operations:
+   `prepareNotifications(item, seq)` (the stay keyed by the state-entry transition Event's
+   `seq`, an escalation Event's `seq` resolved to its transition Event so either prepares
+   the same group, (2).1 and (2).3; the API checks the item is in that logical stay of a
+   person-owned state and computes recipients, addresses and answers itself; idempotent,
+   200 on repeat; an Event that records a decision pass or resumes an interrupted stay
+   begins no stay, (2).3), **`listUnpreparedStays`** (every open logical stay of a
+   person-owned state with no prepared group, from one snapshot, (5).2; once
+   `sy-notify-outbox` is on main, read from its undrained rows, which
+   `prepareNotifications` drains in the transaction that writes the group, (5).6), and
+   **a terminal drain of trigger rows whose stay has ended**, run by the API's outbox drain
+   at start and on a timer, draining each with nothing prepared (`drained_ended`) without
+   any call from the dispatcher ((5).6),
+   delivery rows kept as `sy-notify-outbox`'s delivery records (target, attempt count,
+   last error, sent at), **each claim appending its own `delivery_attempt` record** with
+   its outcome, a lapsed lease closed `lease_lapsed`, rather than a table of this record's
+   own ((5).2, (5).6),
+   `claimDeliveries` extended from entry 2's `bind` rows to item `send` and `edit` rows
+   (**rechecking eligibility at every claim**, an item `send` or `fill` claim **under `FOR
+   SHARE` locks on the binding, membership and recorded channel setting** ((2).5):
+   membership, item scope,
+   live binding, current preference, channel enabled, group not used and stay not ended,
+   notification unexpired, answers and modes recomputed; **an item `send` claim carrying
+   no item content on any channel**, and recording its `sent` outcome on a channel with
+   `inbound` and `edit` whose `one_tap` is true writing a **`fill` `edit` row**, the only
+   claim that carries the item's title, reason and question, claimed only with the
+   channel's current `one_tap` true and no `redact`, `strip` or closing edit of its
+   delivery, claimed one row at a time and only when an adapter worker can begin its call
+   at once, and **carrying `send_window` as a duration** (`notify.send_window`, default 2 s, a
+   new setting; `notify.call_timeout`, default 15 s, `notify.vendor_settle`, default 60 s,
+   and `notify.settle_margin`, default 30 s, also new, `vendor_settle` refused at start
+   unless it is at least `call_timeout` plus `settle_margin`), no fill or edit bound
+   stored or compared as a wall-clock timestamp ((2).5); **each delivery's
+   `fill_claimed`**, set by its first `fill` claim and cleared by no outcome, and
+   **`fill_hold_granted`**, the longest `fill_hold` any of its fill claims was handed,
+   raised by each fill claim and never lowered; a `fill` claim response carrying
+   `send_window`, `call_timeout` and `fill_hold` as computed at that claim; a closing,
+   `redact` or `strip` edit of such a delivery written twice under a lock on the
+   delivery row, the second a **trailing** row whose claim carries as its hold the greater
+   of `fill_hold_granted` and the current `fill_hold` (`send_window` plus
+   `vendor_settle`) as a duration and a lease covering it; a fill attempt reported
+   `overran` treated as a fill landing then, a new trailing row written for each
+   content-removal row already written for the delivery; each delivery's **landing
+   count**, raised under its row lock by every fill claim and every recorded `overran`,
+   recorded on each trailing row at its write and on each `content_abandoned` record; a
+   delivery **may hold content** from its first fill claim until a trailing row written at
+   its current landing count is applied or closed `gone` or `notify.abandon_drain`
+   records it `content_abandoned` at that count (a row closed `redact_failed` ends
+   neither; a trailing row or abandonment at an earlier count ends nothing, so an
+   `overran` after a delivery was cleared or abandoned makes it hold content again), and a closing edit of such a delivery is a content-removal edit, not
+   closed by the closing bound; a
+   `redact` or `strip` row handed out at once (a trailing row with its `fill_hold`) whatever the recipient's
+   membership and binding and whether its channel is draining, never closed by `expires`
+   or the attempt bound, only applied, its own `gone`, `redact_failed` once both
+   `notify.redact_deadline` after it is written has passed and
+   `notify.redact_min_attempts` failed attempts are recorded, or `redact_abandoned` by
+   `notify.abandon_drain` ((2).5); an `overran` recorded for a channel recorded `drained`
+   or `drained_reopened` writes its trailing rows bound to its own reporting dispatcher
+   instance and records the channel `drained_reopened` (treated as `drained` by the
+   configuration check) until no content-removal row of the channel is open and no
+   delivery of it may hold content, whichever instance a row is bound to (the state derived
+   under the channel row's lock from the channel's open rows and its deliveries that may
+   hold content, never the open-row count alone), with an operator alert and an AuditLog entry if they are left
+   open by an instance that ended; a row of a `draining` or `drained_reopened` channel
+   closed `redact_failed` keeping the channel in that state, with an operator alert and an
+   AuditLog entry naming the channel and each delivery still holding content, until the
+   operator re-runs its sweep through `notify.draining_channels` (a new `strip` pair, with
+   a new deadline and attempt count, for each delivery that may hold content) or names it
+   in `notify.abandon_drain` (its open rows closed `redact_abandoned`, its deliveries that
+   may hold content recorded `content_abandoned` at their current landing count, each in
+   the AuditLog, the channel then `drained`, and returned to `drained_reopened` by a
+   later `overran` of an abandoned delivery); the channel states `enabled`, `draining`, `drained_reopened` and `drained`
+   recorded from `notify.channels` and `notify.draining_channels` (a channel recorded
+   `enabled` and named in neither list recorded `draining`, its sweep run, or `drained`
+   when nothing of it may hold content) (a channel there answered `console_only`,
+   given no `send` or `fill`), readable by the `notifier` role; **an item `send` carrying
+   only the workspace name and the opaque `/notify/<notification id>` link** ((1).1),
+   and an operation resolving that link to the item's decision only for the
+   notification's own principal who may see the item, else not-found; **a row of a group in flight
+   neither handed out nor closed**, kept `pending` until the group reopens or ends; a `bind` row only while
+   `pending` with its starter a member; an `edit` row only for a member who may still see
+   the item (role and project scope, as for a `send` row) through an unrevoked binding;
+   else the row closed `ineligible`, (5).2) and recording outcomes under a
+   lease, and
+   `submitNotificationAnswer`'s `item` branch beside entry 2's `bind` branch ((1).3); **the event routes `listEvents` and `streamEvents`**,
+   declared in `spec/openapi.json` but not served on main, registered in the running API
+   and read from the ledger in `seq` order (`streamEvents` as SSE with the `seq` as event id,
+   resuming from `Last-Event-ID`; `listEvents` paging after a `seq`), authorized as
+   `spec/PERMISSIONS.md` lists plus `notifier` ((5).2); **answers offered only if they end
+   the stay** (`@origin` resolved; no `resume` in an escalated stay) ((2).2); on a group's
+   end, `edit` delivery rows with the stored ref and an outcome-free `NotificationUpdate`
+   (closed, with the link; no answer, no answerer, no reason) for each sent
+   delivery of an `edit` channel ((2).4); for an item answer, every check of (4).2 in one
+   transaction including the logical stay, a recomputed `answerable` and the channel's
+   **current** `one_tap` setting (`console_only` when off, whatever the notification was
+   prepared with, (4).6), the group put in flight, used only when the workflow grants the
+   answer and reopened when it does not ((4).2, (4).4), the group closed only when the
+   logical stay ends, not by a decision pass that resumes it ((2).3, (2).4), **each press
+   recorded by `(channel, interaction)` with its result, a repeated press returning the
+   stored result whatever the group's state** ((4).4), **the channel answered only with a
+   fixed, outcome-free reply code** (`received`, `busy`, `closed`, `expired`,
+   `console_only`, `refused`), stored with the press when it is checked and never updated
+   with the workflow's outcome, the outcome read back only for the group and the console
+   ((4).2, (4).4), and the request
+   written to an **outbox row** in that transaction, signalled to the workflow only after
+   commit and resent from the row until the engine accepts it (on the call, on API start
+   and on a timer); **an answer authorization record** written `valid` in the same
+   transaction, cancelled in their own transactions by a binding or identity revoked,
+   removed or `failing`, a member removed or a role or scope narrowed (entry 2's
+   operations), and the API's recording of a channel removed or turned `one_tap = false`
+   (at start and reload; that transaction also closes the channel's `pending` fills,
+   marks its claimed unreported `send` rows `strip_on_report`, and writes a `strip` edit
+   for every delivery of the channel whose `DeliveryRef` is recorded and that may hold
+   content, whatever its group's state, (2).5), all decided in commit order; and expired, decided not in commit
+   order but by a clock reading, when the consume statement's `clock_timestamp()`, in a
+   one-statement transaction, is at or after `expires − notify.consume_margin` (default
+   60 s, a new setting), the same effective deadline used by the submission check and the
+   outbox drain; the spec promises no tap consumed at or after that reading is applied and
+   makes no promise about commit time or about the workflow applying a tap before
+   `expires` ((4).2);
+   **creation and cancellation serialized on the guard rows** (the submission locks the
+   binding, identity, membership and channel-setting rows `FOR SHARE` and checks under
+   them; a cancelling change writes its guard row before its cancel statement, (4).2);
+   **a cancellation of an undispatched tap settled in its own transaction** (outbox row
+   `settled`, press result refused `cancelled`, the group reopened, or ended if its
+   `expires` passed, so its held deliveries are claimable), and an unsent row past its
+   effective deadline settled by the outbox drain the same way (the group reopened unless
+   its `expires` passed, never ended at the effective deadline); the
+   item workflow (counted `kernel` lines, SY-DEC-026) honours the
+   request's `stay` (decided only in that stay, else recorded `stale`), `bound` (an
+   answer from any source outside it is not applied, the stay resumes, recorded
+   `outside_bound`) and `authorization` (consumed by an activity in one statement keyed by
+   the request id before a tapped answer is applied: `valid` and unexpired → `applied` with
+   `consumed_by`, expired → `cancelled` `expired`, returning the resulting state, so a
+   retried activity for the same request returns the same result; the answer has won when
+   `applied` commits; not `applied`, no answer is applied, the stay resumes, recorded
+   `cancelled` with the reason, and the group reopens if unexpired, a read-back for a
+   record already settled changing nothing); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
+   deny, listing **answer-to-transition pairs**, shipping `resume → @origin`,
+   `rebuild → building`, `recheck → checking`, `wait → waiting`, each matched against the
+   decision state's `next` in the item's pinned table with a non-terminal target, an
+   answer the pinned table re-points being `console` for that item ((4).3); audit `actor` = channel
+   identity, `on_behalf_of` = principal, the service account as transport in the detail;
+   **a tapped `rebuild` binds its new run to (channel identity, tapping principal)** per
+   SY-DEC-028 (3).4, with credentials resolved by (3).3 and (3).6 within the effective
+   rights, the binding carried on the outbox row; `recheck`, `wait` and `resume` keep the
+   stored binding; `rebuild` offered only to a recipient with `start_stages` ((4).1);
+   **step-up enforced by the API** ((4).5): `requestItemChange` with an answer whose
+   pinned transition is not a one-tap pair, every credential, role, invite, removal,
+   standing-authorization and gate-override operation, `adoptDefinitionVersion` (served by
+   amending SY-DEFINITIONS-REGISTRY-API's operation; the console's Settings > Workflows
+   page reacts to `step_up_required` as every console page does), and
+   `acceptAddressBinding` when it creates an acting identity
+   (served by entry 2), refuse a session whose second factor is older than
+   `notify.step_up_max_age` with 401 `step_up_required`, whatever the client; **and on the
+   outcome**: every tap and every human session request carries a `bound` of
+   (answer, target) pairs (every transition with a fresh second factor, the one-tap pairs
+   the pinned table satisfies without), the workflow resolves the answer its decision
+   takes to its target in the pinned table, applies nothing outside `bound` or to a
+   terminal target, and records `outside_bound` with the answer and target (and
+   `step_up_required` for a session). Remove any spec text that accepts
+   `withdraw` or a security action from a channel, lets a one-tap answer skip the
+   principal's current rights, computes `answerable` for the caller's role only, sends the
+   workflow signal inside the transaction, checks step-up only in the console or only on
+   the requested answer, classifies one-tap by answer name alone, offers `resume` in an
+   escalated stay, or runs a tapped rebuild
+   under another principal's binding. Acceptance test: `tests/test_notify_answer.py` (a one-tap answer becomes a
+   request on the item's timeline attributed to both parties; a second press, an expired
+   one, one from another address, from a revoked binding, from a principal who lost the
+   right, and `withdraw` each refused, the reason recorded in the AuditLog and the press
+   record while the channel gets only the fixed reply code; a press on an old button
+   after another recipient's answer was granted, and a vendor retry of a granted press
+   after the presser lost the item's project, each get back a reply naming no answer, no
+   answerer and no grant; an answer not in the data file refused; a policy rule mapping a tapped `resume` to `withdraw`, and an item default of
+   `withdraw` with no matching rule, each leave the item in its stay, recorded
+   `outside_bound`; an item pinned to an adopted table with `resume = "withdrawn"` or
+   `recheck = "merging"` gets a console button for that answer, a tap of it refused
+   `console_only`, a session's request for it without a fresh second factor refused
+   `step_up_required`, and a tapped `wait` that a policy rule maps to that `resume` recorded
+   `outside_bound`; `adoptDefinitionVersion` from a session with an old second factor
+   refused `step_up_required`; a rolled-back submit sends no signal; a signal lost after commit is
+   resent and acted on once; a tap that reaches the workflow after the stay ended is
+   recorded `stale`; a member's and an owner's `answerable` differ as the policy says;
+   `requestItemChange` with `withdraw` from a session with an old second factor, called
+   directly without the console, refused `step_up_required` and accepted after
+   re-authentication; a stale session's `resume` that a policy rule or the item default
+   maps to `withdraw` leaves the item in its stay, recorded `outside_bound` with
+   `step_up_required`, and the same request with a fresh second factor withdraws; no
+   `resume` button in an escalated stay; a not-granted tap reopens the group and a later
+   retry tap is taken; a group ended by an answer writes `edit` rows only for `edit`
+   channels, and no `edit` row's update (as claimed by the dispatcher) contains the
+   answer, the answerer or why the group ended; a rebuild tapped by a principal other than the stored binding's runs bound
+   to the tapper with their credential, and one by a recipient without `start_stages` is
+   not offered; `listEvents` and `streamEvents` served from the ledger, resumed from
+   `Last-Event-ID`, readable by `notifier`; a request not granted that records a decision
+   pass and returns to the original stay leaves the group open and prepares no new group,
+   and a later tap in that stay is taken; a vendor retry of a refused press, delivered
+   after the group reopened, returns the stored refusal and acts on nothing, while a new
+   tap with a new interaction is taken; a tap from a channel whose `one_tap` was turned
+   off after the notification was sent refused `console_only`; with a channel's `one_tap`
+   false no `fill` row is written or claimed for it and its claimed `send` and every
+   `edit` carry no title, reason or question; a claimed item `send` carries no project,
+   item id, title, state, reason or question and its `link` names neither project nor
+   item, and that link opened by another principal's session, or by the principal after
+   losing the item's project, shows not-found; a fill attempt reported `retryable`
+   before a revocation leaves `fill_claimed` set and the revocation writes a trailing
+   `redact`; a fill attempt reported `retryable` (its row back to
+   `pending`) when the channel's `one_tap` is turned off gets its `fill` row closed and a `strip` pair for its delivery, the second trailing; a delivery whose group ended and
+   whose closing edit was never applied is still stripped when its channel's `one_tap` is
+   turned off or the channel is drained; a channel deleted from `notify.channels` without
+   being named in `notify.draining_channels` recorded `draining` on the API's next read,
+   with its strip rows written; a fill claimed under `send_window` 30 s and
+   `vendor_settle` 60 s, the settings then reloaded to 5 s and 20 s, and a `redact`
+   written: its trailing row carries the 90 s hold; a trailing `redact` with the fake
+   database clock stepped past `notify.redact_deadline` before any attempt is still
+   claimed and applied, and is closed `redact_failed` only after its minimum attempts;
+   the first row of a pair answered `gone` leaves the trailing row open; a fill reported
+   `overran` after a `redact` was written gets a new trailing `redact`; an unsent tap past its effective deadline but before
+   `expires`, settled by the outbox drain, reopens the group and another recipient's held
+   delivery is then sent; a `redact` row due after `expires` is still claimed and
+   applied; a delivery queued before
+   the recipient's removal, or retried after it, closed `ineligible` and never sent; a
+   `fill` claim racing a project-scope removal either commits first and is found by the
+   removal's sweep (a trailing `redact` written for its delivery) or reads the removal and
+   is closed `ineligible` with no content in its claim, never neither; an
+   open stay whose entering Event became visible below a prepared `seq` returned by
+   `listUnpreparedStays`; a tap accepted and then, before the workflow applies it, made
+   stale by its binding's revocation, the principal's removal or loss of the right or the
+   channel's `one_tap` turned off, recorded `cancelled` and
+   not applied, while one applied before the change stands; a submission and a binding
+   revocation run concurrently in both commit orders, and in neither is a `valid` record
+   left after the revocation commits; a consume activity whose completion is lost after
+   `applied` committed, retried for the same request, returns `applied` and the answer is
+   applied once; a consume whose `clock_timestamp()` falls within `notify.consume_margin`
+   of `expires` (the database clock set forward in the test) cancels the record `expired`
+   and applies nothing, while one whose reading falls before it is `applied` even if the
+   workflow applies it after `expires` (and the group, ended at `expires` by the API,
+   stays ended); a tap cancelled before its signal is dispatched leaves no group in
+   flight: its outbox row is never sent, the group reopens, and another recipient's held
+   delivery is sent and their tap taken; an `edit` row for a recipient who lost the item's
+   project but is still a workspace member closed `ineligible` and never sent; a trigger
+   row whose Event was skipped by the cursor and whose stay ended before reconciliation
+   drained `drained_ended` by the API's drain after a restart; a claim while another
+   recipient's tap is in flight closes no row, and the rows are sent when a refusal
+   reopens the group; an escalation Event and its transition Event prepare one group,
+   whichever is read first; every claim of a row leaves its own attempt record; with
+   `sy-notify-outbox` on main, an outbox row drained by
+   `prepareNotifications` and an outbox row of an ended stay drained with nothing prepared).
+   Open points: whether the outbox rows are read through `listUnpreparedStays` or a
+   separate drain operation, exact error codes, the reason
+   text format, the outbox drain interval, the policy rule encoding for several roles,
+   step-up for API callers without a browser, how a role or scope change finds the
+   authorizations it cancels, the lock order among the four guard rows, the `notifier` column in
+   `spec/PERMISSIONS.md`, the SSE keep-alive and filter parameters, the `edit` attempt
+   bound, the data file's syntax for an answer-to-transition pair, whether a workspace may
+   add pairs for its own renamed states (default deny keeps them `console` until it does),
+   whether the registry's second rules-level-9 step (project rule values) should show the
+   adopting admin which one-tap pairs the table's rule keys make reach a release slot,
+   and how the console's Settings > Workflows page shows which answers of a table are
+   one-tap.
+5. **`sy-notify-email`**: *SMTP channel adapter.* **Spec amendments:** address = verified
+   mailbox; **email establishes no acting identity** ((1).2): `inbound = false`, `receive`
+   raises `NotInteractive`, and every button, one-tap answers included, is a console link
+   where the signed-in session answers; no MAC'd action link; the `bind` link opens the
+   console and is redeemed and accepted by the starting principal's session ((1).3);
+   `edit = false` (`edit` never called); a hard bounce is reported as a permanent failure
+   and marks the binding `failing` ((3).1); `List-Unsubscribe` to the preference page; the
+   strict SMTP fake under `tests/contracts/smtp/`; **the message carries no item content**
+   (no title, reason or question: the fixed text, the workspace name, the answer labels
+   and the console link, (2).5). Remove any spec text that acts on a
+   link's GET or POST without a session, puts an item's title or question in an email, or
+   attributes an email answer to the binding.
+   Acceptance test: `tests/test_notify_email.py` against the fake (message shape; every
+   button is a console link with no action token; `receive` raises `NotInteractive`; a
+   forwarded message's link reaches only the sign-in page and acts as nobody; the message
+   contains none of the item's title, reason or question; a `bind`
+   link redeemed by another principal's session refused; a bounce marks `failing`). Open points:
+   HTML and text templates, bounce detection (DSN parsing or provider webhook), sender domain
+   alignment (SPF, DKIM) as deployment guidance.
+6. **`sy-notify-slack`**: *Slack channel adapter.* **Spec amendments:** address =
+   `team_id/user_id`; messages to the user's direct message only; `receive` verifies the `v0`
+   signature with a five-minute timestamp window and takes the address from the payload's
+   `user` and `team`, never from button values; `edit(ref, update)` by `chat.update`
+   ((1).2, (2).4); a `confirm` only proves the address, the principal accepts in a session
+   ((1).3); a press is answered with the API's fixed reply text only, never the outcome or
+   the answerer ((4).4); a `redact` update is applied by the same `chat.update` ((2).5);
+   **`send` posts only the content-free message (fixed text, console-link buttons) and the
+   item's content and one-tap buttons arrive by `edit(ref, notification)` (`chat.update`,
+   the `fill`), so no `chat.postMessage` carries item content and the push notification
+   shows only the fixed text** ((2).5); **the `fill` comes only while the channel's
+   current `one_tap` is true: with `notify.channels.slack.one_tap = false` the adapter is
+   never given a `Notification` with content and the message stays the content-free one
+   with console links, as an email's** ((4).6); a `strip` is the same `chat.update` back to the
+   content-free rendering; the strict fake
+   under `tests/contracts/slack/` held to Slack's published Web API description. Remove any
+   spec text that posts actionable buttons to a shared channel. Acceptance test:
+   `tests/test_notify_slack.py` (signed press accepted; stale or bad signature refused; a
+   press by a user other than the addressee refused by the API; `edit` sends a contract-valid
+   `chat.update` with no buttons for the stored ref; `send` posts no title, reason or
+   question and a `fill` posts them by `chat.update` on the stored ref; with `one_tap`
+   false the fake's message never shows title, reason or question; Slack's retry of one interaction
+   yields the same `interaction`, a second click a new one). The adapter supplies the
+   `Answer`'s `interaction` from Slack's identifier of the press ((1).1, (4).4). Open
+   points: Slack app manifest and scopes, Enterprise Grid team ids, rate limits, confirming
+   against Slack's documentation that `chat.update` raises no new mobile notification, which
+   payload field is the `interaction` (and how retries are recognised, such as
+   `X-Slack-Retry-Num`), which `chat.update` errors mean the message is `gone` (such as
+   `message_not_found`, `channel_not_found`) and which are retried ((2).5).
+7. **`sy-notify-telegram`**: *Telegram channel adapter.* **Spec amendments:** address = numeric
+   `from.id`; binding by deep link `start=<notification id>` ((1).3); webhook secret token
+   required and compared in constant time; `callback_data` fits 64 bytes (a short reference,
+   not the full notification); `edit(ref, update)` by `editMessageText` on the stored
+   `chat_id` and `message_id`, with `text` = the update's text and no inline keyboard, so
+   one call shows the outcome and removes the buttons ((1).2, (2).4); never
+   `editMessageReplyMarkup` alone, which cannot change the text; the strict fake checks
+   `editMessageText` against the vendored contract and shows the message as edited;
+   `answerCallbackQuery` carries the API's fixed reply text only, never the outcome or
+   the answerer ((4).4), and a `redact` update is applied by the same `editMessageText`
+   ((2).5); **`sendMessage` carries only the content-free message, and the item's content
+   and inline keyboard arrive by `editMessageText` on the stored message (the `fill`), so
+   the device notification shows only the fixed text; a `strip` is the same call back to
+   the content-free rendering** ((2).5); **the `fill` comes only while the channel's
+   current `one_tap` is true; with it false the message stays content-free** ((4).6); the deep-link `/start` only proves the vendor-reported id, which the
+   principal accepts in a session ((1).3); the strict fake under
+   `tests/contracts/telegram/`. Remove any spec text that keys on `@username` or uses
+   long-polling `getUpdates` in production. Acceptance test: `tests/test_notify_telegram.py`
+   (press with the secret accepted, without refused; deep-link binding proven, and live only
+   after acceptance; 64-byte limit; `edit` sends a contract-valid `editMessageText` for the
+   stored message, after which the fake shows the update's text and no button;
+   `sendMessage` carries no title, reason or question and a `fill` carries them by
+   `editMessageText`; with `one_tap` false the fake's message never shows title, reason
+   or question; a redelivered update yields the same `interaction`, a second press a new one). The
+   adapter supplies the `Answer`'s `interaction` from Telegram's identifier of the press
+   ((1).1, (4).4). Open points: whether the keyboard is removed by omitting `reply_markup`
+   or by an empty `inline_keyboard`, text formatting (`parse_mode`) and the 4096-character
+   limit, the `callback_data` encoding, group-chat refusal wording,
+   bot blocked detection, whether `callback_query.id` or `update_id` is the
+   `interaction`, confirming that an edited message raises no new notification on
+   Telegram's clients, which `editMessageText` errors mean the message is `gone` and
+   which (a blocked bot among them) are retried ((2).5).
+8. **`sy-notify-webpush`**: *Web Push channel adapter.* **Spec amendments:** address = the
+   subscription endpoint, its `p256dh` and `auth` stored on the binding as the address's
+   delivery `material` and passed to `send` in the claimed row's `Address` ((1).1, (5).2),
+   the adapter encrypting each bind and item message with them (RFC 8291 §2.1); no other
+   route to the binding's keys; subscription made in a
+   signed-in console session and confirmed by a `bind` push whose click opens the console,
+   where the starting principal's session redeems and accepts it ((1).3); RFC 8291 payload
+   encryption and RFC 8292 VAPID (keys in the credential store); **Web Push establishes no
+   acting identity** ((1).2): `inbound = false`, no MAC'd action, every action opens `link`
+   in the console (`clients.openWindow`) where the signed-in session answers; `edit = false`;
+   404 or 410 reported as a permanent failure, marking the binding `failing` ((3).1); the
+   strict fake under `tests/contracts/webpush/` with the RFC test vectors; **the payload
+   carries no item content** (the fixed text, the answer labels and the opaque `link`,
+   (1).1), **and the service worker never fetches item content or shows any in a
+   notification**: the notification shows the payload's fixed text, and a click opens
+   `link` in the console, where the question is shown, (2).5);
+   **the endpoint is an untrusted destination** ((1).3): the adapter, at every `send`,
+   refuses a host outside `notify.webpush.push_services`, any scheme but `https`, any
+   port but 443, and any resolved address that is not public (loopback, private,
+   link-local, unique-local, multicast, cloud metadata), connects to the address it
+   checked without resolving again, follows no redirect and reads no response body beyond
+   the status and `Location`, reporting a refusal as a permanent failure. Remove any spec
+   text that answers from the service worker without the console, has the service worker
+   fetch an item's title, reason or question or put any in a browser notification, or
+   sends to an endpoint that has not passed the destination check. Acceptance test:
+   `tests/test_notify_webpush.py` (encrypted payload, made from the `material` of the
+   `Address` given to `send`, decrypts in the fake; `send` with no `material` refused; a bad VAPID JWT
+   refused by the fake; 410 marks `failing`; the payload carries no action token and every
+   action is a console link; `receive` raises `NotInteractive`; the payload contains none
+   of the item's title, reason or question; the service worker, given a payload, shows
+   only its fixed text and makes no request to the API before a click; an endpoint whose host resolves to a loopback
+   or private address, one answering with a redirect, and one outside the allow-list are
+   each refused without a request reaching them). Open points: payload size limits per
+   push service, the service worker's action UI per browser, VAPID key rotation, the
+   shipped `notify.webpush.push_services` host list per browser vendor, and egress
+   configuration guidance for the dispatcher's network.
+9. **`sy-console-notify-settings`**: *Console: Settings › Notifications.* **Spec amendments:**
+   the screen binds and removes addresses per channel (confirm flow, Telegram deep link, push
+   subscribe), redeems email and push `bind` links and asks the principal to accept a
+   proven address (showing the vendor-reported Telegram id and name), running the
+   re-authentication when the API refuses that acceptance `step_up_required` ((1).3), and
+   shows a viewer's binding as delivery-only ((4).1), lists them
+   with pending, proven, live, `failing` and revoked state, and sets channels per event kind
+   (opt-in); the item page opens with a `console`-mode answer preselected from a notification
+   link (for email and Web Push every answer, one-tap included, is given here by the
+   session, (1).2) and, when the API refuses an action `step_up_required` or the timeline
+   records a request `outside_bound` with `step_up_required` ((4).5), runs the
+   re-authentication and sends it again (the console does not decide when step-up is
+   needed; the API and the workflow do), and shows `step_up_unavailable` as a deployment
+   that has configured no step-up rule ((4).5), with no fallback; the in-app list of
+   notifications, including a binding marked `failing` and the outcome of the principal's
+   own channel taps, which the channel itself is never told ((4).4).
+   It shows only channels enabled in `notify.channels` (a draining channel is shown as
+   taken out of service, with no bind). The route `/notify/<notification id>` resolves
+   through the API to the item's decision with the answer preselected, only for the
+   notification's own principal who may see the item, and shows not-found otherwise
+   ((1).1); the console's service worker shows a push's fixed text only ((2).5). Remove any spec text that offers
+   withdraw without step-up or lets one principal edit another's bindings (owner and admin may
+   only remove). Acceptance test: console tests (`console/`) for binding states and
+   acceptance, the preference matrix, the preselected answer and the step-up prompt on
+   both a refusal and an `outside_bound` outcome. Open points: layout in
+   the catalog's components (SY-DEC-023), copy, the in-app list's retention.
+10. **`sy-auth-adapter-boundary`** (SY-DEC-028's Build entry 1): *Auth adapter boundary.* Not
+   one of this record's own entries; amended because the step-up of (1).3 and (4).5 needs
+   a port change it owns. **Spec amendments:** the `AuthProvider` port's `begin` gains an
+   optional argument, `begin(redirect_uri, state, reauth: Reauth | None = None)`,
+   `Reauth(max_age, requested_at)`, asking the adapter for a sign-in that re-authenticates
+   with a second factor no older than `max_age`; a call without it behaves as SY-DEC-028
+   (1).2 says; core accepts the resulting `Assertion` as step-up evidence only when
+   `second_factor.asserted`, `second_factor.at` is at or after `requested_at`, the
+   request bound by `state`, and `at_source` is `factor`; **`SecondFactor` gains
+   `at_source` (`factor`, `auth_time`, `issued_at`, or absent)**, `factor` set only when
+   the issuer's configured **step-up rule** holds (an exactly-equal `acr` or
+   authentication-context value the issuer is configured to emit only when a second factor
+   is presented in that authentication, requested in the re-authentication and present
+   in the token beside SY-DEC-028's factor evidence, or a provider API reporting the
+   factor's own use; a configuration naming no such rule, or one the issuer's table row
+   does not offer, refused), `auth_time` when only the authentication time was read, the
+   OIDC evidence code setting `issued_at` when it falls back to `iat` (`_auth_time`,
+   `src/sortyard/auth/evidence.py`) and the token adapter refusing a
+   `second_factor_at_claim` of `iat`; every step-up freshness check accepts only
+   `at_source` = `factor` ((4).5), and an issuer with no step-up rule makes the operations
+   that need step-up answer 403 `step_up_unavailable`; so the session record
+   (`sy-session-cutover`'s) stores `at_source` beside `second_factor.at`, admitted with this
+   entry's follow-up if that one is already built; an adapter with no
+   browser flow raises `NotInteractive` for
+   `begin` as today, and a new bearer token passed to `complete` counts as step-up under
+   the same rule; the strict fake adapter honours `reauth` and can be told to ignore it,
+   so core's refusal of a stale factor is tested. If the entry is already built when this
+   record is applied, the same text is admitted as a follow-up item before entries 2 and
+   4. Acceptance addition (`tests/test_auth_adapter.py`): a `reauth` sign-in with a fresh
+   factor is accepted as step-up; one whose `second_factor.at` predates `requested_at`
+   (the adapter ignored the request) is refused; a `reauth` sign-in whose ID token has a
+   fresh `iat` and no `auth_time` (the fake told to omit it) is refused as step-up while
+   the sign-in itself still succeeds; a `reauth` sign-in with a fresh `auth_time` and `amr`
+   with `mfa` but without the configured step-up `acr` (the fake told to model a
+   remembered device) is refused as step-up; with no step-up rule configured, a fresh
+   sign-in never satisfies step-up and the operation answers `step_up_unavailable`; a
+   bearer token reissued with a new `iat` and its old `auth_time` does not satisfy
+   step-up; `begin` without `reauth` is unchanged; a
+   token adapter's `begin` with `reauth` raises `NotInteractive` and a re-authenticated
+   bearer token (a fresh `auth_time` and the configured step-up `acr`) satisfies step-up.
+   Open points: per provider, which step-up rule is offered (the issuer policy and `acr`
+   or authentication-context value that forces a factor every time, or the provider API
+   that reports the factor's use), the table rows that offer none; how the re-authentication is requested
+   and proven (OIDC `prompt=login` and `max_age` with `auth_time`, Entra claims
+   challenges, Google and WorkOS behaviour, Firebase re-authentication on the client),
+   and whether `max_age` is honoured by every listed issuer.
