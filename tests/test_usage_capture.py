@@ -428,8 +428,8 @@ def test_the_agent_entry_point_seals_the_commands_own_run(
     monkeypatch.setattr(worker, "_run", run)
     monkeypatch.setattr(worker, "_kill_descendants", cleanup)
     worker.agent({"agent": ["true"], "mode": "build"}, work)
-    status, answer, seconds = worker._sealed(work, "k" * 64)
-    assert (status, answer) == ("0", "done")
+    status, answer, seconds, clipped = worker._sealed(work, "k" * 64)
+    assert (status, answer, clipped) == ("0", "done", False)
     assert 0.2 <= seconds < 0.9
 
 
@@ -2889,8 +2889,10 @@ def test_a_later_claude_session_event_after_the_result_is_unreadable() -> None:
     said = {"type": "assistant", "session_id": "s2", "message": {"content": []}}
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(said), 0)
-    own = {**said, "session_id": "s1"}
-    assert ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(own), 0)
+    # The result's own session going on after it (a resumed turn, more tokens) is no less short.
+    own = {**said, "session_id": "s1", "message": {"usage": {"input_tokens": 9}}}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(own), 0)
 
 
 @pytest.mark.parametrize(
@@ -3025,3 +3027,64 @@ def test_a_log_with_a_reroute_type_is_no_codex_reroute(log: dict[str, Any]) -> N
     plain = CodexParser().parse("codex", "\n".join(lines), 0)
     output = "\n".join([json.dumps(log), *lines])
     assert CodexParser().parse("codex", output, 0) == plain is not None
+
+
+def test_claude_sessions_each_started_and_ended_in_order_give_the_last_ones_verdict() -> None:
+    """Init s1, s1's result, init s2, s2's result: each session started and gave its result in
+    order, so the last result is the review's verdict. A replayed result (an earlier `uuid`), or
+    a resumed session's result naming no `uuid` of its own, is still none."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    init = {"type": "system", "subtype": "init", "model": "m"}
+    first = {**RESULT, "session_id": "s1", "uuid": "a", "result": '{"verdict":"findings"}'}
+    last = {**RESULT, "session_id": "s2", "uuid": "b", "result": approve}
+    events = [{**init, "session_id": "s1"}, first, {**init, "session_id": "s2"}, last]
+    output = "\n".join(json.dumps(event) for event in events)
+    assert worker._answered(output) == approve
+    rate = {"type": "rate_limit_event", "session_id": "s1"}  # s1's telemetry: still s1's
+    output = "\n".join(json.dumps(event) for event in [*events[:2], rate, *events[2:]])
+    assert worker._answered(output) == approve
+    resumed = {**init, "session_id": "s1"}
+    replay = [events[0], {**first, "result": approve}, resumed, {**first, "result": approve}]
+    assert worker._answered("\n".join(json.dumps(event) for event in replay)) == ""
+    unnamed = {key: value for key, value in first.items() if key != "uuid"}
+    again = [events[0], unnamed, resumed, {**unnamed, "result": approve}]
+    assert worker._answered("\n".join(json.dumps(event) for event in again)) == ""
+    fresh = [events[0], first, resumed, {**first, "uuid": "c", "result": approve}]
+    assert worker._answered("\n".join(json.dumps(event) for event in fresh)) == approve
+
+
+def test_a_result_shaped_cleanup_status_without_a_result_hides_no_stuck_answer() -> None:
+    """A cleanup object tagged `type: result`, `subtype: success`, `is_error: false` with no
+    `result` text is no Claude result: the stuck answer before it is still the fix's."""
+    stuck = json.dumps({**RESULT, "result": '{"outcome":"stuck","reason":"why"}'})
+    output = stuck + "\n" + json.dumps(RESULT)
+    assert worker._stuck(worker._answered(output, verdict=False)) == "why"
+
+
+@pytest.mark.parametrize("kind", ["item.started", "item.updated", "item.completed"])
+def test_a_codex_lag_error_item_at_any_stage_leaves_a_legacy_completion_no_verdict(
+    kind: str,
+) -> None:
+    """An error item saying the stream lagged, whether started, updated or completed, says
+    events were dropped: the earlier-shape completion is no verdict."""
+    lag = {"type": kind, "item": {"type": "error", "message": "event stream lagged"}}
+    assert worker._lagged(json.dumps(lag))
+    log = {"type": kind, "item": {"type": "agent_message", "text": "lagged"}}
+    assert not worker._lagged(json.dumps(log))
+
+
+def test_a_clipped_answer_gives_no_usage_and_its_mark_is_sealed(tmp_path: pathlib.Path) -> None:
+    """An answer clipped to its end may have lost an earlier session's result: no usage is
+    read from it. The mark is sealed with the answer: dropping it is no seal."""
+    output = fixture("codex/token-count-earlier.jsonl")
+    work, state = _sealed_stay(tmp_path, "1", output)
+    key = "k" * 64
+    digest = worker._digest(key, "1", output, "1.5", True)
+    sealed = {"status": "1", "answer": output, "seconds": "1.5", "digest": digest}
+    (work / worker.SENTINEL).write_text(json.dumps({**sealed, "clipped": True}))
+    brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED and "usage" not in result
+    (work / worker.SENTINEL).write_text(json.dumps(sealed))
+    with pytest.raises(worker.WorkerError):
+        worker._sealed(work, key)

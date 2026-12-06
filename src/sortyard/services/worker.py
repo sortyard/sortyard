@@ -561,8 +561,10 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str, seconds: str) -> str:
-    sealed = json.dumps([status, answer, seconds]).encode()
+def _digest(key: str, status: str, answer: str, seconds: str, clipped: bool = False) -> str:
+    """The keyed digest of a sealed answer; `clipped` (the answer is the end of a longer one)
+    is sealed with it, so the mark cannot be dropped."""
+    sealed = json.dumps([status, answer, seconds, *(["clipped"] if clipped else [])]).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -675,6 +677,7 @@ class AttestedOutput:
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
         self.exited: float | None = None  # when `collect` first saw the child's exit (monotonic)
+        self.clipped = False  # whether the child wrote more than `limit` bytes: its start lost
 
     @property
     def limit(self) -> int:
@@ -738,7 +741,9 @@ class AttestedOutput:
             if self._echo is not None:
                 self._echo.write(data)
             if writer == [child.pid]:
-                answer = (answer + data)[-self._limit :]
+                answer += data
+                if len(answer) > self._limit:
+                    self.clipped, answer = True, answer[-self._limit :]
             left -= len(data) if left > 0 else 0
         return answer
 
@@ -762,6 +767,7 @@ def _run(
     limit: float | None = None,
     grace: float = STOP_GRACE,
     exits: list[float] | None = None,
+    clipped: list[bool] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -772,7 +778,9 @@ def _run(
     `LIMIT_STATUS` only when it exited 124 itself (its work kept, its checks passed); else its
     own, marked as stopped. The monotonic time it exited (when its exit was seen, before its
     queued output was read and ours flushed; else when it was reaped, a command that closed its
-    output before it exited waited for first) is appended to `exits`; ours is flushed after."""
+    output before it exited waited for first) is appended to `exits`; ours is flushed after.
+    Whether the answer is only the end of what it wrote (`AttestedOutput.limit`) is appended to
+    `clipped`."""
     until = None if limit is None else time.monotonic() + limit
     answer = b""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
@@ -787,11 +795,16 @@ def _run(
             code, more = _stop(child, output, grace)
             _exited(output, exits)
             output.flush()
+            output.clipped = output.clipped or len(answer + more) > output.limit
             answer = (answer + more)[-output.limit :]
+            if clipped is not None:
+                clipped.append(output.clipped)
             status = LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
             return status, answer.decode(errors="replace")
         _exited(output, exits)
         output.flush()
+        if clipped is not None:
+            clipped.append(output.clipped)
     return str(child.returncode), answer.decode(errors="replace")
 
 
@@ -861,6 +874,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     status, answer = "127", ""
+    clipped: list[bool] = []  # whether the answer lost its start to the limit on its size
     # The stay's wall time (SY-DEC-029 (6).2): the command's own run, from its start to its
     # exit (or its stop), not this container's startup or the cleanup of what it left.
     began = ended = time.monotonic()
@@ -871,7 +885,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         began = time.monotonic()
         try:
             status, answer = _run(
-                argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace, exits
+                argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace, exits, clipped
             )
         finally:
             ended = exits[0] if exits else time.monotonic()
@@ -881,19 +895,22 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if not _kill_descendants():
             status = "with processes that could not be killed"
         seconds = repr(max(ended - began, 0.0))
-        sealed = {
+        sealed: dict[str, object] = {
             "status": status,
             "answer": answer,
             "seconds": seconds,
-            "digest": _digest(key, status, answer, seconds),
+            "digest": _digest(key, status, answer, seconds, any(clipped)),
         }
+        if any(clipped):
+            sealed["clipped"] = True
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float]:
+def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float, bool]:
     """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them, and the seconds the agent command ran, sealed with them.
+    the agent container sealed them, the seconds the agent command ran, sealed with them, and
+    whether the answer is only the end of what the command wrote (its start clipped).
     Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
@@ -905,17 +922,21 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float]:
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        seconds = sealed["seconds"]
+        seconds, clipped = sealed["seconds"], sealed.get("clipped", False)
         if not all(isinstance(part, str) for part in (status, answer, digest, seconds)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, seconds).encode()):
+        if not isinstance(clipped, bool):
+            raise ValueError("no clipped mark")
+        made = _digest(key, status, answer, seconds, clipped)
+        if not hmac.compare_digest(digest.encode(), made.encode()):
             raise ValueError("another digest")
         measured = float(seconds)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, measured if math.isfinite(measured) and measured >= 0 else 0.0
+    measured = measured if math.isfinite(measured) and measured >= 0 else 0.0
+    return status, answer, measured, clipped
 
 
 def _stuck(answer: str) -> str:
@@ -947,13 +968,18 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): the agent command's
     # run, sealed with its answer by `agent` (not the containers' startup, nor the cleanup of
     # what it left, nor the wait for the report here).
-    status, answer, seconds = _sealed(work, str(record["key"]))
+    status, answer, seconds, clipped = _sealed(work, str(record["key"]))
     if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
         try:
             return _capacity(answer, str(record["before"]))
         except WorkerError as error:  # no capacity line: a failed result, with its usage
             return _with_usage(
-                {"outcome": FAILED, "reason": _reason(error)}, brief, status, answer, seconds
+                {"outcome": FAILED, "reason": _reason(error)},
+                brief,
+                status,
+                answer,
+                seconds,
+                clipped,
             )
     # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-037).
     stopped = status == LIMIT_STATUS and brief.get("mode") in ("build", "fix")
@@ -962,7 +988,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             "outcome": FAILED,
             "reason": f"WorkerError: the agent command exited {status[:40]}",
         }
-        return _with_usage(failed, brief, status, answer, seconds)
+        return _with_usage(failed, brief, status, answer, seconds, clipped)
     # Only a review's verdict and a fix's stuck line are read from the CLI's final message: a
     # build reads nothing from its answer, so nothing in it can keep its commits from a push.
     mode = brief.get("mode")
@@ -989,7 +1015,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
         result = {"outcome": FAILED, "reason": _reason(error)}
-    return _with_usage(result, brief, status, answer, seconds)
+    return _with_usage(result, brief, status, answer, seconds, clipped)
 
 
 def _reason(error: BaseException) -> str:
@@ -1181,37 +1207,56 @@ def _claude_result(event: object) -> bool:
     event of `stream-json`): a plain log line after it carries no answer either, so its
     `result` (a fix's stuck line, say) is still the answer. Claude Code's result always says
     whether it is an error (`is_error`, a boolean) and its `subtype` (`success`, or `error_`
-    and what failed); an object tagged `type: result` without them (a JSON cleanup log, say)
-    is no result: a log line, trimmed, and it hides no answer before it."""
+    and what failed), and a successful one always carries its `result` text; an object tagged
+    `type: result` without them (a JSON cleanup log, a cleanup status `success` with no result
+    payload) is no result: a log line, trimmed, and it hides no answer before it."""
     if not isinstance(event, Mapping) or event.get("type") != "result":
         return False
     subtype = event.get("subtype")
     return (
         isinstance(event.get("is_error"), bool)
         and isinstance(subtype, str)
-        and (subtype == "success" or subtype.startswith("error"))
+        and (
+            (subtype == "success" and isinstance(event.get("result"), str))
+            or subtype.startswith("error")
+        )
     )
 
 
 def _own_session(lines: Sequence[str]) -> bool:
-    """Whether the Claude result ending `lines` is the result of every Claude session event and
-    result before it: each names the result's own `session_id`. A session that began (its
-    init, its messages) and gave no result of its own, interleaved before this result (init
-    s1, init s2, result s1), may hold the answer that never came; an older session's result
-    repeated after a later session's (init s2, result s2, result s1) is no final answer of the
-    stay either. The result seen is then not proven the final one, and gives no verdict. A
-    result naming no session after session events ties to none of them either."""
-    ended = json.loads(lines[-1]).get("session_id")
-    for line in lines[:-1]:
+    """Whether the Claude result ending `lines` is the final answer of its own invocation: the
+    session events since the result before it (any session's) are all its own, and there are
+    some when the stream has any (its own init, its messages: the invocation that gave it).
+    Sessions that each start and give their result in order (init s1, result s1, init s2, result
+    s2) end with the last one's. A session that began and gave no result of its own, interleaved
+    before this result (init s1, init s2, result s1), may hold the answer that never came; a
+    result with no events of its own after another result (init s2, result s2, result s1; or
+    results alone, nothing telling an order from a replay), or one repeating an earlier result
+    (its `uuid`, an invocation's result being its own: a resumed session's result replayed) is
+    no final answer either. With an earlier result of its own session (a resumed invocation), it
+    must name a `uuid` of its own, else nothing tells it from a replay. The result seen is then
+    not proven the final one, and gives no verdict. Telemetry of an earlier result's own session
+    after it (`_claude_telemetry`) is still that invocation's, no event of this one."""
+    ended = json.loads(lines[-1])
+    session, uuid = ended.get("session_id"), ended.get("uuid")
+    events: list[tuple[int, Mapping[str, Any]]] = []
+    for index, line in enumerate(lines[:-1]):
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if (_claude_result(event) or _claude_session_event(event)) and event.get(
-            "session_id"
-        ) != ended:
-            return False
-    return True
+        if _claude_result(event) or _claude_session_event(event):
+            events.append((index, event))
+    results = [event for _, event in events if _claude_result(event)]
+    if any(isinstance(uuid, str) and event.get("uuid") == uuid for event in results):
+        return False  # an earlier result repeated: a replay, no answer of its own
+    if not isinstance(uuid, str) and any(event.get("session_id") == session for event in results):
+        return False  # a resumed session's result naming nothing to tell it from a replay
+    last = max((i for i, event in events if _claude_result(event)), default=-1)
+    own = [event for i, event in events if i > last and not _claude_telemetry(event, lines[:i])]
+    if any(event.get("session_id") != session for event in own):
+        return False  # another session's events in this invocation: interleaved
+    return not (results and not own)  # after another result, none of its own: unproven
 
 
 def _own_completion(lines: Sequence[str]) -> bool:
@@ -1264,7 +1309,8 @@ def _legacy_unfinished(answer: str) -> bool:
 
 def _lagged(answer: str) -> bool:
     """Whether the command's output holds Codex's warning that it dropped events (a notice,
-    top-level, in an earlier-shape `msg` or an `item.completed` error item, saying its event
+    top-level, in an earlier-shape `msg` or an `item.` event's error item (started, updated or
+    completed), saying its event
     stream lagged), wherever it is: a trimmed trailer (`_events`) still says the stream before
     it is not whole."""
     for line in answer.split("\n"):
@@ -1275,8 +1321,9 @@ def _lagged(answer: str) -> bool:
         if not isinstance(event, Mapping):
             continue
         msg = _legacy_msg(event)
-        item = event.get("item") if event.get("type") == "item.completed" else None
-        for notice in (event, msg, item):  # an `item.completed` error item is a notice too
+        kind = event.get("type")
+        item = event.get("item") if isinstance(kind, str) and kind.startswith("item.") else None
+        for notice in (event, msg, item):  # an `item.` event's error item is a notice too
             if not isinstance(notice, Mapping) or notice.get("type") not in _CODEX_NOTICES:
                 continue
             error = notice.get("error")  # a notice may say it in its nested `error.message`
@@ -1399,12 +1446,19 @@ def _with_usage(
     status: str,
     answer: str,
     seconds: float | None = None,
+    clipped: bool = False,
 ) -> dict[str, Any]:
     """`result` with `usage`, the stay's usage record, when the agent's sealed answer gives one
     and the result still fits the termination message with it; else `result` as it is. Usage is
-    evidence, not the outcome: nothing here fails the result."""
+    evidence, not the outcome: nothing here fails the result. An answer `clipped` to its end
+    (`_sealed`) gives none: what was lost (an earlier session's result, its tokens) is in no
+    usage read from it."""
     from sortyard.usage.capture import capture
     from sortyard.usage.discovery import model_named_by, named_by
+
+    if clipped:
+        print("usage: not recorded: the agent's output was clipped to its end", file=sys.stderr)
+        return result
 
     # A brief with no provider (a lane's `agents` command made before its choice named one):
     # the CLI it runs, when a parser reads it. Looking that up reads the installed entry

@@ -1295,6 +1295,12 @@ def test_attested_output_keeps_only_the_childs_own_bytes_and_times_out_without_r
     assert child.wait() == 0
     assert said == b"mine\nmine again\n"
     assert echo.read_bytes() == b"mine\nnot mine\nmine again\n"
+    assert not output.clipped
+    with entry.AttestedOutput(limit=8) as output:  # its start lost: marked clipped
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=output.child_fd)
+        said = output.collect(child, timeout=60)
+    assert child.wait() == 0
+    assert said == b"e again\n" and output.clipped
     with entry.AttestedOutput() as output:
         sleeper = subprocess.Popen(
             [sys.executable, "-c", "import time; print('x', flush=True); time.sleep(60)"],

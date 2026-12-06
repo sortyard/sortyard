@@ -463,6 +463,10 @@ SESSION_EVENTS = (
     "autocompact_state",
 )
 
+# Claude Code's telemetry events: a rate-limit notice, a prompt suggestion, an auth or
+# autocompact status carry no tokens; one of the result's own session after it adds none.
+TELEMETRY = ("rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state")
+
 
 class ClaudeCodeParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
@@ -485,13 +489,18 @@ class ClaudeCodeParser:
             or (
                 found.get("type") in SESSION_EVENTS
                 and "session_id" in found
-                and found.get("session_id") != read[last].get("session_id")
+                and (
+                    found.get("session_id") != read[last].get("session_id")
+                    or found.get("type") not in TELEMETRY
+                )
             )
             for found in read[last + 1 :]
         ):
-            # A session started (its init) or went on (an event naming another session)
-            # after the result and never gave its own: its tokens are in no result, and the
-            # one there is short of the stay's.
+            # A session started (its init) or went on (an event naming another session, or a
+            # message of the result's own one: a resumed turn, its tokens counted after the
+            # result) after the result and never gave its own: its tokens are in no result,
+            # and the one there is short of the stay's. Only the result's own session's
+            # telemetry after it carries no tokens.
             raise UsageUnreadable(
                 "a session started after the result and gave none: its tokens are not there"
             )
