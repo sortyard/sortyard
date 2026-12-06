@@ -49,6 +49,9 @@ GUARDED = ("checking", "reviewing", "fixing")
 #: rollback. The release after this one, once this one is the rollback floor, ships level 9 and
 #: adds it here (SY-DEC-040, amended).
 LEVELS = (8,)
+#: The rules levels a stored table is admitted from: every level the workflow reads, so that this
+#: release admits from what the next one stores if it is rolled back to.
+READ = (8, states.RULES_IN_TABLE)
 #: What the first slice's definitions are of: the delivery item (spec/workflow.schema.json).
 NAME = "item"
 #: The ledger and audit object kind of an adoption.
@@ -106,7 +109,7 @@ def _policy_record(loaded: policy.Policy) -> dict[str, Any]:
     return policy.to_record(loaded)
 
 
-def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of a state table's text, and its record when there is none.
 
     The loader stops at the first rule it finds broken; the slice's own rules below are all
@@ -122,15 +125,15 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         record = states.to_record(states.load(text))
     image = _image_table()
     level = raw.get("version")
-    if level == states.RULES_IN_TABLE and level not in LEVELS:
+    if level == states.RULES_IN_TABLE and level not in levels:
         errors.append(
             f"version: rules level {level} is read by this release but not yet adopted; it can be "
             "stored once no release that reads only level 8 can be rolled back to"
         )
-    elif level not in LEVELS:
+    elif level not in levels:
         errors.append(
             f"version: the table states rules level {level!r}; the running workflow "
-            f"interprets levels {list(LEVELS)}"
+            f"interprets levels {list(levels)}"
         )
     body = raw.get("states")
     body = body if isinstance(body, Mapping) else {}
@@ -217,9 +220,12 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
     return errors, (record if not errors else None)
 
 
-def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
+def check(
+    kind: str, text: str, levels: tuple[int, ...] = LEVELS
+) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of `text` as a definition of `kind`, and its checked record when it
-    breaks none."""
+    breaks none. `levels` are the state-table rules levels accepted: those a table may be adopted
+    at, or, for a stored table checked again at admission, `READ`."""
     if kind not in KINDS:
         raise ValueError(f"kind is one of {list(KINDS)}")
     if not isinstance(text, str) or not text.strip():
@@ -227,7 +233,7 @@ def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
     if "\x00" in text:
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
-        found, record = _table_errors(text)
+        found, record = _table_errors(text, levels)
     else:
         found = policy.errors(text)
         record = None if found else _policy_record(policy.load(text))

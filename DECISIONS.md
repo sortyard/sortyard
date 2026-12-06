@@ -4041,10 +4041,15 @@ keeps).
 stored level 9 table would make it refuse that project's admissions after a rollback, and an
 item started on one would not replay there (the estate follower's review of the first pin of
 this change found both, 2026-12-06). So the first release reads level 9 and neither ships nor
-stores it: the image table stays version 8 and the registry refuses a level 9 table by name.
-The next release, once the first is the rollback floor, ships the level 9 table and adopts
-level 9 tables with rule values of their own; it also has the worker pack a verify report by
-the item's own blocking kinds (today it marks an overflow as `security`). The loader already refuses, at level 9,
+stores it: the image table stays version 8 and the registry refuses to adopt a level 9 table,
+by name. It still admits from a stored level 9 table, so that it is a safe rollback target for
+the next release, which, once the first is the rollback floor, ships the level 9 table and
+adopts level 9 tables with rule values of their own. Below level 9 a top-level `[history]` is
+ignored, as the releases before ignored every top-level key they did not read. The commit
+that first shipped level 9 (04e382e) was never installed: its pin was refused, and on
+2026-12-06 the estate held no level 9 table or pin. It must not be installed while 854cd7f is a
+rollback target. The next release also has the worker pack a verify report by the item's own
+blocking kinds (today it marks an overflow as `security`). The loader already refuses, at level 9,
 a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
 with no decision state; each decision state's `not-by-table` and `always-person` apply to that
 state only, and an `unchanged-by` outcome spends a head only for the state that names it.

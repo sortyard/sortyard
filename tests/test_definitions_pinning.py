@@ -17,6 +17,7 @@ item's project's state table and decision policy from the registry and the item 
 
 from __future__ import annotations
 
+import pathlib
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -382,6 +383,35 @@ def test_a_stored_version_that_no_longer_passes_refuses_admission(
     refused = api.ws("POST", "/items", "operator", body("ITEM-1"))
     assert refused.status == 422 and "deployer" in str(refused.body), refused.body
     assert "ITEM-1" not in starts.tables
+
+
+@requires_postgres
+def test_a_level_9_table_the_next_release_stored_is_admitted_from(
+    api: Api, starts: FakeStarts
+) -> None:
+    """This release adopts only level 8 but reads level 9, so rolled back to from the release
+    that stores level 9 it admits from what that release stored, on that record."""
+    v9 = (pathlib.Path(__file__).parent / "item_states_v9.toml").read_text()
+    doc = {
+        "id": "state-table/project/proj-a",
+        "workspace_id": WS,
+        "version": "1",
+        "source": "db",
+        "kind": "state-table",
+        "name": "item",
+        "project_id": "proj-a",
+        "text": v9,
+        "record": states.to_record(states.load(v9)),
+        "adopted_by": {"kind": "operator", "id": "op-operator"},
+    }
+    with api.db() as conn:  # as the next release writes it
+        conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(doc)])
+    admit_ok(api, "ITEM-1")
+    assert starts.tables["ITEM-1"].version == states.RULES_IN_TABLE
+    assert states.to_record(starts.tables["ITEM-1"]) == doc["record"]
+    asked = {"text": v9, "project_id": "proj-b"}
+    refused = api.ws("POST", "/definitions/state-table/versions", "operator", asked)
+    assert refused.status == 422 and "not yet adopted" in str(refused.body), refused.body
 
 
 def test_a_database_not_yet_migrated_answers_from_the_deployment_policy() -> None:

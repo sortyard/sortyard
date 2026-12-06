@@ -54,6 +54,15 @@ def test_a_level_9_table_is_read_but_not_adopted_in_this_release() -> None:
     errors, record = d.check(d.STATE_TABLE, V9)
     assert record is None and any("rules level 9" in e and "not yet adopted" in e for e in errors)
     assert len(errors) == 1, errors  # otherwise the table is sound
+    assert d.check(d.STATE_TABLE, V9, d.READ) == ([], states.to_record(states.load(V9)))
+
+
+def test_a_level_8_table_with_a_history_section_still_passes() -> None:
+    """The releases before level 9 ignored top-level keys they did not read: a level 8 table
+    stored with a [history] section there is still admitted, and the section means nothing."""
+    text = V8 + '\n[history]\nnote = "project metadata"\n'
+    errors, record = d.check(d.STATE_TABLE, text)
+    assert errors == [] and record is not None and "history" not in record
 
 
 def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
