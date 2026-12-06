@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
 import pathlib
+import time
 from decimal import Decimal, localcontext
 from typing import Any
 
@@ -377,6 +379,21 @@ def test_a_failed_command_keeps_its_usage_and_the_worker_measures_wall_time(
     # Codex gives no duration: the worker's own measure is the stay's wall time.
     seconds = result["usage"]["wall_seconds"]
     assert isinstance(seconds, float) and 0 <= seconds < 60
+
+
+def test_the_wall_time_ends_when_the_answer_was_sealed_not_when_it_is_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The command started 30 seconds before it sealed its answer, read an hour later: the
+    stay's wall time is the 30 seconds, never the wait for the report."""
+    output = fixture("codex/token-count-earlier.jsonl")
+    work, state = _sealed_stay(tmp_path, "1", output)
+    now = time.time()
+    os.utime(state / worker.RECORD, (now - 3630, now - 3630))
+    os.utime(work / worker.SENTINEL, (now - 3600, now - 3600))
+    brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
+    result = worker.push(brief, work, state)
+    assert result["usage"]["wall_seconds"] == pytest.approx(30.0, abs=0.01)
 
 
 def test_a_string_jsonb_refuses_gives_no_usage_and_the_launcher_leaves_it_out() -> None:
@@ -1672,3 +1689,25 @@ def test_claude_cache_only_usage_contradicting_the_init_models_is_unreadable() -
     result["usage"] = {"cache_read_input_tokens": 3}  # Sonnet's own: read
     got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
     assert got is not None and got.cache_read_tokens == 3
+
+
+def test_codex_earlier_shape_middle_task_without_a_count_is_unreadable() -> None:
+    """Three tasks, the middle one completing without a token count of its own: its turns
+    would be merged into the third's difference, their cache writes placed on the sum."""
+
+    def total(n: int) -> dict[str, Any]:
+        return {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": {
+            "input_tokens": 100 * n, "cached_input_tokens": 0,
+            "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
+
+    def task(n: int, counted: bool) -> list[dict[str, Any]]:
+        start = {"id": str(n - 1), "msg": {"type": "task_started"}}
+        done = {"id": str(n - 1), "msg": {"type": "task_complete"}}
+        return [start, total(n), done] if counted else [start, done]
+
+    whole = [*task(1, True), *task(2, True), *task(3, True)]
+    got = CodexParser().parse("codex", "\n".join(json.dumps(e) for e in whole), 0)
+    assert got is not None and got.cache_write_tokens == 180
+    middle = [*task(1, True), *task(2, False), *task(3, True)]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", "\n".join(json.dumps(e) for e in middle), 0)

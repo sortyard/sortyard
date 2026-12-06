@@ -21,7 +21,8 @@ Two shapes are read:
   after the last one) used tokens its last token count does not hold, so that count is
   unreadable, not the stay's total, as it is when the last task completed without a token count
   of its own (a `task_started` after the last count): that count is an earlier task's, not the
-  whole stay's.
+  whole stay's. Every task must give a count of its own: a middle task without one has its turns
+  merged into the next count's difference, their cache writes placed on the sum.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
@@ -236,13 +237,20 @@ class CodexParser:
             # first task's start (the first submission's, id "0") was cut, its first count
             # holding turns that are not there (a later task's running total among them).
             raise UsageUnreadable("the output was cut before its first task started")
-        last_count = max(i for i, msg in enumerate(msgs) if msg.get("type") == "token_count")
-        last_start = max(
-            (i for i, msg in enumerate(msgs) if msg.get("type") == "task_started"), default=-1
-        )
-        if last_start > last_count:
+        counted = True  # whether the task open gave a token count of its own
+        for msg in msgs:
+            if msg.get("type") == "task_started":
+                if not counted:
+                    break
+                counted = False
+            elif msg.get("type") == "token_count" and msg.get("info") is not None:
+                counted = True
+        if not counted:
+            # A task that completed without a token count leaves its turns merged into the
+            # next count's difference (their cache writes placed on the sum), or, the last
+            # task's, an earlier task's total standing for the whole stay's.
             raise UsageUnreadable(
-                "the last task gave no token count: the earlier task's total is not the stay's"
+                "a task gave no token count of its own: its turns cannot be placed turn by turn"
             )
         running = []
         for each in counts:  # each count's running total, its turn's counts the difference

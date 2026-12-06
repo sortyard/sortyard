@@ -851,9 +851,10 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
+def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float]:
     """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them. Anything else at that path is `WorkerError`."""
+    the agent container sealed them, and when it was written (its mtime: not when it was
+    read here). Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -862,6 +863,7 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise ValueError("not a file")
+            written = os.fstat(file.fileno()).st_mtime
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
         if not all(isinstance(part, str) for part in (status, answer, digest)):
@@ -872,7 +874,7 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer
+    return status, answer, written
 
 
 def _stuck(answer: str) -> str:
@@ -895,10 +897,11 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     exited with an error is a failed result, with the usage its answer gives."""
     record = json.loads((state / RECORD).read_text())
     # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): from the record
-    # `clone` wrote just before the agent command started to the sealed answer seen here.
+    # `clone` wrote just before the agent command started to the sealed answer's writing (not
+    # to when it is read here, which waits on the report, not on the command).
     started = (state / RECORD).stat().st_mtime
-    status, answer = _sealed(work, str(record["key"]))
-    seconds = max(time.time() - started, 0.0)
+    status, answer, ended = _sealed(work, str(record["key"]))
+    seconds = max(ended - started, 0.0)
     if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
         try:
             return _capacity(answer, str(record["before"]))
