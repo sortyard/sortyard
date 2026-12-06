@@ -101,6 +101,11 @@ class Jobs(Protocol):
     def earlier(self, item: str, dispatch: int) -> list[str]:
         """The names of the Jobs `delete_earlier` deletes."""
 
+    def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
+        """The Jobs `delete_earlier` deletes, each with how its listing says it ended (None
+        while it runs, a decided failure as failed), from that one listing: a cleanup counts
+        a Job that ended unobserved from it before deleting the Job."""
+
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
         nothing when no Secret has the name."""

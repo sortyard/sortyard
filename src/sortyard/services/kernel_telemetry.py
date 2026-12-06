@@ -609,11 +609,7 @@ class _CountedJobs:
         no wait to it: a Job the listing shows ended (its stay timed out before any look saw
         it) is counted from the listing's own conditions, outcome and reason, before its delete
         (its labels read only after the calling step returns, as for every Job seen to end)."""
-        listed = getattr(self._inner, "earlier_listed", None)
-        if listed is None:  # a jobs port that lists names only: its cleanup as it is
-            self._inner.delete_earlier(item, dispatch)
-            return
-        jobs: list[tuple[str, JobStatus | None]] = listed(item, dispatch)
+        jobs = self._inner.earlier_listed(item, dispatch)
         for name, status in jobs:
             if status is not None:
                 try:
@@ -625,6 +621,9 @@ class _CountedJobs:
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)
+
+    def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
+        return self._inner.earlier_listed(item, dispatch)
 
     def secret_minted(self, name: str) -> str | None:
         return self._inner.secret_minted(name)
