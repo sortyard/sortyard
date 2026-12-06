@@ -210,7 +210,7 @@ def _with_usage(
 
 def _with_partial(
     named: list[tuple[str, dict[str, int]]], usage: Any, init: str | None = None
-) -> list[ModelTokens]:
+) -> tuple[list[ModelTokens], str | None]:
     """The models' tokens when `usage` lacks an input or output count (or is absent) and every
     model gives both. `usage` counts the main model: a model whose counts match those `usage`
     does give (or the only model) takes the cache counts it omits from `usage`; another takes 0.
@@ -262,7 +262,9 @@ def _with_partial(
     if len(named) > 1:
         _conflicting(named, {**given_usage, **caches}, matching, init, [n for n, _ in named])
     _taken(named, caches, bool(matching) or len(named) == 1)
-    return found
+    # The one model whose counts are `usage`'s is the main model, the stay's (not the one with
+    # the most output, a side model's); with none or more than one, no match names it.
+    return found, matching[0] if len(matching) == 1 else None
 
 
 def _agrees(
@@ -460,6 +462,7 @@ class ClaudeCodeParser:
         named = _by_model(result)
         init = _same_model(_init_model(read[:last]), named)
         sole: str | None = None
+        matched: str | None = None  # partial `usage`: the one model whose counts are its
         aggregate: dict[str, int] = {}  # `usage`'s counts, when it gives them all
         partial = isinstance(usage, dict) and not (
             "input_tokens" in usage and "output_tokens" in usage
@@ -469,7 +472,7 @@ class ClaudeCodeParser:
                 if "total_cost_usd" not in result and not partial:
                     return None  # a result with no usage at all: nothing to read
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
-            found = _with_partial(named, usage, init)
+            found, matched = _with_partial(named, usage, init)
         else:
             aggregate = _counts(usage)
             found, sole = _with_usage(named, aggregate, init)
@@ -491,6 +494,8 @@ class ClaudeCodeParser:
                 model = init
             elif len(main) == 1:
                 model = main[0]
+            elif matched is not None:
+                model = matched
             else:
                 model = models[0].model
         else:

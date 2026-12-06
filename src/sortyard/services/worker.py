@@ -1223,9 +1223,10 @@ def _answered(answer: str, verdict: bool = True) -> str:
     if not isinstance(last, Mapping):
         return answer
     if _claude_result(last):  # Claude Code: --output-format json or stream-json
-        if verdict and last.get("is_error") is not False:
-            # An error result (`is_error` true: the turn limit, an API error, ...) is no
-            # completed review: whatever its `result` says is no verdict, so none is read.
+        if verdict and (last.get("is_error") is not False or last.get("subtype") != "success"):
+            # An error result (`is_error` true, or an `error_` subtype such as the turn limit
+            # even with `is_error` false) is no completed review: whatever its `result` says
+            # is no verdict, so none is read.
             return ""
         said = last.get("result")
         return said if isinstance(said, str) else answer

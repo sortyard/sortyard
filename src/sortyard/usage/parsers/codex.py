@@ -202,8 +202,14 @@ def _covered(total: list[int], before: list[int], given: Any) -> None:
     count between them not written): the writes would be placed on the sum of requests,
     where one request's writes counted apart fit in another's input. Unreadable; so too when
     the count gives no last usage (missing or null): nothing shows the interval is one
-    request. Without writes the split is the same on a sum: nothing to check."""
+    request. Without writes the split is the same on a sum: nothing to check, unless its last
+    usage gives writes the interval has not (one request's writes are in its interval's):
+    the counts contradict each other, and which one is the stay's is not there."""
     interval = [now - then for now, then in zip(total, before or [0, 0, 0, 0], strict=True)]
+    if not interval[2] and isinstance(given, dict) and _counts(given)[2] > interval[2]:
+        raise UsageUnreadable(
+            "a token count's last usage gives cache writes its total does not: they contradict"
+        )
     if not interval[2] or not any(interval):
         return
     if given is None or _counts(given) != interval:

@@ -1693,15 +1693,33 @@ def test_claude_without_init_the_model_with_usages_counts_names_the_record() -> 
     assert (got.input_tokens, got.output_tokens) == (55, 907)
 
 
+def test_the_model_whose_counts_partial_usage_gives_names_a_run_without_init() -> None:
+    """`usage` lacking an input count still counts the main model: with no init event, the one
+    model whose counts it gives names the stay, not the side model with the most output."""
+    result = {
+        **RESULT,
+        "usage": {"output_tokens": 7, "cache_read_input_tokens": 3},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 900},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    assert (got.input_tokens, got.output_tokens) == (55, 907)
+
+
 @pytest.mark.parametrize("mode", ["review", "fix"])
 def test_a_claude_error_result_gives_no_verdict(mode: str) -> None:
-    """A Claude result marked `is_error` (exit status 0 all the same) is no completed review:
+    """A Claude result marked `is_error`, or with an `error_` subtype (`error_max_turns`) and
+    `is_error` false, is no completed review (exit status 0 all the same):
     the approval its `result` holds is no verdict. A fix's stuck line in one is still read."""
     approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
     stuck = '{"outcome":"stuck","reason":"why"}'
     said = approve if mode == "review" else stuck
     error = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": said}
-    for result in (error, {**error, "subtype": "success"}):
+    flagless = {**error, "is_error": False}  # an error subtype is an error all the same
+    for result in (error, {**error, "subtype": "success"}, flagless):
         output = json.dumps(result)
         if mode == "review":
             assert worker._answered(output) == ""
@@ -2627,6 +2645,22 @@ def test_an_earlier_shape_count_covering_more_than_its_last_usage_with_writes_is
     assert got is not None and got.cache_write_tokens == 110
     got = CodexParser().parse("codex", stream(0, 200), 0)
     assert got is not None and got.input_tokens == 250
+
+
+def test_an_earlier_shape_last_usage_with_writes_its_total_lacks_is_unreadable() -> None:
+    """A completed task whose running total moved with no cache writes, while the count's
+    `last_token_usage` gives some: the two contradict each other, and which is the stay's
+    is not there."""
+    total = {"input_tokens": 250, "cached_input_tokens": 0, "output_tokens": 2}
+    last = {**total, "cache_write_input_tokens": 110}
+    info = {"total_token_usage": total, "last_token_usage": last}
+    stream = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "token_count", "info": info}},
+        {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}},
+    ]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(stream), 0)
 
 
 @pytest.mark.parametrize(
