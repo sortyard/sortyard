@@ -736,12 +736,11 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     ]
     once = result("findings", finding="withheld", findings=said, dropped=3)
     kept = outcome_of("reviewing", once, 0.0)["detail"]  # type: ignore[index]
-    assert kept["dropped"] == 3 and [f["text"] for f in kept["findings"]] == [
-        f["text"] for f in said
-    ]
+    outline = [worker.OUTLINE_TEXT.format(n=2), worker.OUTLINE_TEXT.format(n=1)]
+    assert kept["dropped"] == 3 and [f["text"] for f in kept["findings"]] == outline
     told = result("findings", fixed="", new=said, dropped=2, evidence=["ran"], noticed_dropped=0)
     seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
-    assert seen["dropped"] == 2 and [f["text"] for f in seen["new"]] == [f["text"] for f in said]
+    assert seen["dropped"] == 2 and [f["text"] for f in seen["new"]] == outline
     sealed = result("findings", finding="k", findings=forged[:1], redacted=True)
     assert outcome_of("reviewing", sealed, 0.0)["detail"]["findings"][0]["redacted"] is True  # type: ignore[index]
 

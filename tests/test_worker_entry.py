@@ -406,7 +406,7 @@ def test_a_long_review_is_cut_to_fit_the_termination_message() -> None:
     assert result["finding"] == "finding-0" == result["findings"][0]["key"]
     assert 1 <= len(result["findings"]) < 40
     assert result["dropped"] == 40 - len(result["findings"])
-    assert all(len(finding["text"]) <= entry.TEXT_LIMIT for finding in result["findings"])
+    assert all(len(finding["text"]) <= entry.APPROVAL_TEXT for finding in result["findings"])
 
 
 def test_a_full_reviews_finding_keeps_an_explicit_kind_of_other() -> None:
@@ -3774,11 +3774,11 @@ def test_a_crlf_credentials_file_is_redacted_with_its_line_ends_as_the_file_hold
 
 def test_evidence_entries_stripped_or_cut_by_the_result_do_not_join_a_secret() -> None:
     """An approve's or a verify's evidence is redacted as the result keeps it, stripped and cut
-    to `TEXT_LIMIT`: entries whose blanks, or whose ends past the cut, kept a multiline secret's
+    to `APPROVAL_TEXT`: entries whose blanks, or whose ends past the cut, kept a multiline secret's
     lines apart while they were searched never stand next to each other as that secret."""
     secret = "ab1\ncd2"
     hidden = sorted(entry._pieces(secret), key=len, reverse=True)
-    long = "x" * (entry.TEXT_LIMIT - 3) + "ab1" + "y" * 10
+    long = "x" * (entry.APPROVAL_TEXT - 3) + "ab1" + "y" * 10
     for evidence in (["ab1  ", "  cd2"], [long, "cd2"], ["\tab1", "cd2 \n"]):
         said = {"verdict": "approve", "checked": ["the diff"], "evidence": evidence}
         answer = entry.redact_answer(json.dumps(said), hidden)
@@ -3895,3 +3895,19 @@ def test_a_continued_build_on_a_branch_sharing_no_history_with_the_base_still_ru
     assert git("rev-parse", f"{head}^", cwd=bare) == earlier
     told = seen(tmp_path)["stdin"]
     assert "git diff main HEAD" in told and "unrelated work" in told
+
+
+def test_a_verdict_entry_within_the_items_bound_is_kept_whole_and_a_longer_one_counted_cut() -> (
+    None
+):
+    """An approve's evidence and a full review's finding text are cut only at the bound the item
+    keeps them to (or the result's budget), never at a shorter one, and a cut is counted."""
+    long = "x" * 1200
+    redacted = entry._as_kept(long)
+    approve = {"verdict": "approve", "checked": [redacted], "evidence": [redacted]}
+    kept = entry._approval(approve, "h", True)
+    assert kept["checked"] == [long] and kept["evidence"] == [long] and "cut" not in kept
+    for text, size, cut in ((long, 1200, None), ("y" * 2500, entry.APPROVAL_TEXT, 1)):
+        answer = json.dumps({"verdict": "findings", "findings": [{"key": "k", "text": text}]})
+        found = entry._verdict(answer, "h", None, True)
+        assert len(found["findings"][0]["text"]) == size and found.get("cut") == cut

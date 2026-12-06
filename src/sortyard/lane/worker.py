@@ -616,19 +616,34 @@ OUTLINE_TEXT = (
 )
 
 
+# A newer worker's own outline of findings it withheld (`WITHHELD_TEXT` of the worker): only
+# the number in it is read, so the count stays as it said; no other text of it is kept.
+_WITHHELD_COUNT = re.compile(r"withheld(?:-[0-9]+)?")
+_WITHHELD_SAID = re.compile(r"([0-9]{1,6}) finding\(s\) withheld")
+
+
+def _counted(found: Mapping[str, Any]) -> int:
+    """How many findings `found` stands for: the count a worker's outline says, else one."""
+    key, text = found.get("key"), found.get("text")
+    outline = isinstance(key, str) and isinstance(text, str) and _WITHHELD_COUNT.fullmatch(key)
+    if outline and (said := _WITHHELD_SAID.match(str(text))):
+        return max(1, int(said.group(1)))
+    return 1
+
+
 def _outlined(findings: list[Any]) -> list[Any]:
     """An unmarked result's findings as a stay keeps them: how many there were, the blocking
     ones (with the first one's kind) apart from the others, never a key or text the agent wrote
     (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`)."""
     found = [f for f in findings if isinstance(f, Mapping)]
     blocking = [f for f in found if f.get("kind") in BLOCKING_KINDS]
-    ordinary = len(found) - len(blocking)
+    ordinary = sum(_counted(f) for f in found if f not in blocking)
     outline: list[Any] = []
     if blocking:
         outline.append(
             {
                 "key": OUTLINE_BLOCKING_KEY,
-                "text": OUTLINE_TEXT.format(n=len(blocking)),
+                "text": OUTLINE_TEXT.format(n=sum(_counted(f) for f in blocking)),
                 "kind": blocking[0]["kind"],
                 REDACTED: False,
             }

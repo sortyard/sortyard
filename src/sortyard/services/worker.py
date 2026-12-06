@@ -567,10 +567,11 @@ class UnsafeText(Exception):
 
 def _as_kept(text: str) -> str:
     """An entry of an approve's or a verify's evidence as its result keeps it (`_approval`,
-    `_verify_evidence`): stripped and cut to `TEXT_LIMIT` characters, with no blank at its end
+    `_verify_evidence`): stripped and cut to `APPROVAL_TEXT` characters, the bound the item
+    keeps them to, so `_approval` counts any cut past it (`cut`), with no blank at its end
     once cut, so that keeping it so changes it no more (`_redact_list`). A blank entry stays a
     space (`_redact_said`): it is no evidence (`_evidenced`), so no result ever keeps it."""
-    return text.strip()[:TEXT_LIMIT].rstrip() or (" " if text else text)
+    return text.strip()[:APPROVAL_TEXT].rstrip() or (" " if text else text)
 
 
 def _redact_list(
@@ -1325,7 +1326,12 @@ def _verdict(
         return _approval(verdict, head, redacted)
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    kept = _unique(_withheld([_finding(f, TEXT_LIMIT) for f in findings], redacted), ())
+    # Each text is cut only at the bound the item keeps it to (`APPROVAL_TEXT`), or where the
+    # result would not fit its budget; how many were kept shorter than written is `cut`.
+    said = [_finding(f, ANSWER_LIMIT) for f in findings]
+    written = [len(f["text"]) for f in said]
+    said = [{**f, "text": f["text"][:APPROVAL_TEXT].rstrip()} for f in said]
+    kept = _unique(_withheld(said, redacted), ())
     result: dict[str, Any] = {
         "outcome": "findings",
         "head": head,
@@ -1352,8 +1358,15 @@ def _verdict(
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET
 
+    def cut() -> int:  # the findings kept shorter than the agent wrote them
+        return sum(len(f["text"]) < written[n] for n, f in enumerate(kept)) if redacted else 0
+
+    if cut():
+        result["cut"] = cut()
     while not fits() and len(kept[0]["text"]) > 1:
         kept[0]["text"] = kept[0]["text"][: len(kept[0]["text"]) * 9 // 10]
+        if cut():
+            result["cut"] = cut()
     return result
 
 
