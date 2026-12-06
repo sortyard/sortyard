@@ -1882,14 +1882,55 @@ def test_a_project_no_record_of_the_workspace_has_is_no_kernel_label() -> None:
     assert (where.project, where.lane) == ("unknown", "walwarden")
 
 
-@pytest.mark.parametrize("rejected", ["1e999", '"x"', "-3", "[1]"])
+@pytest.mark.parametrize("rejected", ["1e999", '"x"', "-3", "[1]", "1.5", "true", '"-1"'])
 def test_a_malformed_rejection_count_is_none(rejected: str) -> None:
     body = b'{"partialSuccess": {"rejectedSpans": ' + rejected.encode() + b"}}"
-    assert telemetry._rejected(body) == 0
+    assert telemetry._rejected(body) is None
     assert telemetry._rejected(b"[" * 100_000) == 0
+    assert telemetry._rejected(b"") == 0
+    assert telemetry._rejected(b'{"partialSuccess": {"rejectedSpans": "2"}}') == 2
+
+
+def test_a_malformed_rejection_count_leaves_the_batch_unconfirmed() -> None:
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"partialSuccess":{"rejectedSpans":"lots","errorMessage":"no"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        tracer = Tracer(
+            "sortyard-kernel", Registry(), f"http://127.0.0.1:{collector.server_address[1]}"
+        )
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        for n in range(2):
+            tracer.span(
+                "x", trace="a" * 32, span=f"{n:016x}", start=start, end=start, attributes={}
+            )
+        tracer.flush()
+        assert tracer.exported.value() == 0
+        assert tracer.dropped.value(why="unconfirmed") == 2
+    finally:
+        collector.shutdown()
+
+
+def test_a_collector_message_is_logged_as_one_printable_line() -> None:
+    body = b'{"partialSuccess": {"rejectedSpans": 1, "errorMessage": "a\\nFAKE b\\u001b[2Jc"}}'
+    assert telemetry._rejection_message(body) == "a?FAKE b?[2Jc"
 
 
 def test_an_endpoint_is_logged_without_its_credentials() -> None:
     shown = telemetry._shown("https://user:pw@collector.example:4318/v1/traces?token=s3cret")
-    assert shown == "https://collector.example:4318/v1/traces"
+    assert shown == "https://collector.example:4318"
     assert "s3cret" not in shown and "pw" not in shown
+    shown = telemetry._shown("https://collector.example/t/s3cret/v1/traces")
+    assert shown == "https://collector.example"

@@ -462,7 +462,16 @@ class Tracer:
             )
             self.dropped.inc(len(batch), service=self.service, why="unconfirmed")
             return
-        rejected = min(len(batch), _rejected(body))
+        count = _rejected(body)
+        if count is None:  # a partial success whose count is no count: none is confirmed
+            log.warning(
+                "trace export to %s: rejection count unreadable, %d spans unconfirmed",
+                self._shown,
+                len(batch),
+            )
+            self.dropped.inc(len(batch), service=self.service, why="unconfirmed")
+            return
+        rejected = min(len(batch), count)
         if rejected:
             log.warning(
                 "trace export to %s: %d spans rejected: %s",
@@ -493,15 +502,15 @@ def _partial_success(body: bytes) -> Mapping[str, Any]:
 
 
 def _shown(endpoint: str | None) -> str:
-    """An endpoint as logged: its scheme, host, port and path only. Its user info and its
-    query (where a collector's token may be carried) are never written to a log."""
+    """An endpoint as logged: its scheme, host and port only. Its user info, its path and its
+    query (any of which may carry a collector's token) are never written to a log."""
     try:
         parts = urllib.parse.urlsplit(endpoint or "")
         host = parts.hostname or ""
         port = f":{parts.port}" if parts.port else ""
     except ValueError:
         return "<unparsable endpoint>"
-    return f"{parts.scheme}://{host}{port}{parts.path}" if parts.scheme else "<endpoint>"
+    return f"{parts.scheme}://{host}{port}" if parts.scheme else "<endpoint>"
 
 
 def _kind(error: BaseException) -> str:
@@ -510,17 +519,28 @@ def _kind(error: BaseException) -> str:
     return type(error).__name__
 
 
-def _rejected(body: bytes) -> int:
+def _rejected(body: bytes) -> int | None:
     """The spans an OTLP reply's partial success reports rejected (an int64, which the JSON
-    encoding may give as a string); 0 when it reports none or cannot be read."""
-    try:
-        return max(0, int(_partial_success(body).get("rejectedSpans") or 0))
-    except (TypeError, ValueError, OverflowError):  # 1e999 parses as inf: no count
+    encoding may give as a string): 0 when it reports none (or the reply is no JSON object,
+    as a collector's empty success is), None when it gives a count that is no count (a
+    negative, a fraction, a list, `1e999`): what it rejected is then unknown."""
+    value = _partial_success(body).get("rejectedSpans")
+    if value is None or value == "":
         return 0
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return None  # a float, a list, an object: no int64 the encoding gives
+    try:
+        count = int(value.strip() if isinstance(value, str) else value)
+    except (ValueError, OverflowError):
+        return None
+    return count if count >= 0 else None
 
 
 def _rejection_message(body: bytes) -> str:
-    return str(_partial_success(body).get("errorMessage") or "")[:200]
+    """The collector's message, as logged: one line of printable characters (any other, a
+    newline or a terminal escape, shown as `?`), 200 at most."""
+    message = str(_partial_success(body).get("errorMessage") or "")[:200]
+    return "".join(c if c.isprintable() else "?" for c in message)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
