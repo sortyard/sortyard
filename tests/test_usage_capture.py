@@ -3317,3 +3317,47 @@ def test_an_earlier_shape_repeated_total_with_another_last_usage_is_unreadable()
         CodexParser().parse("codex", _legacy([start, _legacy_total(1), other, done]), 0)
     same = [start, _legacy_total(1), _legacy_total(1), done]
     assert CodexParser().parse("codex", _legacy(same), 0) is not None
+
+
+def test_an_earlier_shape_repeated_total_outside_a_task_with_another_last_usage_is_unreadable() -> (
+    None
+):
+    """A count after the task completed repeating its total with another last usage is no
+    repeat outside a task either: the request it measured is in no total, unreadable."""
+    start = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete"}}
+    other = _legacy_total(1)
+    other["msg"]["info"]["last_token_usage"] = {**ONE_REQUEST, "output_tokens": 9}
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy([start, _legacy_total(1), done, other]), 0)
+    same = [start, _legacy_total(1), done, _legacy_total(1)]
+    assert CodexParser().parse("codex", _legacy(same), 0) is not None
+
+
+def test_claude_an_undated_init_alias_of_two_dated_models_is_the_one_usage_counts() -> None:
+    """Two dated models listed share the init event's undated alias: the one whose counts are
+    `usage`'s is the init model, counted once; not the alias as a further model."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    model_usage = {
+        "claude-sonnet-4-5-20250929": {"inputTokens": 5, "outputTokens": 70},
+        "claude-sonnet-4-5-20251120": {"inputTokens": 3, "outputTokens": 2},
+    }
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "usage": {"input_tokens": 5, "output_tokens": 70},
+        "modelUsage": model_usage,
+    }
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    got = ClaudeCodeParser().parse("claude", output, 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+    assert (got.input_tokens, got.output_tokens) == (8, 72)
+    assert sorted(m.model for m in got.by_model) == [
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-5-20251120",
+    ]
+    model_usage["claude-sonnet-4-5-20251120"] = {"inputTokens": 5, "outputTokens": 70}
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", output, 0)

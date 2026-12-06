@@ -399,11 +399,12 @@ class CodexParser:
                         "gave no token count of its own"
                     )
                 own_last = found.get("last_token_usage") if isinstance(found, dict) else None
-                if open_task and total == last:
+                if total == last:
                     # The running total unmoved: a repeat of the count before (Codex repeats a
                     # count, its `last_token_usage` too), no measurement of this task's own. One
                     # whose last usage is not the count's before is no repeat: a request it
-                    # measured is not in the total, or the two contradict. Unreadable.
+                    # measured is not in the total, or the two contradict. Unreadable, in a
+                    # task or outside every task alike.
                     if isinstance(own_last, dict) and (
                         not isinstance(prior, dict) or _counts(own_last) != _counts(prior)
                     ):
