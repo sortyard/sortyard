@@ -68,7 +68,7 @@ from sortyard.auth.ports import (
     AuthRequest,
     Callback,
 )
-from sortyard.auth.session import sign_in
+from sortyard.auth.session import sign_in, waiver_of
 
 log = logging.getLogger("sortyard.api.signin")
 
@@ -362,16 +362,19 @@ def callback(
     except AuthError as error:
         log.warning("sign-in failed: %s", error)
         return _to_console("issuer_unavailable", unbind)
+    waiver = waiver_of(signin.provider)
     try:
         with connect() as conn:
             if claim_sha is not None:
                 outcome = principals.redeem_owner_claim_by_hash(
-                    conn, workspace_id, claim_sha, assertion, signin.clock()
+                    conn, workspace_id, claim_sha, assertion, signin.clock(), waiver
                 )
                 if isinstance(outcome, str):
                     conn.commit()  # a mismatch's attempt is kept
                     return _to_console(outcome, unbind)
-            session = principals.start_session(conn, workspace_id, assertion, now=signin.clock())
+            session = principals.start_session(
+                conn, workspace_id, assertion, now=signin.clock(), waiver=waiver
+            )
     except ApiError as error:
         return _to_console(error.reason_code or "refused", unbind)
     except psycopg.Error as error:

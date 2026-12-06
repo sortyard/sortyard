@@ -246,10 +246,16 @@ kernel:
       claims: '{"id_token": {"amr": {"essential": true}}}'
 ```
 
-There is no default evidence rule, and none that accepts a sign-in without a second factor.
-Google sends `amr` only when "Authentication strength claims" is enabled for the client (Google
-Auth Platform, Settings, Advanced; the app must be in production and verified) and requested
-(`claims` above); `amr` must contain `mfa`. While the Secret is missing the API runs with
+There is no default evidence rule, and none that accepts a sign-in without a second factor
+unless the deployer says so. Google sends `amr` only when "Authentication strength claims" is
+enabled for the client (Google Auth Platform, Settings, Advanced; the app must be in production
+and verified) and requested (`claims` above); `amr` must contain `mfa`. Until the app is
+verified, the rule may carry an explicit waiver with its reason, `"accept_without_second_factor":
+"<reason>"`: a sign-in whose token evidences no second factor is then accepted and its session
+recorded as having none (`principal_session.second_factor_asserted` false,
+`second_factor_waiver` the reason). Invites still need a second factor. Remove the key to
+restore strict mode; sessions begun under the waiver can then be found by that column and
+revoked. While the Secret is missing the API runs with
 browser sign-in off; a configuration that is present but wrong stops the API.
 
 The first owner of a workspace (it has none yet) is declared by the operator and claims it by
