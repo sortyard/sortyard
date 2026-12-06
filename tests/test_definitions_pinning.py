@@ -427,3 +427,34 @@ def test_before_migration_0021_admission_and_the_item_reads_run_as_the_release_b
         assert states.to_record(starts.tables["ITEM-1"]) == states.to_record(states.shipped())
     finally:
         store._PINS_READY = False  # the next test's database has 0021
+
+
+@requires_postgres
+def test_a_retry_after_migration_0021_of_a_start_taken_before_it_admits_as_that_start(
+    pinning_api: tuple[Api, LosingStarts],
+) -> None:
+    """A start taken before 0021 (nothing pinned, its answer lost), retried after it with a
+    table adopted meanwhile: the item is stored as the start was made, on the image's table."""
+    from sortyard.kernel import store
+
+    api, starts = pinning_api
+    store._PINS_READY = False
+    with api.db() as conn:  # the database before 0021, for the first attempt
+        conn.execute("ALTER TABLE sortyard.item_pin RENAME TO item_pin_later")
+    try:
+        assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 503
+    finally:
+        with api.db() as conn:
+            conn.execute("ALTER TABLE sortyard.item_pin_later RENAME TO item_pin")
+        store._PINS_READY = False
+    first = states.to_record(starts.tables["ITEM-1"])
+    assert first == states.to_record(states.shipped())
+    adopt(api, THIRTY, project="proj-a")
+    admit_ok(api, "ITEM-1")
+    pinned = api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]
+    assert pinned["state-table"]["scope"] == "default"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT decision_policy FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert row == (None,)  # the deployment's policy answers it, as it did the first attempt
