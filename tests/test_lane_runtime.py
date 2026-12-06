@@ -381,6 +381,15 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 for _ in range(5):
                     await service.run_pass()
                     await w.turn()
+                # Each workflow ends a moment after its last record, in a pass a worker runs: W's
+                # last pass may have been left to the service killed above, and the engine hands
+                # it to this one only after its timeout. Wait while a worker runs.
+                for item in "ABCW":
+                    await until(
+                        lambda item=item: w.engine.recorded(workflow_id(WS, item)),  # type: ignore[misc]
+                        lambda recorded: recorded.status == "completed",
+                        f"the workflow of {item} ended",
+                    )
             finally:
                 await service.kill()
             ended = dict.fromkeys("ABW", "withdrawn")
@@ -428,15 +437,9 @@ def test_withdrawing_an_item_mid_build_deletes_its_job_and_per_job_secret_and_le
                 {"A": "withdrawn"},
             )
             # Withdrawing twice, or withdrawing a merged item, changes nothing: once the
-            # engine has closed the workflow (a moment after its last record) the request
-            # is refused; one sent in that moment is accepted and never read.
+            # engine has closed the workflow (above) the request is refused.
             before = {item: w.path(item) for item in "ABCD"}
             for item in "ABCW":
-                await until(
-                    lambda item=item: w.engine.recorded(workflow_id(WS, item)),  # type: ignore[misc]
-                    lambda recorded: recorded.status == "completed",
-                    f"the workflow of {item} ended",
-                )
                 again = ask(w, item)
                 assert (again.status, again.body["reason_code"]) == (409, "no_workflow")
             assert {item: w.path(item) for item in "ABCD"} == before
@@ -498,7 +501,7 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 await drive(
                     w,
                     service,
-                    lambda: w.states()["M"] == "withdrawn" and not left_in_cluster(w, "M")["job"],
+                    lambda: w.states()["M"] == "withdrawn" and left_in_cluster(w, "M") == GONE,
                     "M withdrawn and its Jobs deleted",
                 )
                 assert left_open(w, "M") == {
@@ -524,7 +527,14 @@ def test_withdrawing_an_item_whose_pull_request_is_merged_records_it_as_merged_w
                 assert w.states()["R"] == "decision"
                 w.fake.repos[REPO] = hidden
                 del w.cluster.refuse[("DELETE", "job")]
-                await drive(w, service, lambda: w.states()["R"] == "withdrawn", "R withdrawn")
+                # GitHub read, the record is made before the Jobs are deleted (as M's was):
+                # wait for both, not for the state alone.
+                await drive(
+                    w,
+                    service,
+                    lambda: w.states()["R"] == "withdrawn" and left_in_cluster(w, "R") == GONE,
+                    "R withdrawn and its Jobs deleted",
+                )
             finally:
                 await service.kill()
             assert left_open(w, "R") == {
