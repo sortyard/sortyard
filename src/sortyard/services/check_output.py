@@ -68,6 +68,7 @@ LOG = ENTRY - FRAME - NAME - CONCLUSION - TITLE - SUMMARY - FAILURE  # 3,000
 # reads are kept (the last `READS` runs here; every run in the database, migration 0016, when the
 # client has one), so a run seen again, by this kernel or a restarted one, is not read again.
 TESTS, STEPS, LINE, READS = 30, 5, 300, 64
+LINE_HEAD = 16_384  # bytes of a log line `Summaries` reads it by
 Read = dict[str, Any] | None  # a run's `failure`; none when its read failed
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ?")  # the timestamp Actions puts on each line
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -218,39 +219,36 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
 
 
 class Summaries:
-    """pytest's short test summaries in a log read as a stream, chunk by chunk: the lines of
-    each (its head and its `FAILED` entries, the first `TESTS` of them), so `failure` sees them
-    wherever they are in the log, not only in the tail `_log` keeps. A job's post-run steps (a
-    service container's log printed at cleanup, say) can push the summary out of that tail."""
+    """The failed tests of pytest's short test summaries in a log read as a stream, chunk by
+    chunk, by the rules of `failure`, so they are found wherever the summary is in the log, not
+    only in the tail `_log` keeps: a job's post-run steps (a service container's log printed at
+    cleanup, say) can push the summary out of that tail. Bounded: the first `LINE_HEAD` bytes of
+    the line being read and at most `TESTS` tests are held; a longer line is read by its head,
+    so its classification does not depend on where the chunks split it."""
 
     def __init__(self) -> None:
-        self._rest, self._in, self._tests = b"", False, 0
-        self._lines: list[str] = []
+        self._head, self._in = b"", False
+        self.tests: list[dict[str, str]] = []
 
     def feed(self, chunk: bytes) -> None:
-        *whole, self._rest = (self._rest + chunk).split(b"\n")
-        self._rest = self._rest[-KEEP:]  # one line with no end in sight: its tail is enough
-        for raw in whole:
-            self._line(raw.decode(errors="replace"))
+        *ended, rest = chunk.split(b"\n")
+        for part in ended:
+            self._line((self._head + part)[:LINE_HEAD])
+            self._head = b""
+        self._head = (self._head + rest)[:LINE_HEAD]
 
-    def text(self) -> str:
-        """The summaries' lines, each summary ended by a blank line; the unended last line too."""
-        if self._rest:
-            self._line(self._rest.decode(errors="replace"))
-            self._rest = b""
-        return "\n".join(self._lines)
+    def close(self) -> list[dict[str, str]]:
+        """The tests, once the last line (with no newline) is read too."""
+        if self._head:
+            self._line(self._head)
+            self._head = b""
+        return self.tests
 
-    def _line(self, raw: str) -> None:
-        line = clean(STAMP.sub("", clean(raw)))
-        head = bool(SUMMARY_HEAD.match(line))
-        was, self._in = self._in, head or (self._in and bool(SUMMARY_ENTRY.match(line)))
-        if (was and not self._in) or (head and was):
-            self._lines.append("")  # the summary ended: what follows is not its tests
-        if head:
-            self._lines.append(line)
-        elif self._in and FAILED_TEST.match(line) and self._tests < TESTS:
-            self._tests += 1
-            self._lines.append(line[: LINE * 4])
+    def _line(self, raw: bytes) -> None:
+        line = clean(STAMP.sub("", clean(raw.decode(errors="replace"))))
+        self._in = bool(SUMMARY_HEAD.match(line)) or (self._in and bool(SUMMARY_ENTRY.match(line)))
+        if self._in and len(self.tests) < TESTS and (found := FAILED_TEST.match(line)):
+            self.tests.append({"test": found[1][:LINE], "error": (found[2] or "")[:LINE]})
 
 
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
@@ -379,8 +377,8 @@ class CheckOutput(HttpGitHub):
                 said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
                 steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
                 named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
-                whole, summaries = self._log(logs, repository, job, deadline)
-                done = (self._tail(whole), failure(summaries, named))
+                whole, tests = self._log(logs, repository, job, deadline)
+                done = (self._tail(whole), {**failure("", named), "failed_tests": tests})
             except FAILED as error:
                 done = (why(error), None)
             self._keep(repository, job, done)
@@ -548,10 +546,12 @@ class CheckOutput(HttpGitHub):
         cut = cut or len(lines) > LINES
         return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
-    def _log(self, token: Token, repository: str, job: int, deadline: float) -> tuple[str, str]:
+    def _log(
+        self, token: Token, repository: str, job: int, deadline: float
+    ) -> tuple[str, list[dict[str, str]]]:
         """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut), and
-        pytest's summaries read from the whole stream (`Summaries`): the API redirects to the
-        download URL, which gets no credential."""
+        the failed tests of pytest's summaries read from the whole stream (`Summaries`): the API
+        redirects to the download URL, which gets no credential."""
         path = f"/repos/{repository}/actions/jobs/{job}/logs"
         where, redirected = self._get(path, token, deadline, REPLY, redirect=True)
         if redirected != -1:
@@ -561,4 +561,4 @@ class CheckOutput(HttpGitHub):
             where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
         )
         kept = (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
-        return kept, summaries.text()
+        return kept, summaries.close()
