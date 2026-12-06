@@ -59,3 +59,21 @@ stays a literal "not recorded" field: the kernel records no cost.
 Land CV-01 and CV-02 as catalog items (schema, cases, Python validator, console component and
 their tests). Then replace the `stays` Table in `item.json` with the Timeline and write the two
 acceptance tests.
+
+## Review findings on 4f08b79 (2026-12-06)
+
+- **missing-stay-timeline, missing-ledger-events:** blocked on CV-01. Each needs a Timeline that
+  binds to `/runs/items`, with a row template that reaches into each stay's nested `detail` (PR,
+  checks, verdict, findings). It also needs a per-stay nested list for `getItemTimeline` events.
+  That means catalog work in the schema, the Python validator, `components.tsx` and their tests.
+  A saved view holds no code, so `item.json` cannot ship either finding on its own.
+- **missing-dependency-links:** blocked on CV-02. `Route`/`RowRoute` still allow only `/overview` and
+  `/settings`, and `blocked_by`/`blocks` are lists of strings, which no list component renders
+  as links.
+- **missing-rendering-test:** `console/src/views/item.test.tsx` checks the Timeline that CV-01
+  adds. Written before CV-01, it would only test the stand-in Table.
+- **missing-committed-bundle:** not caused by this change. SY-DEC-030 (2026-12-03) superseded the
+  spec's "commit the rebuilt bundle and MANIFEST.json" (SY-DEC-023). `src/sortyard/console/static/`
+  is gitignored, and CI and the Dockerfile build the bundle. Committing it would break that
+  convention and bring back the cross-PR conflicts SY-DEC-030 removed. The spec should drop that
+  clause, so no bundle is committed here.
