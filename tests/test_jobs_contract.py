@@ -266,6 +266,21 @@ def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_c
         assert cluster.names("job") == left and cluster.violations == []
 
 
+def test_the_earlier_dispatches_are_listed_with_how_each_ended_from_its_own_conditions() -> None:
+    """One listing names each earlier Job and, from its conditions, how it ended: a failed
+    Job's reason, a running Job none."""
+    with cluster_with_lane_secrets() as cluster:
+        jobs = client(cluster)
+        for name in ("sy-one-1", "sy-one-2", "sy-one-3"):
+            jobs.launch(job(name), brief="{}", token=mint, stamp="100")
+        cluster.fail("sy-one-1", "BackoffLimitExceeded")
+        listed = dict(jobs.earlier_listed("one", 3))
+        assert sorted(listed) == ["sy-one-1", "sy-one-2"] == sorted(jobs.earlier("one", 3))
+        assert listed["sy-one-1"] == JobStatus(FAILED, reason="BackoffLimitExceeded")
+        assert listed["sy-one-2"] is None
+        assert cluster.violations == []
+
+
 def test_a_per_job_secret_is_owned_by_its_job_so_the_cluster_deletes_one_left_behind() -> None:
     """A per-job Secret names its Job as its owner, so one whose delete failed once its Job
     was gone goes with the Job by the cluster's garbage collector: no Secret need be listed

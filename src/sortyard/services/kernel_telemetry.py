@@ -25,9 +25,11 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       launch that created the Job and then failed counts when its retry completes it;
   sortyard_job_outcomes_total{project,lane,stage,outcome,reason}
       each worker Job seen to end, once: `succeeded` or `failed`, with the reason the cluster
-      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A Job is read as the kernel
-      deletes it, so one that ended unobserved (its stay timed out first) is counted too
-      (the delete waits at most `READ_SECONDS` for that read, and never for one that fails);
+      gave (`DeadlineExceeded`, `BackoffLimitExceeded`, ...). A dispatch's or an item's
+      cleanup counts each Job its listing shows ended from that listing's own conditions,
+      before deleting it, and every Job is read as the kernel deletes it, so one that ended
+      unobserved (its stay timed out first) is counted too (the delete waits at most
+      `READ_SECONDS` for that read, and never for one that fails);
       and every Job launched and not yet seen to end is read again at most every
       `SWEEP_SECONDS`, on a thread of its own started after an owner call or a look (which
       never waits on it), so one the cluster removes itself (`ttlSecondsAfterFinished`) before
@@ -862,8 +864,23 @@ class _CountedJobs:
         self._delete_read([name], secrets=False)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
-        # The Jobs deleted are exactly the Jobs read: listed once, each read, then each deleted.
-        self._delete_read(self._inner.earlier(item, dispatch))
+        """The Jobs deleted are exactly the Jobs listed, each read, then each deleted. A Job the
+        listing itself shows ended (its stay timed out before any look saw it) is counted from
+        the listing's conditions, outcome and reason, before any read or delete: no read cut at
+        its deadline, nor one with no reader, nor one that fails, leaves its end uncounted. (Its
+        labels are read only after the calling step returns, as for every Job seen to end.)"""
+        listed = getattr(self._inner, "earlier_listed", None)
+        if listed is None:  # a jobs port that lists names only: each Job counted by its read
+            self._delete_read(self._inner.earlier(item, dispatch))
+            return
+        jobs: list[tuple[str, JobStatus | None]] = listed(item, dispatch)
+        for name, status in jobs:
+            if status is not None:
+                try:
+                    self._telemetry.seen_ended(name, status)
+                except Exception:  # telemetry never fails the cleanup it watches
+                    log.exception("telemetry of the Job %s", name)
+        self._delete_read([name for name, _ in jobs])
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

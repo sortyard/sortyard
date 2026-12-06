@@ -262,12 +262,19 @@ class KubeJobs:
             self.delete(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
-        names = []
+        return [name for name, _ in self.earlier_listed(item, dispatch)]
+
+    def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, JobStatus | None]]:
+        """The Jobs `delete_earlier` deletes, each with how it ended as the listing's own
+        conditions say (None while it runs): one listing, no further read."""
+        listed: list[tuple[str, JobStatus | None]] = []
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
             number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                names.append(str(job["metadata"]["name"]))
-        return names
+                phase, reason = job_phase(job)
+                ended = None if phase == RUNNING else JobStatus(phase, reason=reason)
+                listed.append((str(job["metadata"]["name"]), ended))
+        return listed
 
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)

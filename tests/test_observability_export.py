@@ -758,6 +758,58 @@ def test_a_job_whose_end_cannot_be_read_is_deleted_all_the_same() -> None:
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 0
 
 
+def test_a_job_its_cleanup_lists_as_failed_is_counted_with_its_reason_though_no_read_is_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stay timed out before any look saw the Job fail; the next dispatch's cleanup lists
+    it failed. Its every read fails, or no reader can start: its failure and the cluster's
+    reason are counted all the same, from the listing, once, and the Job goes."""
+    from sortyard.services import kernel_telemetry
+
+    label = item_label("ws-a", "ITEM-9")
+    failed, running = f"sy-{label}-3", f"sy-{label}-4"
+
+    class ListsOnly(FakeJobs):
+        """The cluster lists the item's Jobs, with their conditions, but answers no read."""
+
+        def earlier_listed(self, item: str, dispatch: int) -> list[tuple[str, Any]]:
+            names = self.earlier(item, dispatch)
+            return [(n, None if self.jobs[n].phase == RUNNING else self.jobs[n]) for n in names]
+
+        def status(self, name: str) -> JobStatus | None:
+            raise JobsError("GET pods answered 503")
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            raise JobsError("GET job answered 503")
+
+    for readers in (True, False):
+        telemetry, ledger, jobs = KernelTelemetry(), FakeLedger(), ListsOnly()
+        connect: Any = ledger
+        counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+        ledger.stages[3] = "building"
+        jobs.jobs[failed] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+        jobs.jobs[running] = JobStatus(RUNNING)
+        if not readers:  # every reader slot of the process taken
+            monkeypatch.setattr(kernel_telemetry, "_READER_SLOTS", threading.BoundedSemaphore(1))
+            kernel_telemetry._READER_SLOTS.acquire()
+
+        def launcher(stay: Any, counted: Any = counted) -> None:
+            counted.delete_earlier(label, stay["dispatch"])
+
+        owner = telemetry._owner("worker-launcher", launcher, connect)
+        owner({"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5})
+        assert telemetry.settled(5)
+        assert not jobs.jobs and {failed, running} <= set(jobs.secrets_deleted)
+        assert (
+            telemetry.job_outcomes.value(
+                **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
+            )
+            == 1
+        )
+        assert telemetry.job_outcomes.value(outcome="succeeded") == 0
+        monkeypatch.undo()
+
+
 def test_a_stalled_read_holds_no_job_of_a_cleanup_past_its_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
