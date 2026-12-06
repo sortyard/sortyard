@@ -454,6 +454,7 @@ class FakeJobs:
         self.jobs: dict[str, JobStatus] = {}
         self.refuse_secret = False
         self.secrets_deleted: list[str] = []
+        self.secrets: set[str] = set()
 
     def launch(self, job: Any, *, brief: Any, token: Any, stamp: str) -> bool:
         name = job["metadata"]["name"]
@@ -461,7 +462,11 @@ class FakeJobs:
         self.jobs.setdefault(name, JobStatus(RUNNING))
         if self.refuse_secret:
             raise JobsError("POST secrets answered 422")
+        self.secrets.add(name)
         return created
+
+    def secret_minted(self, name: str) -> str | None:
+        return "" if name in self.secrets else None
 
     def status(self, name: str) -> JobStatus | None:
         return self.jobs.get(name)
@@ -483,6 +488,7 @@ class FakeJobs:
 
     def delete_secret(self, name: str) -> None:
         self.secrets_deleted.append(name)
+        self.secrets.discard(name)
 
 
 def _transition(sequence: int, at: datetime, **more: Any) -> dict[str, Any]:
@@ -1278,3 +1284,36 @@ def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> 
     assert done.wait(5)
     assert telemetry.settled(5)
     assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 2
+
+
+def test_a_secret_a_launch_retry_recreates_during_a_cleanup_goes_before_its_job() -> None:
+    """A cleanup deletes the Secrets first and then waits on its reads while the Jobs stand: a
+    launch's retry in that time recreates a missing Secret, and it is deleted before its Job."""
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    first, second = (f"sy-{label}-{n}" for n in (3, 4))
+    calls: list[tuple[str, str]] = []
+
+    class Retried(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            if name == first:  # a launch's retry, while the cleanup reads
+                self.launch({"metadata": {"name": first}}, brief={}, token=str, stamp="")
+            return super().status(name)
+
+        def delete_secret(self, name: str) -> None:
+            calls.append(("secret", name))
+            super().delete_secret(name)
+
+        def delete_job(self, name: str) -> None:
+            calls.append(("job", name))
+            super().delete_job(name)
+
+    jobs = Retried()
+    for name in (first, second):
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+    assert not jobs.jobs and not jobs.secrets
+    assert calls.count(("secret", first)) == 2  # once first, once more as it was put back
+    assert calls.count(("secret", second)) == 1  # it stayed gone: not deleted twice
+    assert calls.index(("secret", first), 2) < calls.index(("job", first))
