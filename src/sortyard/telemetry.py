@@ -10,8 +10,9 @@ standard library alone:
 - **traces** over OTLP/HTTP (JSON encoding) to `OTEL_EXPORTER_OTLP_ENDPOINT` (or
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full URL), the OpenTelemetry Collector's own
   receiver, when one is set. Spans wait in a bounded outbox and are sent by one background
-  thread; a span that finds the outbox full, or a batch the collector refuses, is dropped and
-  counted (`sortyard_telemetry_spans_dropped_total`). Nothing waits on the collector, and no
+  thread; a span that finds the outbox full, a batch the collector refuses, or the spans its
+  reply's partial success reports rejected, are dropped and counted
+  (`sortyard_telemetry_spans_dropped_total`). Nothing waits on the collector, and no
   redirect is followed: the configured headers go to the endpoint and nowhere else.
 
 The ledger stays the record: these are projections of what the services already record, and
@@ -109,6 +110,15 @@ class Histogram:
             counts, total = self._values.setdefault(key, ([0] * len(self.buckets), [0.0]))
             counts[at] += 1
             total[0] += value
+
+    def unobserve(self, value: float, **labels: str) -> None:
+        """Take back one `observe(value, **labels)` (of a count whose claim did not commit)."""
+        key = tuple(str(labels[name]) for name in self.labels)
+        at = next(i for i, bound in enumerate(self.buckets) if value <= bound)
+        with self._lock:
+            if (found := self._values.get(key)) is not None and found[0][at] > 0:
+                found[0][at] -= 1
+                found[1][0] -= value
 
     def count(self, **labels: str) -> int:
         with self._lock:
@@ -351,6 +361,15 @@ class Tracer:
                 self.dropped.inc(service=self.service, why="outbox_full")
             self.outbox.append(record)
 
+    def withdraw(self, trace: str, span: str) -> None:
+        """Take back a span still waiting in the outbox (of a count whose claim did not
+        commit); one already sent stays sent."""
+        with self._lock:
+            for record in self.outbox:
+                if record["traceId"] == trace and record["spanId"] == span:
+                    self.outbox.remove(record)
+                    return
+
     def spans(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self.outbox)
@@ -386,14 +405,27 @@ class Tracer:
                 log.warning("trace export to %s failed: %s", self.endpoint, error)
                 self.dropped.inc(len(batch), service=self.service, why="export_failed")
                 return
-            # Answered 2xx: the collector took the batch, whatever its reply's body does then
-            # (cut short, say: http.client.IncompleteRead), and the exporter goes on.
-            self.exported.inc(len(batch), service=self.service)
+            # Answered 2xx: the collector took the batch, but for the spans its reply's
+            # partial success says it rejected (OTLP `partialSuccess.rejectedSpans`), counted
+            # dropped. A reply cut short or unreadable (http.client.IncompleteRead, say) reports
+            # no rejection, and the exporter goes on.
+            body = b""
             try:
                 with reply:
-                    reply.read(REPLY_BYTES)
+                    body = reply.read(REPLY_BYTES)
             except Exception as error:
                 log.debug("trace export reply from %s unread: %s", self.endpoint, error)
+            rejected = min(len(batch), _rejected(body))
+            if rejected:
+                log.warning(
+                    "trace export to %s: %d spans rejected: %s",
+                    self.endpoint,
+                    rejected,
+                    _rejection_message(body),
+                )
+                self.dropped.inc(rejected, service=self.service, why="rejected")
+            if len(batch) > rejected:
+                self.exported.inc(len(batch) - rejected, service=self.service)
 
     def _run(self, interval: float) -> None:
         event = threading.Event()
@@ -402,6 +434,28 @@ class Tracer:
                 self.flush()
             except Exception:  # the exporter outlives any one batch
                 log.exception("trace export")
+
+
+def _partial_success(body: bytes) -> Mapping[str, Any]:
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        return {}
+    partial = reply.get("partialSuccess") if isinstance(reply, dict) else None
+    return partial if isinstance(partial, dict) else {}
+
+
+def _rejected(body: bytes) -> int:
+    """The spans an OTLP reply's partial success reports rejected (an int64, which the JSON
+    encoding may give as a string); 0 when it reports none or cannot be read."""
+    try:
+        return max(0, int(_partial_success(body).get("rejectedSpans") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _rejection_message(body: bytes) -> str:
+    return str(_partial_success(body).get("errorMessage") or "")[:200]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

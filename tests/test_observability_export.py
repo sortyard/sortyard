@@ -1348,3 +1348,107 @@ def test_a_reply_cut_short_after_a_2xx_counts_the_batch_and_keeps_the_exporter()
     finally:
         collector.shutdown()
         collector.server_close()
+
+
+def test_a_transition_is_counted_before_its_claim_commits_and_a_failed_commit_takes_it_back() -> (
+    None
+):
+    """The count and the span come before the claim commits (a kernel stopped first leaves it
+    unclaimed for the next attempt); a commit that fails takes both back, and the retry counts
+    the transition once."""
+    telemetry = KernelTelemetry()
+
+    at_commit: list[tuple[float, int]] = []
+
+    class Committing(FakeLedger):
+        fail = True
+
+        def __enter__(self) -> FakeLedger:
+            self.before = dict(self.counted)
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            at_commit.append((telemetry.transitions.value(), len(telemetry.tracer.spans())))
+            if self.counted != self.before and self.fail:
+                self.fail = False
+                self.counted = self.before  # rolled back
+                raise RuntimeError("connection lost at commit")
+
+    ledger = Committing()
+    connect: Any = ledger
+    start = datetime(2026, 12, 5, tzinfo=UTC)
+    ledger.runs[("ITEM-9", 4)] = start
+    ledger.runs[("ITEM-9", 5)] = start + timedelta(seconds=90)
+    record = telemetry._record(lambda t: None, connect)
+    record(_transition(5, start + timedelta(seconds=90)))
+    assert at_commit[-1] == (1, 1)  # counted, its span queued, before the commit
+    assert ledger.counted == {}
+    assert telemetry.transitions.value() == 0  # the failed commit took it back
+    assert telemetry.time_in_state.count() == 0 and telemetry.tracer.spans() == []
+    record(_transition(5, start + timedelta(seconds=90)))  # the retry
+    assert ledger.counted == {"ITEM-9": 5}
+    assert telemetry.transitions.value(project="proj-a", lane="walwarden") == 1
+    assert telemetry.time_in_state.count() == 1 and len(telemetry.tracer.spans()) == 1
+
+
+def test_a_count_claimed_when_the_backlog_is_full_is_counted_with_the_labels_known() -> None:
+    """A dispatch and a Job end claimed while the labelling backlog is full are counted at
+    once, with the labels already kept and no database read: never dropped."""
+    import queue
+
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    telemetry.where(connect, "ws", "ITEM-9")  # kept
+    held = threading.Event()
+    telemetry._labeller = threading.Thread(target=held.wait, daemon=True)
+    telemetry._labeller.start()
+    telemetry._backlog = queue.Queue(maxsize=1)
+    telemetry._backlog.put_nowait(lambda *a, **k: None)  # full
+    try:
+        stay = {"tenant": "ws", "item": "ITEM-9", "state": "building", "_connect": connect}
+        name = f"sy-{item_label('ws', 'ITEM-9')}-3"
+        telemetry._claim(telemetry._stages, name, "building")
+        telemetry.ended(name, JobStatus(FAILED, reason="DeadlineExceeded"), stay)
+        assert (
+            telemetry.job_outcomes.value(
+                project="proj-a",
+                lane="walwarden",
+                stage="building",
+                outcome="failed",
+                reason="DeadlineExceeded",
+            )
+            == 1
+        )
+    finally:
+        held.set()
+
+
+def test_spans_an_otlp_partial_success_rejects_are_counted_dropped() -> None:
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = b'{"partialSuccess":{"rejectedSpans":"1","errorMessage":"too old"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{collector.server_address[1]}"
+        tracer = Tracer("sortyard-kernel", Registry(), base)
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        for n in range(2):
+            span = f"{n:016x}"
+            tracer.span("x", trace="a" * 32, span=span, start=start, end=start, attributes={})
+        tracer.flush()
+        assert tracer.exported.value() == 1
+        assert tracer.dropped.value(why="rejected") == 1
+    finally:
+        collector.shutdown()
+        collector.server_close()

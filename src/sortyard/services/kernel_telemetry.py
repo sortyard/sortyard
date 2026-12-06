@@ -10,8 +10,9 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       every recorded transition, counted once: counted when the ledger holds it (its run row),
       whether or not the record step then failed (a withdrawal's Job cleanup), and claimed in
       the database (`sortyard.transition_counted`) in the transaction that reads that row, so
-      a retried or overlapping step, in this process or a restarted one, counts nothing more
-      (one whose process stops between the claim and the count is not counted). Its labels,
+      a retried or overlapping step, in this process or a restarted one, counts nothing more.
+      It is counted (and its span queued) before that claim commits, so a process that stops
+      first leaves it unclaimed for the next attempt, and a failed commit takes it back. Its labels,
       its time in state and its span are the committed run row's (and the row before it),
       never the attempt's payload: of overlapping attempts at one sequence, the one counted is
       the one the ledger holds, whichever attempt claimed it;
@@ -39,6 +40,8 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
 
 An owner call's or a look's counts (its own, its dispatches, the Jobs it saw end) are labelled
 on a thread of their own after it returns: the call never waits on a label's database read.
+When that thread's backlog is full, a count is counted at once with the labels already known
+(`unknown` for any not), never dropped: every dispatch and Job end claimed is counted.
 
 These counts are the process's own (as every Prometheus counter is): a step another process
 ran before this one started is counted by that one, and a transition claimed by it is not
@@ -78,7 +81,7 @@ UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
-_BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
+_BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
 _LANDED = (
@@ -185,6 +188,12 @@ class KernelTelemetry:
         with connect() as conn:
             return self._where_in(conn, tenant, item)
 
+    def _where_of(self, connect: Callable[[], Conn], tenant: str, item: str, read: bool) -> Where:
+        """`where`, or with `read` false only what is kept (no database read)."""
+        if read:
+            return self.where(connect, tenant, item)
+        return self._known(tenant, item) or Where(UNKNOWN, UNKNOWN)
+
     def _known(self, tenant: str, item: str) -> Where | None:
         key = (tenant, item)
         with self._lock:
@@ -238,20 +247,22 @@ class KernelTelemetry:
                 _STAY.reset(token)
                 ended, answered = self._claim_ended(held), result
 
-                def count() -> None:
-                    self._ended_after(held, ended)
-                    self._count_call(name, stay, answered, connect)
+                def count(read: bool = True) -> None:
+                    self._ended_after(held, ended, read)
+                    self._count_call(name, stay, answered, connect, read)
 
                 self._later(count)
                 self._sweep_beside()
 
         return wrapped
 
-    def _later(self, work: Callable[[], None]) -> None:
-        """Run `work` (a count and the database reads of its labels) on the labelling thread:
+    def _later(self, work: Callable[..., None]) -> None:
+        """Run `work()` (a count and the database reads of its labels) on the labelling thread:
         a call or look never waits on a label read, so a stalled lookup never holds the next
-        look (one that deletes an ended Job's per-job Secret). When the backlog is full the
-        count is dropped rather than waited for."""
+        look (one that deletes an ended Job's per-job Secret). When the backlog is full, the
+        count (claimed already, so never counted again) is counted at once with the labels
+        already known and no database read, `work(read=False)`: a label is lost (`unknown`),
+        never the count, and nothing waits."""
         with self._lock:
             if self._labeller is None or not self._labeller.is_alive():
                 self._labeller = threading.Thread(
@@ -261,7 +272,11 @@ class KernelTelemetry:
         try:
             self._backlog.put_nowait(work)
         except queue.Full:
-            log.warning("telemetry backlog full: a count was dropped")
+            log.warning("telemetry backlog full: a count was labelled from what is known")
+            try:
+                work(read=False)
+            except Exception:  # telemetry never fails what it watches
+                log.exception("telemetry labels")
 
     def _label(self) -> None:
         while True:
@@ -280,10 +295,15 @@ class KernelTelemetry:
             return done.wait_for(lambda: self._backlog.unfinished_tasks == 0, timeout)
 
     def _count_call(
-        self, name: str, stay: Payload, result: str, connect: Callable[[], Conn]
+        self,
+        name: str,
+        stay: Payload,
+        result: str,
+        connect: Callable[[], Conn],
+        read: bool = True,
     ) -> None:
         try:
-            where = self.where(connect, str(stay["tenant"]), str(stay["item"]))
+            where = self._where_of(connect, str(stay["tenant"]), str(stay["item"]), read)
         except Exception:  # telemetry never fails the call it watches
             where = Where(UNKNOWN, UNKNOWN)
         self.owner_calls.inc(
@@ -306,61 +326,81 @@ class KernelTelemetry:
                 _STAY.reset(token)
                 ended = self._claim_ended(held)
                 # Labelled on the labelling thread: no later step waits on these reads.
-                self._later(lambda: self._ended_after(held, ended))
+                self._later(lambda read=True: self._ended_after(held, ended, read))
                 self._recorded_once(transition, connect)
 
         return wrapped
 
     def _recorded_once(self, transition: Payload, connect: Callable[[], Conn]) -> None:
         """Count the transition when the ledger holds it, as the ledger holds it, once: the run
-        row is read and the transition claimed in one transaction, and counted after it commits.
+        row is read, the transition claimed and counted in one transaction, before it commits.
         A row lock serializes overlapping claims, so of attempts at one sequence (retried,
-        overlapping, or in a restarted kernel) exactly one finds it unclaimed."""
+        overlapping, or in a restarted kernel) exactly one finds it unclaimed. A process that
+        stops before the commit leaves it unclaimed (its counts and span gone with it), so the
+        next attempt counts it; a commit that fails takes back what was counted."""
         tenant, item = str(transition["tenant"]), str(transition["item"])
         sequence = int(transition["sequence"])
+        undo: list[Callable[[], None]] = []
         try:
             with connect() as conn:
                 landed = conn.execute(_LANDED, (tenant, item, sequence)).fetchone()
                 if landed is None:
                     return  # not recorded: the step failed first, and its retry counts it
                 # Its labels before its claim, in the claim's transaction: a failed label read
-                # rolls the claim back (its retry counts it), and nothing read after the commit
-                # can drop a count already claimed.
+                # rolls the claim back (its retry counts it).
                 where = self._where_in(conn, tenant, item)
                 claimed = conn.execute(_CLAIM, (tenant, item, sequence)).fetchone()
-            if claimed is None:
-                return  # counted already
-            state, left, cause, entered, since = landed
-            row = {"state": state, "from_state": left, "cause": cause}
-            # The attempt's own facts (its outcome, its default) only when it is the one held.
-            ours = all(transition.get(key) == value for key, value in row.items())
-            stored = {**(transition if ours else {}), "tenant": tenant, "item": item}
-            stored |= {"sequence": sequence, **row, "entered_at": entered}
-            self._transition(stored, since, where)
+                if claimed is None:
+                    return  # counted already
+                state, left, cause, entered, since = landed
+                row = {"state": state, "from_state": left, "cause": cause}
+                # The attempt's own facts (its outcome, its default) only when it is the one held.
+                ours = all(transition.get(key) == value for key, value in row.items())
+                stored = {**(transition if ours else {}), "tenant": tenant, "item": item}
+                stored |= {"sequence": sequence, **row, "entered_at": entered}
+                # Counted and its span queued before the claim commits: no claim outlives a
+                # count it was never published as.
+                self._transition(stored, since, where, undo)
         except Exception:  # telemetry never fails the step it watches
+            for take_back in reversed(undo):
+                take_back()
             log.exception("telemetry of %s %s", tenant, item)
 
-    def _transition(self, transition: Payload, since: datetime | None, where: Where) -> None:
+    def _transition(
+        self,
+        transition: Payload,
+        since: datetime | None,
+        where: Where,
+        undo: list[Callable[[], None]],
+    ) -> None:
+        """Count the transition, its time in state and its span, each with its take-back added
+        to `undo` once done."""
         left, cause = transition.get("from_state"), str(transition["cause"])
-        self.transitions.inc(
-            project=where.project,
-            lane=where.lane,
-            from_state=str(left or ""),
-            state=str(transition["state"]),
-            cause=cause,
-        )
+        labels: dict[str, Any] = {
+            "project": where.project,
+            "lane": where.lane,
+            "from_state": str(left or ""),
+            "state": str(transition["state"]),
+            "cause": cause,
+        }
+        self.transitions.inc(**labels)
+        undo.append(lambda: self.transitions.inc(-1.0, **labels))
         if left is None or since is None:
             return
         entered = transition["entered_at"]
         if not isinstance(entered, datetime):
             entered = datetime.fromisoformat(str(entered))
         seconds = max(0.0, (entered - since).total_seconds())
-        self.time_in_state.observe(seconds, project=where.project, lane=where.lane, state=left)
+        stayed = {"project": where.project, "lane": where.lane, "state": left}
+        self.time_in_state.observe(seconds, **stayed)
+        undo.append(lambda: self.time_in_state.unobserve(seconds, **stayed))
         tenant, item, sequence = transition["tenant"], transition["item"], transition["sequence"]
+        trace = trace_id(str(tenant), str(item))
+        span = span_id(str(tenant), str(item), str(int(sequence) - 1))
         self.tracer.span(
             f"stay {left}",
-            trace=trace_id(str(tenant), str(item)),
-            span=span_id(str(tenant), str(item), str(int(sequence) - 1)),
+            trace=trace,
+            span=span,
             start=since,
             end=entered,
             attributes={
@@ -376,6 +416,7 @@ class KernelTelemetry:
             },
             error=cause in ("limit", "default"),
         )
+        undo.append(lambda: self.tracer.withdraw(trace, span))
 
     def jobs(self, jobs: JobsPort) -> JobsPort:
         self._counted_jobs = _CountedJobs(jobs, self)
@@ -441,14 +482,15 @@ class KernelTelemetry:
         finally:
             self._sweeping.release()
 
-    def _job_labels(self, name: str, stay: Payload | None) -> tuple[Where, str]:
+    def _job_labels(self, name: str, stay: Payload | None, read: bool = True) -> tuple[Where, str]:
         """The project, lane and stage of the Job `name`: of the item whose stay or record step
-        is running (`stay`), and the state of the stay that dispatched it."""
+        is running (`stay`), and the state of the stay that dispatched it; with `read` false,
+        only what is kept (no database read)."""
         if stay is None:
             return Where(UNKNOWN, UNKNOWN), UNKNOWN
         connect, tenant, item = stay["_connect"], str(stay["tenant"]), str(stay["item"])
         try:
-            where = self.where(connect, tenant, item)
+            where = self._where_of(connect, tenant, item, read)
         except Exception:
             where = Where(UNKNOWN, UNKNOWN)
         with self._lock:
@@ -456,7 +498,7 @@ class KernelTelemetry:
         if stage is not None:
             return where, stage
         named = _JOB_NAME.fullmatch(name)
-        if named is not None and named.group(1) == item_label(tenant, item):
+        if read and named is not None and named.group(1) == item_label(tenant, item):
             try:
                 with connect() as conn:
                     row = conn.execute(_STAGE, (tenant, item, int(named.group(2)))).fetchone()
@@ -477,8 +519,8 @@ class KernelTelemetry:
         self._claim(self._open, name, {k: v for k, v in stay.items() if k != "_ended"})
         self._tick_beside()
 
-        def count() -> None:
-            where, _ = self._job_labels(name, stay)
+        def count(read: bool = True) -> None:
+            where, _ = self._job_labels(name, stay, read)
             self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
 
         self._later(count)  # its labels never hold the call that launched it
@@ -510,10 +552,12 @@ class KernelTelemetry:
         """The Jobs the call saw end, each claimed now (no label read): the ones to count."""
         return [(n, s) for n, s in held["_ended"] if self._ended_claim(n)]
 
-    def _ended_after(self, held: Payload, ended: list[tuple[str, JobStatus]]) -> None:
+    def _ended_after(
+        self, held: Payload, ended: list[tuple[str, JobStatus]], read: bool = True
+    ) -> None:
         for name, status in ended:
             try:
-                self._count_ended(name, status, held)
+                self._count_ended(name, status, held, read)
             except Exception:  # telemetry never fails the call it watches
                 log.exception("telemetry of the Job %s", name)
 
@@ -528,10 +572,12 @@ class KernelTelemetry:
         thread does next (a Secret's delete, say)."""
         if self._ended_claim(name):
             held = stay if stay is not None else _STAY.get()
-            self._later(lambda: self._count_ended(name, status, held))
+            self._later(lambda read=True: self._count_ended(name, status, held, read))
 
-    def _count_ended(self, name: str, status: JobStatus, stay: Payload | None) -> None:
-        where, stage = self._job_labels(name, stay)
+    def _count_ended(
+        self, name: str, status: JobStatus, stay: Payload | None, read: bool = True
+    ) -> None:
+        where, stage = self._job_labels(name, stay, read)
         self.job_outcomes.inc(
             project=where.project,
             lane=where.lane,
