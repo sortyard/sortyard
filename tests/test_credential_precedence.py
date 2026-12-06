@@ -153,9 +153,7 @@ def test_the_stage_pin_beats_the_item_pin_and_they_are_never_merged() -> None:
     got = run(stage_setting=pin("byos/claude/gone"), item_setting=pin(TEAM_SUB.id))
     assert (got.step, got.reason, got.credential) == ("stage_pin", "pin_missing", None)
     # A kind set on the stage, with the pin on the item: the pin still decides.
-    got = run(
-        stage_setting=Setting(credential_kind="key"), item_setting=pin(TEAM_SUB.id)
-    )
+    got = run(stage_setting=Setting(credential_kind="key"), item_setting=pin(TEAM_SUB.id))
     assert (got.step, got.credential) == ("item_pin", TEAM_SUB)
 
 
@@ -186,7 +184,7 @@ def test_an_unusable_pin_stops_the_stage_with_its_reason(
         cred("byos/claude/revoked", revoked=True),
         cred("byos/claude/expired", expires=NOW - dt.timedelta(seconds=1)),
     ]
-    setting = {f"{where}_setting": pin(cid)}
+    setting: dict[str, Any] = {f"{where}_setting": pin(cid)}
     got = run(credentials=[*EVERY, *extra], **kw, **setting)
     # Usable personal and workspace credentials are there, and are not used.
     assert (got.step, got.reason, got.credential, got.starts) == (
@@ -223,8 +221,9 @@ def test_no_fall_through_to_another_principals_credential_or_workspace() -> None
 
 
 def test_a_principal_who_may_not_start_a_stage_resolves_to_none() -> None:
-    for kw in ({"role": "viewer"}, {"identity": NARROWED}):
-        got = run(**kw)  # type: ignore[arg-type]
+    cases: list[dict[str, Any]] = [{"role": "viewer"}, {"identity": NARROWED}]
+    for kw in cases:
+        got = run(**kw)
         assert (got.step, got.reason, got.credential) == ("none", "not_permitted", None)
     # An identity that holds stage.start uses its principal's personal credential.
     twin = ActingIdentity("twin", WS, ALICE, "twin", "twin", frozenset({p.START_STAGE}))
@@ -264,9 +263,8 @@ def test_credential_kind_selects_within_each_scope() -> None:
     assert run(credentials=[TEAM_KEY, TEAM_SUB]).credential == TEAM_SUB
     assert run(credentials=[TEAM_KEY]).credential == TEAM_KEY
     # subscription only: no personal subscription, so the workspace's; none at all, so none.
-    assert run(stage_setting=kind("subscription"), credentials=[ALICE_KEY, TEAM_SUB]).credential == (
-        TEAM_SUB
-    )
+    only = kind("subscription")
+    assert run(stage_setting=only, credentials=[ALICE_KEY, TEAM_SUB]).credential == TEAM_SUB
     got = run(stage_setting=kind("subscription"), credentials=[ALICE_KEY, TEAM_KEY])
     assert (got.reason, got.detail) == ("no_credential", "no subscription credential for claude")
     # A pin overrides the kind entirely.
@@ -390,7 +388,12 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             )
             assert (made.id, made.scope, added) == (f"byos/claude/{name}", "workspace", True)
             again, added = cp.set_credential(
-                conn, actor, None, scope="workspace", provider="claude", kind="subscription",
+                conn,
+                actor,
+                None,
+                scope="workspace",
+                provider="claude",
+                kind="subscription",
                 name=name,
             )
             assert (again.id, added) == (made.id, False)  # rotated
@@ -398,8 +401,13 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
         else:
             with refused("role"):
                 cp.set_credential(
-                    conn, actor, None, scope="workspace", provider="claude",
-                    kind="subscription", name=name,
+                    conn,
+                    actor,
+                    None,
+                    scope="workspace",
+                    provider="claude",
+                    kind="subscription",
+                    name=name,
                 )
     assert secrets.values == {}
     # Own personal: set, rotate, remove by owner, admin and role=member; not a viewer.
@@ -437,8 +445,14 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
                 cp.remove_credential(conn, actor, None, theirs.id)
             with refused("role" if role == "viewer" else "not_owner"):
                 cp.set_credential(
-                    conn, actor, None, scope="personal", provider="claude", kind="key",
-                    name="mine", owner_id=theirs.owner_id,
+                    conn,
+                    actor,
+                    None,
+                    scope="personal",
+                    provider="claude",
+                    kind="key",
+                    name="mine",
+                    owner_id=theirs.owner_id,
                 )
     # An acting identity narrows: without the right it may not write its principal's own.
     twin = p.create_identity(conn, roles["member"], "twin", "twin", [p.VIEW])
@@ -463,8 +477,9 @@ def _seed(conn: psycopg.Connection[Any]) -> tuple[Member, Member, Member]:
     w = functools.partial(cp.set_credential, conn, owner, None, scope="workspace")
     w(provider="claude", kind="subscription", name="team")
     w(provider="codex", kind="subscription", name="team")
-    cp.set_credential(conn, alice, None, scope="personal", provider="claude", kind="subscription",
-                      name="mine")
+    cp.set_credential(
+        conn, alice, None, scope="personal", provider="claude", kind="subscription", name="mine"
+    )
     cp.set_credential(conn, bob, None, scope="personal", provider="codex", kind="key", name="mine")
     return owner, alice, bob
 
@@ -482,12 +497,18 @@ def _recorded(conn: psycopg.Connection[Any], run_id: str) -> tuple[Any, ...]:
 
 @requires_postgres
 def test_review_resolves_independently_of_build(conn: psycopg.Connection[Any]) -> None:
-    owner, alice, bob = _seed(conn)
+    _, alice, bob = _seed(conn)
     alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
     bob_key = f"byok/openai/{personal_name(bob.principal_id, 'mine')}"
     # The build is Alice's, on claude: her personal subscription.
-    build = cp.bind_run(conn, workspace_id=WS, item_id="it-1", stage="build",
-                        principal_id=alice.principal_id, action="start")
+    build = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-1",
+        stage="build",
+        principal_id=alice.principal_id,
+        action="start",
+    )
     got = cp.resolve_run(conn, build.id)
     assert (got.step, got.credential_id) == ("personal", alice_sub)
     assert _recorded(conn, build.id)[4:] == ("claude", alice_sub, "personal", "personal", None)
@@ -497,8 +518,14 @@ def test_review_resolves_independently_of_build(conn: psycopg.Connection[Any]) -
     got = cp.resolve_run(conn, review.id)
     assert (got.step, got.credential_id, got.scope) == ("workspace", "byos/codex/team", "workspace")
     # A review Bob starts is bound to Bob and uses his own credential, not the builder's.
-    by_bob = cp.bind_run(conn, workspace_id=WS, item_id="it-1", stage="review",
-                         principal_id=bob.principal_id, action="review_start")
+    by_bob = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-1",
+        stage="review",
+        principal_id=bob.principal_id,
+        action="review_start",
+    )
     got = cp.resolve_run(conn, by_bob.id)
     assert (got.step, got.credential_id, got.scope) == ("personal", bob_key, "personal")
     # A stage pin on review changes the review, never the build.
@@ -520,10 +547,17 @@ def test_review_resolves_independently_of_build(conn: psycopg.Connection[Any]) -
 
 @requires_postgres
 def test_automatic_transitions_inherit_the_stored_binding(conn: psycopg.Connection[Any]) -> None:
-    owner, alice, bob = _seed(conn)
+    _, alice, bob = _seed(conn)
     twin = p.create_identity(conn, alice, "twin", "twin", [p.START_STAGE, p.VIEW])
-    build = cp.bind_run(conn, workspace_id=WS, item_id="it-2", stage="build",
-                        principal_id=alice.principal_id, acting_identity_id=twin.id, action="start")
+    build = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-2",
+        stage="build",
+        principal_id=alice.principal_id,
+        acting_identity_id=twin.id,
+        action="start",
+    )
     fix = cp.inherit_run(conn, build.id, stage="fix")
     retry = cp.inherit_run(conn, fix.id, stage="build")
     for r in (fix, retry):
@@ -537,8 +571,14 @@ def test_automatic_transitions_inherit_the_stored_binding(conn: psycopg.Connecti
     cp.put_setting(conn, WS, "item", "it-2", Setting(credential_kind="key"), actor=SYSTEM)
     assert cp.get_run(conn, retry.id).binding.principal_id == alice.principal_id  # type: ignore[union-attr]
     # A retry by Bob binds to Bob and uses his credentials (none for claude of his own).
-    again = cp.bind_run(conn, workspace_id=WS, item_id="it-2", stage="build",
-                        principal_id=bob.principal_id, action="retry")
+    again = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-2",
+        stage="build",
+        principal_id=bob.principal_id,
+        action="retry",
+    )
     got = cp.resolve_run(conn, again.id)
     # Item kind `key`: Bob has no claude key and neither has the workspace.
     assert (got.step, got.reason) == ("none", "no_credential")
@@ -547,19 +587,31 @@ def test_automatic_transitions_inherit_the_stored_binding(conn: psycopg.Connecti
     p.revoke_identity(conn, alice, twin.id)
     assert cp.resolve_run(conn, retry.id).reason == "not_permitted"
     with refused("invalid"):
-        cp.bind_run(conn, workspace_id=WS, item_id="it-2", stage="build",
-                    principal_id=bob.principal_id, action="resume")
+        cp.bind_run(
+            conn,
+            workspace_id=WS,
+            item_id="it-2",
+            stage="build",
+            principal_id=bob.principal_id,
+            action="resume",
+        )
 
 
 @requires_postgres
 def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
     conn: psycopg.Connection[Any],
 ) -> None:
-    owner, alice, bob = _seed(conn)
+    owner, alice, _ = _seed(conn)
     alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
     cp.put_setting(conn, WS, "item", "it-3", Setting(credential_pin=alice_sub), actor=SYSTEM)
-    build = cp.bind_run(conn, workspace_id=WS, item_id="it-3", stage="build",
-                        principal_id=alice.principal_id, action="start")
+    build = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-3",
+        stage="build",
+        principal_id=alice.principal_id,
+        action="start",
+    )
     assert cp.resolve_run(conn, build.id).step == "item_pin"
     p.remove_member(conn, owner, None, alice.principal_id)
     gone = cp.get_credential(conn, alice_sub)
@@ -570,8 +622,9 @@ def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
     assert cp.resolve_run(conn, build.id).reason == "pin_revoked"
     # A removed credential is a missing pin; the setting unset falls back to the order.
     cp.remove_credential(conn, owner, None, "byos/claude/team")
-    cp.put_setting(conn, WS, "item", "it-3", Setting(credential_pin="byos/claude/team"),
-                   actor=SYSTEM)
+    cp.put_setting(
+        conn, WS, "item", "it-3", Setting(credential_pin="byos/claude/team"), actor=SYSTEM
+    )
     assert cp.resolve_run(conn, build.id).reason == "pin_missing"
     cp.put_setting(conn, WS, "item", "it-3", cp.UNSET, actor=SYSTEM)
     assert cp.resolve_run(conn, build.id).reason == "no_credential"
@@ -581,17 +634,68 @@ def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
 def test_a_pin_to_another_workspaces_credential_is_unauthorized(
     conn: psycopg.Connection[Any],
 ) -> None:
-    owner, alice, bob = _seed(conn)
+    _, alice, _ = _seed(conn)
     olga = join(conn, "olga", "owner", OTHER_WS)
-    theirs, _ = cp.set_credential(conn, olga, None, scope="workspace", provider="claude",
-                                  kind="key", name="theirs")
+    theirs, _ = cp.set_credential(
+        conn, olga, None, scope="workspace", provider="claude", kind="key", name="theirs"
+    )
     # Alice may be a member there too; the pin is still not of this run's workspace.
     p.add_member(conn, OTHER_WS, alice.principal_id, "admin", actor=SYSTEM)
     cp.put_setting(conn, WS, "stage", "build", Setting(credential_pin=theirs.id), actor=SYSTEM)
-    build = cp.bind_run(conn, workspace_id=WS, item_id="it-4", stage="build",
-                        principal_id=alice.principal_id, action="start")
+    build = cp.bind_run(
+        conn,
+        workspace_id=WS,
+        item_id="it-4",
+        stage="build",
+        principal_id=alice.principal_id,
+        action="start",
+    )
     got = cp.resolve_run(conn, build.id)
     assert (got.step, got.reason, got.credential) == ("stage_pin", "pin_unauthorized", None)
     # Unpinned, another workspace's credential is never reached.
     cp.put_setting(conn, WS, "stage", "build", Setting(credential_kind="key"), actor=SYSTEM)
     assert cp.resolve_run(conn, build.id).reason == "no_credential"
+
+
+class _Store:
+    def __init__(self, names: dict[str, list[str]]) -> None:
+        self.names = names
+
+    def list(self, kind: str) -> list[dict[str, Any]]:
+        return [{"name": n, "set": True} for n in self.names.get(kind, [])]
+
+
+@requires_postgres
+def test_the_stores_shared_credentials_are_synced_to_the_registry(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A sign-in writes to the store, not the registry: `sync_shared` registers what the store
+    holds for the workspace, never a personal store name, and drops what it no longer holds."""
+    _, alice, _ = _seed(conn)
+    alice_sub = f"byos/claude/{personal_name(alice.principal_id, 'mine')}"
+    held = _Store(
+        {
+            "byos/claude": ["signed-in", personal_name(alice.principal_id, "mine")],
+            "byok/openai": ["default"],
+        }
+    )
+    found = cp.sync_shared(conn, WS, held)  # type: ignore[arg-type]
+    assert sorted(found) == ["byok/openai/default", "byos/claude/signed-in"]
+    by_id = {c.id: c for c in cp.credentials(conn, WS)}
+    shared = {i for i, c in by_id.items() if c.scope == "workspace"}
+    assert shared == {"byok/openai/default", "byos/claude/signed-in"}
+    assert (by_id["byok/openai/default"].provider, by_id["byok/openai/default"].kind) == (
+        "codex",
+        "key",
+    )
+    # The shared credentials _seed registered and the store does not hold are dropped; the
+    # personal ones stay.
+    assert "byos/claude/team" not in by_id and alice_sub in by_id
+    assert by_id[alice_sub].scope == "personal"
+    # Another workspace's registered slot is not taken over.
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    cp.set_credential(
+        conn, olga, None, scope="workspace", provider="claude", kind="key", name="elsewhere"
+    )
+    with refused("credential_slot"):
+        cp.sync_shared(conn, WS, _Store({"byok/anthropic": ["elsewhere"]}))  # type: ignore[arg-type]

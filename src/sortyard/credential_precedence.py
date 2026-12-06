@@ -211,7 +211,9 @@ def _pin(
         return _stop(step, PIN_UNAUTHORIZED, f"{pin!r} is another principal's credential")
     allowed = can(member, identity, p.START_STAGE, Resource(workspace_id=binding.workspace_id))
     if not allowed:
-        return _stop(step, PIN_UNAUTHORIZED, f"the bound principal may not use it: {allowed.detail}")
+        return _stop(
+            step, PIN_UNAUTHORIZED, f"the bound principal may not use it: {allowed.detail}"
+        )
     if found.revoked_at is not None:
         return _stop(step, PIN_REVOKED, f"{pin!r} is revoked")
     if found.expires_at is not None and found.expires_at <= now:
@@ -455,6 +457,60 @@ def revoke_personal(conn: Conn, workspace_id: str, principal_id: str) -> int:
         " WHERE workspace_id = %s AND owner_id = %s AND revoked_at IS NULL",
         [workspace_id, principal_id],
     ).rowcount
+
+
+#: store kind -> (provider, kind), the inverse of STORE_KIND.
+OF_STORE_KIND: Mapping[str, tuple[str, str]] = {v: k for k, v in STORE_KIND.items()}
+
+
+def register_shared(conn: Conn, workspace_id: str, slot: str) -> Credential:
+    """Register (or keep) the workspace-shared credential at ``slot``, written by the
+    workspace's credential API (sortyard.api.credentials), which checks and audits the write.
+    """
+    store_kind, _, name = slot.rpartition("/")
+    if store_kind not in OF_STORE_KIND or not NAME.fullmatch(name) or is_personal(name):
+        raise store.unprocessable(f"{slot!r} is no workspace credential slot", "credential_slot")
+    provider, kind = OF_STORE_KIND[store_kind]
+    row = conn.execute(
+        "INSERT INTO sortyard.model_credential"
+        " (id, workspace_id, scope, owner_id, provider, kind, name, slot)"
+        " VALUES (%s, %s, 'workspace', NULL, %s, %s, %s, %s)"
+        " ON CONFLICT (id) DO UPDATE SET updated_at = now()"
+        " WHERE sortyard.model_credential.workspace_id = EXCLUDED.workspace_id"
+        f" RETURNING {_COLUMNS}",
+        [slot, workspace_id, provider, kind, name, slot],
+    ).fetchone()
+    if row is None:
+        raise store.conflict(f"{slot!r} is another workspace's credential", "credential_slot")
+    return _credential(row)
+
+
+def forget_shared(conn: Conn, workspace_id: str, slot: str) -> None:
+    """Drop the registry row of a workspace-shared credential the credential API removed."""
+    conn.execute(
+        "DELETE FROM sortyard.model_credential"
+        " WHERE id = %s AND workspace_id = %s AND scope = 'workspace'",
+        [slot, workspace_id],
+    )
+
+
+def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list[str]:
+    """Make the registry's workspace-shared credentials those set in the store (a sign-in
+    writes to the store, not here): registers each set, non-personal credential and drops the
+    rows of those no longer set. Answers the registered ids."""
+    found: list[str] = []
+    for store_kind in OF_STORE_KIND:
+        for entry in secrets.list(store_kind):
+            if entry.get("set") and not is_personal(entry["name"]):
+                found.append(
+                    register_shared(conn, workspace_id, f"{store_kind}/{entry['name']}").id
+                )
+    conn.execute(
+        "DELETE FROM sortyard.model_credential"
+        " WHERE workspace_id = %s AND scope = 'workspace' AND NOT (id = ANY(%s))",
+        [workspace_id, found],
+    )
+    return found
 
 
 # --- settings -----------------------------------------------------------------------------

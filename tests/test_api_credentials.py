@@ -485,3 +485,43 @@ def test_the_list_reports_each_credentials_capacity_and_a_rotation_clears_it(api
         api.ws("PUT", login, "admin", {"files": {"CLAUDE_CODE_OAUTH_TOKEN": ROTATED}}).status == 200
     )
     assert subscription() == {"state": "ok", "until": None}
+
+
+@requires_postgres
+def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registered(
+    api: Api,
+) -> None:
+    """SY-DEC-028 (3): a personal credential (its reserved store name) is its owner's alone, so
+    the workspace's operations neither list nor reach it; a shared one written here is the
+    resolver's workspace credential (sortyard.credential_precedence)."""
+    import base64
+
+    from sortyard.secrets.slots import personal_name
+
+    assert api.cluster is not None
+    mine = personal_name("principal-alice", "mine")
+    secret = api.cluster.objects[("secret", "sortyard-credential-byos-claude")]
+    secret.setdefault("data", {})[data_key(mine, "CLAUDE_CODE_OAUTH_TOKEN")] = base64.b64encode(
+        b"personal"
+    ).decode()
+    assert mine not in names(api, "byos/claude")
+    token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
+    for method in ("PUT", "DELETE"):
+        r = api.ws(method, f"/credentials/byos/claude/{mine}", "admin", token)
+        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+
+    def registered() -> list[Any]:
+        with api.db() as conn:
+            return conn.execute(
+                "SELECT id, workspace_id, scope, provider, kind FROM sortyard.model_credential"
+                " WHERE id = 'byos/claude/shared-one'"
+            ).fetchall()
+
+    assert api.ws("PUT", "/credentials/byos/claude/shared-one", "admin", token).status == 201
+    assert [tuple(r) for r in registered()] == [
+        ("byos/claude/shared-one", WS, "workspace", "claude", "subscription")
+    ]
+    assert api.ws("PUT", "/credentials/byos/claude/shared-one", "admin", token).status == 200
+    assert len(registered()) == 1
+    assert api.ws("DELETE", "/credentials/byos/claude/shared-one", "admin").status == 204
+    assert registered() == []
