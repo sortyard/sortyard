@@ -60,12 +60,13 @@ def granted(connect: Connect) -> list[str]:
 
 @requires_postgres
 def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connect) -> None:
-    """Items dispatch in link order within the lane slot count."""
+    """Items dispatch in link order within the lane slot count (between items that hold back
+    as many others: which holds more goes first, tests/test_held_first.py)."""
     scheduler = Scheduler(connect, LANES)
     queued(connect, "A")
     queued(connect, "B", blocked_by=("A",))
     queued(connect, "C", "D")
-    queued(connect, "E", blocked_by=("B", "D"))
+    queued(connect, "E", blocked_by=("B",))
     # Asked last to first. Two slots: A, and C, the next one that nothing holds back. B
     # waits on A although it was created before C; D and E wait for a slot.
     assert [ask(scheduler, item) for item in "EDCBA"] == [False, False, True, False, True]
@@ -82,13 +83,13 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
     enter(connect, "A", "merged")
     assert [ask(scheduler, item) for item in "EDB"] == [False, False, True]
     enter(connect, "B", "preflight")
-    # C merges: D. E is blocked by B and D until both are merged, whatever is free.
+    # C merges: D. E is blocked by B until it is merged, whatever is free.
     enter(connect, "C", "merged")
     assert [ask(scheduler, item) for item in "ED"] == [False, True]
     enter(connect, "D", "preflight")
-    enter(connect, "B", "merged")
-    assert not ask(scheduler, "E")
     enter(connect, "D", "merged")
+    assert not ask(scheduler, "E")
+    enter(connect, "B", "merged")
     assert ask(scheduler, "E")
     assert granted(connect) == list("ABCDE")
 

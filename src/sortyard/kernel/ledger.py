@@ -23,6 +23,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from sortyard.kernel import asks
 from sortyard.kernel.item import Payload
 from sortyard.kernel.states import merged_states
 from sortyard.kernel.store import Conn, merged_of, pins_ready
@@ -186,13 +187,19 @@ class Ledger:
 
     def escalate(self, transition: Payload, facts: Payload, episode: str | None = None) -> None:
         """An escalation Event after a recorded transition's, dated as it: appended once, or
-        once for the tenant's `episode` when one is named, whichever item records it first."""
+        once for the tenant's `episode` when one is named, whichever item records it first.
+
+        Its facts name who is asked first (`asked`, SY-DEC-028's operator) and the items that
+        wait on the item, transitively (`held`, their count, and `held_ids`), read as it is
+        appended (SY-DEC-040, P4); the open asks list reads them again, as they are now."""
         event = event_for(transition)
         moved = {"name": "escalation", "from": transition["state"], "to": transition["state"]}
         once = f"escalation-{_digest(transition['tenant'], episode)}" if episode else None
         event |= {"id": once or f"{event['id']}-escalation", "transition": moved}
-        event["facts"] = dict(facts)
         with self._connect() as conn:
+            behind = asks.held(conn, str(transition["tenant"]), str(transition["item"]))
+            ask = {"asked": list(asks.ROUTE[:1]), "held": len(behind), "held_ids": behind}
+            event["facts"] = {**ask, **dict(facts)}
             conn.execute(_APPEND_ONCE, [Jsonb(event)])
 
 

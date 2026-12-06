@@ -3,8 +3,12 @@
 An item is dispatched when every item it is blocked by is merged and its lane has a free slot.
 A blocker is merged when it is in a merged state of its own pinned table (SY-DEC-040), else, for
 an item admitted before items pinned their tables, of the image's.
-Among a lane's queued items whose blockers are merged, the one admitted first goes first; that
-is link order, since an item cannot be dispatched before what it is blocked by.
+Among a lane's queued items whose blockers are merged, the one most others wait on goes first
+(SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
+ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
+Between equal counts the one admitted first goes first; that is link order, since an item cannot be dispatched
+before what it is blocked by. The scheduler is outside the item workflow, so the order changes
+nothing a running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
@@ -31,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
@@ -46,8 +51,9 @@ DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
 FIRST_RECORD_WINDOW = 2 * STEP_TIMEOUT
 
 
-# The lane's queued items that hold no grant and whose blockers are all merged, oldest first;
-# an admitted item that has not recorded its first state within the window counts as queued.
+# The lane's queued items that hold no grant and whose blockers are all merged, the one most
+# others wait on first, then oldest first; an admitted item that has not recorded its first
+# state within the window counts as queued.
 def _ready(pinned: bool) -> str:
     merged = "COALESCE(bs.merged_states, %(merged)s)" if pinned else "%(merged)s"
     return (
@@ -63,7 +69,7 @@ def _ready(pinned: bool) -> str:
         "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
         "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
         f"                     AND NOT COALESCE(b.state = ANY({merged}), false))"
-        " ORDER BY i.position LIMIT %(free)s"
+        f" ORDER BY (SELECT count(*) FROM ({HELD}) AS held) DESC, i.position LIMIT %(free)s"
     )
 
 
