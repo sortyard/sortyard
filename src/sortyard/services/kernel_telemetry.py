@@ -122,10 +122,13 @@ _UNCOUNTED = (
 _UNCOUNTED_READ = 1_000  # transitions recounted from the ledger per sweep, at most
 # A Job seen to end, claimed for counting once across restarts; old claims pruned on the way
 # (counted ones only: a row still owed is pruned by nothing, however old, until it is counted).
+# A claim is kept longer than the Job it claims can be: never less than `_CLAIM_DAYS`, and past
+# twice the worker Job's configured retention after it ended and a day more (`claim_seconds`),
+# so no Job the cluster still holds is seen again unclaimed and counted twice.
 # A Job owed (written by a cleanup before its delete) is claimed by the same statement.
 _JOB_CLAIM = (
     "WITH pruned AS (DELETE FROM sortyard.job_counted"
-    " WHERE counted AND counted_at < now() - interval '30 days'"
+    " WHERE counted AND counted_at < now() - make_interval(secs => %s)"
     " AND (workspace_id, job_name) <> (%s, %s))"
     " INSERT INTO sortyard.job_counted AS c (workspace_id, job_name) VALUES (%s, %s)"
     " ON CONFLICT (workspace_id, job_name) DO UPDATE SET counted = true WHERE NOT c.counted"
@@ -141,6 +144,15 @@ _JOBS_OWED = (
     "SELECT workspace_id, job_name, item_id, stay_state, phase, reason"
     " FROM sortyard.job_counted WHERE NOT counted ORDER BY counted_at LIMIT %s"
 )
+_CLAIM_DAYS = 30
+
+
+def claim_seconds(job_ttl: int) -> int:
+    """How long a counted Job's claim is kept, for workers whose finished Jobs are kept
+    `job_ttl` seconds: past any such Job's life, with room for a retention since shortened."""
+    return max(_CLAIM_DAYS * 86400, 2 * max(int(job_ttl), 0) + 86400)
+
+
 _STAGE = (
     "SELECT state FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
     " AND dispatch = %s ORDER BY sequence LIMIT 1"
@@ -223,6 +235,12 @@ class KernelTelemetry:
         # The owed-row writers alive (`owe_ended`): a cleanup finding none free writes no
         # owed row (its Jobs are counted in this process), so stalled writers never pile up.
         self._writers = threading.BoundedSemaphore(_OWE_WRITERS)
+        # How long a counted Job's claim is kept (`claim_seconds`; `keep_jobs` sets it).
+        self.claim_seconds = claim_seconds(0)
+
+    def keep_jobs(self, job_ttl: int) -> None:
+        """Worker Jobs are kept `job_ttl` seconds after they end: keep their claims past it."""
+        self.claim_seconds = claim_seconds(job_ttl)
 
     def _claim(self, seen: OrderedDict[Any, Any], key: Any, value: Any = None) -> bool:
         """True the first time `key` is claimed (of the last `_REMEMBERED`)."""
@@ -853,7 +871,9 @@ class KernelTelemetry:
         try:
             with stay["_connect"]() as conn:
                 tenant = str(stay["tenant"])
-                row = conn.execute(_JOB_CLAIM, (tenant, name, tenant, name)).fetchone()
+                row = conn.execute(
+                    _JOB_CLAIM, (self.claim_seconds, tenant, name, tenant, name)
+                ).fetchone()
                 if row is None:
                     return  # counted already, by this kernel or one before it restarted
                 self.job_outcomes.inc(1.0, **labels)

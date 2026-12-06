@@ -353,6 +353,8 @@ def assemble(settings: Settings, telemetry: KernelTelemetry | None = None) -> Ru
     github = github_apps(settings)
     jobs = settings.jobs()
     connect = functools.partial(psycopg.connect, settings.conninfo)
+    if telemetry:
+        telemetry.keep_jobs(settings.worker.ttl)  # Job claims outlive the Jobs they claim
     runtime = build(
         credentials=credential_pool(settings, jobs),
         connect=connect,

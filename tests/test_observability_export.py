@@ -26,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
@@ -529,7 +530,7 @@ class FakeLedger:
             with self._claiming:
                 return _Row(None, list(self.jobs_owed.values())[: params[0]])
         elif "job_counted" in sql:
-            key = tuple(params[2:])
+            key = tuple(params[3:])
             with self._claiming:
                 if key not in self.jobs_counted:
                     self.jobs_counted.add(key)
@@ -1850,6 +1851,42 @@ def test_an_old_owed_job_is_not_pruned_by_another_jobs_claim() -> None:
 
     pruned = _JOB_CLAIM.split(" INSERT ")[0]
     assert "WHERE counted AND counted_at" in pruned
+
+
+@requires_postgres
+def test_a_job_claim_outlives_the_jobs_configured_retention() -> None:
+    """A counted Job's claim is kept past the worker Job's retention (however long it is
+    configured), so a Job the cluster still holds is never counted again; claims past it are
+    pruned by the next claim, and an owed row by nothing."""
+    from sortyard.services.kernel_telemetry import _JOB_CLAIM, claim_seconds
+    from tests.pg import migrated_database
+
+    assert claim_seconds(600) == 30 * 86400
+    ttl = 60 * 86400  # Jobs kept 60 days after they end
+    keep = claim_seconds(ttl)
+    assert keep > ttl
+    telemetry = KernelTelemetry()
+    telemetry.keep_jobs(ttl)
+    assert telemetry.claim_seconds == keep
+    for made in migrated_database():
+        conninfo = psycopg.conninfo.make_conninfo(dbname=made.name)
+        with psycopg.connect(conninfo, autocommit=True) as conn:
+            for name, age_days, counted in (
+                ("sy-a-1", 45, True),  # ended 45 days ago: its Job is still held
+                ("sy-a-2", keep // 86400 + 1, True),  # past any Job's life
+                ("sy-a-3", keep // 86400 + 1, False),  # owed: never pruned
+            ):
+                conn.execute(
+                    "INSERT INTO sortyard.job_counted (workspace_id, job_name, counted,"
+                    " counted_at) VALUES ('ws-a', %s, %s, now() - make_interval(days => %s))",
+                    (name, counted, age_days),
+                )
+            assert conn.execute(_JOB_CLAIM, (keep, "ws-a", "sy-a-9", "ws-a", "sy-a-9")).fetchone()
+            # The Job held 45 days on is seen again: its claim is still there, so no count.
+            again = conn.execute(_JOB_CLAIM, (keep, "ws-a", "sy-a-1", "ws-a", "sy-a-1"))
+            assert again.fetchone() is None
+            left = {r[0] for r in conn.execute("SELECT job_name FROM sortyard.job_counted")}
+            assert left == {"sy-a-1", "sy-a-3", "sy-a-9"}
 
 
 def test_open_jobs_past_the_cache_bound_are_all_kept_for_the_sweep(
