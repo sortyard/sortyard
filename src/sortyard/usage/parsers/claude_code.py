@@ -430,8 +430,12 @@ def _same_model(
             mine in counts[name] or mine in given_usage
             for mine in ("input_tokens", "output_tokens")
         )
-        # A cost-only entry (no counts of its own) is compatible when `usage` gives both.
-        and (not counts[name] or any(mine in given_usage for mine in counts[name]))
+        # `usage`'s when a count of its own is `usage`'s, or `usage` gives one it lacks (a
+        # cost-only or cache-only entry, its input or output count `usage`'s).
+        and (
+            any(mine in given_usage for mine in counts[name])
+            or any(mine not in counts[name] for mine in ("input_tokens", "output_tokens"))
+        )
         and all(given_usage[m] == n for m, n in counts[name].items() if m in given_usage)
     ]
     if len(agreeing) != 1:

@@ -24,6 +24,7 @@ win over it (`byok`: api, `byos`: subscription), the parser's value then kept in
 
 from __future__ import annotations
 
+import hashlib
 import math
 import sys
 from collections.abc import Iterable, Mapping
@@ -167,12 +168,20 @@ def record(
         made["price_as_of"] = price.as_of  # the main model's entry's
         if len(set(dates.values())) > 1:  # models priced by entries of other dates: each's
             # A list, each model's name cut as the record keeps names: keyed by the cut name,
-            # two models sharing its first characters would keep one date only.
+            # two models sharing its first characters would keep one date only. A cut name
+            # carries its whole name's digest: two cut alike are told apart.
             made["price_as_of_by_model"] = [
-                {"model": whole_name[:NAME_LIMIT], "as_of": as_of}
+                {"model": whole_name[:NAME_LIMIT], "as_of": as_of, **_digest(whole_name)}
                 for whole_name, as_of in dates.items()
             ]
     return made
+
+
+def _digest(whole: str) -> dict[str, str]:
+    """The whole name of a model name cut to `NAME_LIMIT`, by its SHA-256 (none when uncut)."""
+    if len(whole) <= NAME_LIMIT:
+        return {}
+    return {"model_sha256": hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()}
 
 
 def _add(into: dict[str, Decimal], money: Any) -> None:

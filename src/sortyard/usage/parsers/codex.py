@@ -60,6 +60,8 @@ PROVIDER = "openai"
 
 
 NOTICES = ("error", "warning", "stream_error")  # the event types Codex says a notice in
+# Codex's `item.` events (a log typed `item.saved` is none, its `item` no item of Codex's).
+ITEM_EVENTS = ("item.started", "item.updated", "item.completed")
 COUNTS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
 
 
@@ -123,12 +125,7 @@ def _notices(event: dict[str, Any]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     if kind in (*NOTICES, "turn.failed"):
         found.append(event)
-    if (
-        isinstance(kind, str)
-        and kind.startswith("item.")
-        and isinstance(item, dict)
-        and item.get("type") == "error"
-    ):
+    if kind in ITEM_EVENTS and isinstance(item, dict) and item.get("type") == "error":
         found.append(item)
     if isinstance(msg, dict) and msg.get("type") in NOTICES:
         found.append(msg)
@@ -160,9 +157,7 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
         kind, item, msg = event.get("type"), event.get("item"), _msg(event)
         kinds = [
             kind if kind == "model_reroute" else None,
-            item.get("type")
-            if isinstance(kind, str) and kind.startswith("item.") and isinstance(item, dict)
-            else None,
+            item.get("type") if kind in ITEM_EVENTS and isinstance(item, dict) else None,
             msg.get("type")
             if isinstance(msg, dict) and msg.get("type") == "model_reroute"
             else None,

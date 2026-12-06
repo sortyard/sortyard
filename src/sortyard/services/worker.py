@@ -1084,9 +1084,12 @@ def _exec_event(event: object) -> bool:
     `item.` one holding the item it reports (an object with a string `type`). A log line
     whose own type merely begins `item.`, `turn.` or `thread.` (`{"type":"item.saved"}`) is
     no event of Codex's."""
-    if not isinstance(event, Mapping) or event.get("type") not in _EXEC_TYPES:
+    if not isinstance(event, Mapping):
         return False
-    if str(event["type"]).startswith("item."):
+    kind = event.get("type")
+    if not isinstance(kind, str) or kind not in _EXEC_TYPES:  # a list or object there: no type
+        return False
+    if kind.startswith("item."):
         item = event.get("item")
         return isinstance(item, Mapping) and isinstance(item.get("type"), str)
     return True
@@ -1376,7 +1379,8 @@ def _lagged(answer: str) -> bool:
             continue
         msg = _legacy_msg(event)
         kind = event.get("type")
-        item = event.get("item") if isinstance(kind, str) and kind.startswith("item.") else None
+        # An `item.` event of Codex's holds its item; a log typed `item.saved` holds none.
+        item = event.get("item") if _exec_event(event) and str(kind).startswith("item.") else None
         for notice in (event, msg, item):  # an `item.` event's error item is a notice too
             if not isinstance(notice, Mapping) or notice.get("type") not in _CODEX_NOTICES:
                 continue

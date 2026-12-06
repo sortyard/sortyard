@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
@@ -27,6 +28,7 @@ from sortyard.lane.worker import failed_usage, outcome_of
 from sortyard.services import worker
 from sortyard.usage import discovery, prices
 from sortyard.usage.capture import capture
+from sortyard.usage.parsers import codex
 from sortyard.usage.parsers._json import money
 from sortyard.usage.parsers.claude_code import ClaudeCodeParser
 from sortyard.usage.parsers.codex import CodexParser
@@ -3468,10 +3470,54 @@ def test_price_dates_of_models_sharing_a_cut_name_are_each_kept() -> None:
     shares = (ModelTokens(stem + "a", 1, 0, 0, 0), ModelTokens(stem + "b", 2, 0, 0, 0))
     usage = record(parsed(model=stem + "b", input_tokens=3, by_model=shares), table)
     assert usage["price_as_of"] == "2026-12-01"
-    assert usage["price_as_of_by_model"] == [
-        {"model": stem[:80], "as_of": "2026-01-01"},
-        {"model": stem[:80], "as_of": "2026-12-01"},
+    rows = usage["price_as_of_by_model"]
+    assert [(row["model"], row["as_of"]) for row in rows] == [
+        (stem[:80], "2026-01-01"),
+        (stem[:80], "2026-12-01"),
     ]
+    # Each cut name carries its whole name's digest: the two rows' models are told apart.
+    assert [row["model_sha256"] for row in rows] == [
+        hashlib.sha256((stem + tail).encode()).hexdigest() for tail in ("a", "b")
+    ]
+
+
+def test_claude_a_cache_only_dated_model_is_the_init_alias_usage_counts() -> None:
+    """Two dated models share the init alias; one gives only a cache count `usage` omits, the
+    other counts `usage` contradicts: the cache-only one, whose input and output counts
+    `usage` gives, is the init model, its usage recorded."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "done",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+        "modelUsage": {
+            "claude-sonnet-4-5-20250929": {"cacheReadInputTokens": 7},
+            "claude-sonnet-4-5-20240101": {"inputTokens": 99, "outputTokens": 1},
+        },
+    }
+    out = "\n".join(json.dumps(event) for event in (init, result))
+    got = ClaudeCodeParser().parse("claude", out, 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+
+
+def test_a_log_with_a_nonstring_type_is_no_event() -> None:
+    """A log line whose `type` is an array or object is no event: reading it raises nothing."""
+    for kind in ([1], {"a": 1}):
+        line = {"type": kind, "item": {"type": "error", "message": "lagged"}}
+        assert not worker._exec_event(line) and not worker._codex_event(line)
+        assert not worker._lagged(json.dumps(line))
+
+
+def test_an_item_prefixed_log_is_no_codex_notice() -> None:
+    """A log typed `item.saved` holding an error item saying its replica lagged, or a reroute
+    item, is no Codex notice: the usage is kept, the answer not failed."""
+    log = {"type": "item.saved", "item": {"type": "error", "message": "replica lagged"}}
+    assert not worker._lagged(json.dumps(log))
+    assert codex._notices(log) == []
+    assert not codex._lagged([log])
+    assert not codex._rerouted([{"type": "item.saved", "item": {"type": "job_reroute"}}])
 
 
 def test_claude_a_cost_only_dated_model_is_the_init_alias_usage_counts() -> None:
