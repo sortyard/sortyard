@@ -2558,3 +2558,59 @@ def test_drain_waits_for_jobs_being_claimed_again() -> None:
     threading.Timer(0.2, gate.set).start()
     telemetry.drain(5)
     assert telemetry.job_outcomes.value(outcome="failed", reason="Late") == 1
+
+
+def test_a_reclaim_stalled_past_its_deadline_gives_its_thread_to_the_jobs_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reclaiming thread stalled in the ledger past its claim's deadline (the Job counted
+    here) no longer holds the Jobs waiting behind it: another thread claims them, and drain
+    does not wait for the stalled call."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.3)
+    ledger, telemetry = _GatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    stalled = ledger.gates["sy-c-1"] = threading.Event()
+    ledger.gates["sy-c-2"] = threading.Event()
+    ledger.gates["sy-c-2"].set()
+    try:
+        telemetry._owing_ended("sy-c-1", _reclaim_labels("Stalled"), False, stay)
+        telemetry._owing_ended("sy-c-2", _reclaim_labels("Queued"), False, stay)
+        assert telemetry.reclaimed(5)
+        assert ledger.claimed == ["sy-c-2"]
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
+    finally:
+        stalled.set()
+    time.sleep(0.2)  # the stalled claim, resumed past its deadline, rolls back uncounted
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
+
+
+def test_jobs_waiting_on_a_ledger_every_reclaim_thread_is_stalled_in_are_counted_here(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With as many reclaiming threads alive as allowed, every one stalled past its deadline,
+    the Jobs waiting are counted here (unclaimed) rather than waiting for the ledger forever."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.3)
+    ledger, telemetry = _GatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    stalled = ledger.gates["sy-d-1"] = threading.Event()
+    ledger.gates["sy-d-2"] = stalled
+    try:
+        telemetry._owing_ended("sy-d-1", _reclaim_labels("Stalled"), False, stay)
+        telemetry._owing_ended("sy-d-2", _reclaim_labels("Queued"), False, stay)
+        assert telemetry.reclaimed(5)
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
+    finally:
+        stalled.set()
+    time.sleep(0.2)
+    assert ledger.claimed == ["sy-d-1"]
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Stalled") == 1
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 1
