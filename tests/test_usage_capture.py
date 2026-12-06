@@ -12,6 +12,7 @@ price leaves `list_equivalent` unchanged. The parsers read recorded fixtures
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import dataclasses
 import json
 import os
@@ -355,13 +356,16 @@ def test_the_verdict_is_read_from_the_clis_final_message_and_usage_from_the_outp
     assert worker._stuck(worker._answered(stuck)) == "why"
 
 
-def _sealed_stay(tmp_path: pathlib.Path, status: str, answer: str) -> tuple[Any, Any]:
+def _sealed_stay(
+    tmp_path: pathlib.Path, status: str, answer: str, seconds: str = "1.5"
+) -> tuple[Any, Any]:
     work, state = tmp_path / "work", tmp_path / "state"
     work.mkdir()
     state.mkdir()
     key = "k" * 64
     (state / worker.RECORD).write_text(json.dumps({"before": HEAD, "seen": HEAD, "key": key}))
-    sealed = {"status": status, "answer": answer, "digest": worker._digest(key, status, answer)}
+    digest = worker._digest(key, status, answer, seconds)
+    sealed = {"status": status, "answer": answer, "seconds": seconds, "digest": digest}
     (work / worker.SENTINEL).write_text(json.dumps(sealed))
     return work, state
 
@@ -381,19 +385,51 @@ def test_a_failed_command_keeps_its_usage_and_the_worker_measures_wall_time(
     assert isinstance(seconds, float) and 0 <= seconds < 60
 
 
-def test_the_wall_time_ends_when_the_answer_was_sealed_not_when_it_is_read(
+def test_the_wall_time_is_the_commands_run_sealed_with_its_answer(
     tmp_path: pathlib.Path,
 ) -> None:
-    """The command started 30 seconds before it sealed its answer, read an hour later: the
-    stay's wall time is the 30 seconds, never the wait for the report."""
+    """The command ran 30 seconds, its answer read an hour later, the containers started long
+    before it: the stay's wall time is the 30 seconds `agent` sealed, never the wait for the
+    report nor the worker's own startup and cleanup; seconds changed afterwards are no seal."""
     output = fixture("codex/token-count-earlier.jsonl")
-    work, state = _sealed_stay(tmp_path, "1", output)
+    work, state = _sealed_stay(tmp_path, "1", output, seconds="30.0")
     now = time.time()
-    os.utime(state / worker.RECORD, (now - 3630, now - 3630))
+    os.utime(state / worker.RECORD, (now - 7200, now - 7200))
     os.utime(work / worker.SENTINEL, (now - 3600, now - 3600))
     brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "codex"}
     result = worker.push(brief, work, state)
     assert result["usage"]["wall_seconds"] == pytest.approx(30.0, abs=0.01)
+    sealed = json.loads((work / worker.SENTINEL).read_text())
+    (work / worker.SENTINEL).write_text(json.dumps({**sealed, "seconds": "1.0"}))
+    with pytest.raises(worker.WorkerError):
+        worker._sealed(work, "k" * 64)
+
+
+def test_the_agent_entry_point_seals_the_commands_own_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`agent` times the command from its start to its exit: the cleanup after is not in it."""
+    work = tmp_path / "work"
+    (work / worker.CLONE_DIR).mkdir(parents=True)
+    (work / worker.KEY).write_text("k" * 64)
+    monkeypatch.setattr(worker, "_privileged", lambda _status: "")
+    libc = type("Libc", (), {"prctl": staticmethod(lambda *_args: 0)})()
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: libc)
+
+    def run(*_args: Any) -> tuple[str, str]:
+        time.sleep(0.2)
+        return "0", "done"
+
+    def cleanup() -> bool:
+        time.sleep(1.0)
+        return True
+
+    monkeypatch.setattr(worker, "_run", run)
+    monkeypatch.setattr(worker, "_kill_descendants", cleanup)
+    worker.agent({"agent": ["true"], "mode": "build"}, work)
+    status, answer, seconds = worker._sealed(work, "k" * 64)
+    assert (status, answer) == ("0", "done")
+    assert 0.2 <= seconds < 0.9
 
 
 def test_a_string_jsonb_refuses_gives_no_usage_and_the_launcher_leaves_it_out() -> None:
@@ -1792,3 +1828,20 @@ def test_a_finding_holding_nul_or_a_lone_surrogate_is_writable() -> None:
     assert reply is not None
     assert reply["detail"]["findings"][0]["text"] == "a�b�"
     assert reply["detail"]["finding"] == "k�"
+
+
+def test_codex_earlier_shape_count_after_the_last_task_is_no_tasks_tokens() -> None:
+    """A count after every task completed, moving the running total, holds tokens no task
+    measured: the stay is unreadable, never that count's total; one repeating the last
+    task's total changes nothing."""
+    start = [{"id": str(n), "msg": {"type": "task_started"}} for n in range(2)]
+    done = [{"id": str(n), "msg": {"type": "task_complete"}} for n in range(2)]
+    stream = [start[0], _legacy_total(1), done[0], start[1], _legacy_total(2), done[1]]
+    kept = CodexParser().parse("codex", _legacy(stream), 0)
+    assert kept is not None and kept.output_tokens == 2
+    assert CodexParser().parse("codex", _legacy([*stream, _legacy_total(2)]), 0) == kept
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy([*stream, _legacy_total(5)]), 0)
+    between = [start[0], _legacy_total(1), done[0], _legacy_total(4), start[1]]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy([*between, _legacy_total(5), done[1]]), 0)

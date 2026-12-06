@@ -132,6 +132,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import re
@@ -560,8 +561,8 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str) -> str:
-    sealed = json.dumps([status, answer]).encode()
+def _digest(key: str, status: str, answer: str, seconds: str) -> str:
+    sealed = json.dumps([status, answer, seconds]).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -838,24 +839,37 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     status, answer = "127", ""
+    # The stay's wall time (SY-DEC-029 (6).2): the command's own run, from its start to its
+    # exit (or its stop), not this container's startup or the cleanup of what it left.
+    began = ended = time.monotonic()
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
-        status, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace)
+        began = time.monotonic()
+        try:
+            status, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace)
+        finally:
+            ended = time.monotonic()
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
+        seconds = repr(max(ended - began, 0.0))
+        sealed = {
+            "status": status,
+            "answer": answer,
+            "seconds": seconds,
+            "digest": _digest(key, status, answer, seconds),
+        }
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
 
 def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float]:
     """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them, and when it was written (its mtime: not when it was
-    read here). Anything else at that path is `WorkerError`."""
+    the agent container sealed them, and the seconds the agent command ran, sealed with them.
+    Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -864,18 +878,19 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float]:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise ValueError("not a file")
-            written = os.fstat(file.fileno()).st_mtime
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        if not all(isinstance(part, str) for part in (status, answer, digest)):
+        seconds = sealed["seconds"]
+        if not all(isinstance(part, str) for part in (status, answer, digest, seconds)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer).encode()):
+        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer, seconds).encode()):
             raise ValueError("another digest")
+        measured = float(seconds)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, written
+    return status, answer, measured if math.isfinite(measured) and measured >= 0 else 0.0
 
 
 def _stuck(answer: str) -> str:
@@ -904,12 +919,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     stay's usage (SY-DEC-029), read from the sealed answer, when it gives one. A command that
     exited with an error is a failed result, with the usage its answer gives."""
     record = json.loads((state / RECORD).read_text())
-    # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): from the record
-    # `clone` wrote just before the agent command started to the sealed answer's writing (not
-    # to when it is read here, which waits on the report, not on the command).
-    started = (state / RECORD).stat().st_mtime
-    status, answer, ended = _sealed(work, str(record["key"]))
-    seconds = max(ended - started, 0.0)
+    # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): the agent command's
+    # run, sealed with its answer by `agent` (not the containers' startup, nor the cleanup of
+    # what it left, nor the wait for the report here).
+    status, answer, seconds = _sealed(work, str(record["key"]))
     if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
         try:
             return _capacity(answer, str(record["before"]))

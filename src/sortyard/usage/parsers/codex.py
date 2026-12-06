@@ -248,6 +248,7 @@ class CodexParser:
             raise UsageUnreadable("the output was cut before its first task started")
         open_task = False  # whether a task started and has not completed
         own = False  # whether the open task gave a measured token count of its own
+        last: list[int] = []  # the last measured running total a task gave
         for msg in msgs:
             kind = msg.get("type")
             if kind == "task_started":
@@ -270,9 +271,20 @@ class CodexParser:
                         "turn by turn"
                     )
                 open_task = False
-            elif kind == "token_count" and open_task:
+            elif kind == "token_count":
                 found = msg.get("info")
-                if isinstance(found, dict) and any(_counts(found["total_token_usage"])):
-                    own = True
+                total = _counts(found["total_token_usage"]) if isinstance(found, dict) else []
+                if not any(total):
+                    continue  # no count, or Codex's all-zero default: no data
+                if open_task:
+                    own, last = True, total
+                elif total != last:
+                    # A count outside every task that moves the running total: its tokens are
+                    # no task's, and taking them (or not) changes the stay's.
+                    raise UsageUnreadable(
+                        "a token count outside every task moved the running total: its "
+                        "tokens are no task's"
+                    )
+        # A count outside every task repeats the last task's (checked above): it adds nothing.
         running = [total for total in running if any(total)]  # Codex's default: no data
         return _parsed(_whole(running, events), model)
