@@ -28,6 +28,28 @@ Connect = Callable[[], Conn]
 # The kinds of state an owner moves an item out of (a decision is a pass, not a stay).
 OPEN_KINDS = ("queue", "work", "need")
 
+_PINS_READY = False
+
+
+def pins_ready(conn: Conn) -> bool:
+    """Whether the database holds what items pin (migration 0021: `sortyard.item_pin` and
+    item_spec's `definitions`, `merged_states` and `decision_policy`, made in one transaction).
+
+    An upgrade starts the new pods before its migration Job runs (a post-upgrade hook), so for
+    that while the code reads and writes as the release before did. Once seen, it is kept: a
+    migration is never undone."""
+    global _PINS_READY
+    if not _PINS_READY:
+        row = conn.execute("SELECT to_regclass('sortyard.item_pin') IS NOT NULL").fetchone()
+        _PINS_READY = bool(row and row[0])
+    return _PINS_READY
+
+
+def merged_of(alias: str, ready: bool) -> str:
+    """The SQL for an item's merged states, `alias` its item_spec: its pinned table's, else the
+    image's (the one parameter it takes)."""
+    return f"COALESCE({alias}.merged_states, %s)" if ready else "%s"
+
 
 @dataclass(frozen=True)
 class ItemSpec:

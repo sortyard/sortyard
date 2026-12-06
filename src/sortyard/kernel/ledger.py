@@ -25,7 +25,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel.item import Payload
 from sortyard.kernel.states import merged_states
-from sortyard.kernel.store import Conn
+from sortyard.kernel.store import Conn, merged_of, pins_ready
 
 LIFECYCLE_RECORD_TYPE = "harness.lifecycle.v1"
 #: The kinds of harness.lifecycle.v1 (k3s-harness control-plane/conductor/lifecycle_events.py).
@@ -237,7 +237,7 @@ def queue(
             "   ON (bs.workspace_id, bs.item_id) = (l.workspace_id, l.blocked_by)"
             " LEFT JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id,"
             "   l.blocked_by) AND b.state_kind = 'terminal'"
-            "   AND NOT b.state = ANY(COALESCE(bs.merged_states, %s))"
+            f"   AND NOT b.state = ANY({merged_of('bs', pins_ready(conn))})"
             " WHERE l.workspace_id = %s AND i.project_id = %s",
             (merged_states(), tenant, project),
         ).fetchall()
