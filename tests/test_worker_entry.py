@@ -4003,3 +4003,16 @@ def test_a_full_reviews_findings_keep_the_kinds_its_level_9_table_blocks_on() ->
     withheld = entry._verdict(answer, "h", None, False, ("perf",))
     assert [f.get("kind") for f in withheld["findings"]] == ["perf", None]
     assert "kind" not in entry._verdict(answer, "h", None, True)["findings"][0]
+
+
+def test_a_full_review_over_its_budget_keeps_its_tables_blockers_first() -> None:
+    """Findings dropped for the result's budget are ordinary ones before any finding of a kind
+    the item's own table blocks on (a stored level 9 table's custom rule)."""
+    said = [{"key": f"nit-{n}", "text": "y" * 1500} for n in range(4)]
+    said.append({"key": "slow", "text": "a hot loop", "kind": "perf"})
+    answer = json.dumps({"verdict": "findings", "findings": said})
+    kept = entry._verdict(answer, "h", None, True, ("perf",))
+    assert kept["findings"][-1] == {"key": "slow", "text": "a hot loop", "kind": "perf"}
+    assert kept["dropped"] == 5 - len(kept["findings"]) >= 1
+    assert kept["finding"] == kept["findings"][0]["key"]
+    assert len(json.dumps(kept).encode()) <= entry.RESULT_BUDGET

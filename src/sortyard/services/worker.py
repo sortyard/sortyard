@@ -1360,10 +1360,17 @@ def _verdict(
     def size() -> int:  # the list's first entry has no ", " before it
         return len(json.dumps({**result, "findings": []}).encode()) + listed - 2
 
+    # Dropped for the budget: the last ordinary finding before any of a kind the review blocks
+    # on (its table's, not only SY-DEC-024's), so a blocker is the last to go.
     while size() > RESULT_BUDGET and len(kept) > 1:
-        kept.pop()
-        listed -= sizes.pop()
+        ordinary = [n for n, f in enumerate(kept) if f.get("kind") not in blocking]
+        at = ordinary[-1] if ordinary else len(kept) - 1
+        kept.pop(at)
+        listed -= sizes.pop(at)
+        if redacted:  # `written` is by finding only then (`cut`)
+            written.pop(at)
         result["dropped"] = len(findings) - len(kept)
+        result["finding"] = kept[0]["key"]
 
     def fits() -> bool:
         return len(json.dumps(result).encode()) <= RESULT_BUDGET

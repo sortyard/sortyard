@@ -1381,6 +1381,8 @@ PRINTED = frozenset({"output", "reason", "said"})
 # whatever such a key holds that is not a list.
 FOUND = frozenset({"findings", "new", "noticed", "recorded"})
 BLOCKING = frozenset({"security", "data-loss"})  # sortyard.services.worker.BLOCKING
+# A finding kind a stored level 9 table may block on, shown as it is (`_blocker`).
+KIND_WORD = re.compile(r"[a-z][a-z0-9-]{0,39}")
 # A stay's `finding` is shown only in a form the CI adapter writes (sortyard.lane.github): failed
 # checks (whose names `_named` then judges) or no run for a head commit. Any other is a reviewer's
 # key, or text a service or worker returned, and is withheld.
@@ -1429,10 +1431,19 @@ def _found(value: Any) -> Any:
     if not isinstance(value, list):
         return []
     return [
-        {"kind": found["kind"]} if found.get("kind") in BLOCKING else {}
+        {"kind": found["kind"]} if _blocker(found.get("kind")) else {}
         for found in value
         if isinstance(found, dict)
     ]
+
+
+def _blocker(kind: Any) -> bool:
+    """Whether `kind` is shown: one of SY-DEC-024's blocking kinds, or a word a level 9 table can
+    block on (a stored table's own, which the worker keeps only when the table names it; the
+    stay does not say which), never the ordinary `other` nor free text."""
+    if not isinstance(kind, str) or kind == "other":
+        return False
+    return kind in BLOCKING or KIND_WORD.fullmatch(kind) is not None
 
 
 def _finding(value: Any) -> Any:

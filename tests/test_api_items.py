@@ -150,3 +150,21 @@ def test_get_item_timeline_returns_the_review_verdict_and_its_evidence_on_the_re
     # redacts nothing) leaves getItem with no verdict: the earlier one is not the latest.
     enter(ledger, "R", 7, "fixing", "reviewing", at[5], outcome="findings")
     assert api.ws("GET", "/items/R", "viewer").body["review_verdict"] is None
+
+
+def test_a_stored_tables_blocking_kind_is_shown_on_a_finding() -> None:
+    """A finding of a kind a stored level 9 table blocks on shows that kind, as SY-DEC-024's do;
+    an ordinary one, or a kind that is not a word, shows none, and no key or text is shown."""
+    from sortyard.api import handlers
+
+    shown = handlers._shown(
+        {
+            "findings": [
+                {"key": "k", "text": "t", "kind": "perf"},
+                {"key": "k", "text": "t", "kind": "security"},
+                {"key": "k", "text": "t", "kind": "other"},
+                {"key": "k", "text": "t", "kind": "token=abc def"},
+            ]
+        }
+    )
+    assert shown["findings"] == [{"kind": "perf"}, {"kind": "security"}, {}, {}]
