@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Alert, AlertDescription } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card";
 import { Select } from "../components/ui/select";
-import { ApiError, Unauthorized, apiGet, apiSend, fetchProjects, type Session } from "../shell/session";
+import { ApiError, Unauthorized, apiGet, apiSend, fetchProjects, getEpoch, type Session } from "../shell/session";
 
 // Settings › Workflows: a project's (or the workspace's) item state table and decision policy,
 // where each comes from, its version history, and an editor that checks before it saves
@@ -72,12 +72,18 @@ export function Workflows({ session }: { session: Session }) {
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [typed, setTyped] = useState("");
+  // What the screen shows: a response for another selection (or another draft) is dropped.
+  const selection = `${kind}\n${project}`;
+  const current = useRef(selection);
+  current.current = selection;
+  const drafted = useRef(0);
 
   useEffect(() => {
     if (confined) return;
     let live = true;
     fetchProjects(session.workspace_id).then(
-      (p) => live && setProjects(p.map((x) => x.project_id)),
+      (p) => live && setProjects((had) => [...new Set([...p.map((x) => x.project_id), ...had])]),
       () => undefined, // the workspace scope stays: the list only offers projects
     );
     return () => {
@@ -106,6 +112,7 @@ export function Workflows({ session }: { session: Session }) {
         setEffective(now);
         setHistory(versions);
         setDraft(now.text);
+        drafted.current++;
       },
       (e) => live && !(e instanceof Unauthorized) && setLoadFailed(true),
     );
@@ -133,37 +140,59 @@ export function Workflows({ session }: { session: Session }) {
   }
 
   async function save() {
+    // The draft is adopted only for the session, selection and text it was saved from.
+    const epoch = getEpoch();
+    const from = selection;
+    const text = draft;
+    const why = reason.trim();
     // The editor checks before it saves: a text with a broken rule is never sent to adoption.
-    const found = checked === draft && errors !== null ? errors : await check();
+    const found = checked === text && errors !== null ? errors : await check();
     if (found === null || found.length > 0) return;
+    if (getEpoch() !== epoch || current.current !== from) return;
     setBusy(true);
+    let adopted: Definition;
     try {
-      const body: Record<string, string> = { text: draft };
+      const body: Record<string, string> = { text };
       if (project) body.project_id = project;
-      if (reason.trim()) body.reason = reason.trim();
-      const adopted = await apiSend<Definition>("POST", `${base(session.workspace_id, kind)}/versions`, body);
-      setNotice({
-        ok: true,
-        text: `Saved as version ${adopted.version}, by ${who(adopted.adopted_by)}. The next item admitted here runs under it; items already running keep theirs.`,
-      });
-      setReason("");
-      const { now, versions } = await load();
-      setEffective(now);
-      setHistory(versions);
-      setDraft(now.text);
+      if (why) body.reason = why;
+      adopted = await apiSend<Definition>("POST", `${base(session.workspace_id, kind)}/versions`, body);
     } catch (e) {
       if (!(e instanceof Unauthorized)) setNotice({ ok: false, text: failure(e) });
-    } finally {
       setBusy(false);
+      return;
     }
+    setBusy(false);
+    if (current.current !== from) return;
+    // The answer is what is shown: it holds the new version, whatever a later read does.
+    setNotice({
+      ok: true,
+      text: `Saved as version ${adopted.version}, by ${who(adopted.adopted_by)}. The next item admitted here runs under it; items already running keep theirs.`,
+    });
+    setReason("");
+    setEffective(adopted);
+    setHistory((h) => [adopted, ...h.filter((v) => v.version !== adopted.version)]);
+    setDraft(adopted.text);
+    drafted.current++;
+    load().then(
+      ({ now, versions }) => {
+        if (current.current !== from) return;
+        setEffective(now);
+        setHistory(versions);
+      },
+      () => undefined, // the saved version is already shown; the history reloads next time
+    );
   }
 
   async function open(version: number) {
+    const from = selection;
+    const before = drafted.current;
     try {
       const d = await apiGet<Definition>(
         `${base(session.workspace_id, kind)}/versions/${version}${scopeQuery(project)}`,
       );
+      if (current.current !== from || drafted.current !== before) return; // overtaken
       setDraft(d.text);
+      drafted.current++;
       setErrors(null);
       setChecked(null);
       setNotice({ ok: true, text: `Version ${version} is in the editor. Saving adopts it again as a new version.` });
@@ -172,8 +201,21 @@ export function Workflows({ session }: { session: Session }) {
     }
   }
 
+  function openTyped(ev: FormEvent) {
+    ev.preventDefault();
+    const id = typed.trim();
+    if (!id) return;
+    if (!projects.includes(id)) setProjects((p) => [...p, id]);
+    setProject(id);
+    setTyped("");
+  }
+
   const label = KINDS.find((k) => k.id === kind)?.label ?? kind;
   const dirty = effective !== null && draft !== effective.text;
+  // What is shown comes from outside the chosen scope (the default, or the workspace's for a
+  // project): saving it unchanged makes it the scope's own first version.
+  const inherited =
+    effective !== null && (effective.scope === "default" || (project !== WORKSPACE && effective.scope === "workspace"));
 
   return (
     <div className="flex flex-col gap-4">
@@ -200,6 +242,26 @@ export function Workflows({ session }: { session: Session }) {
             ))}
           </Select>
         </div>
+        {!confined && (
+          <form onSubmit={openTyped} className="flex flex-col gap-1">
+            <label htmlFor={`${ids}-typed`} className="text-sm font-medium">
+              Another project (its id)
+            </label>
+            <div className="flex gap-2">
+              <input
+                id={`${ids}-typed`}
+                value={typed}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => setTyped(e.target.value)}
+                className="h-9 rounded-md border border-slate-300 bg-white px-2 text-sm dark:border-slate-600 dark:bg-slate-800"
+              />
+              <Button type="submit" variant="outline" size="sm" disabled={!typed.trim()}>
+                Open project
+              </Button>
+            </div>
+          </form>
+        )}
         <div className="flex flex-col gap-1">
           <label htmlFor={`${ids}-kind`} className="text-sm font-medium">
             Definition
@@ -246,6 +308,7 @@ export function Workflows({ session }: { session: Session }) {
                 spellCheck={false}
                 onChange={(e) => {
                   setDraft(e.target.value);
+                  drafted.current++;
                   setNotice(null);
                 }}
                 className="min-h-96 w-full rounded-md border border-slate-300 bg-white p-2 font-mono text-xs dark:border-slate-600 dark:bg-slate-900"
@@ -286,13 +349,21 @@ export function Workflows({ session }: { session: Session }) {
                     </Button>
                     <Button
                       size="sm"
-                      disabled={busy || (!dirty && effective.scope !== "default")}
+                      disabled={busy || (!dirty && !inherited)}
                       onClick={() => void save()}
                     >
                       {busy ? "Working…" : project ? `Save for project ${project}` : "Save for the workspace"}
                     </Button>
                     {dirty && (
-                      <Button variant="outline" size="sm" disabled={busy} onClick={() => setDraft(effective.text)}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => {
+                          setDraft(effective.text);
+                          drafted.current++;
+                        }}
+                      >
                         Discard changes
                       </Button>
                     )}
@@ -319,7 +390,12 @@ export function Workflows({ session }: { session: Session }) {
                     <li key={v.version} className="flex flex-col gap-0.5 border-b border-slate-200 pb-2 text-sm dark:border-slate-700">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium">Version {v.version}</span>
-                        <Button variant="outline" size="sm" onClick={() => void open(v.version ?? 0)}>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          aria-label={`Open version ${v.version}`}
+                          onClick={() => void open(v.version ?? 0)}
+                        >
                           Open
                         </Button>
                       </div>

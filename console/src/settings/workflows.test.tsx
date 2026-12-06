@@ -168,3 +168,24 @@ test("a viewer reads the definitions and has nothing to save", async () => {
   expect(screen.queryByRole("button", { name: /^Save/ })).toBeNull();
   expect(screen.getByText(/Only an admin or an operator can change them/)).toBeTruthy();
 });
+
+test("a project with no items is opened by its id, and adopts the workspace's table unchanged", async () => {
+  fakeApi("operator");
+  await openWorkflows();
+  await waitFor(() => expect(editor().value).toBe(DEFAULT_TABLE));
+  // The workspace adopts a table of its own first.
+  fireEvent.change(editor(), { target: { value: DEFAULT_TABLE.replace('low = "30m"', 'low = "45m"') } });
+  fireEvent.click(screen.getByRole("button", { name: "Save for the workspace" }));
+  await screen.findByText(/Saved as version 1/);
+  fireEvent.change(screen.getByLabelText("Another project (its id)"), { target: { value: "proj-new" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open project" }));
+  await waitFor(() => expect(screen.getByTestId("definition-source").textContent).toContain("of the workspace"));
+  const save = screen.getByRole("button", { name: "Save for project proj-new" }) as HTMLButtonElement;
+  expect(save.disabled).toBe(false); // inherited: saving makes it the project's own
+  fireEvent.click(save);
+  await screen.findByText(/Saved as version 1/);
+  expect(stored.map((v) => [v.project_id, v.version])).toEqual([
+    [null, 1],
+    ["proj-new", 1],
+  ]);
+});
