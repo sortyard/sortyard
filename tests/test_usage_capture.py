@@ -927,3 +927,61 @@ def test_claude_stream_without_model_usage_names_the_init_events_model() -> None
     one = json.dumps(lines[1])  # `--output-format json` has no init event: no model named
     got = ClaudeCodeParser().parse("claude", one, 0)
     assert got is not None and got.model is None
+
+
+def test_claude_a_cache_count_usage_omits_is_not_zero_against_the_main_models() -> None:
+    """`usage` omits its cache-write count; the main model gives its own (13). The main
+    model's counts are still `usage`'s, so the cost-only model is a side model whose tokens
+    are not there, not a second copy of the main model's usage."""
+    line = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 70, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {
+                "inputTokens": 5,
+                "outputTokens": 70,
+                "cacheReadInputTokens": 11,
+                "cacheCreationInputTokens": 13,
+            },
+            "claude-haiku-4-5": {"costUSD": 0.001},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    del line["modelUsage"]["claude-haiku-4-5"]  # type: ignore[attr-defined]
+    line["modelUsage"]["claude-opus-4-5"] = {"inputTokens": 1, "outputTokens": 2}  # type: ignore[index]
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert got.by_model[0] == ModelTokens("claude-sonnet-4-5", 5, 70, 11, 13)
+    assert got.by_model[1] == ModelTokens("claude-opus-4-5", 1, 2, 0, 0)
+    sole = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 7},
+        "modelUsage": {"claude-sonnet-4-5": {"cacheCreationInputTokens": 13, "costUSD": 0.1}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(sole), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.cache_write_tokens) == (5, 7, 13)
+
+
+def test_claude_a_partial_usage_and_the_only_model_complement_each_other() -> None:
+    """`usage` gives the input count, the only model the output count: together they are the
+    stay's counts, neither dropped."""
+    line = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "cache_read_input_tokens": 11},
+        "modelUsage": {"claude-sonnet-4-5": {"outputTokens": 7, "costUSD": 0.01}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert got.by_model == (ModelTokens("claude-sonnet-4-5", 5, 7, 11, 0),)
+    assert capture("claude", json.dumps(line), 0) is not None
+    neither = {**line, "usage": {"cache_read_input_tokens": 11}}  # no input count anywhere
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(neither), 0)
+    disagreeing = {
+        **line,
+        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 4, "outputTokens": 7}, "x": {}},
+    }
+    with pytest.raises(UsageUnreadable):  # the model lacking counts is not `usage`'s
+        ClaudeCodeParser().parse("claude", json.dumps(disagreeing), 0)
