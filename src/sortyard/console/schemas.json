@@ -231,6 +231,7 @@
    "cursor",
    "limit"
   ],
+  "listProjectAsks": [],
   "listProjects": [
    "cursor",
    "limit",
