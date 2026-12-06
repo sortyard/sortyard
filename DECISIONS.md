@@ -5093,16 +5093,22 @@ together, as definition keys with these defaults, before the other preventions.
        close keeps the channel `drained_reopened` (the bound instance's duty for that row
        ends, so it may report ready, but the state does not), and the API raises an
        operator alert, written to the AuditLog, naming the channel and each delivery still
-       holding content; on a `draining` channel the close keeps it `draining`, every
+       holding content (whether a delivery still may hold content is read at its current
+       landing count, below, so another reporter's row applied earlier for the same
+       delivery does not clear it); on a `draining` channel the close keeps it `draining`, every
        dispatcher keeping its adapter, with the same alert. Either is settled only by an
        operator: the channel's name put back in (or kept in) `notify.draining_channels`
        with a re-run of its removal sweep (the recording of `draining` writes a new `strip`
        pair, with a new `notify.redact_deadline` and attempt count, for every delivery that
        may hold content, the failed ones included), or named in `notify.abandon_drain`,
        which closes its open rows `redact_abandoned` and records each delivery that may
-       still hold content **`content_abandoned`** (written to the AuditLog with the
-       delivery and recipient), the only record besides an applied or `gone` row that
-       ends "may hold content"; the channel is recorded `drained` in that transaction.
+       still hold content **`content_abandoned`** at its current landing count (written to
+       the AuditLog with the delivery, recipient and count), the only record besides an
+       applied or `gone` row that ends "may hold content"; the channel is recorded `drained`
+       in that transaction. The abandonment accepts only the content landed by then: an
+       `overran` recorded afterwards for an abandoned delivery raises its count, so it may
+       hold content again, its new trailing rows are bound and applied as above, and the
+       channel returns to `drained` only when they clear it or a new abandonment names it.
        Should the reporting process die before applying them,
        the rows stay open on a channel no adapter is loaded for: the API raises an operator
        alert naming the channel and writes it to the AuditLog, and the channel's name put
@@ -5226,12 +5232,30 @@ together, as definition keys with these defaults, before the other preventions.
        lapsed lease (one lapsed early by a database clock stepped forward among them) is a
        new claim that waits the whole `fill_hold` again, never a remainder, so a failure can
        lengthen the wait and nothing can shorten it. Whatever order the vendor applies every
-       fill attempt and the first edit, the trailing edit lands after all of them. A
-       delivery **may hold content** from its first `fill` claim until one of its trailing
-       rows is applied or closed `gone` (its content then **cleared**), or until
-       `notify.abandon_drain` records it `content_abandoned` (the content accepted, not
-       cleared); a row closed `redact_failed` ends neither; a delivery with no
-       `fill` claim never held content. *Rejected:* a due time on the database clock (a
+       fill attempt and the first edit, the trailing edit lands after all of them. Each
+       delivery keeps a **landing count**, raised by one, under the delivery row's lock, by
+       every `fill` claim of it and by every `overran` recorded for it (each a landing that
+       may put content in the message); every trailing row records the count at its write,
+       and a `content_abandoned` record records the count it accepts. A delivery **may hold
+       content** from its first `fill` claim until a trailing row **written at its current
+       landing count** is applied or closed `gone` (its content then **cleared**), or until
+       `notify.abandon_drain` records it `content_abandoned` **at its current landing
+       count** (the content accepted, not cleared); a row closed `redact_failed` ends
+       neither, and a later landing undoes both: an `overran` recorded after a delivery was
+       cleared or abandoned raises its count, so it **may hold content again** until a
+       trailing row written by that report (or later) is applied or `gone`, or a new
+       `notify.abandon_drain` accepts the new count. A trailing row written before the
+       latest landing ends nothing, whether applied or not (it may have landed before the
+       late fill), nor does an abandonment recorded before it (it accepted content that
+       was there then, not content that landed after); the count, not a clock, orders
+       them, since it moves only under the delivery row's lock. A delivery with no `fill`
+       claim never held content. *Rejected:* `content_abandoned` as a delivery-wide terminal
+       marker (an `overran` after the abandonment writes new trailing rows, and should they
+       close `redact_failed` the delivery would still read as accepted, so the channel would
+       be recorded `drained` with content no operator accepted); clearing a delivery by any
+       of its trailing rows applied (on a `drained_reopened` channel one reporter's row,
+       written before a second reporter's late landing, applied, and the second's row closed
+       `redact_failed`, would read as cleared with the late content left); *also rejected:* a due time on the database clock (a
        claim's database reading plus `send_window` plus `vendor_settle`, the trailing row
        claimable from it): the fill is bounded in the dispatcher's elapsed time and the due
        time in database wall time, so a forward step of the database clock after the claim
@@ -5304,7 +5328,7 @@ together, as definition keys with these defaults, before the other preventions.
        direct-removal sweep above) → `drained`; the only way past the check is `notify.abandon_drain`
        naming the channel, which closes its open rows `redact_abandoned` and records each
        of its deliveries that may still hold content (one whose removal row closed
-       `redact_failed` included) `content_abandoned`, each written to the AuditLog: an explicit, recorded acceptance that the content stays (for a vendor
+       `redact_failed` included) `content_abandoned` at its current landing count, each written to the AuditLog: an explicit, recorded acceptance that the content landed so far stays (a later `overran` makes the delivery hold content again, (2).5) (for a vendor
        workspace or bot that no longer exists). A channel may leave both lists once the API
        records it `drained`. *Rejected:* trusting the deployer to move a channel through
        `notify.draining_channels` (a channel deleted from `notify.channels` directly would
@@ -5431,8 +5455,21 @@ together, as definition keys with these defaults, before the other preventions.
        row closed `redact_failed` leaves its delivery holding content, so the channel stays
        `drained_reopened` (or `draining`) with an operator alert naming the delivery, until
        a re-run sweep removes the content or `notify.abandon_drain` records it
-       `content_abandoned` ((2).5). Test: Build entry 3 (two reporters' rows, one closed
-       `redact_failed` and the other applied, leave the channel `drained_reopened`).
+       `content_abandoned` ((2).5). Whether a delivery still holds content is read at its
+       landing count: only a trailing row written at or after its latest landing (a fill
+       claim or a recorded `overran`) clears it, so one reporter's row applied for the same
+       delivery before another's late landing clears nothing. Test: Build entry 3 (two
+       reporters' rows for one delivery, the second written by a later `overran`, the
+       second closed `redact_failed` and the first applied, leave the channel
+       `drained_reopened`).
+     - *An `overran` lands after `notify.abandon_drain` accepted a delivery's content.* The
+       abandonment accepts the content at the delivery's landing count; the `overran` raises
+       the count, so the delivery may hold content again, its bound trailing rows are
+       written and the channel is recorded `drained_reopened`, and should they close
+       `redact_failed` the channel stays there with an operator alert until a re-run sweep
+       or a new abandonment ((2).5). Test: Build entry 3 (an abandoned delivery, then an
+       `overran` whose trailing row closes `redact_failed`: the channel stays
+       `drained_reopened` and is not reported `drained`).
      - *A deployer's table maps a one-tap answer name to a destructive transition.* The
        one-tap class is a set of transitions in the item's pinned table, not of answer
        names; a tap or a stale session carries a `bound` of the one-tap pairs that table
@@ -6560,12 +6597,17 @@ a build entry settles is listed as its open points; this record does not settle 
    instance recorded while the channel is `drained_reopened` gets its rows bound to that
    instance, and the first instance's rows being applied leaves the channel
    `drained_reopened` until the second's are applied too; on a `drained_reopened` channel
-   with two reporters' trailing rows, one closed `redact_failed` (the fake vendor still
-   showing content) and the other then applied, the channel stays `drained_reopened`, an
+   with two reporters' trailing rows for one delivery, the second written by a later
+   `overran` and closed `redact_failed` (the fake vendor still showing content) and the
+   first then applied, the channel stays `drained_reopened` (the first row, written at an
+   earlier landing count, clears nothing), an
    operator alert names the channel and the delivery, a dispatcher dropping the channel
    from both lists is not told it is `drained`, and only a re-run sweep that applies the
    new `strip` or `notify.abandon_drain` (the delivery recorded `content_abandoned` in
-   the AuditLog) records it `drained`; a `draining` channel whose only open row closes
+   the AuditLog at its landing count) records it `drained`; a delivery recorded
+   `content_abandoned` and then reported `overran` makes the channel `drained_reopened`
+   again, and its new trailing row closed `redact_failed` keeps it there with an alert
+   until a re-run sweep or a second abandonment; a `draining` channel whose only open row closes
    `redact_failed` stays `draining`, its adapter kept; a fill claimed
    with the claim's `send_window` and `call_timeout` and the dispatcher's configuration
    then reloaded with other values still runs on the claim's). **Content-removal edits** (`redact`, `strip`, and a closing edit of a delivery that
@@ -6644,10 +6686,14 @@ a build entry settles is listed as its open points; this record does not settle 
    of `fill_hold_granted` and the current `fill_hold` (`send_window` plus
    `vendor_settle`) as a duration and a lease covering it; a fill attempt reported
    `overran` treated as a fill landing then, a new trailing row written for each
-   content-removal row already written for the delivery; a delivery
-   **may hold content** from its first fill claim until a trailing row of it is applied or
-   closed `gone` or `notify.abandon_drain` records it `content_abandoned` (a row closed
-   `redact_failed` ends neither), and a closing edit of such a delivery is a content-removal edit, not
+   content-removal row already written for the delivery; each delivery's **landing
+   count**, raised under its row lock by every fill claim and every recorded `overran`,
+   recorded on each trailing row at its write and on each `content_abandoned` record; a
+   delivery **may hold content** from its first fill claim until a trailing row written at
+   its current landing count is applied or closed `gone` or `notify.abandon_drain`
+   records it `content_abandoned` at that count (a row closed `redact_failed` ends
+   neither; a trailing row or abandonment at an earlier count ends nothing, so an
+   `overran` after a delivery was cleared or abandoned makes it hold content again), and a closing edit of such a delivery is a content-removal edit, not
    closed by the closing bound; a
    `redact` or `strip` row handed out at once (a trailing row with its `fill_hold`) whatever the recipient's
    membership and binding and whether its channel is draining, never closed by `expires`
@@ -6667,8 +6713,9 @@ a build entry settles is listed as its open points; this record does not settle 
    operator re-runs its sweep through `notify.draining_channels` (a new `strip` pair, with
    a new deadline and attempt count, for each delivery that may hold content) or names it
    in `notify.abandon_drain` (its open rows closed `redact_abandoned`, its deliveries that
-   may hold content recorded `content_abandoned`, each in the AuditLog, the channel then
-   `drained`); the channel states `enabled`, `draining`, `drained_reopened` and `drained`
+   may hold content recorded `content_abandoned` at their current landing count, each in
+   the AuditLog, the channel then `drained`, and returned to `drained_reopened` by a
+   later `overran` of an abandoned delivery); the channel states `enabled`, `draining`, `drained_reopened` and `drained`
    recorded from `notify.channels` and `notify.draining_channels` (a channel recorded
    `enabled` and named in neither list recorded `draining`, its sweep run, or `drained`
    when nothing of it may hold content) (a channel there answered `console_only`,
