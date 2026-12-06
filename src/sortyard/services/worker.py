@@ -761,7 +761,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         return _with_usage(failed, brief, status, answer, seconds)
     # Only a review's verdict and a fix's stuck line are read from the CLI's final message: a
     # build reads nothing from its answer, so nothing in it can keep its commits from a push.
-    said = _answered(answer) if brief.get("mode") in ("review", "fix") else answer
+    mode = brief.get("mode")
+    said = answer
+    if mode in ("review", "fix"):
+        said = _answered(answer, lagged_unread=mode == "review")
     try:
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
@@ -778,13 +781,16 @@ def _reason(error: BaseException) -> str:
     return scrub(f"{type(error).__name__}: {error}", token)[:500]
 
 
-def _answered(answer: str) -> str:
+def _answered(answer: str, lagged_unread: bool = True) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
     is the answer; Codex's events, whose last agent message is), else the output as it is. The
     usage is read from the whole output; the verdict or stuck line from the answer. JSON lines
     end at a newline only: a JSON string may hold U+2028 or another line separator as it is.
-    A line nested too deep to decode is not JSON (`RecursionError`), as a line that fails to is."""
+    A line nested too deep to decode is not JSON (`RecursionError`), as a line that fails to is.
+    When Codex dropped events, the last visible message may not be the answer: a review's
+    verdict is then none (`lagged_unread`); a fix's stuck line still read from the last visible
+    message, since a stuck answer seen is not one to push past (stuck commits nothing)."""
     lines = [line for line in answer.split("\n") if line.strip()]
     try:
         last = json.loads(lines[-1]) if lines else None
@@ -803,7 +809,7 @@ def _answered(answer: str) -> str:
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message
     # is never the answer: a final turn with none has answered nothing ("").
-    if any(_lagged(line) for line in lines):
+    if lagged_unread and any(_lagged(line) for line in lines):
         return ""  # Codex dropped events: the final message may be one of them, unread
     for index in range(len(lines) - 1, -1, -1):
         try:

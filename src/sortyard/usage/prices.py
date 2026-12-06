@@ -2,7 +2,7 @@
 
 A model is matched by its name exactly, or by a name that extends an entry's by a dated suffix
 (`claude-sonnet-4-5-20250929` is priced as `claude-sonnet-4-5`). Prices are per million tokens
-and computed in `Decimal`.
+and computed in `Decimal`, exactly: a rate's digits are all in the charge.
 """
 
 from __future__ import annotations
@@ -11,12 +11,17 @@ import pathlib
 import re
 import tomllib
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import MAX_EMAX, MIN_EMIN, Decimal, InvalidOperation, localcontext
 from typing import Any
+
+from sortyard.usage.ports import SMALLEST_EXPONENT, exponent
 
 PRICES = pathlib.Path(__file__).with_name("prices.toml")
 RATES = ("input", "output", "cache_read", "cache_write")
-MILLION = Decimal(1_000_000)
+# The digits a charge is computed to: more than any count JSON gives (4300 digits) times a rate
+# this loader accepts (at most 1e308, digits to `SMALLEST_EXPONENT`) holds, so it is exact.
+CHARGE_DIGITS = 40_000
+LARGEST_RATE = Decimal("1e308")
 _DATED = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$")
 
 
@@ -37,14 +42,17 @@ class Price:
     source: str
 
     def cost(self, input: int, output: int, cache_read: int, cache_write: int) -> Decimal:
-        """The tokens at this price."""
-        total = (
-            input * self.input
-            + output * self.output
-            + cache_read * self.cache_read
-            + cache_write * self.cache_write
-        )
-        return total / MILLION
+        """The tokens at this price, exactly (the default context would round to 28 digits)."""
+        with localcontext() as context:
+            context.prec = CHARGE_DIGITS
+            context.Emax, context.Emin = MAX_EMAX, MIN_EMIN
+            total = (
+                input * self.input
+                + output * self.output
+                + cache_read * self.cache_read
+                + cache_write * self.cache_write
+            )
+            return total.scaleb(-6)  # per million tokens
 
 
 @dataclass(frozen=True)
@@ -71,6 +79,8 @@ def _rate(entry: dict[str, Any], name: str) -> Decimal:
         raise PriceTableError(f"price entry {entry.get('model')!r}: {name} is no rate") from error
     if not rate.is_finite() or rate < 0:
         raise PriceTableError(f"price entry {entry.get('model')!r}: {name} is negative")
+    if rate > LARGEST_RATE or (rate and exponent(rate) < SMALLEST_EXPONENT):
+        raise PriceTableError(f"price entry {entry.get('model')!r}: {name} has too many digits")
     return rate
 
 

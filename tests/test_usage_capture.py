@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import pathlib
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any
 
 import pytest
@@ -23,6 +23,7 @@ from sortyard.lane.worker import failed_usage, outcome_of
 from sortyard.services import worker
 from sortyard.usage import discovery, prices
 from sortyard.usage.capture import capture
+from sortyard.usage.parsers._json import money
 from sortyard.usage.parsers.claude_code import ClaudeCodeParser
 from sortyard.usage.parsers.codex import CodexParser
 from sortyard.usage.ports import ModelTokens, Money, ParsedUsage, UsageUnreadable
@@ -1096,3 +1097,142 @@ def test_a_codex_stream_that_dropped_events_has_no_verdict(warning: dict[str, ob
     output = head + "\n" + json.dumps(warning) + "\n" + tail
     assert worker._answered(output) == ""
     assert worker._answered(CODEX_REVIEW) != ""
+
+
+def test_a_codex_fix_that_dropped_events_keeps_its_visible_stuck_answer_and_pushes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A review's verdict is none when Codex dropped events; a fix's visible stuck line is
+    still the agent's word that it is stuck: the fix ends there, git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    lag = {"type": "error", "message": "in-process app-server event stream lagged; dropped 2"}
+    output = "\n".join(
+        [
+            json.dumps({"type": "thread.started", "thread_id": "t"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps(lag),
+            json.dumps(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": stuck}}
+            ),
+            json.dumps(
+                {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
+            ),
+        ]
+    )
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    result = worker.push(brief, work, state)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+    assert worker._answered(output) == ""  # a review reads no verdict from it
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_init_model_takes_usages_cache_counts_when_two_models_match(partial: bool) -> None:
+    """Two models' counts are `usage`'s and both omit cache counts: the stream's init event
+    names the main model, which `usage` counts, so its cache counts are that model's."""
+    usage = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}
+    if partial:
+        del usage["output_tokens"]
+    result = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    init = {"type": "system", "subtype": "init", "model": "claude-haiku-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None
+    shares = {share.model: share.cache_read_tokens for share in got.by_model}
+    assert shares == {"claude-haiku-4-5": 11, "claude-sonnet-4-5": 0}
+
+
+def test_claude_cache_counts_another_model_gives_otherwise_are_unreadable() -> None:
+    """No model's counts are `usage`'s; one gives its own cache reads (3), two omit theirs:
+    `usage`'s 11 may be either omitting model's, so they are unreadable, not recorded as 0."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 9, "output_tokens": 70, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 70},
+            "claude-haiku-4-5": {"inputTokens": 3, "outputTokens": 2},
+            "claude-opus-4-5": {"inputTokens": 1, "outputTokens": 1, "cacheReadInputTokens": 3},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+
+
+def _table(rate: str) -> PriceTable:
+    return parse_table(
+        'version = "v"\n[[price]]\nprovider = "anthropic"\nmodel = "m"\n'
+        f'input = "{rate}"\noutput = 0\ncache_read = 0\ncache_write = 0\n'
+        'currency = "USD"\nas_of = "2026-12-06"\nsource = "s"\n'
+    )
+
+
+def test_a_charge_keeps_every_digit_of_its_rate() -> None:
+    """The default context rounds to 28 digits: a charge is computed exactly instead."""
+    rate = "1." + "3" * 40
+    table = _table(rate)
+    assert table.prices[0].cost(3, 0, 0, 0) == Decimal("0.000003" + "9" * 40)
+    usage = record(parsed(model="m", output_tokens=0, cache_read_tokens=0), table)
+    assert Decimal(usage["list_equivalent"]["exact"]) == Decimal(rate)  # a million tokens
+    shares = (ModelTokens("m", 1_000_000, 0, 0, 0), ModelTokens("m", 3, 0, 0, 0))
+    usage = record(parsed(model="m", by_model=shares), table)
+    with localcontext() as context:
+        context.prec = 100
+        expected = Decimal(rate) + Decimal(rate) * 3 / 10**6
+    assert Decimal(usage["list_equivalent"]["exact"]) == expected
+
+
+def test_a_total_keeps_a_small_exact_amount_beside_a_large_one() -> None:
+    small = {"amount": 0.0, "currency": "USD", "basis": "unclassified", "exact": "1E-1000"}
+    one = {"amount": 1.0, "currency": "USD", "basis": "unclassified"}
+    got = totals([{"billing": "unknown", "cost": one}, {"billing": "unknown", "cost": small}])
+    assert str(got["unclassified"]["USD"]) == "1." + "0" * 999 + "1"
+
+
+def test_an_amount_with_digits_past_the_smallest_exponent_is_not_read() -> None:
+    with pytest.raises(UsageUnreadable):
+        money("1e-9001")
+    assert money("1" + "0" * 9500 + "e-9500") == 1  # trailing zeros are no digits
+    with pytest.raises(PriceTableError):
+        _table("1e-9001")
+    with pytest.raises(PriceTableError):
+        _table("1e309")
+
+
+@pytest.mark.parametrize("shape", ["current", "earlier"])
+def test_codex_cache_writes_fit_inside_uncached_input_turn_by_turn(shape: str) -> None:
+    """Turn 1: 50 input, 100 cache writes counted apart (they do not fit in 50). Turn 2: 200
+    input of which 10 are cache writes. Read from the running total (250 input, 110 writes),
+    the writes would fit and 110 be taken out: the turns' own counts take out 10 only."""
+    totals = [
+        {"input_tokens": 50, "cached_input_tokens": 0, "cache_write_input_tokens": 100,
+         "output_tokens": 1},
+        {"input_tokens": 250, "cached_input_tokens": 0, "cache_write_input_tokens": 110,
+         "output_tokens": 2},
+    ]  # fmt: skip
+    if shape == "current":
+        lines: list[dict[str, Any]] = [{"type": "thread.started", "thread_id": "t"}]
+        for total in totals:
+            lines += [{"type": "turn.started"}, {"type": "turn.completed", "usage": total}]
+    else:
+        lines = [{"id": "0", "msg": {"type": "task_started"}}]
+        for total in totals:
+            info = {"total_token_usage": total}
+            lines.append({"id": "0", "msg": {"type": "token_count", "info": info}})
+        lines.append({"id": "0", "msg": {"type": "task_complete"}})
+    got = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
+    assert got is not None
+    assert (got.input_tokens, got.cache_write_tokens, got.output_tokens) == (50 + 190, 110, 2)

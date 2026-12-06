@@ -92,7 +92,7 @@ def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[A
         if price is None or (first is not None and price.currency != first.currency):
             return None, None
         first = first or price
-        total += price.cost(*(getattr(share, field) for field in TOKEN_FIELDS))
+        total = _sum(total, price.cost(*(getattr(share, field) for field in TOKEN_FIELDS)))
     return total, first
 
 
@@ -163,9 +163,11 @@ def _add(into: dict[str, Decimal], money: Any) -> None:
         into[currency] = _sum(into.get(currency, Decimal(0)), value)
 
 
-# The most digits a total is kept to exactly: past this (an amount with an absurd exponent),
-# the sum is rounded to these digits rather than made as long as the exponents' span.
-EXACT_DIGITS = 1000
+# The most digits a total is kept to exactly: more than any sum of amounts the parsers and the
+# price table give needs (no larger than a float holds, or a count of 4300 digits at a rate
+# of 1e308, and no digit past `SMALLEST_EXPONENT`). Past this (a record not made here, with an
+# absurd exponent), the sum is rounded to these digits rather than made as long as the span.
+EXACT_DIGITS = 20_000
 
 
 def _sum(first: Decimal, second: Decimal) -> Decimal:

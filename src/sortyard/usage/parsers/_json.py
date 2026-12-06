@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sortyard.usage.ports import UsageUnreadable
+from sortyard.usage.ports import SMALLEST_EXPONENT, UsageUnreadable, exponent
 
 
 def objects(stdout: str) -> Iterator[dict[str, Any]]:
@@ -39,7 +39,8 @@ def count(source: Any, name: str, default: int | None = None) -> int:
 
 
 def money(value: Any) -> Decimal:
-    """A reported amount; `UsageUnreadable` when it is not one."""
+    """A reported amount; `UsageUnreadable` when it is not one (nor one whose digits reach
+    past `SMALLEST_EXPONENT`, which no total could keep exactly)."""
     if isinstance(value, bool) or not isinstance(value, int | float | str | Decimal):
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}")
     try:
@@ -48,4 +49,6 @@ def money(value: Any) -> Decimal:
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}") from error
     if not found.is_finite() or found < 0 or not math.isfinite(float(found)):
         raise UsageUnreadable(f"the reported cost is not an amount: {value!r}")
+    if found and exponent(found) < SMALLEST_EXPONENT:  # past the digits a total keeps exactly
+        raise UsageUnreadable(f"the reported cost has digits past 1e{SMALLEST_EXPONENT}")
     return found

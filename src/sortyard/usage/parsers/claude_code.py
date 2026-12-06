@@ -9,8 +9,9 @@ Fields: tokens from `modelUsage`, each model's share kept apart (a stay that use
 for small tasks has that model's tokens, priced at its own price), read even when `usage` is
 absent or lacks an input or output count (a cache count a model omits is then `usage`'s for the
 only model or the one whose counts match those `usage` gives, 0 for another, and unreadable when
-more than one matches and those cache counts are not 0, or when none matches, no model
-gives its own, and `usage`'s is not 0: dropped as 0 otherwise); `usage` counts the main model alone
+more than one matches, the stream's init event names none of them, and those cache counts are
+not 0, or when none matches, a model omits its own, and `usage`'s is not 0: dropped as 0
+otherwise); `usage` counts the main model alone
 (input tokens there exclude cache reads and writes, as the record's do; a count it omits is not
 there, never 0 to compare a model's own with, and a model lacking a count `usage` gives takes it
 from there when it is `usage`'s model), so a model whose counts are `usage`'s takes the cache
@@ -93,8 +94,14 @@ def _caches(usage: Any) -> dict[str, int]:
     }
 
 
+def _main(matching: list[str], init: str | None) -> list[str]:
+    """The models whose counts are `usage`'s: the init event's model alone when it is one of
+    more than one (stream-json names the session's main model, which `usage` counts)."""
+    return [init] if len(matching) > 1 and init in matching else matching
+
+
 def _with_usage(
-    named: list[tuple[str, dict[str, int]]], aggregate: dict[str, int]
+    named: list[tuple[str, dict[str, int]]], aggregate: dict[str, int], init: str | None = None
 ) -> tuple[list[ModelTokens], str | None]:
     """The models' tokens when `usage` is there, and the model named when none gives counts.
     `usage` counts the main model; a cache count it omits is not there, so no model's count
@@ -116,6 +123,7 @@ def _with_usage(
         for name, given in giving
         if all(aggregate[mine] == value for mine, value in given.items() if mine in aggregate)
     ]
+    matching = _main(matching, init)
     for name, given in named:
         if "input_tokens" not in given or "output_tokens" not in given:
             lacking.append((name, given))
@@ -152,7 +160,9 @@ def _with_usage(
     return [*found, ModelTokens(model=name, **taken)], None
 
 
-def _with_partial(named: list[tuple[str, dict[str, int]]], usage: Any) -> list[ModelTokens]:
+def _with_partial(
+    named: list[tuple[str, dict[str, int]]], usage: Any, init: str | None = None
+) -> list[ModelTokens]:
     """The models' tokens when `usage` lacks an input or output count (or is absent) and every
     model gives both. `usage` counts the main model: a model whose counts match those `usage`
     does give (or the only model) takes the cache counts it omits from `usage`; another takes 0.
@@ -169,6 +179,7 @@ def _with_partial(named: list[tuple[str, dict[str, int]]], usage: Any) -> list[M
         for name, given in named
         if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
     ]
+    matching = _main(matching, init)
     found = []
     for name, given in named:
         main = name in matching or len(named) == 1
@@ -187,10 +198,13 @@ def _with_partial(named: list[tuple[str, dict[str, int]]], usage: Any) -> list[M
 
 
 def _taken(named: list[tuple[str, dict[str, int]]], usage: dict[str, int], main: bool) -> None:
-    """Raise when a cache count `usage` gives (not 0) is in no model: no model's counts are
-    `usage`'s to take it, and no model gives its own. Recorded as 0, it would be dropped."""
+    """Raise when a cache count `usage` gives (not 0) may be in no model: no model's counts are
+    `usage`'s to take it, a model omits its own (it may be the one `usage`'s is, then recorded
+    as 0 and dropped), and no model giving its own gives `usage`'s."""
     for mine in ("cache_read_tokens", "cache_write_tokens"):
-        if usage.get(mine) and not main and not any(mine in given for _, given in named):
+        if not usage.get(mine) or main or all(mine in given for _, given in named):
+            continue
+        if not any(given.get(mine) == usage[mine] for _, given in named if mine in given):
             raise UsageUnreadable(
                 f"`usage` gives {mine} and no model's counts are `usage`'s or give their own: "
                 "which model's they are is not there"
@@ -269,6 +283,7 @@ class ClaudeCodeParser:
         usage = result.get("usage")
         cost = result.get("total_cost_usd")
         named = _by_model(result)
+        init = _init_model(read[:last])
         sole: str | None = None
         partial = isinstance(usage, dict) and not (
             "input_tokens" in usage and "output_tokens" in usage
@@ -278,9 +293,9 @@ class ClaudeCodeParser:
                 if "total_cost_usd" not in result and not partial:
                     return None  # a result with no usage at all: nothing to read
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
-            found = _with_partial(named, usage)
+            found = _with_partial(named, usage, init)
         else:
-            found, sole = _with_usage(named, _counts(usage))
+            found, sole = _with_usage(named, _counts(usage), init)
         models = tuple(sorted(found, key=lambda each: -each.output_tokens))
         model: str | None
         if models:
@@ -290,7 +305,7 @@ class ClaudeCodeParser:
             assert isinstance(usage, dict)
             counts = _aggregate(usage)  # `usage` is the stay's: the one model's, or unnamed
             # Named by `modelUsage`'s one model, else by the stream's init event.
-            model = sole or _init_model(read[:last])
+            model = sole or init
         return ParsedUsage(
             provider=PROVIDER,
             model=model,

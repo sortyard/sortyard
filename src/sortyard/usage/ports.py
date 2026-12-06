@@ -21,6 +21,22 @@ BILLINGS: tuple[Billing, ...] = ("api", "subscription", "unknown")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
 
+# The smallest exponent an amount (a reported cost, a price rate) may need to be written exactly:
+# with amounts no larger than a float holds, a total of them is then kept exactly in
+# `record.EXACT_DIGITS` digits. An amount needing a smaller exponent is not one this port reads.
+SMALLEST_EXPONENT = -9000
+
+
+def exponent(value: Decimal) -> int:
+    """The exponent of `value`'s last significant digit (trailing zeros written are not one)."""
+    _, digits, exp = value.as_tuple()
+    assert isinstance(exp, int)
+    kept = len(digits)
+    while kept > 1 and digits[kept - 1] == 0:
+        kept -= 1
+    return exp + len(digits) - kept
+
+
 class UsageUnreadable(Exception):
     """The output is one the parser recognises, but its usage cannot be read."""
 

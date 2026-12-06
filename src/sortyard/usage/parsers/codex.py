@@ -13,16 +13,18 @@ Two shapes are read:
   failed (`turn.failed`) or was started (`turn.started`) and never completed: that turn's
   tokens were used but are in no `turn.completed`;
 - earlier (`{"id":..., "msg":{"type":"token_count","info":{"total_token_usage":{...}}}}`): the
-  running total, of which the last is read, when the last task event is `task_complete`: a
-  command killed before it (no `task_complete`, or a `task_started` after the last one) used
-  tokens its last token count does not hold, so that count is unreadable, not the stay's total,
-  as it is when the last task completed without a token count of its own (a `task_started`
-  after the last count): that count is an earlier task's, not the whole stay's.
+  running total, read up to the last (each count's turn the difference), when the last task
+  event is `task_complete`: a command killed before it (no `task_complete`, or a `task_started`
+  after the last one) used tokens its last token count does not hold, so that count is
+  unreadable, not the stay's total, as it is when the last task completed without a token count
+  of its own (a `task_started` after the last count): that count is an earlier task's, not the
+  whole stay's.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
 in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
-when it fits there (kept apart otherwise). A usage object of all zeros is
+when it fits there (kept apart otherwise), decided turn by turn on each turn's own counts
+(a running total less the one before), never on the sum. A usage object of all zeros is
 Codex's default when it has no token usage data: it is no usage, not a stay of zero tokens;
 a stay where some turns give it and others measured usage is unreadable, as a stay where some
 turns give no usage is. Codex writes no
@@ -55,7 +57,8 @@ def _counts(usage: Any) -> list[int]:
 def _split(counts: list[int]) -> list[int] | None:
     """One usage object's counts as the record's (uncached input, cached, written, output);
     None for Codex's default object of all zeros (no token usage data, not zero tokens).
-    Whether the cache writes fit inside the uncached input is decided on the object read."""
+    Whether the cache writes fit inside the uncached input is decided on the counts given: one
+    turn's (`_stay`), never a sum, where one turn's separate writes would fit in another's."""
     input_tokens, cached, written, output = counts
     if not any(counts):
         return None
@@ -65,6 +68,22 @@ def _split(counts: list[int]) -> list[int] | None:
     if written <= uncached:
         uncached -= written
     return [uncached, cached, written, output]
+
+
+def _stay(totals: list[list[int]]) -> list[int]:
+    """The stay's counts as the record's from running totals, in order: each turn's own counts
+    (a total less the one before) split on their own, then summed. A total below the one
+    before is not a running total: unreadable."""
+    before, stay = [0, 0, 0, 0], [0, 0, 0, 0]
+    for total in totals:
+        turn = [now - then for now, then in zip(total, before, strict=True)]
+        if any(part < 0 for part in turn):
+            raise UsageUnreadable("a running total is below the one before it")
+        split = _split(turn)
+        if split is not None:
+            stay = [mine + theirs for mine, theirs in zip(stay, split, strict=True)]
+        before = total
+    return stay
 
 
 def _parsed(split: list[int], model: str | None) -> ParsedUsage:
@@ -106,18 +125,19 @@ class CodexParser:
                 "the output was cut before its first turn: not every turn is there"
             )
         if turns:
-            splits = [_split(_counts(turn["usage"])) for turn in turns]
-            measured = [split for split in splits if split is not None]
+            given = [_counts(turn["usage"]) for turn in turns]
+            measured = [counts for counts in given if any(counts)]
             if not measured:
                 return None  # every turn gave Codex's default usage: no token usage data
-            if len(measured) != len(splits):
+            if len(measured) != len(given):
                 raise UsageUnreadable(
                     "a completed turn has Codex's default usage (no data): the measured "
                     "turns' sum is not the stay's"
                 )
             # Each turn's usage is the thread's running total (0.172.0 fills it from the
-            # cumulative token usage): the last turn's is the stay's, never a sum of them.
-            return _parsed(measured[-1], model)
+            # cumulative token usage): the last turn's is the stay's, never a sum of them;
+            # whether cache writes fit in uncached input is decided on each turn's own counts.
+            return _parsed(_stay(measured), model)
         msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
@@ -142,8 +162,16 @@ class CodexParser:
             raise UsageUnreadable(
                 "the last task gave no token count: the earlier task's total is not the stay's"
             )
-        total = info.get("total_token_usage") if isinstance(info, dict) else None
-        if not isinstance(total, dict):
-            raise UsageUnreadable("the token count has no total usage")
-        split = _split(_counts(total))
-        return None if split is None else _parsed(split, model)
+        running = []
+        for each in counts:  # each count's running total, its turn's counts the difference
+            found = each.get("info")
+            if found is None:
+                continue  # a token count before any turn: nothing used yet
+            total = found.get("total_token_usage") if isinstance(found, dict) else None
+            if not isinstance(total, dict):
+                raise UsageUnreadable("the token count has no total usage")
+            running.append(_counts(total))
+        if not any(running[-1]):
+            return None
+        running = [total for total in running if any(total)]  # Codex's default: no data
+        return _parsed(_stay(running), model)
