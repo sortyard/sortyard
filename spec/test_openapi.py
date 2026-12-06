@@ -26,9 +26,13 @@ DESIGN = "design"
 
 HUMAN_ROLES = ["admin", "operator", "viewer", "filer"]          # RoleBinding roles of operators (§3.9)
 AGENT_ROLES = ["conductor", "build-worker", "sensor", "grooming-agent"]  # §7 service accounts
-ROLES = HUMAN_ROLES + AGENT_ROLES
+# A person redeeming an invite, who holds no RoleBinding yet (SY-DEC-028 (2); acceptInvite only).
+INVITEE_ROLES = ["invitee"]
+ROLES = HUMAN_ROLES + AGENT_ROLES + INVITEE_ROLES
 SCHEME_FOR = {**{r: "operatorSession" for r in HUMAN_ROLES},
-              **{r: "serviceAccountToken" for r in AGENT_ROLES}}
+              **{r: "serviceAccountToken" for r in AGENT_ROLES},
+              **{r: "inviteeAssertion" for r in INVITEE_ROLES}}
+SCHEMES = {"operatorSession", "serviceAccountToken", "inviteeAssertion"}
 # Every operation method of an OpenAPI 3.1 Path Item Object.
 METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 # The MCP tools §7 names, each of which must be an operation.
@@ -141,10 +145,10 @@ class SpecStructureTest(unittest.TestCase):
         cls.api = load_api()
         cls.ops = list(operations(cls.api))
 
-    def test_is_openapi_3_1_with_both_security_schemes(self):
+    def test_is_openapi_3_1_with_its_security_schemes(self):
         self.assertTrue(self.api["openapi"].startswith("3.1."))
         schemes = self.api["components"]["securitySchemes"]
-        self.assertEqual(set(schemes), {"operatorSession", "serviceAccountToken"})
+        self.assertEqual(set(schemes), SCHEMES)
         self.assertEqual(self.api["security"], [], "no global default: every op names its roles")
 
     def test_every_operation_names_its_roles_and_security(self):
@@ -415,6 +419,15 @@ class PermissionMatrixTest(unittest.TestCase):
                                         set(op["x-sortyard-roles"]))
                     for _, _, op in operations(self.api)}
         self.assertEqual(rows, expected)
+
+    def test_only_invite_redemption_takes_an_invitee(self):
+        # The invitee holds no RoleBinding: its scheme reaches acceptInvite and nothing else.
+        takers = {op["operationId"] for _, _, op in operations(self.api)
+                  if set(op["x-sortyard-roles"]) & set(INVITEE_ROLES)}
+        self.assertEqual(takers, {"acceptInvite"})
+        accept = next(op for _, _, op in operations(self.api)
+                      if op["operationId"] == "acceptInvite")
+        self.assertEqual(accept["security"], [{"inviteeAssertion": ["invitee"]}])
 
 
 def lint_command():

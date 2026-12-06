@@ -259,7 +259,7 @@ describe("hostile values the console does not link", () => {
     ok.unmount();
     const cases: Json[] = [
       { label: "go", route: "/nowhere" },
-      { label: "go", route: "/overview/{id}", params: [{ name: "id", value: "x" }] },
+      { label: "go", route: "/items/{id}", params: [{ name: "other", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }] },
       { label: "go", route: "/overview", params: [{ name: "id", value: "x" }, { name: "id", value: "y" }] },
       { label: "go", route: "/overview", params: [{ name: "bad-name", value: "x" }] },
@@ -283,6 +283,18 @@ describe("hostile values the console does not link", () => {
       expect(r.container.textContent).toContain("go");
       r.unmount();
     }
+  });
+  test("a param bound to a number or boolean is no link, as a literal one is not; a bound string links", () => {
+    const props = { label: "go", route: "/items/{id}", params: [{ name: "id", value: { "@path": "/v" } }] };
+    for (const v of [123, true, null]) {
+      const r = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v })} />);
+      expect(r.container.querySelector("a, [href]"), JSON.stringify(v)).toBeNull();
+      expect(r.container.textContent).toContain("go");
+      r.unmount();
+    }
+    const ok = render(<Surfaces messages={SHAPES["top-level"](component(link, props), { v: "123" })} />);
+    expect(ok.container.querySelector("a")!.getAttribute("href")).toBe("#/items/123");
+    ok.unmount();
   });
 });
 

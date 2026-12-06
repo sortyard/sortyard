@@ -106,16 +106,16 @@ Everything Joe named, plus the objects the current system has implicitly. Each o
 - **Repo** — first-class, not a string in a YAML file: connection status, webhook health, runner pool, branch protection posture, last observed HEAD. The naming/topology lesson (codename vs product name silently breaking automation) is solved by explicit `role` + `aliases[]` on the Repo object.
 
 ### 3.3 Work
-- **Task** — *(superseded for the kernel by §3.3b, SY-DEC-037: work is tracked as backlog entries and items; a Task is the item's spec inside its run)* the unit of work. This absorbs today's Plane work item + meta-harness task block into ONE object. Fields: project, title, outcome statement (what, not how — no acceptance tests tacked on, per Joe's 2026-11-04 rule; verification lives in workflows/evals), spec/body, `depends_on[]`, `parent/children`, milestone ref, priority (see Prioritization), labels[], origin (`human | sensor | grooming | eval-finding | chain`), needs[] (capabilities/credentials the work requires — with the HARNESS-238 lesson baked in: a needs-blocked task still exists and is visible, it is simply not eligible), assignee lane, state. **State machine:** `backlog → todo (groomed/eligible-computable) → claimed → in_progress (per workflow stage) → in_review → merging → done`, with explicit side states: `blocked (reason required)`, `handed_back (reason + evidence required)`, `cancelled`. Hand-back is a *decision, not a defect* — a first-class transition with a mandatory reason, never a label hack.
+- **Task** — *(superseded for the kernel by §3.3b, SY-DEC-039: work is tracked as backlog entries and items; a Task is the item's spec inside its run)* the unit of work. This absorbs today's Plane work item + meta-harness task block into ONE object. Fields: project, title, outcome statement (what, not how — no acceptance tests tacked on, per Joe's 2026-11-04 rule; verification lives in workflows/evals), spec/body, `depends_on[]`, `parent/children`, milestone ref, priority (see Prioritization), labels[], origin (`human | sensor | grooming | eval-finding | chain`), needs[] (capabilities/credentials the work requires — with the HARNESS-238 lesson baked in: a needs-blocked task still exists and is visible, it is simply not eligible), assignee lane, state. **State machine:** `backlog → todo (groomed/eligible-computable) → claimed → in_progress (per workflow stage) → in_review → merging → done`, with explicit side states: `blocked (reason required)`, `handed_back (reason + evidence required)`, `cancelled`. Hand-back is a *decision, not a defect* — a first-class transition with a mandatory reason, never a label hack.
 - **Milestone** — ordered grouping of tasks; ordering inside a milestone is explicit (`sequence`), because pickup order reads it.
 - **Sequence / Sequencing (see §3.3a)** — the recorded execution order of work. Not a container object like a bucket; a property of Tasks, Milestones, Workflows and Chains, governed by one SequencingPolicy per project. Fully defined in §3.3a.
 - **Decision** — a first-class work type, implementing your no-tap doctrine: a question for the operator, a **recorded default**, and a `decide_by` time. The operator may answer (in the UI, or by comment via an integration); **silence past `decide_by` applies the default and closes the item unattended**. Decisions are how humans steer without ever being a step inside delivery — workflows never block on a person; they branch on a Decision object that always resolves.
 - **Chain / Run** — one task's passage through a workflow: the ordered stage executions, each a **StageRun** (job ref, agent session ref, inputs packet hash, outputs, observed facts, cost, duration). Chains advance automatically; stalls are explicit objects (**Escalation**: reason in plain language, stall class, repair attempts) — formalising the current mh-chain rules in full: revision rounds cap at **four**; stall classes include repeated blocker with no substantive record change, twice-failed infrastructure, failed declared checks, and illegal dispatch; self-repair gets at most two attempts **per distinct defect (class + phase)**, a repair concluding “not dispatcher-side” ends after one attempt, and redeploy failure / repaired code not running within 15 minutes are also terminal conditions.
 
-### 3.3b Items, backlog entries and Tasks — which model a write belongs to (SY-DEC-037, 2026-12-05)
+### 3.3b Items, backlog entries and Tasks — which model a write belongs to (SY-DEC-039, 2026-12-06)
 
 The kernel scope (SY-DEC-005, 2026-11-23 amendment) replaced the Task above as the object
-work is tracked by. The rule, recorded in [SY-DEC-037](DECISIONS.md#sy-dec-037):
+work is tracked by. The rule, recorded in [SY-DEC-039](DECISIONS.md#sy-dec-039):
 
 - **Backlog entry** (`sortyard.backlog_entry`, SY-DEC-021) — work not yet admitted. Ranked
   per project; created, edited, ranked and dropped by the backlog writes, and nothing else
@@ -134,7 +134,7 @@ work is tracked by. The rule, recorded in [SY-DEC-037](DECISIONS.md#sy-dec-037):
   claim or write of its own.
 
 The Task object, Chain/Run, StageRun and DecisionLog described in §3.3 belong to the retired
-conductor model; SY-DEC-037 lists the API operations the rule retires. No operation is
+conductor model; SY-DEC-039 lists the API operations the rule retires. No operation is
 renamed.
 
 ### 3.3a Sequencing — the order work actually runs in (replaces “temporal buckets”)

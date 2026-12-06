@@ -11,6 +11,7 @@ refuses a session with no asserted second factor and an adapter that cannot asse
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -474,6 +475,66 @@ def test_oidc_named_provider_refusals_hold_under_every_rule(issuer: Issuer) -> N
     entra_claim = {**claim, "provider": "entra"}
     claims = {"amr": ["pwd", "mfa"], "ext": {"mfa": "yes"}}
     assert flow(adapter(issuer, entra_claim), issuer, claims).second_factor.asserted
+
+
+GOOGLE = {"rule": "amr_mfa", "provider": "google", "source": DOCS}
+WAIVER = "I114: until the app brand is verified"
+
+
+def test_google_without_amr_is_refused_by_default(issuer: Issuer) -> None:
+    assert refused(adapter(issuer, GOOGLE), issuer, {}).code == "second_factor_missing"
+    error = refused(adapter(issuer, GOOGLE), issuer, {"amr": ["pwd"]})
+    assert error.code == "second_factor_insufficient"
+
+
+def test_the_deployer_waiver_accepts_google_without_amr_as_no_second_factor(
+    issuer: Issuer,
+) -> None:
+    """Owner intent I114: with `accept_without_second_factor` set, a Google token with no
+    `amr` signs in, recorded as no second factor (never as one); a token that evidences one is
+    still recorded as asserted; the token's other checks still hold."""
+    waived = adapter(issuer, {**GOOGLE, "accept_without_second_factor": WAIVER})
+    for claims in ({}, {"amr": ["pwd"]}):
+        factor = flow(waived, issuer, claims).second_factor
+        assert factor == SecondFactor(False, None, factor.at, "claim", waived=WAIVER)
+    factor = flow(waived, issuer, {"amr": ["pwd", "mfa"]}).second_factor
+    assert factor.asserted and factor.waived is None and factor.method == "pwd+mfa"
+    assert refused(waived, issuer, {"nonce": "another"}).code == "nonce_mismatch"
+    assert refused(waived, issuer, {"aud": "another-client"}).code == "audience_mismatch"
+    # The waiver covers absent evidence, not a token a provider refusal distrusts.
+    entra = adapter(issuer, {**MFA, "provider": "entra", "accept_without_second_factor": WAIVER})
+    assert refused(entra, issuer, {"amr": ["otp", "mfa"]}).code == "second_factor_insufficient"
+    assert not flow(entra, issuer, {}).second_factor.asserted
+    workos = {"sub": "user_01HZ3Q8V9K2M4N6P8R0T2V4X6Y"}
+    assert refused(waived, issuer, workos).code == "second_factor_missing"
+    assert refused(waived, issuer, {"amr": "mfa"}).code == "second_factor_insufficient"
+
+
+def test_core_takes_no_second_factor_only_with_the_configured_waiver() -> None:
+    """An adapter cannot waive the factor itself: core accepts an assertion of no second
+    factor only when the caller passes the deployer's waiver and the reasons match."""
+    reasoned = SecondFactor(False, None, None, "claim", waived=WAIVER)
+    bare = an_assertion(False)
+    waived = dataclasses.replace(bare, second_factor=reasoned)
+    blank = dataclasses.replace(bare, second_factor=dataclasses.replace(reasoned, waived=" "))
+    for assertion, waiver in (
+        (waived, None),
+        (waived, "another reason"),
+        (bare, WAIVER),
+        (blank, " "),
+    ):
+        with pytest.raises(AuthRefused) as caught:
+            accept(assertion, waiver=waiver)
+        assert caught.value.code == "second_factor_missing"
+    assert accept(waived, waiver=WAIVER).second_factor == reasoned
+    with pytest.raises(AuthRefused):  # a lax adapter's say-so is not the deployer's waiver
+        sign_in(LaxAdapter(waived), "token")
+
+
+@pytest.mark.parametrize("waiver", ["", "  ", True, 1])
+def test_the_waiver_must_state_its_reason(waiver: Any) -> None:
+    with pytest.raises(AuthConfigError, match="accept_without_second_factor"):
+        EvidenceRule.parse({**GOOGLE, "accept_without_second_factor": waiver})
 
 
 # The adapter verifies the token itself.
@@ -1274,32 +1335,60 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(4)
+    server.settimeout(0.05)  # the accept loop looks at `done` between waits
     port = server.getsockname()[1]
     done = threading.Event()
+    seen: list[str] = []  # the path of each request, in the order they came
+    held: list[socket.socket] = []  # every connection accepted, shut at the end
+    threads: list[threading.Thread] = []
+
+    def request_path(connection: socket.socket) -> str:
+        """The path of the request on `connection`, read up to the end of its head."""
+        head = b""
+        while b"\r\n\r\n" not in head and len(head) < 65536:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            head += chunk
+        line = head.split(b"\r\n", 1)[0].decode(errors="replace").split(" ")
+        return line[1] if len(line) == 3 and line[0] == "GET" else f"unreadable: {line}"
+
+    def redirect(connection: socket.socket) -> None:
+        # Sent from its own thread: a client that rightly leaves the body unread lets the
+        # socket buffers fill, and this send then blocks until the connection is shut.
+        with contextlib.suppress(OSError):
+            connection.sendall(
+                (
+                    f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
+                    f"Content-Length: {100 * oidc.MAX_BODY}\r\n\r\n"
+                ).encode()
+                + b"x" * (oidc.MAX_BODY + 1)
+            )
 
     def answer() -> None:
-        held = []
-        for _ in range(2):
-            connection, _ = server.accept()
-            request = connection.recv(65536)
-            if b"GET /first" in request:
-                connection.sendall(
-                    (
-                        f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/second\r\n"
-                        f"Content-Length: {100 * oidc.MAX_BODY}\r\n\r\n"
-                    ).encode()
-                    + b"x" * (oidc.MAX_BODY + 1)
-                )
-                held.append(connection)  # the rest of the body never comes
-            else:
-                body = b'{"keys": []}'
-                connection.sendall(
-                    f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
-                )
-                connection.close()
-        done.wait(15)
-        for connection in held:
-            connection.close()
+        while not done.is_set():
+            try:
+                connection, _ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return  # the listening socket was closed
+            connection.settimeout(None)
+            held.append(connection)
+            with contextlib.suppress(OSError):
+                path = request_path(connection)
+                seen.append(path)
+                if path == "/first":
+                    sender = threading.Thread(target=redirect, args=(connection,), daemon=True)
+                    threads.append(sender)
+                    sender.start()  # the rest of the body never comes
+                elif path == "/second":
+                    body = b'{"keys": []}'
+                    connection.sendall(
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                    )
+                else:
+                    connection.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
 
     for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         monkeypatch.delenv(name, raising=False)
@@ -1308,7 +1397,16 @@ def test_oidc_redirect_body_is_never_read(monkeypatch: pytest.MonkeyPatch) -> No
     thread.start()
     try:
         assert oidc._http_json(f"http://127.0.0.1:{port}/first") == {"keys": []}
+        assert seen == ["/first", "/second"]  # the redirect was followed, once
     finally:
         done.set()
         thread.join(5)
+        for connection in held:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            connection.close()
+        for sender in threads:
+            sender.join(5)
         server.close()
+    # Nothing of the fake outlives the test, whatever the fetch did.
+    assert not thread.is_alive() and not any(sender.is_alive() for sender in threads)
