@@ -923,20 +923,49 @@ def test_claude_a_usage_lacking_a_count_and_no_models_is_unreadable() -> None:
         ClaudeCodeParser().parse("claude", json.dumps(line), 0)
 
 
-def test_claude_the_only_model_takes_usages_cache_counts_even_when_its_counts_differ() -> None:
-    line = {
-        "type": "result",
-        "usage": {
-            "input_tokens": 4,
-            "output_tokens": 7,
-            "cache_read_input_tokens": 11,
-            "cache_creation_input_tokens": 13,
-        },
-        "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
-    }
+def test_claude_the_only_model_whose_count_usage_contradicts_is_unreadable() -> None:
+    """No init event names a model, and `modelUsage` lists one: `usage` is that model's, and
+    an input or output count the two give differently leaves which is the stay's not there
+    (as when init names it), never the model's kept and `usage`'s dropped."""
+    for usage in (
+        {"input_tokens": 4, "output_tokens": 7, "cache_read_input_tokens": 11},
+        {"input_tokens": 5, "output_tokens": 9, "cache_read_input_tokens": 11},
+        {"input_tokens": 4, "cache_read_input_tokens": 11},  # partial
+    ):
+        line = {
+            "type": "result",
+            "usage": usage,
+            "modelUsage": {"claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7}},
+        }
+        with pytest.raises(UsageUnreadable):
+            ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    line["usage"] = {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11}
     got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
-    assert got is not None
-    assert (got.input_tokens, got.cache_read_tokens, got.cache_write_tokens) == (5, 11, 13)
+    assert got is not None and (got.input_tokens, got.cache_read_tokens) == (5, 11)
+
+
+def test_claude_an_undated_init_model_is_its_dated_model_usage_name() -> None:
+    """The init event names `claude-sonnet-4-5` and `modelUsage` lists it dated: one model,
+    `usage`'s, counted once, beside the side model; not an unlisted main model plus a side."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "usage": {"input_tokens": 5, "output_tokens": 70, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5-20250929": {"inputTokens": 5, "outputTokens": 70},
+            "claude-haiku-4-5-20251001": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    output = json.dumps(init) + "\n" + json.dumps(result)
+    got = ClaudeCodeParser().parse("claude", output, 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (8, 72, 11)
+    assert sorted(m.model for m in got.by_model) == [
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-5-20250929",
+    ]
 
 
 def test_claude_a_partial_usage_gives_its_cache_counts_to_the_model_its_counts_match() -> None:
@@ -2322,8 +2351,8 @@ def test_claude_the_only_model_named_by_init_contradicting_usage_is_unreadable(
     partial: bool,
 ) -> None:
     """The init event names the only model, so `usage` is its own: an input count that
-    differs from `usage`'s leaves which is the stay's not there. Without the init event the
-    only model keeps its own counts."""
+    differs from `usage`'s leaves which is the stay's not there. Without the init event too:
+    the only model is `usage`'s either way."""
     usage: dict[str, int] = {"input_tokens": 4, "cache_read_input_tokens": 11}
     if not partial:
         usage["output_tokens"] = 7
@@ -2335,8 +2364,8 @@ def test_claude_the_only_model_named_by_init_contradicting_usage_is_unreadable(
     init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
-    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
-    assert got is not None and got.input_tokens == 5
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
     usage["input_tokens"] = 5  # agreeing: read
     got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
     assert got is not None and (got.input_tokens, got.cache_read_tokens) == (5, 11)
@@ -2589,3 +2618,15 @@ def test_claude_an_unlisted_init_model_beside_a_cost_only_side_model_is_unreadab
     init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+
+
+def test_a_log_naming_a_model_does_not_override_the_launchers_codex_model() -> None:
+    """Codex's events name no model: a prelude log line with a `model` field is no session's,
+    and the stay is priced at the launcher's choice."""
+    earlier = fixture("codex/token-count-earlier.jsonl")
+    log = json.dumps({"level": "info", "model": "gpt-4o-mini", "msg": "starting"})
+    found = CodexParser().parse("codex", log + "\n" + earlier, 0)
+    assert found is not None and found.model is None
+    usage = capture("codex", log + "\n" + earlier, 0, model="gpt-5")
+    assert usage is not None and usage == capture("codex", earlier, 0, model="gpt-5")
+    assert usage["model"] == "gpt-5"

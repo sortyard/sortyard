@@ -204,10 +204,9 @@ def _named(event: dict[str, Any]) -> bool:
 class CodexParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
         events = list(objects(stdout))
-        model = next(
-            (str(e["model"]) for e in events if isinstance(e.get("model"), str) and e["model"]),
-            None,
-        )
+        # Codex's events name no model: one a JSON object names (a log line's, say) is no
+        # session's, and the launcher's choice the worker gives is the stay's.
+        model = None
         completed = [e for e in events if e.get("type") == "turn.completed"]
         turns = [e for e in completed if "usage" in e]
         if turns and len(turns) != len(completed):

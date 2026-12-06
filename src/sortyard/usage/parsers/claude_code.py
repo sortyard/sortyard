@@ -28,7 +28,7 @@ init event names the model omitting counts: `usage` is then its, the others side
 when the init event names a model `modelUsage` lists not, `usage` is the init model's, kept
 beside the side models listed, even one whose counts happen to be `usage`'s; a side model whose
 input and output counts happen to be `usage`'s contradicts no cache count of the init model's;
-when the init event names the only model, a count of its own `usage` contradicts is unreadable);
+the init event's model listed under its dated name, or undated, is that model, never two);
 without `modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init`
 event names; the model named is the init event's when it is one of `modelUsage`'s (the
 session's main model, even when a side model wrote more output), otherwise the one with the
@@ -42,6 +42,7 @@ billing is `unknown` (its cost is `unclassified` until a run binding says otherw
 from __future__ import annotations
 
 import math
+import re
 from decimal import Decimal
 from typing import Any
 
@@ -270,11 +271,14 @@ def _agrees(
     """Raise when the only model's input and output counts `usage` gives are `usage`'s (it is
     then exactly `usage`'s model) and a cache count both give differs: one of the two cache
     counts is wrong, and which is not there (neither is dropped for the other). When the init
-    event names the only model, `usage` is its own: any count both give that differs (input
-    or output as well as cache) leaves which is the stay's not there."""
-    if init == name and any(mine in usage and usage[mine] != v for mine, v in given.items()):
+    event names the only model, or names none (`usage` is then the only model's, there being
+    no other), `usage` is its own: any count both give that differs (input or output as well
+    as cache) leaves which is the stay's not there."""
+    if init in (name, None) and any(
+        mine in usage and usage[mine] != v for mine, v in given.items()
+    ):
         raise UsageUnreadable(
-            f"model {name[:80]!r}, the init event's, has a count `usage` contradicts: "
+            f"model {name[:80]!r}, `usage`'s, has a count `usage` contradicts: "
             "which is the stay's is not there"
         )
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
@@ -392,6 +396,22 @@ def _counts(usage: Any) -> dict[str, int]:
     return {mine: count(usage, theirs) for mine, theirs in USAGE_FIELDS if theirs in usage}
 
 
+def _same_model(init: str | None, named: list[tuple[str, dict[str, int]]]) -> str | None:
+    """The init event's model by the name `modelUsage` lists it under: an alias without its
+    date (`claude-sonnet-4-5`) is the one dated model listed (`claude-sonnet-4-5-20250929`),
+    and a dated name the one listed without its date; the same model, never two."""
+    names = [name for name, _ in named]
+    if init is None or init in names:
+        return init
+    dated = re.compile(r"-\d{8}$")
+    same = [
+        name
+        for name in names
+        if dated.sub("", name) == init or (dated.search(init) and dated.sub("", init) == name)
+    ]
+    return same[0] if len(same) == 1 else init
+
+
 def _init_model(objects_: list[dict[str, Any]]) -> str | None:
     """The model the stream-json `system` `init` event names, the last one before the result
     (the session the result ends), when it names one."""
@@ -438,7 +458,7 @@ class ClaudeCodeParser:
         usage = result.get("usage")
         cost = result.get("total_cost_usd")
         named = _by_model(result)
-        init = _init_model(read[:last])
+        init = _same_model(_init_model(read[:last]), named)
         sole: str | None = None
         partial = isinstance(usage, dict) and not (
             "input_tokens" in usage and "output_tokens" in usage
