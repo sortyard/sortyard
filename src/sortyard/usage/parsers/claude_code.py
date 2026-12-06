@@ -206,6 +206,23 @@ def _with_partial(
     given_usage = _counts(usage)
     caches = _caches(usage)
     named = _complemented(named, given_usage, init)
+    shared = [mine for mine in ("input_tokens", "output_tokens") if mine in given_usage]
+    if (
+        isinstance(usage, dict)
+        and init is not None
+        and init not in dict(named)
+        and not any(
+            all(given.get(m) == given_usage[m] for m in shared) for _, given in named if shared
+        )
+    ):
+        # The init event names the main model, which `usage` counts, and `modelUsage` lists it
+        # not, nor a model whose counts are `usage`'s: those listed are side models, and the
+        # main model's own counts are partial in `usage`: its tokens are not all there, and
+        # the side models' sum is not the stay's.
+        raise UsageUnreadable(
+            f"model {init[:80]!r}, the init event's, is not in modelUsage and `usage` lacks a "
+            "count: its tokens are not there"
+        )
     matching = [
         name
         for name, given in named
@@ -238,8 +255,8 @@ def _agrees(name: str, given: dict[str, int], usage: dict[str, int]) -> None:
     then exactly `usage`'s model) and a cache count both give differs: one of the two cache
     counts is wrong, and which is not there (neither is dropped for the other)."""
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
-    if not shared or any(given.get(mine) != usage[mine] for mine in shared):
-        return
+    if any(given.get(mine) != usage[mine] for mine in shared):
+        return  # (a `usage` of cache counts alone is still the only model's: compared)
     for mine in ("cache_read_tokens", "cache_write_tokens"):
         if mine in given and mine in usage and given[mine] != usage[mine]:
             raise UsageUnreadable(
@@ -265,6 +282,16 @@ def _conflicting(
     that it contradicts is unreadable, never the model's own kept and `usage`'s dropped."""
     if matching:
         return
+    own = dict(named).get(init) if init in listed else None
+    if own is not None and any(
+        mine in usage and usage[mine] != value for mine, value in own.items()
+    ):
+        # `usage` is the init model's: a count of its own that `usage` contradicts (input or
+        # output as well as cache) leaves which is the stay's not there.
+        raise UsageUnreadable(
+            f"model {str(init)[:80]!r}, the init event's, has a count `usage` contradicts: "
+            "which is the stay's is not there"
+        )
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
     if not shared and init not in listed:
         return  # no input or output count to say which model is `usage`'s

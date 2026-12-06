@@ -674,6 +674,7 @@ class AttestedOutput:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
+        self.exited: float | None = None  # when `collect` first saw the child's exit (monotonic)
 
     @property
     def limit(self) -> int:
@@ -709,6 +710,8 @@ class AttestedOutput:
         answer, left = b"", -1  # left: the bytes still to read once the child has ended
         while left:
             if left < 0 and os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                if self.exited is None:  # the exit's time, before the queued bytes are read
+                    self.exited = time.monotonic()
                 queued = fcntl.ioctl(self._ours.fileno(), termios.FIONREAD, b"\0" * 4)
                 left = struct.unpack("i", queued)[0]
                 continue
@@ -752,6 +755,7 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    exits: list[float] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
@@ -760,7 +764,8 @@ def _run(
     `grace` seconds SIGKILL. Its answer is then what it wrote before and during the stop (the
     stay's usage is read from it; no verdict or stuck line is, `_report`), and its status is
     `LIMIT_STATUS` only when it exited 124 itself (its work kept, its checks passed); else its
-    own, marked as stopped."""
+    own, marked as stopped. The monotonic time it exited (when its exit was seen, before its
+    queued output was read and ours flushed; else when it was reaped) is appended to `exits`."""
     until = None if limit is None else time.monotonic() + limit
     answer = b""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
@@ -773,10 +778,18 @@ def _run(
             if isinstance(error.output, bytes):  # collected before the limit (not after exit)
                 answer = error.output
             code, more = _stop(child, output, grace)
+            _exited(output, exits)
             answer = (answer + more)[-output.limit :]
             status = LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
             return status, answer.decode(errors="replace")
+        _exited(output, exits)
     return str(child.returncode), answer.decode(errors="replace")
+
+
+def _exited(output: AttestedOutput, exits: list[float] | None) -> None:
+    """Append to `exits` when the child exited: when `output` saw it, else now (just reaped)."""
+    if exits is not None:
+        exits.append(output.exited if output.exited is not None else time.monotonic())
 
 
 def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> tuple[int, bytes]:
@@ -845,11 +858,14 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
+        exits: list[float] = []  # its exit's time, not that of reading its last output
         began = time.monotonic()
         try:
-            status, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace)
+            status, answer = _run(
+                argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace, exits
+            )
         finally:
-            ended = time.monotonic()
+            ended = exits[0] if exits else time.monotonic()
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
     finally:
@@ -968,9 +984,41 @@ def _reason(error: BaseException) -> str:
     return scrub(f"{type(error).__name__}: {error}", token)[:500]
 
 
-def _codex_stream(answer: str) -> bool:
-    """Whether the command printed Codex's `exec --json` events (its last line one of them)."""
+_CODEX_NOTICES = ("error", "warning", "stream_error")  # Codex's notice events
+
+
+def _events(answer: str) -> list[str]:
+    """The non-blank lines of what the command printed, without the Codex notices that end it
+    (a warning that its stream lagged, say, written after its final `turn.completed`): the
+    last line is then the stream's last event, whose answer a trailing notice must not hide.
+    The lines as they are when what is left does not end with a Codex `exec --json` event."""
     lines = [line for line in answer.split("\n") if line.strip()]
+    end = len(lines)
+    while end:
+        try:
+            event = json.loads(lines[end - 1])
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(event, Mapping) or event.get("type") not in _CODEX_NOTICES:
+            break
+        end -= 1
+    if end == len(lines) or not end:
+        return lines
+    try:
+        last = json.loads(lines[end - 1])
+    except (ValueError, RecursionError):
+        return lines
+    if isinstance(last, Mapping) and str(last.get("type") or "").startswith(
+        ("turn.", "item.", "thread.")
+    ):
+        return lines[:end]
+    return lines
+
+
+def _codex_stream(answer: str) -> bool:
+    """Whether the command printed Codex's `exec --json` events (its last line one of them,
+    after any notices that end it)."""
+    lines = _events(answer)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
@@ -992,8 +1040,9 @@ def _answered(answer: str, verdict: bool = True) -> str:
     lagged, so the last visible message may not be the answer, and nothing in the stream
     proves it is. A fix's stuck line is still read from the last visible message, since a
     stuck answer seen is not one to push past (stuck commits nothing); a fix of that stream
-    with no stuck line seen is not pushed (`push`): the dropped message may have been one."""
-    lines = [line for line in answer.split("\n") if line.strip()]
+    with no stuck line seen is not pushed (`push`): the dropped message may have been one.
+    Codex notices ending the stream (`_events`) are not its last event."""
+    lines = _events(answer)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):

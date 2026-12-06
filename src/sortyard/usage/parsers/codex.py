@@ -24,8 +24,8 @@ Two shapes are read:
   whole stay's. Every task must give a count of its own: a middle task without one has its turns
   merged into the next count's difference, their cache writes placed on the sum. A task's own
   count is a measured one (not Codex's all-zero default) between its `task_started` and its
-  `task_complete` (a count after it completed is none), and each task completes before the
-  next starts.
+  `task_complete` (a count after it completed is none), and each task completes (its
+  `task_complete` the same submission id as its `task_started`) before the next starts.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
@@ -249,9 +249,21 @@ class CodexParser:
         open_task = False  # whether a task started and has not completed
         own = False  # whether the open task gave a measured token count of its own
         last: list[int] = []  # the last measured running total a task gave
-        for msg in msgs:
+        task: Any = None  # the submission id of the open task's start
+        for event in events:
+            msg = event.get("msg")
+            if not isinstance(msg, dict):
+                continue
             kind = msg.get("type")
+            if kind == "task_complete" and open_task and event.get("id") != task:
+                # Another submission's completion: the open task's own never came, so its
+                # tokens may be short in its counts, and this one completes no task seen.
+                raise UsageUnreadable(
+                    "a task completed for another submission than the one started: the "
+                    "started task never completed"
+                )
             if kind == "task_started":
+                task = event.get("id")
                 if open_task:
                     # A task that never completed before the next started: its tokens may
                     # be short in its counts, and a later total does not place them.

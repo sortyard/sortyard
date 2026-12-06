@@ -1845,3 +1845,131 @@ def test_codex_earlier_shape_count_after_the_last_task_is_no_tasks_tokens() -> N
     between = [start[0], _legacy_total(1), done[0], _legacy_total(4), start[1]]
     with pytest.raises(UsageUnreadable):
         CodexParser().parse("codex", _legacy([*between, _legacy_total(5), done[1]]), 0)
+
+
+def test_a_codex_lag_notice_after_the_final_turn_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lag notice written after `turn.completed` is not the stream's last event: the visible
+    stuck answer is still read, and a fix with none seen is still not pushed."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    lag = {"type": "error", "message": "in-process app-server event stream lagged; dropped 2"}
+    events = [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": stuck}},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}},
+        lag,
+    ]
+    output = "\n".join(json.dumps(event) for event in events)
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    (tmp_path / "stuck").mkdir()
+    (tmp_path / "done").mkdir()
+    work, state = _sealed_stay(tmp_path / "stuck", "0", output)
+    result = worker.push(brief, work, state)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+    events[2] = {"type": "item.completed", "item": {"type": "agent_message", "text": "Done."}}
+    output = "\n".join(json.dumps(event) for event in events)
+    work, state = _sealed_stay(tmp_path / "done", "0", output)
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == "failed" and "not pushed" in result["reason"]
+
+
+def test_claude_init_model_unlisted_with_a_partial_usage_is_unreadable() -> None:
+    """The init event names Sonnet, which `modelUsage` lists not; `usage` lacks its output
+    count and matches no listed model: Sonnet's tokens are not all there, and Haiku's alone
+    are not the stay's."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "cache_read_input_tokens": 11},
+        "modelUsage": {"claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 90}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    result["usage"] = {"cache_read_input_tokens": 11}  # cache counts alone: no better
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+
+
+def test_claude_sole_model_contradicting_a_cache_only_usage_is_unreadable() -> None:
+    """The only model gives 3 cache reads; `usage` gives 11 and no input or output count: which
+    is the stay's is not there."""
+    result = {
+        "type": "result",
+        "usage": {"cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3}
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    result["usage"] = {"cache_read_input_tokens": 3}
+    got = ClaudeCodeParser().parse("claude", json.dumps(result), 0)
+    assert got is not None and got.cache_read_tokens == 3
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_claude_init_models_input_count_contradicting_usage_is_unreadable(partial: bool) -> None:
+    """The init event names Sonnet, whose 5 input tokens `usage`'s 9 contradict: which is the
+    stay's is not there, never Sonnet's kept and `usage`'s dropped."""
+    usage: dict[str, int] = {"input_tokens": 9, "output_tokens": 7}
+    if partial:
+        del usage["output_tokens"]
+    result = {
+        "type": "result",
+        "usage": usage,
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 7},
+            "claude-haiku-4-5": {"inputTokens": 2, "outputTokens": 4},
+        },
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    usage["input_tokens"] = 5  # Sonnet's own: read
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.input_tokens == 7
+
+
+def test_codex_earlier_shape_completion_of_another_submission_is_unreadable() -> None:
+    """Submission 0's task starts and is measured; the completion that follows is submission
+    1's: submission 0's task never completed, its counts may be short."""
+    total = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+        {"id": "1", "msg": {"type": "task_complete"}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    got = CodexParser().parse("codex", output.replace('"id": "1"', '"id": "0"'), 0)
+    assert got is not None and got.input_tokens == 10
+
+
+def test_the_wall_time_ends_at_the_commands_exit_not_after_its_output_is_drained(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Draining the command's queued output and flushing ours take time after it exited: the
+    exit's time, seen before them, ends its run."""
+    real = worker.AttestedOutput.collect
+
+    def slow(self: Any, child: Any, timeout: float | None = None) -> bytes:
+        answer = real(self, child, timeout)
+        time.sleep(1.0)  # draining and flushing, after the exit was seen
+        return answer
+
+    monkeypatch.setattr(worker.AttestedOutput, "collect", slow)
+    exits: list[float] = []
+    status, _ = worker._run(
+        ["sh", "-c", "sleep 3 & exit 0"], "", tmp_path, dict(os.environ), None, 1.0, exits
+    )
+    ended = time.monotonic()
+    assert status == "0" and len(exits) == 1 and ended - exits[0] >= 0.9
