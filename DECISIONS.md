@@ -3405,8 +3405,9 @@ build lead places them in MILESTONES.md when applying them.
   4. Built-in adapters: **email (SMTP**, STARTTLS or implicit TLS, credentials by
      reference), **Slack** (a bot token; `chat.postMessage` to the user's direct message,
      `chat.update` to mark stale; interactivity request URL), **Telegram** (Bot API:
-     `sendMessage` with an inline keyboard, `editMessageReplyMarkup`, `answerCallbackQuery`,
-     webhook with a secret token) and **Web Push** (RFC 8030 push, RFC 8291 `aes128gcm`
+     `sendMessage` with an inline keyboard, `editMessageText` for `edit` (the outcome text
+     with no inline keyboard, so text and buttons change in one call; `editMessageReplyMarkup`
+     alone cannot change the text), `answerCallbackQuery`, webhook with a secret token) and **Web Push** (RFC 8030 push, RFC 8291 `aes128gcm`
      payload encryption, RFC 8292 VAPID; actions in the console's service worker). Each is
      one module under `sortyard.notify.adapters` registered under the entry-point group; a
      deployer adds others (Matrix, Teams, SMS) the same way.
@@ -3623,21 +3624,58 @@ build lead places them in MILESTONES.md when applying them.
        reason); a channel setting takes effect when the API records the setting it reads
        (at start and on reload, (4).6), and that transaction cancels the channel's `valid`
        authorizations. Expiry needs no writer: it is checked against the database clock.
-       Before applying a tapped answer the workflow's decision step consumes the record in
-       one statement (`valid` and unexpired → `applied`); if it is not consumed the
-       workflow applies no answer, the interrupted stay resumes, and the timeline records the
-       request as not granted (`cancelled`, with the stored reason or `expired`). So exactly
-       one of the change and the answer wins, in commit order, and a queued hold can never
-       apply after the change that should have stopped it. The API stops resending the
-       outbox row of a cancelled authorization; a signal already sent is refused by the
-       consume step. A console request carries no `authorization` (its session is checked
-       when it is made, and a step-up's outcome by `bound`).
+       **Creation and cancellation serialize on guard rows.** Each authorization depends on
+       four rows: the binding, its acting identity, the principal's membership (which holds
+       the role and project scope) and the API's recorded setting of the channel. The
+       submitting transaction locks all four (`SELECT … FOR SHARE`) and runs every check of
+       (4).2 that reads them *under those locks*, then inserts the `valid` record; every
+       operation that makes one of the changes above first writes the guard row it changes
+       (an `UPDATE`, which takes the row lock and waits for any submission holding its share
+       lock to commit) and only then, in a later statement of the same transaction, runs the
+       `valid` → `cancelled` update. Under PostgreSQL's read-committed level each statement
+       reads what was committed before it began, so either the change commits first and the
+       submission's locked re-read sees it and refuses the tap, or the submission commits
+       first and the change's cancel statement sees and cancels its record; no record can be
+       created after a cancellation that should have covered it. The same order holds for a
+       change whose writer is not entry 2 (a role narrowed by SY-DEC-028's operations): it
+       writes the membership row before cancelling.
+       **Consumption is one durable, repeatable result per request.** Before applying a
+       tapped answer the workflow's decision step consumes the record through an activity,
+       in one statement keyed by the request id: a `valid`, unexpired record becomes
+       `applied` with `consumed_by` = the request id; an expired `valid` record becomes
+       `cancelled` with reason `expired` in the same statement; and the statement returns
+       the record's resulting state, so a retry of the same activity for the same request
+       (its completion lost after the update committed) reads `applied` with its own
+       request id, or the stored `cancelled` reason, and returns the same result. **The
+       answer has won when the `applied` update commits:** from then no change can cancel it
+       (only a `valid` record is cancelled), and the workflow applies it once the activity
+       result is in its history, however many retries that takes. A record `applied` by
+       another request id is refused as `cancelled` (`consumed`), which cannot happen with
+       one request per authorization but is not left undefined. If the result is not
+       `applied` the workflow applies no answer, the interrupted stay resumes, and the
+       timeline records the request as not granted (`cancelled`, with the stored reason).
+       So exactly one of the change and the answer wins, in commit order, and a queued hold
+       can never apply after the change that should have stopped it.
+       **A cancellation settles an undispatched tap itself.** The transaction that cancels a
+       record whose outbox row the engine has not yet accepted also, in that transaction,
+       marks the outbox row `settled` (never sent again), stores the press's result as
+       refused `cancelled` with the reason ((4).4), and returns the group to open, so its
+       held `pending` deliveries ((5).2) become claimable again and other recipients' taps
+       are taken; if the notification has expired the group ends instead, as (2).4 says.
+       The outbox drain does the same for a row whose record has expired unsent (cancel with
+       `expired`, settle, end the group). A signal the engine accepted just before the row
+       was settled reaches the workflow, whose consume step returns `cancelled`; reading
+       back that refusal for a record already settled changes nothing. So no cancellation
+       leaves a group in flight waiting for a workflow outcome that will not come. A console
+       request carries no `authorization` (its session is checked when it is made, and a
+       step-up's outcome by `bound`).
      **The group is used only by an answer that ends the stay.** When the workflow records
      the request's outcome on the timeline, the API reads it back: granted, the stay ends and
      the group ends with it ((2).4); not granted (`outside_bound`, a policy that grants
      nothing), the logical stay goes on (through the decision pass and back, (2).3) and the
      group **returns to open** (as it does for a tap recorded `cancelled` while its
-     notifications are unexpired), so a later press by any
+     notifications are unexpired, or settled by its cancellation before dispatch, above),
+     so a later press by any
      recipient (a retry after a refused carry-on) is still taken until `expires`. A request
      never leaves a group used while the item waits in the same stay.
      The decision policy sees it as a request from the principal's role, exactly as from the
@@ -3679,9 +3717,22 @@ build lead places them in MILESTONES.md when applying them.
      tap would make the channel a link to the console and lose the point of it. A
      `console`-mode button opens `link`; the console accepts that answer only from a session
      whose `second_factor.at` is within `notify.step_up_max_age` (default 5 minutes) and,
-     when it is older, asks the auth adapter for a new sign-in (`begin` with a forced
-     re-authentication, `prompt=login` and `max_age` on OIDC) and requires the new
-     assertion's second factor (SY-DEC-028 (1).3). This step-up rule applies to every
+     when it is older, asks the auth adapter for a new sign-in and requires the new
+     assertion's second factor (SY-DEC-028 (1).3). **That needs a port change, assigned
+     here:** SY-DEC-028 (1).2 defines `begin(redirect_uri, state)` with no way to ask for a
+     fresh sign-in. `sy-auth-adapter-boundary` (Build entry 10) adds an optional argument,
+     `begin(redirect_uri, state, reauth: Reauth | None = None)`, `Reauth(max_age,
+     requested_at)`, by which core asks the adapter for a sign-in that re-authenticates the
+     user with a second factor no older than `max_age`; `complete` returns the `Assertion` as
+     today, and core accepts it as step-up evidence only if `second_factor.asserted` and
+     `second_factor.at` is at or after `requested_at` (bound to that request by `state`), so
+     an adapter that ignored the request cannot pass a stale factor off as fresh. An adapter
+     with no browser flow (the token-verifying adapter) raises `NotInteractive` as it does
+     for `begin` today; its sessions are refreshed by `complete(bearer_token)` with a new
+     token, which counts as step-up under the same `second_factor.at` rule, and its client
+     obtains that token from its issuer. How each provider is asked (OIDC `prompt=login`
+     and `max_age`, issuer-specific claims challenges, re-authentication in a token issuer's
+     SDK) is that entry's open point, not settled here. This step-up rule applies to every
      destructive or security-related action of the list in (4).3, whether it was reached
      from a notification or not, and **the API enforces it, not the console**: the human
      operations themselves (`requestItemChange` with an answer outside the one-tap data file,
@@ -3693,7 +3744,8 @@ build lead places them in MILESTONES.md when applying them.
      Service-account tokens cannot call these operations at all; an operator token
      (bootstrap and break-glass, SY-DEC-028 (4).3) is not a session and keeps its own
      flagged path, which this record does not widen. It adds to SY-DEC-028 and amends none of
-     it. The subscription sign-ins and `byos` removal that SY-DEC-033 opens to a workspace-wide
+     its decisions; the one interface change, the optional `reauth` argument of `begin`, is
+     backward compatible (a call without it behaves as SY-DEC-028 says). The subscription sign-ins and `byos` removal that SY-DEC-033 opens to a workspace-wide
      operator are credential operations, so they need the same fresh second factor from an
      operator's session as from an admin's; SY-DEC-033's role matrix is unchanged.
      **Step-up is enforced on the applied outcome, not only on the requested answer.** A
@@ -3793,8 +3845,10 @@ build lead places them in MILESTONES.md when applying them.
      unchanged) and is claimable again when the group returns to open, and is closed only
      when the group is used or its stay ends (`ineligible`) or the notification expires
      (`expired`). For a `bind` row: the binding still `pending` and its
-     starter still a member. For an `edit` row: the recipient still a member and the binding
-     not revoked (an edit would tell a removed member the outcome). A retry, after a failure
+     starter still a member. For an `edit` row: the recipient still a member who may see the
+     item now (role and project scope, SY-DEC-021, the same visibility check as a `send`
+     row) and the binding not revoked, since an edit discloses the answer and who gave it,
+     which a removed member or one who lost the item's project must not learn. A retry, after a failure
      or a lapsed lease, is a new claim and is checked again, so a row queued before a
      member's removal discloses nothing after it. A crash
      after preparing and before sending leaves the rows `pending` and they are sent on
@@ -3863,10 +3917,16 @@ build lead places them in MILESTONES.md when applying them.
        (kind, item, seq), never recipients, addresses or answers, so writing it puts no
        notification logic where the Event is written. `listUnpreparedStays` ((5).2) returns
        the undrained outbox rows whose logical stay is still open, and `prepareNotifications`
-       drains the row in the transaction that writes the group; a row whose stay has ended
-       is drained with nothing prepared ((2).4). Because the row commits with its Event, the
-       out-of-order visibility of ledger `seq` ((5).2) cannot lose one: an Event that is
-       visible has its row. The `streamEvents` cursor stays the fast path. Until
+       drains the row in the transaction that writes the group. **A row whose stay has ended
+       has its own terminal drain, in the API:** the API's outbox drain (the one that resends
+       request rows, (4).2, run at start and on a timer) finds every undrained trigger row
+       whose logical stay is no longer open and drains it with nothing prepared ((2).4),
+       recording `drained_ended`; `prepareNotifications` for such a row, if the dispatcher
+       still asks, does the same. So a row whose Event was skipped by the stream cursor and
+       whose stay ended before any reconciliation is still drained, by a path that needs no
+       call from the dispatcher, and every row reaches a terminal state. Because the row
+       commits with its Event, the out-of-order visibility of ledger `seq` ((5).2) cannot
+       lose one: an Event that is visible has its row. The `streamEvents` cursor stays the fast path. Until
        `sy-notify-outbox` is on main the API reconciles from its own item records as (5).2
        says, so the dispatcher's entries do not wait on it to be built, only to be enabled
        with the outbox's guarantee.
@@ -3899,7 +3959,7 @@ build lead places them in MILESTONES.md when applying them.
        shape; the fake also signs interaction requests with a test signing secret, so
        `receive` is tested against real `v0` signatures, a stale timestamp and a bad one.
      - `tests/contracts/telegram/`: the Bot API methods used (`sendMessage`,
-       `editMessageReplyMarkup`, `answerCallbackQuery`, `setWebhook`) and the `Update` /
+       `editMessageText`, `answerCallbackQuery`, `setWebhook`) and the `Update` /
        `CallbackQuery` shapes as documented, vendored as a schema; the fake sends updates with
        and without the secret header, and enforces `callback_data` at most 64 bytes.
      - `tests/contracts/webpush/`: a push service fake that requires a valid RFC 8292 VAPID
@@ -3922,7 +3982,9 @@ build lead places them in MILESTONES.md when applying them.
      tested. It can be told to fail a send or an edit retryably, permanently,
      or ambiguously (raise after recording), so the dispatcher's recovery of (5).2 is
      tested. The vendor fakes of (6).1 check the same `edit` calls against the vendored
-     contract (`chat.update`, `editMessageReplyMarkup`).
+     contract (`chat.update`, `editMessageText`), and each fake records the message as the
+     vendor would then show it, so a test checks that the update's `text` is shown and no
+     button is left.
 
 - **Rejected options:**
   - *(1) Vendor SDKs in the dispatcher's core, or a fixed list of channels:* ties core to
@@ -4104,7 +4166,9 @@ build lead places them in MILESTONES.md when applying them.
   acceptance, never wider, and none for a principal with no answer right; two-party audit;
   a fresh second factor to accept a binding that creates an identity; adapters by entry point; a tapped rebuild binds its run to the tapper as (3).4
   says for a retry, and uses credentials by (3).3 and (3).6; the step-up rule of (4).5 is an
-  addition, amending none of its points); SY-DEC-031 (a capacity failover happens inside the stay and a capacity wait
+  addition, amending none of its points, and its one interface change, an optional
+  `reauth` argument to (1).2's `begin`, is backward compatible and assigned to
+  `sy-auth-adapter-boundary` as Build entry 10); SY-DEC-031 (a capacity failover happens inside the stay and a capacity wait
   is not person-owned, so neither notifies anyone; a spent-credential notice would be a later
   event kind); SY-DEC-032 (an item it creates for an error group is notified like any other
   item when it escalates or enters a person-owned state; the error source is a separate port
@@ -4129,7 +4193,8 @@ build lead places them in MILESTONES.md when applying them.
 ### Build entries
 
 Applied to the backlog by the build lead after the merge. Project `sortyard`. Order: 1, then
-2, then 3 and 4 (either order), then 5 to 8 (any order), then 9. **Entry 2 lands first among
+2, then 3 and 4 (either order), then 5 to 8 (any order), then 9; entry 10 (an amendment
+to SY-DEC-028's `sy-auth-adapter-boundary`) lands before 2 and 4. **Entry 2 lands first among
 the API entries because it owns the first slice of the answer path its tests need:** the
 `notifier` machine role with its initial grants, `submitNotificationAnswer` with its `bind`
 branch only, and `claimDeliveries` and outcome recording (with the attempt records of (5).2)
@@ -4138,7 +4203,8 @@ delivery operations (item `send` and `edit` rows); it adds no second role or rou
 SY-DEC-028's `sy-principals-acting-identities` (acting identities of `kind = "channel"`) and
 `sy-two-party-audit` for the attribution of (4).2; the step-up rules of entries 2 and 4 also
 depend on
-`sy-auth-adapter-boundary` and `sy-session-cutover` (sessions carry `second_factor.at`).
+`sy-auth-adapter-boundary`, with entry 10's amendment (the `reauth` argument of `begin`,
+(4).5), and `sy-session-cutover` (sessions carry `second_factor.at`).
 Entry 3 is built against the strict fake API and runs with no interim token ((5).4): its
 chart keeps `notify.enabled=false` until entry 2's `notifier` role, entry 4's operations and the
 served `listEvents` and `streamEvents` routes ((5).2) are on main. Entries 3 and 4 use
@@ -4192,7 +4258,10 @@ a build entry settles is listed as its open points; this record does not settle 
    admin); removal from a workspace removes its bindings; **every operation that revokes,
    removes or marks `failing` a binding or its identity, removes a member or narrows a role
    or scope cancels, in its own transaction, the `valid` answer authorizations of that
-   binding, identity or principal** ((4).2), once entry 4 has made them. Any spec text that binds an
+   binding, identity or principal** ((4).2), once entry 4 has made them, **writing the
+   changed guard row (binding, identity or membership) before the cancel statement**, and
+   settling any cancelled tap whose outbox row was not yet accepted (outbox row `settled`,
+   press result refused, group reopened or, if expired, ended), as (4).2 orders it. Any spec text that binds an
    address by entering it (no confirmation), keys a Telegram binding by username, confirms
    a binding through the item-answer checks, makes a binding live without the principal's
    session, accepts a channel binding without step-up, gives a channel identity a right its
@@ -4282,7 +4351,10 @@ a build entry settles is listed as its open points; this record does not settle 
    begins no stay, (2).3), **`listUnpreparedStays`** (every open logical stay of a
    person-owned state with no prepared group, from one snapshot, (5).2; once
    `sy-notify-outbox` is on main, read from its undrained rows, which
-   `prepareNotifications` drains in the transaction that writes the group, (5).6),
+   `prepareNotifications` drains in the transaction that writes the group, (5).6), and
+   **a terminal drain of trigger rows whose stay has ended**, run by the API's outbox drain
+   at start and on a timer, draining each with nothing prepared (`drained_ended`) without
+   any call from the dispatcher ((5).6),
    delivery rows kept as `sy-notify-outbox`'s delivery records (target, attempt count,
    last error, sent at), **each claim appending its own `delivery_attempt` record** with
    its outcome, a lapsed lease closed `lease_lapsed`, rather than a table of this record's
@@ -4292,8 +4364,9 @@ a build entry settles is listed as its open points; this record does not settle 
    live binding, current preference, channel enabled, group not used and stay not ended,
    notification unexpired, answers and modes recomputed; **a row of a group in flight
    neither handed out nor closed**, kept `pending` until the group reopens or ends; a `bind` row only while
-   `pending` with its starter a member; an `edit` row only for a member's unrevoked
-   binding; else the row closed `ineligible`, (5).2) and recording outcomes under a
+   `pending` with its starter a member; an `edit` row only for a member who may still see
+   the item (role and project scope, as for a `send` row) through an unrevoked binding;
+   else the row closed `ineligible`, (5).2) and recording outcomes under a
    lease, and
    `submitNotificationAnswer`'s `item` branch beside entry 2's `bind` branch ((1).3); **the event routes `listEvents` and `streamEvents`**,
    declared in `spec/openapi.json` but not served on main, registered in the running API
@@ -4316,13 +4389,24 @@ a build entry settles is listed as its open points; this record does not settle 
    transaction, cancelled in their own transactions by a binding or identity revoked,
    removed or `failing`, a member removed or a role or scope narrowed (entry 2's
    operations), and the API's recording of a channel removed or turned `one_tap = false`
-   (at start and reload), and expiring at `expires` by the database clock ((4).2); the
+   (at start and reload), and expiring at `expires` by the database clock ((4).2);
+   **creation and cancellation serialized on the guard rows** (the submission locks the
+   binding, identity, membership and channel-setting rows `FOR SHARE` and checks under
+   them; a cancelling change writes its guard row before its cancel statement, (4).2);
+   **a cancellation of an undispatched tap settled in its own transaction** (outbox row
+   `settled`, press result refused `cancelled`, the group reopened, or ended if expired, so
+   its held deliveries are claimable), and an unsent row whose record expired settled by
+   the outbox drain the same way; the
    item workflow (counted `kernel` lines, SY-DEC-026) honours the
    request's `stay` (decided only in that stay, else recorded `stale`), `bound` (an
    answer from any source outside it is not applied, the stay resumes, recorded
-   `outside_bound`) and `authorization` (consumed `valid` → `applied` in one statement
-   before a tapped answer is applied; not consumed, no answer is applied, the stay
-   resumes, recorded `cancelled` with the reason, and the group reopens if unexpired); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
+   `outside_bound`) and `authorization` (consumed by an activity in one statement keyed by
+   the request id before a tapped answer is applied: `valid` and unexpired → `applied` with
+   `consumed_by`, expired → `cancelled` `expired`, returning the resulting state, so a
+   retried activity for the same request returns the same result; the answer has won when
+   `applied` commits; not `applied`, no answer is applied, the stay resumes, recorded
+   `cancelled` with the reason, and the group reopens if unexpired, a read-back for a
+   record already settled changing nothing); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
    deny, shipping `resume`, `rebuild`, `recheck`, `wait` ((4).3); audit `actor` = channel
    identity, `on_behalf_of` = principal, the service account as transport in the detail;
    **a tapped `rebuild` binds its new run to (channel identity, tapping principal)** per
@@ -4371,7 +4455,16 @@ a build entry settles is listed as its open points; this record does not settle 
    `listUnpreparedStays`; a tap accepted and then, before the workflow applies it, made
    stale by its binding's revocation, the principal's removal or loss of the right, the
    channel's `one_tap` turned off or the notification's expiry, recorded `cancelled` and
-   not applied, while one applied before the change stands; a claim while another
+   not applied, while one applied before the change stands; a submission and a binding
+   revocation run concurrently in both commit orders, and in neither is a `valid` record
+   left after the revocation commits; a consume activity whose completion is lost after
+   `applied` committed, retried for the same request, returns `applied` and the answer is
+   applied once; a tap cancelled before its signal is dispatched leaves no group in
+   flight: its outbox row is never sent, the group reopens, and another recipient's held
+   delivery is sent and their tap taken; an `edit` row for a recipient who lost the item's
+   project but is still a workspace member closed `ineligible` and never sent; a trigger
+   row whose Event was skipped by the cursor and whose stay ended before reconciliation
+   drained `drained_ended` by the API's drain after a restart; a claim while another
    recipient's tap is in flight closes no row, and the rows are sent when a refusal
    reopens the group; an escalation Event and its transition Event prepare one group,
    whichever is read first; every claim of a row leaves its own attempt record; with
@@ -4381,7 +4474,7 @@ a build entry settles is listed as its open points; this record does not settle 
    separate drain operation, exact error codes, the reason
    text format, the outbox drain interval, the policy rule encoding for several roles,
    step-up for API callers without a browser, how a role or scope change finds the
-   authorizations it cancels, the `notifier` column in
+   authorizations it cancels, the lock order among the four guard rows, the `notifier` column in
    `spec/PERMISSIONS.md`, the SSE keep-alive and filter parameters, the `edit` attempt
    bound.
 5. **`sy-notify-email`**: *SMTP channel adapter.* **Spec amendments:** address = verified
@@ -4418,16 +4511,22 @@ a build entry settles is listed as its open points; this record does not settle 
 7. **`sy-notify-telegram`**: *Telegram channel adapter.* **Spec amendments:** address = numeric
    `from.id`; binding by deep link `start=<notification id>` ((1).3); webhook secret token
    required and compared in constant time; `callback_data` fits 64 bytes (a short reference,
-   not the full notification); `edit(ref, update)` by `editMessageReplyMarkup` removing the
-   keyboard ((2).4); the deep-link `/start` only proves the vendor-reported id, which the
+   not the full notification); `edit(ref, update)` by `editMessageText` on the stored
+   `chat_id` and `message_id`, with `text` = the update's text and no inline keyboard, so
+   one call shows the outcome and removes the buttons ((1).2, (2).4); never
+   `editMessageReplyMarkup` alone, which cannot change the text; the strict fake checks
+   `editMessageText` against the vendored contract and shows the message as edited; the deep-link `/start` only proves the vendor-reported id, which the
    principal accepts in a session ((1).3); the strict fake under
    `tests/contracts/telegram/`. Remove any spec text that keys on `@username` or uses
    long-polling `getUpdates` in production. Acceptance test: `tests/test_notify_telegram.py`
    (press with the secret accepted, without refused; deep-link binding proven, and live only
-   after acceptance; 64-byte limit; `edit` removes the keyboard of the stored message; a
+   after acceptance; 64-byte limit; `edit` sends a contract-valid `editMessageText` for the
+   stored message, after which the fake shows the update's text and no button; a
    redelivered update yields the same `interaction`, a second press a new one). The
    adapter supplies the `Answer`'s `interaction` from Telegram's identifier of the press
-   ((1).1, (4).4). Open points: the `callback_data` encoding, group-chat refusal wording,
+   ((1).1, (4).4). Open points: whether the keyboard is removed by omitting `reply_markup`
+   or by an empty `inline_keyboard`, text formatting (`parse_mode`) and the 4096-character
+   limit, the `callback_data` encoding, group-chat refusal wording,
    bot blocked detection, whether `callback_query.id` or `update_id` is the
    `interaction`.
 8. **`sy-notify-webpush`**: *Web Push channel adapter.* **Spec amendments:** address = the
@@ -4468,3 +4567,24 @@ a build entry settles is listed as its open points; this record does not settle 
    acceptance, the preference matrix, the preselected answer and the step-up prompt on
    both a refusal and an `outside_bound` outcome. Open points: layout in
    the catalog's components (SY-DEC-023), copy, the in-app list's retention.
+10. **`sy-auth-adapter-boundary`** (SY-DEC-028's Build entry 1): *Auth adapter boundary.* Not
+   one of this record's own entries; amended because the step-up of (1).3 and (4).5 needs
+   a port change it owns. **Spec amendments:** the `AuthProvider` port's `begin` gains an
+   optional argument, `begin(redirect_uri, state, reauth: Reauth | None = None)`,
+   `Reauth(max_age, requested_at)`, asking the adapter for a sign-in that re-authenticates
+   with a second factor no older than `max_age`; a call without it behaves as SY-DEC-028
+   (1).2 says; core accepts the resulting `Assertion` as step-up evidence only when
+   `second_factor.asserted` and `second_factor.at` is at or after `requested_at`, the
+   request bound by `state`; an adapter with no browser flow raises `NotInteractive` for
+   `begin` as today, and a new bearer token passed to `complete` counts as step-up under
+   the same rule; the strict fake adapter honours `reauth` and can be told to ignore it,
+   so core's refusal of a stale factor is tested. If the entry is already built when this
+   record is applied, the same text is admitted as a follow-up item before entries 2 and
+   4. Acceptance addition (`tests/test_auth_adapter.py`): a `reauth` sign-in with a fresh
+   factor is accepted as step-up; one whose `second_factor.at` predates `requested_at`
+   (the adapter ignored the request) is refused; `begin` without `reauth` is unchanged; a
+   token adapter's `begin` with `reauth` raises `NotInteractive` and a fresh bearer token
+   satisfies step-up. Open points: per provider, how the re-authentication is requested
+   and proven (OIDC `prompt=login` and `max_age` with `auth_time`, Entra claims
+   challenges, Google and WorkOS behaviour, Firebase re-authentication on the client),
+   and whether `max_age` is honoured by every listed issuer.
