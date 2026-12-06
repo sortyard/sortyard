@@ -2050,3 +2050,80 @@ def test_a_codex_error_item_ending_the_stream_hides_no_stuck_answer(
     brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
     result = worker.push(brief, work, state)
     assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize("line", ["null", '"text"', "[1, 2]", "3"])
+def test_stdout_ending_with_json_that_is_no_object_is_reported(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    """A last line that is JSON but no object is no event: the answer is read as text, and
+    a review it gives no verdict is a failed result, never a report push could not make."""
+    monkeypatch.setattr(worker, "git", lambda *a, **k: "")
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    assert worker._events(line) == [line]
+    assert worker._answered(line) == line
+    work, state = _sealed_stay(tmp_path, "0", line)
+    brief = {"mode": "review", "branch": "b", "clone_url": "file:///x"}
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == "failed"
+
+
+def _legacy_fix_pushes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> dict[str, Any]:
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise AssertionError("git reached: the fix would push")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    return worker.push(brief, work, state)
+
+
+def test_an_earlier_shape_count_after_task_complete_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A token count repeated after `task_complete` carries no answer: the completion's stuck
+    line is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    total = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 2}
+    count = {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}}
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        count,
+        {"id": "0", "msg": {"type": "task_complete", "last_agent_message": stuck}},
+        count,
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == stuck
+    result = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
+
+
+def test_an_earlier_shape_stream_not_ending_with_its_completion_pushes_no_fix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier-shape stream whose last event is not its task's completion holds no answer
+    of that task: it may have been the stuck one, so the fix is not pushed."""
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "agent_message", "message": "working"}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+def test_an_earlier_shape_start_and_completion_naming_no_submission_give_no_verdict(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the start nor the completion names its submission: nothing ties them, so the
+    completion's message is no verdict, and a fix is not pushed past it."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    lines = [
+        {"msg": {"type": "task_started"}},
+        {"msg": {"type": "task_complete", "last_agent_message": approve}},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
