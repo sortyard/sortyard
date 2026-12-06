@@ -3,10 +3,12 @@
 Two shapes are read:
 
 - current (`thread.started`, `turn.completed`, ...): each `{"type":"turn.completed","usage":
-  {"input_tokens":..., "cached_input_tokens":..., "output_tokens":...}}` is one turn's usage,
-  and the turns are summed. The worker keeps only the end of a long output: the turns are all
-  there only when `thread.started`, Codex's first event, is. Turns without it are a cut
-  output, whose sum would be a part of the stay's usage: unreadable, not recorded as the whole,
+  {"input_tokens":..., "cached_input_tokens":..., "output_tokens":...}}` is the thread's
+  running total at that turn's end (0.172.0 fills it from its cumulative token usage), so the
+  last completed turn's is the stay's: summing them would count each earlier turn again. The
+  worker keeps only the end of a long output: the turns are all there only when
+  `thread.started`, Codex's first event, is. Turns without it are a cut
+  output, whose usage may be a part of the stay's: unreadable, not recorded as the whole,
   as is a stay where some completed turns give usage and others none, and one where a turn
   failed (`turn.failed`) or was started (`turn.started`) and never completed: that turn's
   tokens were used but are in no `turn.completed`;
@@ -20,7 +22,7 @@ Two shapes are read:
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
 in `turn.completed`) is `cache_write_tokens`, taken out of `input_tokens` as cached input is
-when it fits there (kept apart otherwise), decided turn by turn. A usage object of all zeros is
+when it fits there (kept apart otherwise). A usage object of all zeros is
 Codex's default when it has no token usage data: it is no usage, not a stay of zero tokens;
 a stay where some turns give it and others measured usage is unreadable, as a stay where some
 turns give no usage is. Codex writes no
@@ -53,8 +55,7 @@ def _counts(usage: Any) -> list[int]:
 def _split(counts: list[int]) -> list[int] | None:
     """One usage object's counts as the record's (uncached input, cached, written, output);
     None for Codex's default object of all zeros (no token usage data, not zero tokens).
-    Whether the cache writes fit inside the uncached input is decided per usage object: one
-    turn's writes counted apart are never taken out of another turn's input."""
+    Whether the cache writes fit inside the uncached input is decided on the object read."""
     input_tokens, cached, written, output = counts
     if not any(counts):
         return None
@@ -114,8 +115,9 @@ class CodexParser:
                     "a completed turn has Codex's default usage (no data): the measured "
                     "turns' sum is not the stay's"
                 )
-            totals = [sum(column) for column in zip(*measured, strict=True)]
-            return _parsed(totals, model)
+            # Each turn's usage is the thread's running total (0.172.0 fills it from the
+            # cumulative token usage): the last turn's is the stay's, never a sum of them.
+            return _parsed(measured[-1], model)
         msgs = [e["msg"] for e in events if isinstance(e.get("msg"), dict)]
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:

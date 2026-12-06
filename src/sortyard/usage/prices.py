@@ -77,7 +77,7 @@ def _rate(entry: dict[str, Any], name: str) -> Decimal:
 def parse_table(text: str) -> PriceTable:
     """The table in `text`; `PriceTableError` when it is not one."""
     try:
-        data = tomllib.loads(text)
+        data = tomllib.loads(text, parse_float=Decimal)  # a rate's digits, not a float's
     except tomllib.TOMLDecodeError as error:
         raise PriceTableError(str(error)) from error
     version = data.get("version")

@@ -132,7 +132,8 @@ def _with_usage(
         }
         found.append(ModelTokens(model=name, **filled))
     if not lacking:
-        _taken(named, aggregate, bool(matching) or len(named) == 1)
+        if named:  # no model named: the tokens are `usage`'s, its cache counts with them
+            _taken(named, aggregate, bool(matching) or len(named) == 1)
         return found, None
     if len(lacking) > 1:
         raise UsageUnreadable("more than one model gives no counts: their tokens are not there")

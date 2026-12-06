@@ -19,6 +19,7 @@ had: an unauthenticated `codex exec --json` writes no event at all. The fields o
 - `claude/subscription-2.1.331.json`: `--output-format json`, one result object.
 - `claude/killed-2.1.331.jsonl`: stream-json cut before the result: no usage.
 - `claude/unreadable-2.1.331.json`: a result object whose usage counts are not counts.
-- `codex/exec-0.172.0.jsonl`: `turn.completed` events, two turns.
+- `codex/exec-0.172.0.jsonl`: `turn.completed` events, two turns, each usage the thread's
+  running total (0.172.0 fills it from its cumulative token usage).
 - `codex/token-count-earlier.jsonl`: the earlier event shape, a running `token_count` total.
 - `codex/killed-0.172.0.jsonl`: cut before any turn completed: no usage.

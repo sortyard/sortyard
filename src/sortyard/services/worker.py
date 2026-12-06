@@ -803,6 +803,8 @@ def _answered(answer: str) -> str:
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message
     # is never the answer: a final turn with none has answered nothing ("").
+    if any(_lagged(line) for line in lines):
+        return ""  # Codex dropped events: the final message may be one of them, unread
     for index in range(len(lines) - 1, -1, -1):
         try:
             event = json.loads(lines[index])
@@ -824,6 +826,26 @@ def _answered(answer: str) -> str:
         ):
             return str(item["text"])
     return ""
+
+
+def _lagged(line: str) -> bool:
+    """Whether a Codex event is its warning that it dropped events ("in-process app-server
+    event stream lagged; dropped N events"), as an `error` event or an `error` item: an agent
+    message it dropped is not in the output, so the last one there may not be the answer."""
+    if "lagged" not in line:
+        return False
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(event, Mapping):
+        return False
+    item = event.get("item")
+    said = [event.get("message"), item.get("message") if isinstance(item, Mapping) else None]
+    error = event.get("error")
+    if isinstance(error, Mapping):
+        said.append(error.get("message"))
+    return any(isinstance(text, str) and "lagged" in text for text in said)
 
 
 def _with_usage(

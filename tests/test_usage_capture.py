@@ -628,9 +628,9 @@ def test_codex_a_measured_turn_beside_a_default_zero_turn_is_unreadable() -> Non
     assert capture("codex", output, 0) is None
 
 
-def test_codex_cache_writes_fit_inside_each_turns_own_input() -> None:
-    """Turn one's writes are counted apart (more than its uncached input): they are not taken
-    out of turn two's uncached input, which the sum alone would have let them fit inside."""
+def test_codex_turn_usage_is_the_running_total_so_the_last_is_the_stays_not_a_sum() -> None:
+    """0.172.0 fills each `turn.completed` usage from the thread's cumulative token usage: two
+    turns of 100 and then 1000 input tokens in all are 1000, not 1100."""
     lines = [
         {"type": "thread.started"},
         {
@@ -638,22 +638,28 @@ def test_codex_cache_writes_fit_inside_each_turns_own_input() -> None:
             "usage": {
                 "input_tokens": 100,
                 "cached_input_tokens": 90,
-                "cache_write_input_tokens": 50,
+                "cache_write_input_tokens": 5,
                 "output_tokens": 1,
             },
         },
         {
             "type": "turn.completed",
-            "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 1},
+            "usage": {
+                "input_tokens": 1000,
+                "cached_input_tokens": 600,
+                "cache_write_input_tokens": 50,
+                "output_tokens": 7,
+            },
         },
     ]
     found = CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
     assert found is not None
-    assert (found.input_tokens, found.cache_read_tokens, found.cache_write_tokens) == (
-        10 + 1000,
-        90,
-        50,
-    )
+    assert (
+        found.input_tokens,
+        found.cache_read_tokens,
+        found.cache_write_tokens,
+        found.output_tokens,
+    ) == (1000 - 600 - 50, 600, 50, 7)
 
 
 def test_claude_one_cost_only_model_takes_the_usage_counts_and_siblings_keep_theirs() -> None:
@@ -1032,3 +1038,61 @@ def test_codex_earlier_shape_a_later_task_without_a_count_is_no_total() -> None:
         CodexParser().parse("codex", output, 0)
     assert capture("codex", output, 0) is None
     assert CodexParser().parse("codex", fixture("codex/token-count-earlier.jsonl"), 0)
+
+
+def test_an_unquoted_toml_rate_keeps_its_digits_not_a_floats() -> None:
+    exact = "1.234567890123456789"
+    text = (
+        'version = "v"\n[[price]]\nprovider = "p"\nmodel = "m"\n'
+        f"input = {exact}\noutput = 2.5\ncache_read = 0.1\ncache_write = 3\n"
+        'currency = "USD"\nas_of = "2026-12-06"\nsource = "s"\n'
+    )
+    price = parse_table(text).prices[0]
+    assert price.input == Decimal(exact)
+    assert (price.output, price.cache_read, price.cache_write) == (
+        Decimal("2.5"),
+        Decimal("0.1"),
+        Decimal(3),
+    )
+
+
+def test_claude_aggregate_cache_counts_with_no_model_named_are_the_stays() -> None:
+    model_usage: dict[str, object] | None
+    for model_usage in (None, {}):
+        line: dict[str, object] = {
+            "type": "result",
+            "usage": {
+                "input_tokens": 5,
+                "output_tokens": 7,
+                "cache_read_input_tokens": 11,
+                "cache_creation_input_tokens": 13,
+            },
+        }
+        if model_usage is not None:
+            line["modelUsage"] = model_usage
+        got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+        assert got is not None and got.by_model == ()
+        assert (got.cache_read_tokens, got.cache_write_tokens) == (11, 13)
+
+
+@pytest.mark.parametrize(
+    "warning",
+    [
+        {"type": "error", "message": "in-process app-server event stream lagged; dropped 2 events"},
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "item_9",
+                "type": "error",
+                "message": "in-process app-server event stream lagged; dropped 2 events",
+            },
+        },
+    ],
+)
+def test_a_codex_stream_that_dropped_events_has_no_verdict(warning: dict[str, object]) -> None:
+    """The final agent message may be one of the dropped events: the last visible one is an
+    earlier message, never read as the answer."""
+    head, tail = CODEX_REVIEW.split("\n", 1)
+    output = head + "\n" + json.dumps(warning) + "\n" + tail
+    assert worker._answered(output) == ""
+    assert worker._answered(CODEX_REVIEW) != ""
