@@ -553,6 +553,62 @@ test("a project picked before the views are listed opens its board once they are
   await waitFor(() => expect(window.location.pathname).toBe("/console/v/board/proj-a"));
 });
 
+test("a project picked before the views are listed does not replace a screen opened since", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  let release: () => void = () => {};
+  const listed = new Promise<void>((r) => (release = r));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+      if (url.endsWith("/item-projects"))
+        return new Response(JSON.stringify({ items: [{ project_id: "proj-a", counts: {} }] }), { status: 200 });
+      if (url.endsWith("/views")) {
+        await listed;
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }),
+  );
+  render(<App />);
+  await screen.findByText("proj-a");
+  fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  await act(async () => release());
+  await act(async () => {});
+  expect(window.location.pathname).toBe("/console/");
+  expect(screen.getByRole("button", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
+});
+
+test("a canonical board URL does not pick a project until the views say board takes one", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  sessionStorage.setItem("sortyard.project", "proj-a");
+  history.replaceState(null, "", "/console/v/board/item-1");
+  const board = { id: "board", title: "Board", builtin: false, spec: { route: "/items/{item_id}", messages: [], bindings: [] } };
+  let release: () => void = () => {};
+  const listed = new Promise<void>((r) => (release = r));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+      if (url.endsWith("/item-projects"))
+        return new Response(JSON.stringify({ items: [{ project_id: "proj-a", counts: {} }] }), { status: 200 });
+      if (url.endsWith("/views")) {
+        await listed;
+        return new Response(JSON.stringify({ items: [board] }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    }),
+  );
+  render(<App />);
+  await screen.findByText("proj-a");
+  expect(sessionStorage.getItem("sortyard.project")).toBe("proj-a");
+  await act(async () => release());
+  await act(async () => {});
+  expect(sessionStorage.getItem("sortyard.project")).toBe("proj-a");
+  expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("proj-a");
+});
+
 test("a role getView refuses keeps its screen when it picks a project, and on return", async () => {
   sessionStorage.setItem("sortyard.token", "sy_secret");
   for (const role of ["conductor", "grooming-agent"]) {

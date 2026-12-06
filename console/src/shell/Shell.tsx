@@ -227,7 +227,7 @@ export function Shell({
     // Until listViews settles, whether the workspace's views take the board is unknown: the board
     // opens once they are known (the effect below), not as if none were saved.
     if (!viewsSettled) {
-      pendingBoardRef.current = id;
+      pendingBoardRef.current = { id, route };
       return;
     }
     openBoard(id);
@@ -240,8 +240,9 @@ export function Shell({
     setRoute(routeFromHash());
     contentRef.current?.focus();
   }
-  // The project picked before listViews settled, whose board opens once it has.
-  const pendingBoardRef = useRef<string | null>(null);
+  // The project picked before listViews settled, whose board opens once it has, and the route it
+  // was picked on: any navigation since (a new route) drops it, so it never replaces that screen.
+  const pendingBoardRef = useRef<{ id: string; route: typeof route } | null>(null);
 
   // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
   // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
@@ -264,13 +265,15 @@ export function Shell({
   // The project the open view reads (its route's project_id), else undefined. The picker follows
   // it, so Back and Forward between two boards never leave the picker naming the other project.
   const targetRoute = target
-    ? views.find((v) => v.id === target.viewId)?.spec?.route ?? (target.viewId === "board" ? BOARD_ROUTE : undefined)
+    ? views.find((v) => v.id === target.viewId)?.spec?.route ?? (target.viewId === "board" && viewsSettled ? BOARD_ROUTE : undefined)
     : undefined;
   const targetParams = target
     ? target.params ?? (typeof targetRoute === "string" ? paramsFromPositional(targetRoute, target.positional ?? []) : {})
     : {};
   const routeProject = Object.hasOwn(targetParams, "project_id") && targetParams.project_id !== "" ? targetParams.project_id : undefined;
   const routeProjectRef = useRef(routeProject);
+  // Until listViews settles, `/v/board/<x>` may be a saved view `board` with another route, whose
+  // parameter is not a project: the built-in's route is assumed only once no saved view replaces it.
   // The project whose board the console root was sent to (the remembered pick), not a URL's.
   const homeRestoredRef = useRef<string | null>(null);
   routeProjectRef.current = routeProject;
@@ -288,7 +291,7 @@ export function Shell({
     const waiting = pendingBoardRef.current;
     pendingBoardRef.current = null;
     if (waiting !== null) {
-      if (waiting === sessionStorage.getItem(PROJECT_KEY)) openBoard(waiting);
+      if (waiting.id === sessionStorage.getItem(PROJECT_KEY) && waiting.route === route) openBoard(waiting.id);
       return;
     }
     const r = routeFromHash();

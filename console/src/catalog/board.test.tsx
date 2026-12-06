@@ -236,4 +236,20 @@ describe("Board extra item fields", () => {
     expect(text).toContain("Blocked by: sy-x");
     expect(text).not.toContain("withdrawn");
   });
+
+  test("a binding-shaped entry in a legacy ended_blockers array is not read: a failed read there keeps the cards", () => {
+    const messages = [
+      { version: "1.0", createSurface: { surfaceId: "s", catalogId: CATALOG_ID } },
+      {
+        version: "1.0",
+        updateComponents: {
+          surfaceId: "s",
+          components: [{ id: "root", component: "Board", group_by: "state", items: [{ id: "sy-q", title: "Q", state: "queued", ended_blockers: [{ "@path": "/gone" }] }] }],
+        },
+      },
+    ];
+    const c = render(<Surfaces messages={messages} failed={[{ path: "/gone", error: "read failed" }]} />).container;
+    expect(c.textContent).toContain("Q");
+    expect(c.textContent).not.toContain("read failed");
+  });
 });

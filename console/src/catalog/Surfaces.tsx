@@ -23,19 +23,24 @@ const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
 // would be renamed below like any risky key, losing the blocker it names: each key of such a map is
 // passed on prefixed with ENDED_KEY ("=", which no risky key starts with), and components.tsx strips
 // it again. The result is still a map the catalog accepts, so the check made where the Board renders
-// (isValidComponent) judges it as the saved view's own check did. Anything else (a binding, or an
-// array, which the catalog rejects) is passed on as sent.
-const endedBlockers = (v: unknown) =>
-  typeof v === "object" && v !== null && !Array.isArray(v) && !Object.hasOwn(v, "@path")
-    ? Object.fromEntries(Object.entries(v).map(([k, x]) => [ENDED_KEY + k, x]))
-    : v;
+// (isValidComponent) judges it as the saved view's own check did. A binding is passed on as sent.
+// Any other value (an older saved Board's, such as []) is accepted and not read, so it is dropped:
+// passed on, a binding-shaped entry inside it would make the Board read that path, and a failed read
+// would replace its cards with an error.
+const DROP = Symbol("drop");
+const endedBlockers = (v: unknown): unknown => {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return DROP;
+  if (Object.hasOwn(v, "@path")) return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [ENDED_KEY + k, x]));
+};
 const boardItem = (e: unknown) =>
   typeof e !== "object" || e === null || Array.isArray(e)
     ? e
     : Object.fromEntries(
         Object.entries(e)
           .filter(([k]) => BOARD_ITEM_KEYS.has(k))
-          .map(([k, x]) => (k === "ended_blockers" ? [k, endedBlockers(x)] : [k, x])),
+          .map(([k, x]) => (k === "ended_blockers" ? [k, endedBlockers(x)] : [k, x]))
+          .filter(([, x]) => x !== DROP),
       );
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
