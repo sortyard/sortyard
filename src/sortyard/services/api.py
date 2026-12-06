@@ -285,7 +285,7 @@ class Server(ThreadingHTTPServer):
                         )
                     )
 
-                self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start)
+                self.kernel = handlers.Kernel(load_lanes(config.lanes_dir), start, self.connect)
         super().__init__((config.host, config.port), Handler)
 
     def credential_store(self) -> secrets.CredentialStore:

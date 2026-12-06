@@ -30,10 +30,10 @@ from sortyard.api.auth import Principal
 from sortyard.api.store import ApiError, Conn, Doc, conflict, forbidden, not_found, unprocessable
 from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
-from sortyard.kernel import admission, ledger
+from sortyard.kernel import admission, ledger, states
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
-from sortyard.kernel.states import StateTable, merged_states, with_checking_limit
+from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
 from sortyard.models import schema
 from sortyard.secrets import CredentialStore
 
@@ -48,6 +48,9 @@ class Kernel:
 
     lanes: Mapping[str, Lane]
     start_item: Callable[[str, str, str, StateTable], None]
+    #: Opens a connection of its own, to commit an item's pin before its start; None: the
+    #: pin is not kept (a retry after a lost start then resolves again).
+    connect: Callable[[], Conn] | None = None
 
 
 @dataclass
@@ -1745,6 +1748,86 @@ def admission_request(body: Doc) -> AdmissionRequest:
     return text, lists, body["spec"]
 
 
+_PIN = (
+    "SELECT definitions, table_record, merged_states, decision_policy FROM sortyard.item_pin"
+    " WHERE workspace_id = %s AND item_id = %s"
+)
+
+
+def pin_for(
+    req: Request, asked: admission.Admission
+) -> tuple[StateTable | None, admission.Pinned | None, bool]:
+    """The table and definitions a new item is admitted under, and whether they were resolved
+    now (else read back from the pin an earlier, unfinished admission of the id left).
+
+    Its project's definitions, else the workspace's, else the defaults (SY-DEC-040); a lane's
+    check-limit applies on top. A stored version is checked again, by the rules of now, and an
+    item is refused rather than started on one that no longer passes. An id already admitted
+    gets nothing: its item keeps what it was admitted with."""
+    assert req.kernel is not None
+    req.conn.execute(  # the lock admission takes: one admission of an id at a time
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"admit:{asked.tenant}:{asked.item}",)
+    )
+    known = "SELECT 1 FROM sortyard.item WHERE workspace_id = %s AND id = %s"
+    admitted = req.conn.execute(known, (asked.tenant, asked.item)).fetchone() is not None
+    earlier = req.conn.execute(_PIN, (asked.tenant, asked.item)).fetchone()
+    if earlier is not None:
+        refs, record, merged, rules = earlier
+        pinned = admission.Pinned(refs, tuple(merged), rules)
+        return states.from_record(record), pinned, False
+    if admitted:  # admitted before items were pinned: it keeps the table it started on
+        return None, None, False
+    found = {
+        kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
+        for kind in definitions.KINDS
+    }
+    stale = [
+        f"definition: {d.kind} {d.scope} version {d.version}: {error}"
+        for d in found.values()
+        if d.scope != "default"
+        for error in definitions.check(d.kind, d.text)[0]
+    ]
+    if stale:
+        raise ApiError(
+            422, "Unprocessable Content", "; ".join(stale), "admission", {"reasons": stale}
+        )
+    lane = req.kernel.lanes.get(asked.lane)
+    table = with_checking_limit(
+        definitions.table_of(found[definitions.STATE_TABLE]),
+        lane.check_limit if lane is not None else None,
+    )
+    pinned = admission.Pinned(
+        {kind: definition.ref() for kind, definition in found.items()},
+        tuple(merged_states(table)),
+        dict(found[definitions.DECISION_POLICY].record),
+    )
+    return table, pinned, True
+
+
+def keep_pin(
+    req: Request, asked: admission.Admission, table: StateTable | None, pinned: Any
+) -> None:
+    """Commit what a new item was resolved to before its workflow is started, on a connection
+    of its own: if the start is taken and the answer lost, the retry pins the same."""
+    assert req.kernel is not None and table is not None and pinned is not None
+    if req.kernel.connect is None:
+        return
+    with req.kernel.connect() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.item_pin (workspace_id, item_id, definitions, table_record,"
+            " merged_states, decision_policy) VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT DO NOTHING",
+            (
+                asked.tenant,
+                asked.item,
+                Jsonb(dict(pinned.definitions)),
+                Jsonb(states.to_record(table)),
+                list(pinned.merged_states),
+                Jsonb(dict(pinned.decision_policy or {})),
+            ),
+        )
+
+
 def admit(
     req: Request, text: Mapping[str, Any], lists: Mapping[str, list[str]], spec: Doc
 ) -> tuple[bool, Doc]:
@@ -1788,25 +1871,7 @@ def admit(
         milestone=text["milestone_id"],
         replaces=text["replaces"],
     )
-    # The definitions the item runs under for its life (SY-DEC-040): its project's, else the
-    # workspace's, else the image's; a lane's check-limit still applies on top.
-    found = {
-        kind: definitions.resolve(req.conn, req.workspace_id, kind, asked.project)
-        for kind in definitions.KINDS
-    }
-    lane = req.kernel.lanes.get(asked.lane)
-    table = with_checking_limit(
-        definitions.table_of(found[definitions.STATE_TABLE]),
-        lane.check_limit if lane is not None else None,
-    )
-    rules = found[definitions.DECISION_POLICY]
-    pinned = admission.Pinned(
-        {kind: definition.ref() for kind, definition in found.items()},
-        tuple(merged_states(table)),
-        # An adopted policy is pinned; with none, the deployment's own answers (its chart may
-        # replace the image's), as before the registry.
-        dict(rules.record) if rules.scope != "default" else None,
-    )
+    table, pinned, fresh = pin_for(req, asked)
     try:
         created = admission.admit(req.conn, req.kernel.lanes, asked, table, pinned)
     except admission.Different as different:
@@ -1819,9 +1884,13 @@ def admit(
             "admission",
             {"reasons": refused.reasons},
         ) from None
+    if created and fresh:
+        keep_pin(req, asked, table, pinned)
     # Inside the transaction: an engine that does not take the start leaves no item behind.
     try:
-        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, table)
+        # An item admitted before pins starts again (only if its workflow is gone) as it was.
+        started_on = table if table is not None else shipped()
+        req.kernel.start_item(req.workspace_id, asked.item, asked.risk_tier, started_on)
     except ValueError:
         pass  # started by an earlier admission of the same item
     except (EngineUnavailable, TimeoutError):

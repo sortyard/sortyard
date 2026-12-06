@@ -9,9 +9,10 @@
 --   merged_states    the states of its pinned table that mean a merged change: the only
 --                    states that clear a blocked_by link on it (read by the scheduler, the
 --                    queue and admission, for the blocker's own table)
---   decision_policy  the rules of an adopted decision policy it pinned ({version, rules}),
---                    which its decision step answers from; NULL: the deployment's policy
---                    (the chart's kernel.decisionPolicy, else the image's)
+--   decision_policy  the rules of the decision policy it pinned ({version, rules}): an
+--                    adopted one, else the deployment's default as admission read it (the
+--                    chart's kernel.decisionPolicy, else the image's); its decision step
+--                    answers from it
 -- The state table itself travels in the item's workflow from its start, as before.
 -- Items admitted before this migration have NULL in all three and run as they always did: on
 -- the table they started with, the deployment's policy and the image table's merged states.
@@ -19,3 +20,22 @@ ALTER TABLE sortyard.item_spec
     ADD COLUMN definitions jsonb CHECK (jsonb_typeof(definitions) = 'object'),
     ADD COLUMN merged_states text[],
     ADD COLUMN decision_policy jsonb CHECK (jsonb_typeof(decision_policy) = 'object');
+
+-- What an item id was first resolved to, written (and committed) before its workflow is
+-- started: a retried admission whose first answer was lost after the engine took the start
+-- (its own transaction rolled back) pins what that workflow runs on, not what the registry
+-- holds by then. The first row for an item wins; rows are never changed.
+CREATE TABLE sortyard.item_pin (
+    workspace_id text NOT NULL REFERENCES sortyard.workspace (id),
+    item_id text NOT NULL,
+    definitions jsonb NOT NULL CHECK (jsonb_typeof(definitions) = 'object'),
+    -- The state table the workflow was started on (sortyard.kernel.states.to_record), a lane's
+    -- check-limit applied.
+    table_record jsonb NOT NULL CHECK (jsonb_typeof(table_record) = 'object'),
+    merged_states text[] NOT NULL,
+    decision_policy jsonb NOT NULL CHECK (jsonb_typeof(decision_policy) = 'object'),
+    pinned_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (workspace_id, item_id)
+);
+CREATE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON sortyard.item_pin
+    FOR EACH STATEMENT EXECUTE FUNCTION sortyard.refuse('rows are written once, before a start');

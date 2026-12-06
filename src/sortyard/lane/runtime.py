@@ -46,6 +46,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import psycopg
+
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
 from sortyard.kernel.capabilities import REPOSITORY, Lane
@@ -321,16 +323,32 @@ def build(
 
     deployment_policy = policy or policies.shipped()
 
+    def pinned_policy(tenant: str, item: str) -> Any:
+        """The rules the item pinned at admission (SY-DEC-040), or None for an item admitted
+        before items pinned them. The step has one attempt, so a read that fails is tried
+        again here; a database not yet migrated to the pin (an upgrade's kernel can start
+        before its migration) holds no pinned item, so it is read as none."""
+        for attempt in range(3):
+            try:
+                with connect() as conn:
+                    row = conn.execute(
+                        "SELECT decision_policy FROM sortyard.item_spec"
+                        " WHERE workspace_id = %s AND item_id = %s",
+                        (tenant, item),
+                    ).fetchone()
+                return row[0] if row is not None else None
+            except psycopg.errors.UndefinedColumn:
+                return None
+            except psycopg.OperationalError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        return None
+
     def decide(question: Payload) -> Payload | None:
-        # The policy the item pinned at admission (an adopted version, SY-DEC-040), else the
-        # deployment's. Read by this step, not the workflow, so the workflow is unchanged.
-        with connect() as conn:
-            row = conn.execute(
-                "SELECT decision_policy FROM sortyard.item_spec"
-                " WHERE workspace_id = %s AND item_id = %s",
-                (question["tenant"], question["item"]),
-            ).fetchone()
-        pinned = row[0] if row is not None else None
+        # The policy the item pinned, else (an item admitted before pins) the deployment's.
+        # Read by this step, not the workflow, so the workflow is unchanged.
+        pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
         chosen = policies.from_record(pinned) if pinned else deployment_policy
         return chosen.decide(question)
 

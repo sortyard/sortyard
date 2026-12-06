@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
 
+import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
@@ -279,3 +280,123 @@ def test_the_decision_step_answers_from_the_pinned_policy(connect: Connect) -> N
     question = {"tenant": WS, "state": "checking", "cause": "limit", "action": "rerun-checks"}
     assert built.decide({**question, "item": "P"}) == {"answer": "wait", "reverse": "Ask again."}
     assert built.decide({**question, "item": "D"}) is None  # the shipped policy has no such rule
+
+
+# --- retries and what an item keeps -----------------------------------------------------------
+
+
+class LosingStarts(FakeStarts):
+    """The engine takes the first start and its answer is lost: the API sees a timeout."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lost = True
+
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: states.StateTable) -> None:
+        super().__call__(tenant, item, risk_tier, table)
+        if self.lost:
+            self.lost = False
+            raise TimeoutError("the answer was lost")
+
+
+@pytest.fixture
+def pinning_api() -> Iterator[tuple[Api, LosingStarts]]:
+    starts = LosingStarts()
+    where: dict[str, str] = {}
+
+    def connect() -> psycopg.Connection[Any]:
+        return psycopg.connect(where["dsn"], autocommit=True)
+
+    kernel = handlers.Kernel({LANE.name: LANE}, starts, connect)
+    for api in running_api(kernel=kernel):
+        where["dsn"] = api.conninfo
+        yield api, starts
+
+
+@requires_postgres
+def test_a_retry_after_a_lost_start_pins_what_the_workflow_runs_on(
+    pinning_api: tuple[Api, LosingStarts],
+) -> None:
+    api, starts = pinning_api
+    adopt(api, THIRTY, project="proj-a")
+    lost = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert lost.status == 503  # the engine took it; the API's transaction rolled back
+    started_on = states.to_record(starts.tables["ITEM-1"])
+    adopt(api, TABLE.replace('limit = "10m"', 'limit = "45m"', 1), project="proj-a")
+    admit_ok(api, "ITEM-1")  # the retry: the workflow exists, the item is stored now
+    pinned = api.ws("GET", "/items/ITEM-1", "viewer").body["definitions"]["state-table"]
+    assert pinned["version"] == 1
+    assert states.to_record(starts.tables["ITEM-1"]) == started_on  # the start taken first
+    with api.db() as conn:
+        merged = conn.execute(
+            "SELECT merged_states FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert merged == (["merged"],)
+
+
+@requires_postgres
+def test_an_identical_retry_is_the_same_item_whatever_was_adopted_since(
+    api: Api, starts: FakeStarts
+) -> None:
+    admit_ok(api, "ITEM-1")
+    no_medium = TABLE.replace(', medium = "1h"', "").replace('medium = "1h", ', "")
+    adopt(api, no_medium, project="proj-a")
+    again = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert again.status == 200, again.body
+    # A new item is checked against the table it would run on.
+    refused = api.ws("POST", "/items", "operator", body("ITEM-2"))
+    assert refused.status == 422 and "unknown-risk-tier" in str(refused.body), refused.body
+
+
+@requires_postgres
+def test_an_item_pins_the_default_policy_too(api: Api, starts: FakeStarts) -> None:
+    admit_ok(api, "ITEM-1")
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT decision_policy FROM sortyard.item_spec WHERE item_id = 'ITEM-1'"
+        ).fetchone()
+    assert row == (policy.to_record(policy.shipped()),)
+
+
+@requires_postgres
+def test_a_stored_version_that_no_longer_passes_refuses_admission(
+    api: Api, starts: FakeStarts
+) -> None:
+    broken = TABLE.replace('owner = "merge-adapter"', 'owner = "deployer"', 1)
+    doc = {
+        "id": "state-table/project/proj-a",
+        "workspace_id": WS,
+        "version": "1",
+        "source": "db",
+        "kind": "state-table",
+        "name": "item",
+        "project_id": "proj-a",
+        "text": broken,
+        "record": states.to_record(states.load(broken)),
+        "adopted_by": {"kind": "operator", "id": "op-operator"},
+    }
+    with api.db() as conn:  # adopted under rules since tightened: written as it was
+        conn.execute("INSERT INTO sortyard.workflow (doc) VALUES (%s)", [Jsonb(doc)])
+    refused = api.ws("POST", "/items", "operator", body("ITEM-1"))
+    assert refused.status == 422 and "deployer" in str(refused.body), refused.body
+    assert "ITEM-1" not in starts.tables
+
+
+def test_a_database_not_yet_migrated_answers_from_the_deployment_policy() -> None:
+    def unmigrated() -> Any:
+        raise psycopg.errors.UndefinedColumn("column decision_policy does not exist")
+
+    built = build(
+        connect=unmigrated,
+        lanes={LANE.name: LANE},
+        github=MagicMock(),
+        jobs=MagicMock(),
+        config=MagicMock(),
+        probes={"runner-pool": MagicMock()},
+        choose=MagicMock(),
+        policy=policy.load(
+            'version = 1\n[[rules]]\ncause = "limit"\nanswer = "wait"\nreverse = "r"\n'
+        ),
+    )
+    question = {"tenant": WS, "item": "X", "state": "checking", "cause": "limit"}
+    assert built.decide(question) == {"answer": "wait", "reverse": "r"}

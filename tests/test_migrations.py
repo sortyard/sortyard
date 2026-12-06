@@ -46,6 +46,7 @@ INFRASTRUCTURE = {
     "item_run",
     "item_link",
     "item_spec",
+    "item_pin",
     "item_slot",
     "capability_gap",
     "capability_gap_item",

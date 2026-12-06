@@ -181,9 +181,6 @@ def admit(
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
     exercises it. `pinned` is written with the spec: the definitions the item runs under.
     """
-    reasons = check(conn, lanes, asked, table)
-    if reasons:
-        raise Refused(reasons)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
         asked.project,
@@ -221,6 +218,10 @@ def admit(
                 [f"different-item: {asked.item!r} is already admitted with other content"]
             )
         return False
+    # A new item is checked against what it is admitted with now: the table it will run on.
+    reasons = check(conn, lanes, asked, table)
+    if reasons:
+        raise Refused(reasons)
     conn.execute(
         "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier, milestone_id)"
         " VALUES (%s, %s, %s, %s, %s, %s)",

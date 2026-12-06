@@ -23,6 +23,8 @@ held to by `item.register`).
 from __future__ import annotations
 
 import json
+import os
+import pathlib
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,6 +37,7 @@ from psycopg.types.json import Jsonb
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
 from sortyard.kernel import policy, states
+from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 KINDS = (STATE_TABLE, DECISION_POLICY)
@@ -145,6 +148,9 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
     # state the second.
     workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
     decider = next(s.owner for s in image.states.values() if s.decision)
+    # The executor and the reviewer work in the mode their state's name gives
+    # (`sortyard.lane.worker.MODES`).
+    modes = {name: image.states[name].owner for name in MODES}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
             continue
@@ -155,6 +161,12 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             errors.append(
                 f"state {name!r}: no worker registers the owner {owner!r} "
                 f"(known: {sorted(workers)})"
+            )
+        elif owner in modes.values() and modes.get(name) != owner:
+            named = sorted(n for n, o in modes.items() if o == owner)
+            errors.append(
+                f"state {name!r}: the {owner} works in the mode its state's name gives; a "
+                f"state it owns is named one of {named}"
             )
     # The running workflow judges a verify round itself and reports approved or findings
     # (SY-DEC-024): reviewing must handle both, wherever they lead.
@@ -190,13 +202,20 @@ def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
 
 
 def image_text(kind: str) -> str:
+    """The default text of `kind`: the image's state table; the deployment's decision policy
+    (`SORTYARD_DECISION_POLICY`, the chart's kernel.decisionPolicy, which the kernel reads too),
+    else the image's."""
     if kind == STATE_TABLE:
         return states.shipped_text()
+    configured = os.environ.get("SORTYARD_DECISION_POLICY")
+    if configured:
+        return pathlib.Path(configured).read_text()
     return policy.shipped_text()
 
 
 def default(kind: str) -> Definition:
-    """The image's definition of `kind`: the file Sortyard ships, as it is."""
+    """The default definition of `kind`: the file the image ships (the deployment's own decision
+    policy, when it configures one), as it is."""
     text = image_text(kind)
     record = (
         states.to_record(states.load(text))
