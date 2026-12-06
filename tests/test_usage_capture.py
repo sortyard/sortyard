@@ -2891,3 +2891,35 @@ def test_a_later_claude_session_event_after_the_result_is_unreadable() -> None:
         ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(said), 0)
     own = {**said, "session_id": "s1"}
     assert ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(own), 0)
+
+
+@pytest.mark.parametrize("kind", ["tool_progress", "rate_limit_event"])
+def test_a_claude_tool_or_rate_limit_event_of_another_session_is_a_session_boundary(
+    kind: str,
+) -> None:
+    """A `tool_progress` or `rate_limit_event` naming another session is that session's event
+    as a message is: before the result it leaves the result no verdict and the usage
+    unreadable, after the result the review is no verdict and the usage unreadable."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    result = {**RESULT, "session_id": "s1", "result": approve,
+              "usage": {"input_tokens": 5, "output_tokens": 7}}  # fmt: skip
+    other = {"type": kind, "session_id": "s2"}
+    for events in ([other, result], [result, other]):
+        output = "\n".join(json.dumps(event) for event in events)
+        assert worker._answered(output) == ""
+        with pytest.raises(UsageUnreadable):
+            ClaudeCodeParser().parse("claude", output, 0)
+    own = "\n".join(json.dumps(event) for event in [{**other, "session_id": "s1"}, result])
+    assert worker._answered(own) == approve
+    assert ClaudeCodeParser().parse("claude", own, 0) is not None
+
+
+def test_a_structured_log_whose_error_says_lagged_is_no_dropped_codex_event() -> None:
+    """A JSON log line with a nested `error.message` saying a replica lagged is no Codex
+    notice: a complete earlier-shape transcript is still read."""
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}}
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1, "0"), done]
+    want = CodexParser().parse("codex", _legacy(stream), 0)
+    assert want is not None
+    log = {"level": "warn", "error": {"message": "read replica lagged by 3s"}}
+    assert CodexParser().parse("codex", _legacy([log, *stream]), 0) == want

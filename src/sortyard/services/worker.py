@@ -1002,6 +1002,16 @@ def _reason(error: BaseException) -> str:
 
 
 _CODEX_NOTICES = ("error", "warning", "stream_error")  # Codex's notice events
+# Claude Code's stream-json events naming their session other than its result: a tool's
+# progress or a rate-limit notice names its session as a message does.
+CLAUDE_SESSION_EVENTS = (
+    "system",
+    "assistant",
+    "user",
+    "stream_event",
+    "tool_progress",
+    "rate_limit_event",
+)
 _LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count")  # earlier-shape events carrying no answer
 
 
@@ -1123,12 +1133,13 @@ def _verdict_object(event: object) -> bool:
 
 def _claude_session_event(event: object) -> bool:
     """Whether `event` is one of Claude Code's stream-json session events other than its
-    result: a `system` (its `init`), `assistant`, `user` or `stream_event` object naming its
+    result: a `system` (its `init`), `assistant`, `user`, `stream_event`, `tool_progress` or
+    `rate_limit_event` object naming its
     session (`session_id`, a non-empty string). One after a result begins or continues a
     session whose result is not there."""
     return (
         isinstance(event, Mapping)
-        and event.get("type") in ("system", "assistant", "user", "stream_event")
+        and event.get("type") in CLAUDE_SESSION_EVENTS
         and isinstance(event.get("session_id"), str)
         and bool(event["session_id"])
     )

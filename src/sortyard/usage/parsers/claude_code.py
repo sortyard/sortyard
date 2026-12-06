@@ -448,6 +448,18 @@ def _shaped(result: dict[str, Any]) -> bool:
     )
 
 
+# Claude Code's stream-json events that name their session (`session_id`) other than its
+# result: a tool's progress or a rate-limit notice names its session as a message does.
+SESSION_EVENTS = (
+    "system",
+    "assistant",
+    "user",
+    "stream_event",
+    "tool_progress",
+    "rate_limit_event",
+)
+
+
 class ClaudeCodeParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
         read = list(objects(stdout))
@@ -467,7 +479,7 @@ class ClaudeCodeParser:
         if any(
             (found.get("type") == "system" and found.get("subtype") == "init")
             or (
-                found.get("type") in ("system", "assistant", "user", "stream_event")
+                found.get("type") in SESSION_EVENTS
                 and "session_id" in found
                 and found.get("session_id") != read[last].get("session_id")
             )
@@ -481,7 +493,7 @@ class ClaudeCodeParser:
             )
         result = read[last]
         if any(
-            found.get("type") in ("system", "assistant", "user", "stream_event")
+            found.get("type") in SESSION_EVENTS
             and "session_id" in found
             and found.get("session_id") != result.get("session_id")
             for found in read[:last]
