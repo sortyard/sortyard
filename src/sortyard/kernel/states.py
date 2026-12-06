@@ -338,6 +338,32 @@ def load(text: str) -> StateTable:
     return StateTable(version, reasons, states, initial[0], text)
 
 
+def errors(text: str) -> list[str]:
+    """Every broken rule of a table that can be found, the loader's first among them: each
+    state is checked on its own, so one broken state does not hide another. Rules across
+    states (exits, reachability, a decision leading to a decision) are found once every state
+    passes on its own. Empty when `load` accepts the text."""
+    try:
+        load(text)
+    except StateTableError as error:
+        first = str(error)
+    else:
+        return []
+    raw = tomllib.loads(text)  # load got past parsing, or its first error says otherwise
+    reasons_raw, states_raw = raw.get("reasons"), raw.get("states")
+    if not isinstance(reasons_raw, Mapping) or not isinstance(states_raw, Mapping):
+        return [first]
+    reasons = {str(key): str(value) for key, value in reasons_raw.items()}
+    found = [first]
+    for name, body in states_raw.items():
+        try:
+            _state(str(name), body, reasons)
+        except StateTableError as error:
+            if str(error) not in found:
+                found.append(str(error))
+    return found
+
+
 def _seconds(value: timedelta | None) -> float | None:
     return None if value is None else value.total_seconds()
 

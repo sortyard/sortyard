@@ -946,6 +946,13 @@ def test_the_lane_files_the_decision_policy_and_the_worker_configuration_are_val
     )
     assert settings.github_api_url == "http://github.test"
     assert settings.github_app_key == PEM
+    # The API reads the same decision policy file: the default an item pins (SY-DEC-040).
+    api = container_of(named(docs, "Deployment", "sy-sortyard-api"), "api")
+    api_env = {e["name"]: e.get("value") for e in api["env"]}
+    assert api_env["SORTYARD_DECISION_POLICY"] == "/etc/sortyard/kernel/decision-policy.toml"
+    assert {m["name"]: m["mountPath"] for m in api["volumeMounts"]}["kernel-files"] == (
+        "/etc/sortyard/kernel"
+    )
     # The files are ConfigMaps of the release, mounted read-only.
     mounts = {m["name"]: m for m in container_of(deploy, "kernel")["volumeMounts"]}
     assert mounts["lanes"]["readOnly"] and mounts["kernel"]["readOnly"]

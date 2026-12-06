@@ -14,8 +14,12 @@ none):
   (``sortyard_sign_in``, scoped to the callback path); only that browser can finish it.
 - ``GET /v1/auth/callback``: where the issuer sends the browser back. The begun sign-in is
   used once (deleted), the browser cookie must match, the adapter completes the flow and core
-  accepts it only with a second factor asserted (`sortyard.auth.session.sign_in`). With a
-  claim code, the first-owner claim is redeemed (`sortyard.principals.redeem_owner_claim`).
+  accepts it only with a second factor asserted (`sortyard.auth.session.sign_in`). A sign-in
+  that matches the workspace's pending first-owner declaration claims it by itself
+  (`sortyard.principals.claim_owner_on_sign_in`; owner intent I111: one click); with a claim
+  code, that claim is redeemed instead (`sortyard.principals.redeem_owner_claim`). A sign-in
+  that is not a member while the workspace waits for another account's declaration is told
+  ``owner_pending`` rather than ``not_a_member`` (never whose account).
   A session is then started for the member (`sortyard.principals.start_session`) and its
   token set as the ``sortyard_session`` cookie: HttpOnly, Secure, SameSite=Strict. The browser
   goes to ``/console/``; on any refusal, to ``/console/?sign_in_error=<reason>``, where the
@@ -363,6 +367,7 @@ def callback(
         log.warning("sign-in failed: %s", error)
         return _to_console("issuer_unavailable", unbind)
     waiver = waiver_of(signin.provider)
+    instead: str | None = None  # said in place of not_a_member (an unclaimed declaration)
     try:
         with connect() as conn:
             if claim_sha is not None:
@@ -372,11 +377,19 @@ def callback(
                 if isinstance(outcome, str):
                     conn.commit()  # a mismatch's attempt is kept
                     return _to_console(outcome, unbind)
+            else:
+                found = principals.claim_owner_on_sign_in(
+                    conn, workspace_id, assertion, signin.clock(), waiver
+                )
+                instead = found if isinstance(found, str) else None
             session = principals.start_session(
                 conn, workspace_id, assertion, now=signin.clock(), waiver=waiver
             )
     except ApiError as error:
-        return _to_console(error.reason_code or "refused", unbind)
+        reason = error.reason_code or "refused"
+        if reason == "not_a_member" and instead is not None:
+            reason = instead
+        return _to_console(reason, unbind)
     except psycopg.Error as error:
         log.warning("session could not be started: %s", type(error).__name__)
         return _to_console("unavailable", unbind)

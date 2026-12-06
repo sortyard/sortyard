@@ -88,6 +88,24 @@ class Items:
             ).fetchone()
         return None if row is None or row[0] is None else int(row[0])
 
+    def reviewed_head(self, tenant: str, item: str, head: str) -> str | None:
+        """The head the item's last review gave a verdict on: what a verify round of `head`
+        judges new findings against (SY-DEC-041); `head` itself when nothing was added since.
+        That review is the last closed reviewing run that is a full review (`recorded` null: a
+        verify round follows only a full review that gave a verdict) or a verify round with its
+        report (`fixed`, kept on the run as it closed); a verify stay that ended with no report
+        is passed over. `head` is unused: the caller compares."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT detail->>'head' FROM sortyard.item_run"
+                " WHERE workspace_id = %s AND item_id = %s AND state = 'reviewing'"
+                "   AND left_at IS NOT NULL"
+                "   AND (detail ? 'fixed' OR detail->'recorded' = 'null'::jsonb)"
+                " ORDER BY sequence DESC LIMIT 1",
+                (tenant, item),
+            ).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
     def record_probe(self, record: ProbeRecord) -> None:
         """The preflight's result sink: one row per item, dispatch and need."""
         with self._connect() as conn:

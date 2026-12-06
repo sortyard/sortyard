@@ -1,6 +1,8 @@
 """The scheduler: the owner of `admitted`, the queue (HARNESS-V3 section 3.1).
 
 An item is dispatched when every item it is blocked by is merged and its lane has a free slot.
+A blocker is merged when it is in a merged state of its own pinned table (SY-DEC-040), else, for
+an item admitted before items pinned their tables, of the image's.
 Among a lane's queued items whose blockers are merged, the one admitted first goes first; that
 is link order, since an item cannot be dispatched before what it is blocked by.
 
@@ -53,8 +55,11 @@ _READY = (
     "                   WHERE (g.workspace_id, g.item_id) = (i.workspace_id, i.id))"
     "   AND NOT EXISTS (SELECT 1 FROM sortyard.item_link AS l JOIN sortyard.item AS b"
     "                     ON (b.workspace_id, b.id) = (l.workspace_id, l.blocked_by)"
+    "                   LEFT JOIN sortyard.item_spec AS bs"
+    "                     ON (bs.workspace_id, bs.item_id) = (b.workspace_id, b.id)"
     "                   WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id)"
-    "                     AND NOT COALESCE(b.state = ANY(%(merged)s), false))"
+    "                     AND NOT COALESCE("
+    "                       b.state = ANY(COALESCE(bs.merged_states, %(merged)s)), false))"
     " ORDER BY i.position LIMIT %(free)s"
 )
 # Grants whose item has not ended: a merged item and a withdrawn one both free their slot.

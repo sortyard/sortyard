@@ -1637,6 +1637,13 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
         raise WorkerError(f"the branch {branch} has no commit to review")
     if mode == "review" and reviewed != seen:  # the branch moved on: that commit, by its id
         git("fetch", "--quiet", "--no-tags", url, reviewed, cwd=origin, url=url)
+    since = str(brief.get("since") or "")  # the last review's commit, for the diff (SY-DEC-041)
+    if mode == "review" and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", since):
+        try:  # a rebase may have left it on no branch; unreadable, the brief says what to do
+            git("cat-file", "-e", f"{since}^{{commit}}", cwd=origin)
+        except WorkerError:
+            with contextlib.suppress(WorkerError):
+                git("fetch", "--quiet", "--no-tags", url, since, cwd=origin, url=url)
     # No hard links: the agent must not hold the bare clone's own object files.
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)

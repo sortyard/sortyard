@@ -33,7 +33,7 @@ from sortyard.kernel.admission import ref_safe
 from sortyard.kernel.capabilities import Lane, load
 from sortyard.kernel.item import register, start_item, workflow_id
 from sortyard.kernel.ledger import Ledger
-from sortyard.kernel.states import shipped
+from sortyard.kernel.states import StateTable, shipped
 from sortyard.kernel.store import Items
 from sortyard.services import api as api_service
 from tests.api_harness import ITEM, OTHER_WS, WS, Api, project, running_api
@@ -68,8 +68,10 @@ async def admitting(lanes: list[Lane] | None = None) -> AsyncIterator[tuple[Api,
     async with local_engine() as local:
         blocking = BlockingEngine(local.target)
 
-        def start(tenant: str, item: str, risk_tier: str) -> None:
-            blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+        def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+            blocking.call(
+                lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
+            )
 
         apis = running_api(
             signal_item=blocking.signal,
@@ -531,8 +533,10 @@ def test_an_engine_that_does_not_take_the_start_leaves_no_item_behind() -> None:
     so does a service that runs without a kernel."""
     blocking = BlockingEngine("127.0.0.1:1", timeout_seconds=5.0)  # nothing listens there
 
-    def start(tenant: str, item: str, risk_tier: str) -> None:
-        blocking.call(lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier))
+    def start(tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
+        blocking.call(
+            lambda e: start_item(e, item, tenant=tenant, risk_tier=risk_tier, table=table)
+        )
 
     try:
         for api in running_api(kernel=handlers.Kernel({LANE.name: LANE}, start)):
@@ -550,24 +554,23 @@ def test_an_engine_that_does_not_take_the_start_leaves_no_item_behind() -> None:
 
 
 @requires_postgres
-def test_an_item_is_started_by_its_lanes_own_start_when_it_has_one() -> None:
-    """Admission starts an item of a lane with a check-limit through that lane's start, and an
-    item of a lane declaring none through the default start."""
+def test_an_item_is_started_on_its_lanes_check_limit_when_it_has_one() -> None:
+    """Admission starts an item of a lane with a check-limit on a table whose checking limit is
+    the lane's, and an item of a lane declaring none on the table's own."""
     from datetime import timedelta
 
     from tests.api_harness import FakeStarts
 
     long_lane = replace(LANE, name="slowlane", check_limit=timedelta(minutes=150))
-    default, special = FakeStarts(), FakeStarts()
-    kernel = handlers.Kernel(
-        {LANE.name: LANE, long_lane.name: long_lane}, default, {long_lane.name: special}
-    )
+    starts = FakeStarts()
+    kernel = handlers.Kernel({LANE.name: LANE, long_lane.name: long_lane}, starts)
     for api in running_api(kernel=kernel):
         assert api.ws("POST", "/items", "operator", body("ITEM-1")).status == 201
         slow = api.ws("POST", "/items", "operator", body("ITEM-2", lane="slowlane"))
         assert slow.status == 201, slow.body
-    assert [started[1] for started in default.started] == ["ITEM-1"]
-    assert [started[1] for started in special.started] == ["ITEM-2"]
+    limits = {item: t.states["checking"].limit for item, t in starts.tables.items()}
+    assert limits["ITEM-1"] is not None and limits["ITEM-1"].duration == timedelta(minutes=10)
+    assert limits["ITEM-2"] is not None and limits["ITEM-2"].duration == timedelta(minutes=150)
 
 
 def test_an_item_id_must_be_usable_in_a_branch_name() -> None:

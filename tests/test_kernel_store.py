@@ -236,6 +236,32 @@ def test_what_a_review_noticed_is_kept_on_the_reviewing_run_as_it_closes(
 
 
 @requires_postgres
+def test_a_verify_round_is_given_the_head_the_last_review_gave_its_verdict_on(
+    connect: Connect,
+) -> None:
+    """SY-DEC-041: the last closed full review, or verify round with its report, names the
+    head (the head under review itself on a recheck); a verify stay that ended with no report
+    is passed over, and an open stay is not a review yet."""
+    first, second, third = "a1" * 20, "b2" * 20, "c3" * 20
+    recorded = [{"key": "k1", "text": "t1"}]
+    admitted(connect, LANES, "V", lane=LANE.name)
+    items = Items(connect)
+    enter(connect, "V", "admitted")
+    assert items.reviewed_head(WS, "V", first) is None  # never reviewed
+    enter(connect, "V", "reviewing", detail={"head": first, "recorded": None})
+    assert items.reviewed_head(WS, "V", first) is None  # open: no verdict yet
+    enter(connect, "V", "fixing", detail={"head": first})
+    assert items.reviewed_head(WS, "V", second) == first  # the full review
+    assert items.reviewed_head(WS, "V", first) == first  # a recheck: nothing added since
+    enter(connect, "V", "reviewing", detail={"head": second, "recorded": recorded})
+    enter(connect, "V", "fixing", detail={"head": second}, left_detail={"fixed": "0"})
+    assert items.reviewed_head(WS, "V", third) == second  # a verify round with its report
+    enter(connect, "V", "reviewing", detail={"head": third, "recorded": recorded})
+    enter(connect, "V", "decision", cause="limit")  # it ended with no report
+    assert items.reviewed_head(WS, "V", third) == second
+
+
+@requires_postgres
 def test_refusals_counted_at_once_each_count_and_a_resumed_stay_takes_its_count_back(
     connect: Connect,
 ) -> None:

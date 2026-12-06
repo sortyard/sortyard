@@ -112,6 +112,7 @@ class World:
     now: float = 1_000_000.0
     stored: dict[str, tuple[str, str, str | None]] = field(default_factory=dict)
     pool: CredentialPool | None = None
+    reviewed: dict[str, str] = field(default_factory=dict)  # item -> its last verdict's head
 
     def choose(self, tenant: str, mode: str) -> tuple[str, str, str | None]:
         return self.stored.get(mode) or PROVIDER_DEFAULTS[mode]
@@ -131,6 +132,7 @@ class World:
             clock=lambda: self.now,
             choose=self.choose,
             credentials=self.pool,
+            reviewed=lambda tenant, item, head: self.reviewed.get(item),
         )
 
     def posts(self, resource: str) -> list[int]:
@@ -1285,6 +1287,41 @@ def test_an_older_images_recorded_finding_reaches_the_verify_brief_credentials_m
     assert token not in made and "the log prints ***" in brief_made["text"]
     assert brief_made["recorded"] == ["leak", "k2"]
     assert '"text": "t2"' in brief_made["text"]
+
+
+def test_a_verify_round_judges_new_findings_against_the_commits_since_the_last_review() -> None:
+    """SY-DEC-041: a verify round's brief names the head the last review gave its verdict on
+    and blocks only new findings those commits introduced; with no earlier head (or one that
+    is not a commit id) the brief is as before, and a full review never gets one."""
+    since = "c" * 40
+    recorded = [{"key": "k1", "text": "t1"}]
+    green = {"head": HEAD, "checks": ["test"], "pull": 7}
+    with world() as w:
+        w.reviewed.update({"ITEM-1": since, "ITEM-2": since, "ITEM-4": "not-a-sha", "ITEM-5": HEAD})
+        launcher = w.launcher()
+        calls = (
+            ("ITEM-1", 1, {**green, "recorded": recorded}),
+            ("ITEM-2", 2, {**green, "recorded": None}),
+            ("ITEM-3", 3, {**green, "recorded": recorded}),
+            ("ITEM-4", 4, {**green, "recorded": recorded}),
+            ("ITEM-5", 5, {**green, "recorded": recorded}),
+        )
+        for item, dispatch, detail in calls:
+            w.repositories[item] = "walwarden/app"
+            launcher.launch(call(item, "reviewing", dispatch, detail=detail))
+        scoped, full, plain, bad, same = (
+            json.loads(w.cluster.get("configmap", job_name(TENANT, item, n))["data"][BRIEF_KEY])
+            for item, n, _ in calls
+        )
+    assert f"git diff {since} {HEAD}" in scoped["text"]
+    assert "blocks only when those commits introduced it" in scoped["text"]
+    assert "If git cannot read that commit here" in scoped["text"]
+    assert scoped["since"] == since and same["since"] == HEAD
+    assert "no commit was added since" in same["text"] and "git diff" not in same["text"]
+    assert all("since" not in b for b in (full, plain, bad))
+    for brief_ in (full, plain, bad):
+        assert "git diff" not in brief_["text"] and since not in brief_["text"]
+    assert scoped["text"].replace("ITEM-1", "ITEM-3") != plain["text"]
 
 
 def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> None:

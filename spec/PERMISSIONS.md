@@ -115,12 +115,6 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `listArchetypeVersions` | GET | `/v1/workspaces/{workspace_id}/archetypes/{archetype_id}/versions` | design | `list_archetype_versions` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `proposeArchetypeVersion` | POST | `/v1/workspaces/{workspace_id}/archetypes/{archetype_id}/versions` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getArchetypeVersion` | GET | `/v1/workspaces/{workspace_id}/archetypes/{archetype_id}/versions/{version}` | design | `get_archetype_version` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
-| `listWorkflows` | GET | `/v1/workspaces/{workspace_id}/workflows` | design | `list_workflows` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
-| `createWorkflow` | POST | `/v1/workspaces/{workspace_id}/workflows` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `getWorkflow` | GET | `/v1/workspaces/{workspace_id}/workflows/{workflow_id}` | design | `get_workflow` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
-| `listWorkflowVersions` | GET | `/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions` | design | `list_workflow_versions` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
-| `proposeWorkflowVersion` | POST | `/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
-| `getWorkflowVersion` | GET | `/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions/{version}` | design | `get_workflow_version` | ✓ | ✓ | ✓ |  | ✓ |  |  | ✓ |  |
 | `listRoles` | GET | `/v1/workspaces/{workspace_id}/roles` | design | `list_roles` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
 | `createRole` | POST | `/v1/workspaces/{workspace_id}/roles` | design |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `getRole` | GET | `/v1/workspaces/{workspace_id}/roles/{role_id}` | design | `get_role` | ✓ | ✓ | ✓ |  | ✓ |  |  |  |  |
@@ -230,6 +224,12 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `updateProviderConfig` | PUT | `/v1/workspaces/{workspace_id}/provider-config/{stage}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
 | `listViews` | GET | `/v1/workspaces/{workspace_id}/views` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `getView` | GET | `/v1/workspaces/{workspace_id}/views/{view_id}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `getEffectiveDefinition` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `getDefaultDefinition` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/default` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `listDefinitionVersions` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `getDefinitionVersion` | GET | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
+| `adoptDefinitionVersion` | POST | `/v1/workspaces/{workspace_id}/definitions/{kind}/versions` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
+| `checkDefinition` | POST | `/v1/workspaces/{workspace_id}/definitions/{kind}/check` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
 | `listCredentials` | GET | `/v1/workspaces/{workspace_id}/credentials` | implemented |  | ✓ | ✓ | ✓ |  |  |  |  |  |  |
 | `setCredential` | PUT | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` | implemented |  | ✓ |  |  |  |  |  |  |  |  |
 | `removeCredential` | DELETE | `/v1/workspaces/{workspace_id}/credentials/{source}/{provider}/{name}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |
