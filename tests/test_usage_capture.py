@@ -3872,3 +3872,68 @@ def test_a_codex_warning_that_a_job_was_routed_drops_no_usage(said: str) -> None
     notice = {"id": "0", "msg": {"type": "warning", "message": said}}
     output = "\n".join([lines[0], json.dumps(notice), *lines[1:]])
     assert CodexParser().parse("codex", output, 0) == plain is not None
+
+
+def test_a_bare_claude_result_resets_no_session_history(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result with usage and no text answered nothing: the sessions before it that gave no
+    result still hold the later result back from being the final answer (no verdict, no push).
+    """
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    init = {"type": "system", "subtype": "init", "model": "m"}
+    bare = {**RESULT, "session_id": "3", "uuid": "u3", "usage": {"input_tokens": 1}}
+    final = {**RESULT, "session_id": "1", "uuid": "u1", "result": approve}
+    events = [
+        {**init, "session_id": "1"}, {**init, "session_id": "2"}, bare,
+        {**init, "session_id": "1"}, final,
+    ]  # fmt: skip
+    output = "\n".join(json.dumps(event) for event in events)
+    assert worker._answered(output) == ""
+    done = output.replace(approve.replace('"', '\\"'), "done")
+    assert worker._claude_unproven(done, False)
+    reason = _brief_fix_push(tmp_path, monkeypatch, done, provider="claude")
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+
+
+def test_an_extensions_bare_result_log_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An extension prints no Claude result: its cleanup object typed `result`, a success with a
+    session and usage but no text, is a log line, and the stuck line before it is the answer."""
+    stuck = '{"outcome":"stuck","reason":"needs a person"}'
+    log = {**RESULT, "session_id": "s", "usage": {"input_tokens": 1}}
+    output = "\n".join([stuck, json.dumps(log)])
+    said = worker._answered(output, verdict=False, codex=False, claude=False)
+    assert worker._stuck(said) == "needs a person"
+    assert not worker._claude_unproven(output, False, codex=False, claude=False)
+    assert worker._claude_unproven(output, False)
+
+
+def test_a_clipped_older_fix_brief_without_history_is_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older fix brief has no stuck outcome to give: a clipped output does not hold it back."""
+    output = '{"level":"info","message":"cleanup done"}'
+    monkeypatch.setattr(
+        worker, "git", lambda *a, **k: (_ for _ in ()).throw(worker.WorkerError("git reached"))
+    )
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    monkeypatch.setattr(worker, "_sealed", lambda work, key: ("0", output, 1.0, True))
+    record = {"key": "k", "before": HEAD, "seen": HEAD}
+    (tmp_path / worker.RECORD).write_text(json.dumps(record))
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "provider": "claude"}
+    assert worker.push(brief, tmp_path, tmp_path)["reason"] == "WorkerError: git reached"
+
+
+@pytest.mark.parametrize(
+    "said", ["rerouted from gpt-5 to gpt-5-mini", "routed to o4-mini after a capacity error"]
+)
+def test_a_codex_warning_naming_the_model_it_was_rerouted_to_drops_usage(said: str) -> None:
+    """A warning naming the model the session was routed to is a model reroute without the word
+    model: the stay's tokens are not all the model named's, so its usage is unreadable."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    notice = {"id": "0", "msg": {"type": "warning", "message": said}}
+    output = "\n".join([lines[0], json.dumps(notice), *lines[1:]])
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)

@@ -53,6 +53,7 @@ output says whether it ran on an API key or a ChatGPT plan.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from sortyard.usage.parsers._json import count, objects
@@ -154,11 +155,18 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
     )
 
 
+# A model's name in a notice (gpt-5, gpt-5-mini, o3, o4-mini, codex-mini-latest): a notice
+# naming one it was routed to says it of the model even without the word "model".
+MODEL_NAME = re.compile(r"\b(?:gpt-[\w.-]+|o\d(?:-[\w.-]+)?|codex-[\w.-]+|[\w.-]+-codex)\b", re.I)
+
+
 def _rerouted(events: list[dict[str, Any]]) -> bool:
     """Whether Codex said it moved the session to another model (its `model_reroute` event, an
     `item.` event's reroute item, or a notice, `_notices`, that the request "was routed to" or
     "rerouted" to a fallback model, saying it of a model or of the request): some tokens are
-    then another model's than the one named, priced at neither alone. A log line's own `type`
+    then another model's than the one named, priced at neither alone; a notice naming the model
+    it was routed to (`MODEL_NAME`: "rerouted from gpt-5 to gpt-5-mini") says it of a model
+    without the word. A log line's own `type`
     or `item` (a job's reroute, say) is none, nor is a notice that something else was routed
     (a job routed to a worker: no model's, no request's)."""
     for event in events:
@@ -174,7 +182,11 @@ def _rerouted(events: list[dict[str, Any]]) -> bool:
             return True
         if any(
             ("rerouted" in text or "routed to" in text)
-            and ("model" in text.lower() or "request" in text.lower())
+            and (
+                "model" in text.lower()
+                or "request" in text.lower()
+                or MODEL_NAME.search(text) is not None
+            )
             for notice in _notices(event)
             for text in _said(notice)
         ):
