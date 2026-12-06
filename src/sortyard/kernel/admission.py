@@ -50,6 +50,17 @@ class Admission:
     replaces: str | None = None
 
 
+@dataclass(frozen=True)
+class Pinned:
+    """The definitions an item runs under, written with its spec (migration 0021): which ones
+    (`definitions`, by kind: scope, project and version), the merged states of its table, and
+    the rules of an adopted decision policy (None: the deployment's own)."""
+
+    definitions: Mapping[str, Any]
+    merged_states: tuple[str, ...]
+    decision_policy: Mapping[str, Any] | None = None
+
+
 class Refused(ValueError):
     """The item fails admission. `reasons` gives every failure as `rule: what`."""
 
@@ -63,11 +74,16 @@ class Different(Refused):
 
 
 # Whether an item ended without merging, and whether the given links already wait on it.
+# An item's merged states are its own pinned table's (item_spec.merged_states, migration 0021),
+# else, for an item admitted before items pinned them, the image table's (the parameter).
+MERGED = "COALESCE(s.merged_states, %s)"
 _REPLACED = (
-    "SELECT i.state_kind = 'terminal' AND NOT i.state = ANY(%s), EXISTS (WITH RECURSIVE up (id) AS"
-    " (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM sortyard.item_link AS l"
-    "  JOIN up ON l.item_id = up.id WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up"
-    " WHERE up.id = i.id) FROM sortyard.item AS i WHERE (workspace_id, id) = (%s, %s)"
+    f"SELECT i.state_kind = 'terminal' AND NOT i.state = ANY({MERGED}), EXISTS (WITH RECURSIVE"
+    " up (id) AS (SELECT unnest(%s::text[]) UNION SELECT l.blocked_by FROM sortyard.item_link"
+    "  AS l JOIN up ON l.item_id = up.id WHERE l.workspace_id = i.workspace_id) SELECT 1 FROM up"
+    " WHERE up.id = i.id) FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
+    "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
+    " WHERE (i.workspace_id, i.id) = (%s, %s)"
 )
 _REF_BAD = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//")
 
@@ -145,25 +161,26 @@ def check(
         links, old = list(asked.blocked_by), asked.replaces
         # The link writers' lock (Ledger.link): no other rewrite can pass its own check meanwhile.
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{asked.tenant}",))
-        ended = conn.execute(_REPLACED, (merged_states(table), links, asked.tenant, old)).fetchone()
+        ended = conn.execute(_REPLACED, (merged_states(), links, asked.tenant, old)).fetchone()
         if ended is None or not ended[0] or ended[1]:
             reasons.append(f"bad-replaces: {old!r} is not an ended, unmerged item it can replace")
     return reasons
 
 
 def admit(
-    conn: Conn, lanes: Mapping[str, Lane], asked: Admission, table: StateTable | None = None
+    conn: Conn,
+    lanes: Mapping[str, Lane],
+    asked: Admission,
+    table: StateTable | None = None,
+    pinned: Pinned | None = None,
 ) -> bool:
     """Create the item, its links and its spec; true when created, false when the same item
     was admitted before. `Refused` when it fails the check, `Different` when it differs from
     what is stored.
 
     Runs in the caller's transaction. The repository is stored as a need too, so preflight
-    exercises it.
+    exercises it. `pinned` is written with the spec: the definitions the item runs under.
     """
-    reasons = check(conn, lanes, asked, table)
-    if reasons:
-        raise Refused(reasons)
     needs = list(dict.fromkeys([f"{REPOSITORY}:{asked.repository}", *asked.needs]))
     wanted = (
         asked.project,
@@ -187,11 +204,11 @@ def admit(
         "       s.base, s.needs, s.spec, COALESCE(s.admitted_links, ARRAY(SELECT l.blocked_by"
         "         FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)),"
-        "       s.replaces, i.state_kind = 'terminal' AND NOT i.state = ANY(%s), i.state"
+        f"       s.replaces, i.state_kind = 'terminal' AND NOT i.state = ANY({MERGED}), i.state"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
         "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
         " WHERE i.workspace_id = %s AND i.id = %s",
-        (merged_states(table), asked.tenant, asked.item),
+        (merged_states(), asked.tenant, asked.item),
     ).fetchone()
     if stored is not None:  # compared with what it was admitted with, not its links of now
         if stored[11]:
@@ -201,6 +218,10 @@ def admit(
                 [f"different-item: {asked.item!r} is already admitted with other content"]
             )
         return False
+    # A new item is checked against what it is admitted with now: the table it will run on.
+    reasons = check(conn, lanes, asked, table)
+    if reasons:
+        raise Refused(reasons)
     conn.execute(
         "INSERT INTO sortyard.item (workspace_id, id, project_id, title, risk_tier, milestone_id)"
         " VALUES (%s, %s, %s, %s, %s, %s)",
@@ -218,7 +239,18 @@ def admit(
     )
     conn.execute(
         "INSERT INTO sortyard.item_spec (workspace_id, item_id, lane, repository, base, needs,"
-        " spec, admitted_links, replaces) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:]),
+        " spec, admitted_links, replaces, definitions, merged_states, decision_policy)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            asked.tenant,
+            asked.item,
+            *wanted[4:7],
+            Jsonb(needs),
+            Jsonb(wanted[8]),
+            *wanted[9:],
+            Jsonb(dict(pinned.definitions)) if pinned else None,
+            list(pinned.merged_states) if pinned else None,
+            Jsonb(dict(pinned.decision_policy)) if pinned and pinned.decision_policy else None,
+        ),
     )
     return True

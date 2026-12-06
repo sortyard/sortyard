@@ -1295,6 +1295,76 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
     assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
 
 
+def test_the_failed_tests_are_named_when_cleanup_output_pushes_the_summary_out_of_the_tail() -> (
+    None
+):
+    """a job whose post-run cleanup prints more than the kept log tail (a service container's
+    log, 12-06 sy-console-view-board) still has its failed tests named: the summary is read from
+    the whole log stream, not from the tail"""
+    stamp = b"2026-12-06T14:22:08.0000000Z "
+    lines = [
+        b"##[group]Run pytest tests -n auto",
+        b"=========================== short test summary info ============================",
+        b"SKIPPED [4] tests/test_engine_server.py:173: not set",
+        b"FAILED tests/test_lane_runtime.py::test_capacity - AssertionError: timed out",
+        b"============ 1 failed, 1389 passed, 6 skipped in 384.34s (0:06:24) =============",
+        b"##[error]Process completed with exit code 1.",
+        b"Post job cleanup.",
+        *(b" 2026-12-06 14:14:38.500 UTC [41] LOG:  service line %d" % n for n in range(3000)),
+        b"FAILED not/a_test.py::x - after the summary",
+    ]
+    log = b"".join(stamp + line + b"\n" for line in lines)
+    assert len(log) > 2 * check_output.KEEP  # the summary is far outside the kept tail
+    steps = [("Set up job", "success"), ("Test", "failure")]
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        assert "service line 2999" in entry["log"] and "short test summary" not in entry["log"]
+        assert entry["failure"]["failed_steps"] == ["Test"]
+        assert entry["failure"]["failed_tests"] == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+    # Chunk boundaries anywhere, a line cut across them included, read the same.
+    for size in (1, 7, 4096):
+        summaries = check_output.Summaries()
+        for at in range(0, len(log), size):
+            summaries.feed(log[at : at + size])
+        assert summaries.close() == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+
+
+def test_summaries_hold_little_and_read_long_lines_by_their_head() -> None:
+    """Summaries keeps at most TESTS tests and one line's head, whatever the log; a FAILED line
+    longer than any chunk is still that line, and a long parametrized id keeps its brackets"""
+    long_id = "tests/t.py::test_x[" + "p" * 400 + "]"
+    log = b"".join(
+        [
+            b"=== short test summary info ===\n",
+            b"FAILED " + long_id.encode() + b" - " + b"E" * 50_000 + b"\n",
+            *(b"FAILED tests/t.py::test_%d - E\n" % n for n in range(100)),
+            b"=== short test summary info ===\n" * 10_000,
+        ]
+    )
+    for size in (3, 1000, 65_536):
+        summaries = check_output.Summaries()
+        for at in range(0, len(log), size):
+            summaries.feed(log[at : at + size])
+            assert len(summaries._head) <= check_output.LINE_HEAD
+        tests = summaries.close()
+        assert len(tests) == check_output.TESTS
+        assert tests[0] == {"test": long_id[: check_output.LINE], "error": "E" * check_output.LINE}
+        assert tests[1]["test"] == "tests/t.py::test_0"
+
+
 @requires_postgres
 def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
     """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
@@ -1690,7 +1760,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
         [{"total_count": 101, "check_runs": [one] * 100}, GitHubError(0, "GET", "", "lost")]
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
-    client._log = lambda *a: "log"  # type: ignore[method-assign]
+    client._log = lambda *a: ("log", [])  # type: ignore[method-assign]
     client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)

@@ -257,4 +257,9 @@ def test_link_routes_are_the_routes_the_shell_resolves() -> None:
     nav = (SRC / "shell" / "nav-items.ts").read_text()
     views = re.findall(r'id:\s*"([a-z][a-z0-9-]*)"', nav)
     defs: dict[str, dict[str, list[str]]] = _schema()["$defs"]  # type: ignore[assignment]
-    assert defs["Route"]["enum"] == [f"/{v}" for v in views]
+    # One route per view, plus the item-specific templates a Board card links to.
+    expected = [f"/{v}" for v in views]
+    # `/items/{item_id}` is the same destination, named as a saved view's route names it.
+    at = expected.index("/overview") + 1
+    expected[at:at] = ["/items/{id}", "/items/{item_id}"]
+    assert defs["Route"]["enum"] == expected

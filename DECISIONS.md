@@ -1182,7 +1182,7 @@ provenance; where they conflict, the amendment wins.
   3. **A second factor is required whatever the adapter.** Core refuses a session whose
      `second_factor.asserted` is not true, and refuses to start with an adapter that declares
      it cannot assert one (`capabilities.second_factor = false`). There is no deployer switch
-     to waive it. A provider that can only say "MFA is enabled for the user" without saying it
+     to waive it (amended 2026-12-06, I114: one explicit waiver in the evidence rule, below). A provider that can only say "MFA is enabled for the user" without saying it
      was used for this sign-in does not count; the assertion must be about this sign-in.
   4. Built-in adapters: **generic OIDC** (the default; discovery document, authorization-code
      flow with PKCE, ID-token validation against the issuer's JWKS) and a **token-verifying
@@ -1364,7 +1364,8 @@ provenance; where they conflict, the amendment wins.
      delivered out of band, and has no rights or session until that human signs in through the
      configured adapter with an asserted second factor and redeems the code against the
      declared issuer and a verified email or an expected subject (`sortyard auth whoami` prints
-     the values redemption compares). Operator-token actions are flagged `break_glass`. Open
+     the values redemption compares). (Amended 2026-12-06, I111: the matching sign-in itself
+     redeems the claim; the code is optional. See the amendment below.) Operator-token actions are flagged `break_glass`. Open
      points (build entry 6): the exact redemption rules per issuer (an issuer with no
      `email_verified`, the Entra subject versus object id), attempt limits and expiry.
   4. The ledger Event copies both fields.
@@ -1507,6 +1508,38 @@ most 7 days. From entry 8 it settles, for now, how a session acts on the §7 mat
 admin as `admin`, `role=member` as `operator`, viewer as `viewer`, the member's project scope
 as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator tokens, the
 `break_glass` flag and `sortyard auth whoami` (6); refusing ordinary human operator tokens (8).
+
+- **Amendment (2026-12-06, owner intent I114: relax the auth requirements for now).** (1).3's
+  "no deployer switch" is lifted for one explicit, deployer-chosen setting: the evidence rule's
+  `accept_without_second_factor` (a stated reason; off unless set, so the default stays
+  strict). Google sends `amr` with `mfa` only once the app's brand is verified; until then a
+  rule carrying the waiver accepts a sign-in whose token evidences no second factor as
+  `SecondFactor(asserted=False, waived=<reason>)`, never as a second factor, and the session
+  records it (`principal_session.second_factor_asserted` false and `second_factor_waiver`,
+  migration 0019) so those sessions can be found and ended when the waiver comes off. A token
+  that does evidence one is still recorded as asserted. Every other check holds: the adapter's
+  token checks, PKCE, nonce and state, membership, and the first-owner claim's matching. Core
+  takes the waiver from the configured adapter's rule, never from the assertion alone; the
+  WorkOS refusal and Entra's Temporary Access Pass shape are never waived; an invite's
+  redemption still needs a second factor. The capability check (`require_capable`) has no
+  waiver.
+
+- **Amendment (2026-12-06, owner intent I111: first-owner sign-in is one click).** (4).3 and
+  the 2026-12-05 application had the declared owner present the claim code at sign-in. The
+  owner was declared for `ws-estate`, pressed "Sign in with Google" without the code, signed in,
+  and was told the account was not a member. The owner on that experience: "this is kindof a
+  trash experience"; fetching a code from a secret store and pasting it is the problem. Now a
+  verified sign-in that matches the workspace's pending declaration redeems it by itself
+  (`principals.claim_owner_on_sign_in`): same match as the code path (the declared issuer, plus
+  the declared subject, or the declared email asserted verified), second factor or I114
+  waiver, the claim unredeemed, unexpired and not spent, and the workspace still without an
+  owner. The grant is audited as a code redemption is (`owner.claimed`, with `via: sign_in`
+  or `via: code`). The code stays an optional path and works as before. A sign-in that does
+  not match counts no attempt, so other people signing in cannot spend the claim, and grants
+  nothing. While the declaration is open, that sign-in is told the workspace is waiting for its
+  owner to sign in with a different account (`owner_pending`), never which account. An expired
+  declaration is refused (`claim_expired`), and a workspace with an owner gets no automatic
+  claim.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
@@ -2530,8 +2563,9 @@ the entry's existing spec that this record requires before it is admitted.
       with records instead of impressions.
   14. The versioned definition registry: workflows, roles, policies, context recipes and
       archetypes as versioned, API-managed definitions, with every running item pinning the
-      version of every definition it runs under (the state table already does this; the
-      registry makes it universal). This is MILESTONES Phase 5 pulled forward as a named
+      version of every definition it runs under. Its first kinds are the job type (a state
+      machine), the job graph and the decision policy; a job pins the version it runs under
+      and changes it only by an audited migration (amended by SY-DEC-040, owner intent I112). This is MILESTONES Phase 5 pulled forward as a named
       subsystem, and it is the prerequisite for any generalization beyond the delivery-item
       state machine and for safe harness tuning.
   15. Harness tuning as an external experiment-and-promotion pipeline, last: the eval runner
@@ -2549,12 +2583,15 @@ the entry's existing spec that this record requires before it is admitted.
     whose bindings call only read operations (SY-DEC-023) until a customer, not the operator,
     needs to author one.
   - In-runtime self-tuning: cut permanently. It voids the determinism claim above.
-  - "A state machine for customer workflows at any level": cut as a claim. The shipped state
-    table is a software-delivery machine (admission validates that an item id is a safe git
-    branch name); generalization happens only through item 14, when a second workflow family
-    actually exists.
-  - Workflow authoring for arbitrary processes, competing with Temporal or Airflow: cut.
-    Temporal is already the durable-execution layer, behind `src/sortyard/engine/_temporal.py`
+  - "A state machine for customer workflows at any level": narrowed (amended by SY-DEC-040,
+    owner intent I112). User-configurable state machines and job graphs are in scope: a
+    workspace or a project defines its own, stored as versioned definitions in Postgres and
+    edited through the API and the console. Definitions arrange the owners Sortyard ships;
+    what stays cut is the claim that Sortyard runs any process.
+  - Workflow authoring for arbitrary processes, competing with Temporal or Airflow: cut. The
+    test of the line: a definition holds no code and no expressions; a new kind of side effect
+    is a new owner adapter, which is Python and a release (amended by SY-DEC-040). Temporal is
+    already the durable-execution layer, behind `src/sortyard/engine/_temporal.py`
     (SY-DEC-007); nobody rebuilds it.
 - **API-first rules (standing):**
   1. Every console action is an API operation with a role in the permission matrix; there is
@@ -2565,7 +2602,8 @@ the entry's existing spec that this record requires before it is admitted.
      the ledger's single-writer rule extends to every subsystem.
   4. Every mutation writes its audit entry and event in the same transaction.
   5. Every POST carries stated idempotency semantics.
-  6. Running work pins the version of every definition it runs under.
+  6. Running work pins the version of every definition it runs under, and changes version
+     only by an audited migration (amended by SY-DEC-040).
   7. The concierge is an ordinary API client holding a role: no back doors, no shared operator
      token. Its actions are attributable to an acting identity and auditable like anyone
      else's, and its planning quality is scored the way company/HARNESS-V3.md §3.5 scores the
@@ -3250,7 +3288,771 @@ build lead places them in MILESTONES.md when applying them.
   repository's setup (CI conditions of sy-onboard-first-item), the identity provider the
   first-owner sign-in uses on a fresh install.
 
-## SY-DEC-039 — Notifications: a channel port outside the kernel, one-tap answers that move work forward or hold it, the console for anything destructive (2026-12-06)
+<a id="sy-dec-039"></a>
+
+## SY-DEC-039 — Items, backlog entries and Tasks: one model per write (2026-12-06)
+
+- **Context:** SY-TRACKER-MODEL-RULE (backlog entry `sy-tracker-model-rule`; SY-DEC-036
+  keep/harden item 7). Three models of "a piece of work" stand in the repository at once: the
+  kernel item (`sortyard.item`, `item_spec`, `item_run`, `item_link`; migrations 0003–0004),
+  the backlog entry (`sortyard.backlog_entry`, SY-DEC-021) and the Phase-1 Task
+  (`spec/task.schema.json`, DESIGN.md §3.3, the `/tasks` operations). SY-DEC-021 already kept
+  the entry apart from the Task; nothing said how all three relate, so a caller could not tell
+  which one a write belongs to, and the routed Task operations read as live work tracking that
+  the kernel never reads.
+  Drafted as SY-DEC-037 (PR #178); main has since taken SY-DEC-037 and SY-DEC-038, so this
+  record is SY-DEC-039, and its claims were re-checked against main at that merge.
+- **Decision — the rule:**
+  1. **A backlog entry is work not yet admitted.** It is ranked, edited and dropped in
+     `sortyard.backlog_entry` and nowhere else. Its writes: `createBacklogEntry`,
+     `updateBacklogEntry`, `rankBacklogEntry`, `dropBacklogEntry` and `admitBacklogEntry`.
+     Two of them take an open entry out of the ranked backlog, and they are not the same
+     end: `dropBacklogEntry` marks it `dropped` with its reason and creates no item — the
+     work is not done at all, and a dropped entry is never admitted afterwards
+     (`admitBacklogEntry` refuses it); `admitBacklogEntry` marks it `admitted` and the work
+     goes on as an item (point 2). Once dropped or admitted an entry is neither edited,
+     ranked nor dropped again.
+  2. **An entry becomes an item when, and only when, it is admitted — and creating the item
+     is not the same write as admitting the entry.** `admitBacklogEntry` builds the admission
+     from the entry (`sortyard.kernel.admission`) and either writes the item under the entry's
+     own id or, when an item of that id was already admitted, reuses it under the ordinary
+     admission check (`sortyard.kernel.admission`): an item of that id that ended without
+     merging (withdrawn, or another terminal state that is not merged) is refused; one with
+     different content is refused; an item with the same content is reused, a merged one
+     included. Either way the entry is marked `admitted` and from then on orders nothing and
+     holds no state of the item. An entry already `admitted` is not admitted again: a retried
+     `admitBacklogEntry` answers the item it recorded, without running that check again
+     (`sortyard.api.handlers`).
+     `admitItem` writes an item with no entry, and may write one under the id of an entry
+     that is still open: that creates the item and leaves the entry `open` — the entry is
+     admitted only by a later `admitBacklogEntry`, which reuses the item
+     (`tests/test_api_backlog.py`, an entry whose item was admitted already). So an item
+     exists only by admission, and an entry stops being backlog work only by
+     `admitBacklogEntry` (as work done) or `dropBacklogEntry` (as work not done). There is no
+     write that turns an item back into an entry.
+  3. **An item is admitted work, and each part of it has one writer.**
+     - *Its spec* (`item_spec`: lane, repository, base, needs, outcome and acceptance) is
+       written once, by admission, with the item row; nothing changes it afterwards — the
+       table refuses every update and delete (migration 0004), and no request, transition or
+       adapter writes it. A different spec is a new item under a new id (or one admitted
+       with `replaces`).
+     - *Its state and its runs' lifecycle* belong to the item workflow alone. Every state
+       change, and every `item_run` row opened or closed, is one
+       `sortyard.record_item_transition` call from the workflow (`sortyard.kernel.item`); a
+       direct write of an item's state columns is refused. From outside, they are changed
+       only by a request (`requestItemChange`), which the workflow answers as a decision.
+     - *The detail of an open run* (`item_run.detail`, what a stay has observed so far) is
+       written by the transition that opens or moves the stay and, between transitions, by
+       the stay's own adapter: the merge adapter counts its refusals into the open merging
+       stay through `sortyard.count_in_stay` (migration 0015; `sortyard.lane.runtime`). That
+       update touches only the open row's detail — it opens, closes or moves no run and
+       changes no state — and it is the one write to an item's runs outside a transition.
+     Its order is its
+     `blocked_by` links (`item_link`), never a rank. The links are not workflow-owned state:
+     admission writes them — a new item's own links, and, when it is admitted with
+     `replaces`, the `blocked_by` links of existing items that waited on the replaced item,
+     which are moved to wait on the new one (`sortyard.kernel.admission`). That rewrite is the
+     one change admission makes to an item it does not create; it moves no state and starts
+     no run.
+  4. **A Task is not a stored object.** Inside an item's run, "the task" is the item's spec
+     (`item_spec`: the outcome and the needs the lane checks; `TaskNeeds` in
+     `sortyard.kernel.preflight`) as handed to each work stay. Each stay is an `item_run` row,
+     opened and closed by the workflow's transitions, so a Task has no state, no claim, no
+     lease and no write of its own. The Phase-1 Task model — its state machine, claim, execution binding,
+     Chain, StageRun and DecisionLog — belongs to the conductor the kernel replaced
+     (SY-DEC-027 removed that conductor).
+- **Surfaces the rule retires** (routed today unless marked design, and read by nothing in
+  the kernel, the worker or the lane; their removal from `spec/openapi.json`,
+  `sortyard.api.permissions.OPERATIONS`, `handlers.py` and the README is its own follow-up
+  item, and until it lands they are retired surface, not a second work store). The console
+  has no page of its own on them, but a saved view can bind to the read ones — `listTasks`,
+  `getTask`, `listTaskDecisionLog`, `listDecisionLog`, `getDecisionLogEntry` and
+  `getStageRunContextPacket` are in the console's bindable reads
+  (`console/src/views/get-operations.json`), and the view page fetches a binding when it
+  renders (`console/src/views/ViewPage.tsx`). The follow-up therefore also removes them from
+  that list, and a saved view that still binds to one of them is not migrated: it keeps
+  rendering, and that binding answers as a failed read (the route is gone), shown in the
+  view like any other failed binding, until its author rebinds it to the item reads
+  (`listItems`, `getItem`, `getItemTimeline`, `listItemRuns`, `getProjectQueue`). Until the
+  follow-up lands such a binding reads the retired store, which the kernel never writes:
+  - the Task operations: `listTasks`, `createTask`, `getTask`, `updateTask`,
+    `markTaskReady`, `claimTask`, `advanceTask`, `handBackTask`, `blockTask`, `unblockTask`,
+    `cancelTask`, `requeueTask`, `listTaskDecisionLog`, and the design-marked
+    `resequenceTask`;
+  - the DecisionLog reads `listDecisionLog` and `getDecisionLogEntry`: only `claimTask` and
+    `handBackTask` write DecisionLog entries, so they retire with them (an item's decisions are
+    in its timeline and the ledger);
+  - the StageRun operations of a Task's Chain, `getStageRunContextPacket` and
+    `submitStageRunResult`, with the design-marked Chain, StageRun and ExecutionBinding
+    operations: a worker's brief and result reach the kernel through the item's run, not a
+    StageRun;
+  - the `build-worker` agent role and the `stage_run_id` field of
+    `issueServiceAccountToken`: the role is confined to one existing StageRun, and its only
+    work operations are the two StageRun operations above (beyond them it may call only
+    `getSession`, which every role may call to read its own token), so it has nothing to do
+    once they go. Until the
+    follow-up lands, issuing a `build-worker` token stays as it is (it still needs an
+    existing StageRun, which nothing in the kernel creates); the follow-up removes the role
+    from `AGENT_ROLES` and the field from the request, and `issueServiceAccountToken` keeps
+    its name and its other roles. Nothing in the kernel, the lane or the worker issues or
+    presents a token of this role;
+  - `instructIntegrator`: it takes a `task_id` and `chain_id`, and lands only a stored Task
+    in `merging` state on its current Chain, so it cannot serve an item — an item is landed
+    by its own workflow's merge stay, in its lane. It is retired with the Task operations,
+    not kept as a legacy exception, and has no item replacement route; the Integrator
+    object (`spec/integrator.schema.json`) is not removed by this rule;
+  - `getPickupPreview` (design-marked, never routed): it is retired, not redefined around
+    items. What it promised is a simulation of the conductor's next claims, with Task ids,
+    DecisionLog inputs and ExecutionBinding state; the kernel has no claim to simulate — an
+    item is dispatched by its lane's scheduler when its `blocked_by` links are clear and a
+    slot is free. The order work runs in is read from `getProjectQueue` (link order, with
+    each item's state, reason and ended blockers), and why one item waits from its timeline;
+    no new preview route is added by this rule;
+  - the `create_and_claim` refusal on service-account tokens and the `conductor` agent
+    role's claim rights, which guard only `claimTask`; the follow-up removes them with it.
+- **Surfaces the rule renames:** none. The item, backlog and admission operations keep their
+  names; the kernel's use of "task" for an item's spec and needs (`TaskNeeds`,
+  `Lane.needs_for`) is the meaning point 4 gives the word, and stays.
+- **Kept, not touched by the rule:** `spec/task.schema.json` and the §3 `task` table stay
+  until the follow-up removes the operations that read and write them; Decisions, lanes,
+  policies, alerts and the Integrator object are outside this rule (its Task-bound
+  instruction is not — it retires above).
+- **Amends:** DESIGN.md §3.3's Task and Chain/Run objects (the new §3.3b states the rule
+  there); SY-DEC-021 point 1, whose "not the Phase-1 Task" this record generalises.
+- **To reverse:** a later record that gives the Task a stored lifecycle again must say which
+  of the three models then owns an admitted piece of work's state; two writers of it is the
+  defect this record removes.
+
+## SY-DEC-040 — The job is the primitive: event-driven lifecycle, state machines and job graphs as adopted definitions (2026-12-06)
+
+Owner intents I112 (the job model and user-configurable state machines and job graphs), I116
+(dependency and blocker planning as an upfront, per-project stage) and I117 (this record is the
+owner's, and only he amends it: "hopefully they won't get obliterated like the last revision we
+tried to make"). Drafted as "SY-DEC-038" in meta-harness `company/SORTYARD-JOB-MODEL.md`; main
+had taken SY-DEC-038 and SY-DEC-039 by its merge, so it is SY-DEC-040. A later design pass adds
+workflow-level preventions for agent-only failure modes to it, as an amendment.
+
+### Context
+
+The owner (I112): "I am not a fan of this design. I tried to get a Fable 5.2 subagent on the
+design making the primordial component of the system a job with an event driven lifecycle and
+user configurable state machines as well as a job graph topology. I was worried I was
+reinventing airflow or temporal for a moment but we need to be able to define these workflows
+and job topologies across or customized for specific projects".
+
+He clarified the same day: "I mean the toml files are probably fine but it just needs to be in
+a database to be user configurable". So the format is not the complaint. Where the table
+lives, and who may change it, is. That sets the first slice (section 5): today's tables, in
+Postgres, per workspace or project, edited through the API and the console, versioned, with
+running items pinned. The image's table becomes the default only.
+
+What the code does today, and what is wrong with it:
+
+- There is one kind of work, the item, with one state table (`kernel/item_states.toml`, version
+  8) read from the image (`states.shipped()`). A table change is a release, and every project
+  gets the same table. The only per-lane variation is a Python function
+  (`states.with_checking_limit`).
+- The table is not the whole machine. `kernel/item.py` holds rules keyed on state names,
+  outcome names and table versions: the no-progress stop (`PROGRESS`, `worked`, `unchanged`,
+  lines 307 and 656 to 668), the full-review and verify-round judgement (`_verified`), the fix
+  history in the brief (`ROUNDS`, `KEPT`, `SAID`), the status probe at the checking limit, the
+  slot handed back by a person-owned state, and which questions the table may answer itself.
+  Each is gated by `table.version > N`, because a running item replays on the code as well as
+  on its table.
+- An item keeps the table it started on and can never leave it. A fix to the table does not
+  reach the items already caught in the fault it fixes, and the old branches in `item.py` can
+  never be deleted while one such item is alive.
+- Composition is one relation, `blocked_by` (`sortyard.item_link`), read by the scheduler's
+  query. Nothing is delivered across it: a queued item finds out by being asked again, and an
+  item whose blocker was withdrawn stays queued with no limit.
+
+What is already right and is kept: one generic workflow interprets data; the workflow already
+moves only on a signal or a timer; every state has an owner, a limit, a default and a reason,
+checked at load; Temporal sits behind `sortyard.engine` and nothing else imports it.
+
+### How this fits SY-DEC-036
+
+SY-DEC-036 (adopted 2026-12-04, intents I108 to I110) stands. This record is the design of its
+item 14 for the kernel, and it amends four of its sentences.
+
+- **Item 14, the definition registry, is where this lands.** The registry's first definition
+  kinds are the three below (job type, graph, decision policy). Roles, context recipes and
+  archetypes follow as SY-DEC-036 says.
+- **The cut "workflow authoring for arbitrary processes, competing with Temporal or Airflow"
+  stands, and this record says where the line is.** A definition arranges work that Sortyard's
+  owners already know how to do. It holds no code, no expressions and no new side effects. A
+  new kind of side effect is a new owner adapter, which is Python and a release.
+- **The cut "a state machine for customer workflows at any level" is narrowed.** What stays cut
+  is the claim that Sortyard runs any process. What I112 puts in is that a workspace or a
+  project defines its own machines and graphs over the owner catalogue. SY-DEC-036 made
+  generalization wait for "a second workflow family"; I112 replaces that condition: one family
+  customized per project is reason enough.
+- **The cron cut stands.** A graph trigger fires on a job's state, never on a clock. Recurrence
+  stays outside the product and enters through the API.
+- **API rule 6 ("running work pins the version of every definition it runs under") is kept and
+  completed.** A job pins its version, and may change it only by an explicit, audited
+  migration (below). Pinning without a way out is the weakness the owner named.
+- **Sequence.** The first slice below is Phase D's registry for the state table and the
+  decision policy, taken out of Phase D and placed directly after Phase A, ahead of the
+  platform gate. Reason: the owner asked for it by name on 2026-12-05, and the gate (I109) is
+  a clean 24 hours on the delivery state machine, whose faults today can only be corrected by a
+  release. The rest of Phase D (roles, context recipes, archetypes, pinning for those) stays
+  where it is, gated. **This is the one point in this record that changes how an owner rule is
+  applied; it needs his word.**
+
+**Applied to SY-DEC-036 in place** (#173 merged before this record; wording only, the plan is
+unchanged, each change marked there "amended by SY-DEC-040"): item 14 names the job type, graph
+and decision policy as the registry's first kinds and says a job pins the version it runs under
+and changes it only by an audited migration; the two cuts that contradicted I112 ("a state
+machine for customer workflows at any level" and "workflow authoring for arbitrary processes")
+now say that user-configurable state machines and job graphs, per workspace and project, stored
+as versioned definitions in Postgres, are in scope, that a definition holds no code and no
+expressions, and that Sortyard still does not rebuild Temporal; API rule 6 adds "and changes
+version only by an audited migration". MILESTONES.md Phase D moves
+`sy-definitions-registry-store`, `sy-definitions-registry-api` and `sy-definitions-pinning`
+into the first slice below, for the state table and the decision policy; Phase D keeps the same
+three steps for roles, context recipes and archetypes, and "lane capability files become
+registry definitions" stays there.
+
+**The sequence point above is decided:** the owner asked for the slice by name (I112's
+clarification, 2026-12-05: "the toml files are probably fine but it just needs to be in a
+database to be user configurable"), and on 2026-12-06 asked for more of the same ("i am not
+crazy about all this hard coded crap"); see "Amended 2026-12-06" at the end of this record.
+
+### 1. The job
+
+**A job is one unit of owned work with a durable lifecycle.** It has an id, a workspace and a
+project, a type (a pinned definition version), inputs fixed at admission, a current state, the
+data of its current stay, and edges to other jobs. It moves only when an event arrives.
+
+The word collides with the Kubernetes Job an executor launches. From here a *job* is this
+primitive; the other is a *worker pod*. `lane/jobs.py` is renamed when the legacy path is
+removed, not before.
+
+**Events.** One envelope: `{id, job, kind, name, stay, source, at, data}`. `source` is an
+acting identity (SY-DEC-028). `stay` is the number of the stay the event answers, so a late
+report from an earlier stay is dropped. An event id is applied once.
+
+| Kind | Meaning | Who emits it |
+|---|---|---|
+| `outcome` | the state's owner reports a result | agents (through the worker pod's sealed result), the CI adapter, the merge adapter, the scheduler, the capability checker |
+| `timer` | the stay's limit passed | the engine |
+| `request` | someone asks for a decision answer | people and API clients, the concierge included |
+| `edge` | a job this one has an edge to changed state | the other job's workflow |
+| `migrate` | move to another definition version | an operator, through the API |
+
+All but `timer` arrive through one API operation, `POST /jobs/{id}/events`, which authorizes
+the source and signals the workflow. This is today's `send_outcome` and `send_request` (one
+`INPUT_SIGNAL` with two kinds) given one envelope and two more kinds. An event never writes
+state: the job's definition decides what it does with it (SY-DEC-036 rule 3).
+
+**On Temporal.**
+
+| Sortyard | Temporal | Note |
+|---|---|---|
+| job | one workflow execution, id `job:<len>:<workspace>:<id>` | as today |
+| the interpreter | one generic workflow function | as today |
+| event | signal, kept by the server until read | as today |
+| limit | timer | as today |
+| owner call, record, edge delivery | activities, retried and recorded | edge delivery is new |
+| a long-lived job, and a migration | continue-as-new, carrying the job record | new: `Context.continue_as` in `sortyard.engine` |
+| a job that spawns jobs | **not** child workflows | see below |
+
+The interpreter's working state becomes one explicit JSON value, the *job record* (state, stay
+number, entry data, kept data, retry counts, the progress memory, pending requests). Today it
+is a dozen local variables of `item_workflow`. Made explicit, it can be carried across
+continue-as-new. That bounds history: Temporal ends an execution at about 51,200 history
+events (from general knowledge, not verified here), and item #178 ran 1,525 rounds in one
+execution. It is also what makes migration possible.
+
+**No Temporal child workflows.** A spawned job is admitted through the same admission as any
+other and linked by an edge row. A child workflow would skip admission (spec check, lane,
+slots), tie its history and cancellation to its parent's execution, break when the parent
+continues-as-new on a new version, and only ever give a tree. Edges must be a graph, across
+projects, and readable from Postgres by the tracker.
+
+**What Temporal gives, and Sortyard does not rebuild:** durable execution and replay, timers,
+signal buffering and ordering, activity retry and timeouts, task queues, the history store,
+the visibility UI.
+
+**What Sortyard adds:**
+
+- the definition language and a validator that refuses a machine that can stall. Temporal will
+  happily run a workflow that waits for ever;
+- the owner catalogue: the adapters that build, check, review, merge, probe, schedule and ask
+  a person;
+- admission, lanes, slots and capability preflight;
+- decisions, escalation, and who answered;
+- the ledger and the tracker projection;
+- edges between jobs, stored, validated and delivered;
+- the registry: scopes, inheritance, versions, migration.
+
+Sortyard adds no scheduler loop, no timer wheel, no retry machinery, no queue and no
+general-purpose workflow language.
+
+**Why not the others, and what is taken.**
+
+| System | Why it is not this | Taken from it |
+|---|---|---|
+| Airflow | A DAG is a batch run on a schedule: acyclic, short, no identity between runs. A job is a long-lived thing people query, it waits days on a person, and its core is a cycle (fix, check, review). | The graph as declared data per project; fan-in rules (`all`, `any`); acyclicity, applied to the job graph only. |
+| Argo Workflows | A run of pods; state lives in a cluster object; a person's decision is a bare suspend; nothing checks that a step has an exit. | Shared templates referenced by name and version from a project; work running as Kubernetes Jobs, which Sortyard already does. |
+| Step Functions | The nearest: a JSON machine with waits, declared retries and a callback token. But a machine is a closed execution with no edges to others, no owners, no check that every wait is bounded, and it is a hosted service. | Retry and catch declared on the state; the callback pattern (the `outcome` event); choice rules as data, here a closed set of guards. |
+| Temporal | It is the layer underneath. It runs code; it has no opinion on what a unit of delivery work is. | Everything in the table above. |
+
+### 2. Definitions
+
+**Three kinds:** a *job type* (a state machine), a *graph* (a topology, section 3), and a
+*decision policy* (today's `decision_policy.toml`, unchanged in form).
+
+**Format.** Today's TOML state table, kept. The registry stores the text as adopted and the
+checked record (today's `to_record`). It arrives in two steps:
+
+- **Step one (the first slice): the format exactly as it is.** The same keys, the same loader,
+  the same workflow (`item.py`). Only where the table comes from changes.
+- **Step two: a few keys are added** so that the rules now in Python can be written in the
+  table. Nothing existing changes meaning. The example below shows them; everything not
+  commented is today's format.
+
+One field changes its reading in step one. The table's `version` is what `item.py` gates its
+rules on (`table.version > 7`), so it is the *rules level* the table is written for, not a
+count of edits. A stored definition states the level (8 today) and the registry numbers its
+own versions separately. Step two calls the field `schema`.
+
+A job type in step two is today's table plus a header and the added keys:
+
+```toml
+kind = "job-type"
+name = "change"
+schema = 1                                # the language level, not the content version
+extends = "sortyard/change@1"             # optional: one parent, at a fixed version
+
+[inputs]                                  # what admission requires of a job of this type
+risk-tier = { one-of = ["low", "medium", "high"], default = "medium" }
+repository = "repository"
+
+[keep]                                    # data the job keeps across stays
+recorded = "review-record"
+
+[states.checking]
+owner = "ci-adapter"
+limit = { for = "10m", probe = true }     # at the limit the owner is asked once before the default
+default = { retry = 1, then = "decision", action = "rerun-checks" }
+reason = "checks-running"
+next = { green = "reviewing", red = "fixing", dependency-unavailable = "waiting" }
+
+[states.fixing]
+owner = "executor"
+with = { history = { of = ["building", "fixing"], keep = 20 } }   # what the owner is handed
+limit = { by = "risk-tier", low = "30m", medium = "1h", high = "2h" }
+default = { to = "decision", action = "narrow-or-split" }
+reason = "fix-in-progress"
+next = { fixed = "checking", no-change = "checking", capacity = "waiting", unrunnable = "decision", stuck = { to = "decision", ask = "person" } }
+
+[states.fixing.progress]                  # the no-progress rule, as data
+new = ["head", "finding"]                 # entering again with the same values is no progress
+spent = { outcome = "no-change", by = ["head"] }   # a stay that ended no-change spends its head
+otherwise = { to = "decision", cause = "no-progress", ask = "person" }
+
+[states.reviewing.progress]
+new = ["head"]
+otherwise = { to = "decision", cause = "no-progress", ask = "person" }
+
+[states.escalated]
+owner = "person"
+slot = "release"                          # the lane slot is given back on entry
+```
+
+`progress` is the whole of today's no-progress rule. The interpreter keeps, per state, the
+value tuples the job entered with and the values a named outcome spent. Both are cleared by
+any decision, which is what "since its last decision" means in SY-DEC-034. `ask = "person"`
+says the table and the policy may not answer this question; it replaces the three places
+`item.py` hard-codes that for `stuck`, `rounds` and `no-progress`.
+
+**What is data and what is code.**
+
+- *Data, in the definition:* states, transitions, limits, defaults, retries, progress guards,
+  which questions go to a person, slot holding, what is kept across stays, what an owner is
+  handed, edges and how failure crosses them.
+- *Code, the interpreter:* the generic semantics only. It names no state, outcome or owner. A
+  test holds that: the shipped definition with every name replaced by a random one behaves the
+  same.
+- *Code, the owners:* how work is done and how its result is read. Each owner publishes a
+  manifest: the outcomes it can report, the data keys each carries, the `with` settings it
+  takes. Owners are entry points (`sortyard.owners`), as auth providers are.
+- *No expression language.* Guards are a closed set: `progress`, `retry`, `ask`, `probe`,
+  `limit.by`, and the edge conditions of section 3. A new guard is a new `schema` level, which
+  is code. That is the line against arbitrary workflow authoring.
+
+Where each Python rule of today goes:
+
+| Rule in `item.py` today | Becomes |
+|---|---|
+| no-progress stop (version 8) | `progress` on the state |
+| `stuck`, the round budget and no-progress never answered by the table (version 2, 7, 8) | `ask = "person"` on the transition |
+| status probe at the checking limit (version 5) | `limit.probe = true` |
+| fix history in the brief (version 7) | `with.history` on the state |
+| a person-owned state gives its slot back, and work resumes through the queue (version 3) | `slot = "release"`; the interpreter sends any job without a slot through its queue state |
+| full review, then verify rounds; which new findings block (SY-DEC-024, `_verified`) | the reviewer owner judges and reports `approved` or `findings`; the record rides in `[keep]`; the blocking kinds are `with = { blocking = ["security", "data-loss"] }`. The judging stays in Sortyard's code, not the agent's (SY-DEC-036 rule 8) |
+| the checking limit per lane (`with_checking_limit`) | a project definition that extends the shared one and sets the limit |
+| which state clears a `blocked_by` link (`merged_states`) | the edge's `on` (section 3) |
+
+**Where definitions live.** In the registry, in Postgres, in three scopes:
+
+- `sortyard/…`, the library. It ships in the image as files and is adopted into the registry
+  at install and upgrade. Read-only to users.
+- the workspace;
+- the project.
+
+A project's job type `change` resolves project first, then workspace, then library. A
+definition may `extend` one parent at a fixed version; a floating parent would let a library
+upgrade change a project's machine unasked. The child's states merge over the parent's field
+by field, it may add states and transitions, and it removes one with `remove`. The result is
+validated whole, and the registry stores the resolved result, so a job pins one self-contained
+record. When a parent gains a version the registry reports which children are behind; moving
+is a new child version.
+
+**Validation, at adoption.** A definition that fails gets no version. Today's loader rules
+stay: every non-terminal state has an owner, a limit, a default and a reason; no state named
+blocked; every state has an exit and a path to an end; every state is reachable; a decision
+cannot lead to a decision. Added:
+
+- every owner is in the catalogue, every outcome in `next` is one that owner can report, and
+  every outcome it can report is handled. Today an unhandled outcome waits out the limit
+  silently;
+- every key a guard reads is carried by an outcome that leads to that state;
+- **every cycle made only of work states contains a state with a `progress` guard.** Version 7
+  of the item table fails this rule (fixing, checking, reviewing with no guard), which is the
+  loop that ran 1,525 rounds. The version 8 behaviour passes; checked by hand, to be proved by
+  the first build entry;
+- a definition that `extends` resolves, and a version that accepts migrations maps every state
+  of the versions it accepts.
+
+**Versions and running jobs.** Each adoption is an immutable version, numbered per scope and
+name, written through the API with its audit entry (SY-DEC-036 rules 4 and 6). A job pins the
+resolved record at admission. When a definition changes:
+
+- **new jobs** take the new version;
+- **running jobs stay**, unless the adoption says `migrate = true` or an operator sends a
+  `migrate` event to one job or to every job on named versions;
+- a migrating job moves **when its current stay ends**, never mid-stay, by continue-as-new
+  with its job record and the new definition. The new version declares
+  `[migrate.from.<n>] states = { old = "new" }` for any state it renamed or removed; kept data
+  is carried by name. The move is one ledger event with both versions and who asked.
+
+Because the business rules are in the pinned record, a new rule changes no interpreter code,
+so nothing replays differently. Interpreter changes are gated on `schema`, and a level is
+deleted when no running job declares it, which the registry can answer.
+
+### 3. The job graph
+
+**Edges are rows** (`sortyard.job_edge`, replacing `item_link`), between two jobs of one
+workspace, across projects if wanted. Two kinds, and the graph they form must be acyclic
+(today's `LinkRefused`). State machines may cycle; the job graph may not.
+
+- `after`: the target is not dispatched from its queue until the source reaches `on`, a state
+  or a result of the source's type (`on = "merged"` is today's `blocked_by`). Several `after`
+  edges are a fan-in; the target's type says `all` (the default) or `any`.
+- `parent`: the source was spawned by the target and reports its end to it.
+
+**Delivery.** When a job records a transition, its own workflow then runs one activity that
+sends an `edge` event to each job with a matching edge. Temporal retries it, the event id
+makes it idempotent, and the job does not end before it has run. No polling and no separate
+outbox. A queued job that receives an `edge` event asks its scheduler again.
+
+**A job spawning jobs** is two catalogue owners used as ordinary states, so fan-out and fan-in
+obey the zero-stall rule like any other state:
+
+```toml
+[states.splitting]
+owner = "spawner"
+with = { type = "change", for-each = "parts", inputs = { spec = "part" } }
+limit = "5m"
+default = { to = "decision" }
+next = { spawned = "joining" }
+
+[states.joining]
+owner = "children"
+limit = "7d"
+default = { to = "decision", action = "children-late" }
+next = { all-done = "done", any-failed = "decision" }
+```
+
+The spawner admits each child through admission under an id derived from the parent's, so a
+retry spawns nothing twice.
+
+**Graph definitions** have the same scopes, inheritance and versions as job types:
+
+```toml
+kind = "graph"
+name = "feature"
+
+[nodes.design]
+type = "design"
+[nodes.build]
+type = "change"
+after = ["design"]
+[nodes.docs]
+type = "doc-change"
+after = ["design"]
+[nodes.release]
+type = "release"
+after = { all = ["build", "docs"], otherwise = "withdraw" }
+
+[[triggers]]                               # standing rules of the project
+when = { type = "change", enters = "merged" }
+admit = { type = "release-note", inputs = { change = "@job" } }
+```
+
+Instantiating a graph admits all its nodes and edges in one transaction, or none. There is no
+graph workflow: a graph instance is a row that groups its jobs for the tracker. A project
+adopts at most one graph as its standing topology; its triggers are read at the adopted
+version when the event happens, since they concern jobs that do not exist yet. Triggers fire
+on job states only.
+
+**Failure and decisions across edges.** A job never writes another job's state. What crosses
+an edge is an event, and the receiving job's own definition and policy decide.
+
+- **`after`, the source ends without reaching `on`** (withdrawn, say). The edge's `otherwise`
+  applies to the target: `decide` (the default: the target goes to its decision state with the
+  cause `upstream`), `withdraw`, or `ignore` (dispatch anyway). Today such a target stays
+  queued for ever; that hole closes. An item admitted with `replaces` still takes over the
+  edges of the one it replaces.
+- **`parent`, a child ends badly.** The parent's join state gets `any-failed` and goes where
+  its definition says, normally a decision.
+- **`parent`, the parent is withdrawn.** Each child gets an `edge` event and goes to its
+  decision with the cause `parent-ended`; the shipped policy answers withdraw.
+- **Escalation does not cross.** An escalated child is one waiting child. The parent's join
+  state has its own limit, and that limit's default is what reaches the parent's decision.
+
+### 4. Today's item as a job type, and the migration
+
+**`sortyard/change@1`** is the version 8 table with the forms of section 2: the states,
+limits, defaults and reasons unchanged; `progress` on fixing and reviewing; `ask = "person"`
+on `stuck`; `probe` on checking; `with.history` on fixing; `slot = "release"` on escalated;
+the review record in `[keep]`. The item's API, its rows and its ledger events do not change: a
+job of type `change` is an item row.
+
+**Migration, with delivery running throughout.** Before any of the steps below, the first
+slice (section 5) has already moved the table into the registry under the existing workflow.
+Then:
+
+1. **Beside, not instead.** The new interpreter is a new workflow type (`sortyard.job`,
+   `kernel/job.py`). `item.py` is frozen at rules level 8: no level 9. Running items
+   are untouched.
+2. **Proved equal before use.** The scenarios of `tests/test_item_workflow.py` at version 8,
+   and the transition sequences of finished items read from the ledger, are run through the
+   new interpreter on `sortyard/change@1` and must give the same states and causes.
+3. **One project first.** Admission starts new items of the Sortyard project as jobs; every
+   other project keeps the legacy workflow. Then the rest, project by project, by a project
+   setting.
+4. **Legacy items drain.** Every legacy state but the queue is bounded by its limit. A legacy
+   item in the queue holds no work and no memory, so it is restarted as a job in place. When
+   no legacy workflow is running, `item.py`, the shipped table, `tests/old_tables.py` and the
+   version files are deleted. That is the first time the version branches can go.
+5. **Links become edges** when section 3 is built: each `item_link` row becomes an `after`
+   edge with `on = "merged"`. The one deliberate change of behaviour is that an item queued
+   behind a withdrawn one now gets a decision instead of waiting for ever.
+
+**Today's loops and stalls, as configuration:**
+
+| Seen | Expressed as |
+|---|---|
+| fix, check, verify on one head, 1,525 rounds (#178) | `progress` on fixing; and the validator refuses the table that allowed it |
+| review answers `moved`, checking returns the same head (#170) | `progress` on reviewing |
+| a fixer that cannot proceed | `stuck = { to = "decision", ask = "person" }` |
+| a review never given, a merge that never happens | `default = { retry = N, then = "decision" }`, already data |
+| the model account out of capacity | a need wait with `at_limit`, already data |
+| an escalation nobody answers | the state's limit and a policy rule, already data |
+| a lane whose CI needs 30 minutes | a project definition extending `sortyard/change` |
+| a queued item whose blocker was withdrawn | the edge's `otherwise` |
+| a fix to the table that does not reach the items in the fault | `migrate` |
+
+### 5. The first slice
+
+**Definitions in the database: user-editable, validated, versioned, with running items
+pinned.** The slice ends with this true: an operator opens a project's state table in the
+console, changes a limit or a transition, and saves; the project's next item runs under it,
+with no release; items already running are untouched.
+
+The slice changes no format and no workflow. `item.py` keeps interpreting, and an item already
+carries its table as a record from its start, so pinning is what the kernel does today. What
+changes is where admission gets the table (`states.shipped()` today) and who may write it.
+
+Three consequences of keeping `item.py` are part of the slice, not left to be found:
+
+- `item.py` keys some rules on the state names `checking`, `reviewing`, `fixing` and on the
+  rules level. Until step two puts those rules in the table, the validator refuses a
+  definition that drops one of those states, gives it another owner, or states a level other
+  than the one the running code interprets. Everything else is the user's: limits, defaults,
+  retries, transitions, reasons, added states.
+- The owners a table names must exist. Today `register` checks the shipped table at worker
+  start; a stored definition is checked against the same owner list when it is adopted.
+- `merged_states(shipped())` is how the scheduler and the ledger know which state clears a
+  `blocked_by` link. They read it from the blocker's own pinned table instead.
+
+A stored definition in the slice is a whole table. `extends` (section 2) comes with step two;
+until then a project's table starts as a copy of the default.
+
+Each entry is one item. The first three are the entries of the same ids in
+`projects/sortyard/tasks/plan.md`, narrowed to the state table and the decision policy.
+
+**1. `sy-definitions-registry-store`** — state tables and decision policies as immutable
+versions in Postgres, in workspace and project scope, with the image's files as the default.
+- `tests/test_definitions_store.py`: adopting twice gives two versions, both readable as text
+  and as record; an edit in place is refused; the adoption writes its audit entry and ledger
+  event in the same transaction.
+- A table the loader refuses, one that names an unknown owner, one at another rules level, or
+  one that drops or re-owns `checking`, `reviewing` or `fixing` gets no version and leaves no
+  row; the refusal names the state and the rule.
+- A project's table resolves to the project's latest version, else the workspace's, else the
+  image's; with nothing adopted the result is byte-for-byte the shipped file.
+
+**2. `sy-definitions-registry-api`** — read, check and adopt through the API, with roles in
+the permission matrix and the operations in the spec.
+- `tests/test_definitions_api.py`: an operator adopts a table for a project and reads it back
+  at each version, with who adopted it; a role without the permission is refused.
+- A check-only request returns every broken rule and writes nothing.
+- The image's default is readable through the API and cannot be written through it.
+- Re-adopting an earlier version's text makes a new version with that content (the way back).
+
+**3. `sy-definitions-pinning`** — admission resolves the item's project's table from the
+registry and starts the item on it; the decision step resolves the project's policy.
+- `tests/test_definitions_pinning.py`: two projects of one workspace, one with checking at 30
+  minutes; an item admitted to each runs under its own, and each timeline names the
+  definition scope and version.
+- Adopting a new version changes the next admitted item only; an item in flight keeps its
+  table through the adoption and through a worker restart.
+- A lane's `check-limit` still applies on top, as today.
+- An item blocked by an item of another project is released when that item reaches the
+  merged state of its own table.
+- Each recorded decision names the policy version that answered it.
+
+**4. `sy-console-definitions`** — the console screen: a project's effective table and policy,
+where each comes from (project, workspace or default), the version history, and an editor
+that checks before it saves. Every action is one of entry 2's operations (SY-DEC-036 rule 1).
+- On the drawn page: an operator changes building's limit for one project, sees the check
+  pass, saves, and the page shows the new version and its author.
+- A table with a state that has no exit shows the validator's message beside the editor and
+  the save is refused.
+- The page of a project with nothing adopted shows the default and says so.
+
+**After the slice, in this order:**
+
+1. Step two of the format, the new interpreter and admission by type (section 4, steps 1 to
+   4). Its entries: `sy-job-definition-format` (the added keys, owner manifests, the cycle
+   rule, `extends`, `sortyard/change@1`; proved by: version 8's behaviour loads, the same
+   table without `progress` on fixing is refused naming the cycle);
+   `sy-job-interpreter` (proved by: the version 8 scenarios of `tests/test_item_workflow.py`
+   give the same states and causes, and still do with every name randomized);
+   `sy-job-progress-and-review` (proved by: the #178 and #170 loops each stop at the first
+   repeated round, from the table alone); `sy-job-admission-by-type` (proved by: an item
+   admitted as a job goes to merged on the replica while a legacy item in flight finishes on
+   `item.py`).
+2. `migrate` and continue-as-new.
+3. `job_edge`, edge delivery and `otherwise`.
+4. The spawner and children owners.
+5. Graph definitions and triggers.
+6. Removal of the legacy workflow.
+
+### Replaces, and how to reverse
+
+- **Replaces:** the image-shipped table as the source of the machine; the version-gated rules
+  in `item.py`; pin-for-life; `blocked_by` as the only relation. Amends SY-DEC-036 as listed.
+  Supersedes the order of SY-DEC-034's rollout paragraph for jobs (a job's rules are in its
+  record, not in versioned code).
+- **How to reverse:** a dated amendment by the owner only (I117). No build entry, review or
+  rewrite of another record narrows or cuts this one, as the 2026-12-04 rewrite of SY-DEC-036
+  cut workflow authoring without an owner amendment. (Mechanically: until step 4 of the
+  migration the legacy workflow is whole, and setting every project back to it runs new items
+  as today; after step 4 reversal is a rebuild.)
+- **Not verified in this design:** the Temporal history limit figure; that the ledger keeps
+  enough of each transition's detail to rebuild event sequences for the equivalence test in
+  migration step 2; that `spec/workflow.schema.json` (an ordered stage list, written before
+  the kernel) has no remaining reader, which entry 3 must settle when it puts job types in the
+  spec.
+
+### Where the registry is stored
+
+The registry is built on `sortyard.workflow`, the §3 Workflow definition table of migration
+0001: rows keyed by (id, version), immutable, workspace-scoped. Nothing ever wrote or read it,
+and its document was a pre-kernel stage list with no reader (the open question at the end of
+section 5, settled here). Migration 0020 adds what the registry reads by (`kind`, `project_id`,
+`number`) and refuses DELETE and TRUNCATE as well as UPDATE; `spec/workflow.schema.json` now
+defines the document as one adopted version of a state table or a decision policy. There is
+one registry: roles, context recipes and archetypes (still their own 0001 tables, unwired) move
+into it with the rest of Phase D. The policy, prioritization-policy and sequencing-policy tables
+are a different, older surface (the §3.5/§3.6 policy objects the API already serves) and are not
+this registry.
+
+### Amended 2026-12-06: the rules in code move into the table
+
+The owner, on the first slice: "ugh, i am not crazy about all this hard coded crap :(". So
+step two of the format (section 2: the rules now in `item.py` become keys a definition sets) is
+not left until after the slice; it follows the slice's first three entries directly. The
+decision policy is stored, scoped, resolved and pinned exactly as the state table is. Any rule
+in `item.py` that decides an item's path becomes a table key, as `progress` does for the
+no-progress rule; what still lives only in code afterwards is listed, with why it has to stay,
+in the entry that lands it.
+
+### Amended 2026-12-06: dependency planning is an upfront stage the project defines (I116)
+
+The owner (I116): many failures came from worker Jobs missing something the agent needed;
+"that dependency and blocker planning should probably be an upfront workflow so that never
+happens and is very project dependent so absolutely shouldn't be hard coded". How the registry
+carries it, without building it in this slice:
+
+- **The stage is a state of the project's table.** Today's `preflight` (owner
+  `capability-checker`) already sits before `building` and exercises the item's declared needs
+  against its lane; a project's table may already move it, give it its own limit and default,
+  or add states around it. A planning stage that resolves the job's dependencies (tools,
+  services, credentials, data, prerequisite jobs) and then gets them ready or holds the job
+  with the reason (a wait on a named need, which has its owner and limit) is the same shape: a
+  state with an owner, a limit, a default and outcomes. A new kind of work in it (provisioning,
+  say) is a new owner adapter, which is code and a release, as section 2 says of every owner.
+- **The dependency set becomes data in the registry.** Today it is split between the item's
+  `needs` (admission) and the lane's capability file (`defaults` and declared needs, the
+  `sortyard-lanes` ConfigMap). It becomes a registry kind of its own, adopted per workspace or
+  project and pinned at admission like the table and the policy: the registry's `kind` check
+  (migration 0020) is widened by a migration when that kind lands. The lane capability file's
+  move into the registry, already Phase D's, is where its `defaults` go.
+- **Nothing in the slice rules it out.** A stored table may add states before `building`; the
+  slice keeps only checking, reviewing and fixing fixed, and only until their rules are in the
+  table. An item pins the whole record it was admitted under, so a planning stage added by a
+  later version reaches new items only, as every other change does.
+
+## SY-DEC-041 — A verify round blocks only on what the commits since the last review introduced (2026-12-06)
+
+- **Context:** SY-DEC-024 made every review after the first a verify round, and let any new
+  security or data-loss finding in it block and join the recorded set. Reviewers re-audit the
+  whole change all the same, and label edge cases security or data loss, so the recorded set
+  grows faster than the fixes clear it and the item never ends. Evidence from the ledger,
+  2026-12-05 to 12-06 (item_run, reviewing stays with a verify report): sy-usage-capture, 61
+  verify rounds, recorded set 131 to 191 findings, about 3 new blocking findings a round, never
+  an all-fixed round; sy-observability-export, 54 rounds, recorded 40 to 82 in three hours,
+  unfixed 5 to 24; sy-auth-adapter-boundary and sy-auth-token-adapter, 15 rounds in which every
+  recorded finding was reported fixed and a new blocking finding alone sent the item back to
+  fixing. Owner intent I115 (12-06): how Sortyard ships is the biggest problem.
+- **Choice:** a verify round's brief (`brief`, mode review, `sortyard.lane.worker`) names the
+  head the item's last review gave its verdict on (`since`: the last closed full review, or
+  verify round with its report, from `item_run`; `Items.reviewed_head`) and says what changed
+  since is `git diff <since> <head>`. A new finding blocks only when those commits introduced
+  it; one in code they did not change, which an earlier review could have seen, is kind other:
+  noticed, kept on the run, not blocking (SY-DEC-024 point 5). When that head is the one under
+  review (a recheck with nothing added), every new finding is kind other. `since` rides in the
+  brief and the worker's clone step fetches it by its id when a rebase left it on no branch;
+  one git cannot read leaves the new findings judged as before. With no such head (the first
+  verify round after the full review whose run does not hold one, or a value that is not a
+  commit id) the brief is as before. The kernel and the state table are unchanged: the
+  workflow still blocks on a new security or data-loss finding (`_verified`); what changes is
+  which findings the reviewer reports with those kinds.
+- **Not here:** recorded findings the fixer cannot fix within the item (another repository, a
+  spec change) still need the fixer's stuck (SY-DEC-034) and a person.
+- **To reverse:** drop `reviewed` from the launcher in `sortyard.lane.runtime`; the brief is
+  then the SY-DEC-024 one.
+
+<a id="sy-dec-042"></a>
+
+## SY-DEC-042 — Notifications: a channel port outside the kernel, one-tap answers that move work forward or hold it, the console for anything destructive (2026-12-06)
 
 - **Context:** SORTYARD item `sy-notify-design-34`, continued as `sy-notify-design-35` and
   `sy-notify-design-36` (design; origin: owner intent I99, Sortyard's next capabilities). The

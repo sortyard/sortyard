@@ -128,6 +128,20 @@ _OPERATIONS = [
     # Console views (owner intent I96): the workspace's stored views and the built-in ones.
     _op("listViews", "GET", "/views", "admin operator viewer"),
     _op("getView", "GET", "/views/{view_id}", "admin operator viewer"),
+    # The definition registry (SY-DEC-040): the item state table and the decision policy of
+    # the workspace or a project. Read by viewers; checked and adopted by operators; the
+    # image's default has no write.
+    _op("getEffectiveDefinition", "GET", "/definitions/{kind}", "admin operator viewer"),
+    _op("getDefaultDefinition", "GET", "/definitions/{kind}/default", "admin operator viewer"),
+    _op("listDefinitionVersions", "GET", "/definitions/{kind}/versions", "admin operator viewer"),
+    _op(
+        "getDefinitionVersion",
+        "GET",
+        "/definitions/{kind}/versions/{version}",
+        "admin operator viewer",
+    ),
+    _op("adoptDefinitionVersion", "POST", "/definitions/{kind}/versions", "admin operator"),
+    _op("checkDefinition", "POST", "/definitions/{kind}/check", "admin operator"),
     _op("listCredentials", "GET", "/credentials", "admin operator viewer"),
     _op("setCredential", "PUT", "/credentials/{source}/{provider}/{name}", "admin"),
     _op("removeCredential", "DELETE", "/credentials/{source}/{provider}/{name}", "admin operator"),

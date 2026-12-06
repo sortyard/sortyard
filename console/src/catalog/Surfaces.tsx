@@ -3,7 +3,9 @@
 // every message shape the MessageProcessor accepts is held to the same rules.
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { $defs } from "../../../spec/console-catalog.schema.json";
+import { FailedBindings, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -14,6 +16,13 @@ import { catalog } from "./registry";
 // for Link to fall back on, and anything nested deeper than the limit is cut to null. Link
 // components are found only in the message's component lists: the data model (`value`,
 // `dataModel`) is data, not components, and is passed on untouched.
+// A Board item's fields beyond the ones a card reads are dropped here, before the processor walks
+// them: they are not read, and a reserved key inside one would discard the surface and its siblings.
+const BOARD_ITEM_KEYS = new Set(Object.keys($defs.BoardItem.properties));
+const boardItem = (e: unknown) =>
+  typeof e !== "object" || e === null || Array.isArray(e)
+    ? e
+    : Object.fromEntries(Object.entries(e).filter(([k]) => BOARD_ITEM_KEYS.has(k)));
 const DEPTH = 64;
 const DATA_KEYS = new Set(["value", "dataModel"]);
 // Keys the processor would coerce or call (valueOf, toString, ...) are renamed with the reserved ones.
@@ -45,6 +54,7 @@ function defang(v: unknown, depth: number, inComponent = false): unknown {
   if (within && isBinding(o)) return o;
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
+    else if (isLink && k === "items" && (o.component === "Board" || o.component === undefined) && Array.isArray(x)) own(out, k, defang(x.map(boardItem), depth + 1, true));
     // Inside a component's props only a data binding may use a reserved key; any other reserved key
     // would make the processor discard the whole surface, so it is renamed and the prop is simply
     // malformed. The component's own keys are left as sent: `@catalogId` routes it to a catalog, and
@@ -91,7 +101,23 @@ function process(messages: unknown[]): MessageProcessor<never> | null {
   }
 }
 
-export function Surfaces({ messages }: { messages: unknown[] }) {
+/**
+ * `messages` build the surfaces; `updates` (updateDataModel messages, the view runtime's binding
+ * answers) are applied to that same processor as they change, so the surfaces keep their state.
+ */
+export function Surfaces({
+  messages,
+  updates,
+  notices,
+  failed = NO_FAILURES,
+}: {
+  messages: unknown[];
+  updates?: unknown[];
+  /** Shown inside a surface, above its components, by surface id (a failed binding no component binds). */
+  notices?: Record<string, ReactNode>;
+  /** Failed bindings: each component bound to one shows its error in place of its data. */
+  failed?: readonly FailedBinding[];
+}) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
   useEffect(() => {
@@ -105,11 +131,27 @@ export function Surfaces({ messages }: { messages: unknown[] }) {
       b.unsubscribe();
     };
   }, [processor]);
+  useEffect(() => {
+    if (!processor || !updates?.length) return;
+    for (const u of updates) {
+      try {
+        processor.processMessages(defang([u], 0) as never);
+      } catch {
+        // One update the processor refuses leaves the surface and the other updates as they are.
+      }
+    }
+  }, [processor, updates]);
   return (
+    <FailedBindings.Provider value={failed}>
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
-        <A2uiSurface key={s.id} surface={s as never} />
+        <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
+          {notices && Object.hasOwn(notices, s.id) ? notices[s.id] : null}
+          <A2uiSurface surface={s as never} />
+        </div>
       ))}
     </div>
+    </FailedBindings.Provider>
   );
 }
+const NO_FAILURES: readonly FailedBinding[] = [];

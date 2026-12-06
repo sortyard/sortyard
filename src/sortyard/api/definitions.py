@@ -1,0 +1,144 @@
+"""The definition registry's API (SY-DEC-040 first slice entry 2, sy-definitions-registry-api).
+
+A workspace or a project reads, checks and adopts its item state table (`state-table`) and its
+decision policy (`decision-policy`) here; `sortyard.definitions` holds the rules and the store.
+Every console action on a definition is one of these operations (SY-DEC-036 API-first rule 1).
+
+Scope is the `project_id` query parameter on reads and the body's `project_id` on an adoption:
+absent, the workspace's own definition. A project-confined token reads and adopts only for its
+own project, and reads the workspace's and the image's (they apply to its project); adopting
+for the workspace is refused to it. The image's definition (`/default`) is readable and has no
+write: it changes only with a release.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from sortyard import definitions
+from sortyard.api.handlers import (
+    Reply,
+    Request,
+    closed,
+    handles,
+    in_project_scope,
+    object_body,
+    workspace_wide,
+)
+from sortyard.api.store import ApiError, Doc, not_found, unprocessable
+
+_TEXT_LIMIT = 256 * 1024
+_VERSION = re.compile(r"[1-9][0-9]{0,8}")
+
+
+def _kind(req: Request) -> str:
+    kind = req.params["kind"]
+    if kind not in definitions.KINDS:
+        raise not_found("definition kind", kind)
+    return kind
+
+
+def _project(req: Request, project: Any) -> str | None:
+    """The scope a request names: a project of this workspace that the token may reach, or
+    None for the workspace's own."""
+    if project is None:
+        return None
+    if not isinstance(project, str) or not project:
+        raise unprocessable("project_id must be a non-empty string")
+    in_project_scope(req.principal, project)
+    row = req.conn.execute(
+        "SELECT 1 FROM sortyard.project WHERE workspace_id = %s AND id = %s",
+        (req.workspace_id, project),
+    ).fetchone()
+    if row is None:
+        raise not_found("project", project)
+    return project
+
+
+def _text(body: Doc) -> str:
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise unprocessable("text is the definition's TOML, a non-empty string")
+    try:
+        size = len(text.encode())
+    except UnicodeEncodeError:
+        raise unprocessable("text is not valid Unicode (an unpaired surrogate)") from None
+    if size > _TEXT_LIMIT:
+        raise unprocessable(f"text is longer than {_TEXT_LIMIT} bytes")
+    return text
+
+
+@handles("getEffectiveDefinition")
+def get_effective_definition(req: Request) -> Reply:
+    kind = _kind(req)
+    project = _project(req, req.query.get("project_id"))
+    return Reply(200, definitions.resolve(req.conn, req.workspace_id, kind, project).doc())
+
+
+@handles("getDefaultDefinition")
+def get_default_definition(req: Request) -> Reply:
+    return Reply(200, definitions.default(_kind(req)).doc())
+
+
+@handles("listDefinitionVersions")
+def list_definition_versions(req: Request) -> Reply:
+    kind = _kind(req)
+    project = _project(req, req.query.get("project_id"))
+    found = definitions.versions(req.conn, req.workspace_id, kind, project)
+    return Reply(200, {"items": [version.doc() for version in found]})
+
+
+@handles("getDefinitionVersion")
+def get_definition_version(req: Request) -> Reply:
+    kind = _kind(req)
+    project = _project(req, req.query.get("project_id"))
+    raw = req.params["version"]
+    number = int(raw) if _VERSION.fullmatch(raw) else 0
+    found = definitions.version(req.conn, req.workspace_id, kind, number, project)
+    if found is None:
+        raise not_found("definition version", raw)
+    return Reply(200, found.doc())
+
+
+@handles("checkDefinition")
+def check_definition(req: Request) -> Reply:
+    kind = _kind(req)
+    body = object_body(req)
+    closed(body, {"text"}, ("text",))
+    errors, _ = definitions.check(kind, _text(body))
+    return Reply(200, {"ok": not errors, "errors": errors})
+
+
+@handles("adoptDefinitionVersion")
+def adopt_definition_version(req: Request) -> Reply:
+    kind = _kind(req)
+    body = object_body(req)
+    closed(body, {"text", "project_id", "reason"}, ("text",))
+    if "project_id" in body and body["project_id"] is None:
+        raise unprocessable("project_id names a project; leave it out for the workspace's own")
+    project = _project(req, body.get("project_id"))
+    if project is None:
+        workspace_wide(req.principal, "the workspace's definition")
+    reason = body.get("reason")
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise unprocessable("reason must be a non-empty string")
+    try:
+        adopted, made = definitions.adopt(
+            req.conn,
+            req.workspace_id,
+            kind,
+            _text(body),
+            actor=req.actor,
+            project=project,
+            reason=reason,
+        )
+    except definitions.Refused as refused:
+        raise ApiError(
+            422,
+            "Unprocessable Content",
+            str(refused),
+            "definition",
+            {"errors": refused.errors},
+        ) from None
+    return Reply(201 if made else 200, adopted.doc())

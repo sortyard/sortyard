@@ -1,6 +1,7 @@
 """Acceptance (owner intent I111): people sign in to the console through the auth adapter,
 with the authorization-code flow and PKCE, ending in a session; and a workspace's first owner
-is claimed with a single-use code (SY-DEC-028 (4).3, build entry 6's claim).
+is claimed by the declared human's sign-in alone, or with the optional single-use code
+(SY-DEC-028 (4).3, build entry 6's claim, amended 2026-12-06 for I111's one-click sign-in).
 
 Every request goes through the real API service over HTTP, on a real Postgres. The adapter is
 the strict fake (`sortyard.auth.fake`), and the generic OIDC adapter against the local test
@@ -14,9 +15,11 @@ issuer (`tests/oidc_issuer.py`: real HTTP, PKCE, an RS256 ID token checked again
   who is not a member gets no session, and the console is told why in a fixed word.
 - A non-GET by the cookie without the console's header is refused (CSRF).
 - Sign-out ends the session.
-- First owner: declared with an issuer and a verified email or a subject; claimed only by a
-  matching, second-factor sign-in presenting the code; another account, another issuer, an
-  unverified email, an expired, used or over-attempted code each leave no owner.
+- First owner: declared with an issuer and a verified email or a subject; claimed by a
+  matching, second-factor sign-in, with or without the code; another account, another issuer,
+  an unverified email, an expired declaration, a used or over-attempted code, or a workspace
+  that already has an owner each leave no new owner. Another account signing in while the
+  declaration waits is told so (``owner_pending``), never whose account it waits for.
 """
 
 from __future__ import annotations
@@ -475,6 +478,69 @@ def test_oidc_without_mfa_gets_no_session(oidc_api: Api, issuer: Issuer) -> None
     assert done.cookie(signin.SESSION_COOKIE) is None
 
 
+GOOGLE_RULE = {"rule": "amr_mfa", "provider": "google", "source": "https://issuer.example/amr"}
+WAIVER = "I114: until the app brand is verified"
+
+
+def google_api(issuer: Issuer, waiver: str | None) -> Iterator[Api]:
+    rule = dict(GOOGLE_RULE)
+    if waiver is not None:
+        rule["accept_without_second_factor"] = waiver
+    provider = OidcProvider(
+        issuer=issuer.url, client_id=CLIENT_ID, evidence=EvidenceRule.parse(rule)
+    )
+    yield from running_api(sign_in=SignIn(SignInConfig(PUBLIC, WS, "Google"), provider))
+
+
+@pytest.fixture
+def strict(issuer: Issuer) -> Iterator[Api]:
+    yield from google_api(issuer, None)
+
+
+@pytest.fixture
+def relaxed(issuer: Issuer) -> Iterator[Api]:
+    yield from google_api(issuer, WAIVER)
+
+
+def session_factor(api: Api) -> list[tuple[bool, str | None]]:
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT second_factor_asserted, second_factor_waiver FROM sortyard.principal_session"
+            " ORDER BY created_at"
+        ).fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
+@requires_postgres
+def test_google_without_amr_gets_no_session_by_default(strict: Api, issuer: Issuer) -> None:
+    member(strict, "user-1", "member", issuer=issuer.url)
+    done = oidc_sign_in(strict, issuer, {})
+    assert done.error == "second_factor_missing", done.location
+    assert done.cookie(signin.SESSION_COOKIE) is None
+    assert session_factor(strict) == []
+
+
+@requires_postgres
+def test_the_i114_waiver_signs_google_in_without_amr_recorded_as_no_second_factor(
+    relaxed: Api, issuer: Issuer
+) -> None:
+    """Owner intent I114: with the evidence rule's waiver, a Google sign-in with no `amr`
+    ends in a session recorded as no second factor, and claims the first owner; a sign-in
+    that evidences one is still recorded as asserted; membership and the claim still hold."""
+    assert oidc_sign_in(relaxed, issuer, {}).error == "not_a_member"
+    claim = declare(relaxed, issuer=issuer.url, email="joe@example.com")
+    unverified = {"email": "joe@example.com", "email_verified": False}
+    assert oidc_sign_in(relaxed, issuer, unverified, claim.code).error == "claim_mismatch"
+    good = {"email": "joe@example.com", "email_verified": True}
+    done = oidc_sign_in(relaxed, issuer, good, claim.code)
+    assert done.location == "/console/", done.location
+    assert len(owners(relaxed)) == 1
+    assert relaxed.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
+    again = oidc_sign_in(relaxed, issuer, {"amr": ["pwd", "mfa"]})
+    assert again.location == "/console/", again.location
+    assert session_factor(relaxed) == [(False, WAIVER), (True, None)]
+
+
 # --- the first owner --------------------------------------------------------------------------
 
 
@@ -490,15 +556,118 @@ def test_the_declared_owner_claims_the_workspace_by_signing_in_with_the_code(
     claim = declare(api, subject="joe")
     assert claim.code.startswith(p.CLAIM_PREFIX)
     assert owners(api) == []  # nothing until the claim is redeemed
-    # Without the code, the declared human is not a member.
-    assert fake_sign_in(api, fake, "joe").error == "not_a_member"
     done = fake_sign_in(api, fake, "joe", claim=claim.code)
     assert done.location == "/console/", done.location
     assert len(owners(api)) == 1
+    assert claimed_via(api) == ["code"]
     assert api.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
     # Single use.
     again = fake_sign_in(api, fake, "joe", claim=claim.code)
     assert again.error == "claim_used"
+
+
+def claimed_via(api: Api) -> list[str]:
+    """How each first-owner claim was redeemed, from the audit log (``code`` or ``sign_in``)."""
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT doc -> 'after' ->> 'via' FROM sortyard.audit_log"
+            " WHERE doc -> 'object' ->> 'kind' = 'owner_claim' AND action = 'update'"
+            " ORDER BY recorded_at"
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def claim_row(api: Api) -> tuple[Any, int]:
+    with api.db() as conn:
+        row = conn.execute("SELECT redeemed_at, attempts FROM sortyard.owner_claim").fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+@requires_postgres
+def test_the_declared_owner_claims_the_workspace_by_signing_in_alone(
+    api: Api, fake: FakeProvider
+) -> None:
+    """Owner intent I111 (amended 2026-12-06): first-owner sign-in is one click, no code."""
+    declare(api, subject="joe")
+    # Someone else signing in first is told the workspace waits for another account; they get
+    # nothing, and spend nothing of the declaration.
+    other = fake_sign_in(api, fake, "stranger")
+    assert other.error == "owner_pending", other.location
+    assert other.cookie(signin.SESSION_COOKIE) is None
+    assert owners(api) == [] and claim_row(api) == (None, 0)
+    done = fake_sign_in(api, fake, "joe")
+    assert done.location == "/console/", done.location
+    assert len(owners(api)) == 1
+    assert api.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
+    assert claim_row(api)[0] is not None
+    assert claimed_via(api) == ["sign_in"]  # audited as a code redemption is
+    # The owner signs in again as a member; the claim is not redeemed twice.
+    assert fake_sign_in(api, fake, "joe").location == "/console/"
+    assert claimed_via(api) == ["sign_in"]
+    # With an owner, others get the invite wording again.
+    assert fake_sign_in(api, fake, "stranger").error == "not_a_member"
+    assert len(owners(api)) == 1
+
+
+@requires_postgres
+def test_a_declared_owner_who_is_already_a_member_is_promoted_by_signing_in(
+    api: Api, fake: FakeProvider
+) -> None:
+    pid = member(api, "joe", "viewer", scope="p1")
+    declare(api, subject="joe")
+    done = fake_sign_in(api, fake, "joe")
+    assert done.location == "/console/", done.location
+    assert owners(api) == [pid]
+    assert api.call("GET", "/v1/session", token=session_of(done)).body["role"] == "admin"
+    with api.db() as conn:
+        row = conn.execute(
+            "SELECT project_scope FROM sortyard.workspace_member WHERE principal_id = %s", [pid]
+        ).fetchone()
+    assert row == (None,)
+    assert claimed_via(api) == ["sign_in"]
+
+
+@requires_postgres
+def test_no_automatic_claim_by_another_email_or_an_unverified_one(
+    oidc_api: Api, issuer: Issuer
+) -> None:
+    declare(oidc_api, issuer=issuer.url, email="Joe@Example.com")
+    mfa = {"amr": ["pwd", "mfa"], "sub": "google-123"}
+    unverified = {**mfa, "email": "joe@example.com", "email_verified": False}
+    other = {**mfa, "sub": "google-456", "email": "eve@example.com", "email_verified": True}
+    for claims in (unverified, other):
+        refused = oidc_sign_in(oidc_api, issuer, claims)
+        assert refused.error == "owner_pending", refused.location
+        assert b"joe" not in refused.location.encode().lower()
+        assert refused.cookie(signin.SESSION_COOKIE) is None
+    assert owners(oidc_api) == [] and claim_row(oidc_api) == (None, 0)
+    good = {**mfa, "email": "joe@example.com", "email_verified": True}
+    done = oidc_sign_in(oidc_api, issuer, good)
+    assert done.location == "/console/", done.location
+    assert len(owners(oidc_api)) == 1
+
+
+@requires_postgres
+def test_no_automatic_claim_of_an_expired_declaration(api: Api, fake: FakeProvider) -> None:
+    declare(api, subject="joe")
+    with api.db() as conn:
+        conn.execute(
+            "UPDATE sortyard.owner_claim SET created_at = now() - interval '2 days',"
+            " expires_at = now() - interval '1 day'"
+        )
+    assert fake_sign_in(api, fake, "joe").error == "claim_expired"
+    assert fake_sign_in(api, fake, "stranger").error == "not_a_member"  # nothing pending
+    assert owners(api) == [] and claim_row(api)[0] is None
+
+
+@requires_postgres
+def test_no_automatic_claim_once_the_workspace_has_an_owner(api: Api, fake: FakeProvider) -> None:
+    declare(api, subject="joe")
+    member(api, "first", "owner")
+    assert fake_sign_in(api, fake, "joe").error == "not_a_member"
+    assert fake_sign_in(api, fake, "stranger").error == "not_a_member"
+    assert len(owners(api)) == 1 and claim_row(api)[0] is None
 
 
 @requires_postgres
@@ -507,6 +676,7 @@ def test_a_claim_needs_a_second_factor(api: Api, fake: FakeProvider) -> None:
     assert fake_sign_in(api, fake, "joe", factor=None, claim=claim.code).error == (
         "second_factor_missing"
     )
+    assert fake_sign_in(api, fake, "joe", factor=None).error == "second_factor_missing"
     assert owners(api) == []
 
 
@@ -516,9 +686,12 @@ def test_another_account_cannot_claim_and_spends_attempts(api: Api, fake: FakePr
     for _ in range(p.CLAIM_ATTEMPTS):
         assert fake_sign_in(api, fake, "mallory", claim=claim.code).error == "claim_mismatch"
     assert owners(api) == []
-    # Spent: not even the declared human can use it now.
+    # Spent: not even the declared human can use it now, with the code or without.
     assert fake_sign_in(api, fake, "joe", claim=claim.code).error == "claim_spent"
+    assert fake_sign_in(api, fake, "joe").error == "claim_spent"
     assert owners(api) == []
+    # Nor is anyone told the workspace waits for its owner any more: the invite wording.
+    assert fake_sign_in(api, fake, "mallory").error == "not_a_member"
 
 
 @requires_postgres
