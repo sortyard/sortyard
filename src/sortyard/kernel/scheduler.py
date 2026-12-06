@@ -7,10 +7,11 @@ Among a lane's queued items whose blockers are merged, the one most others wait 
 (SY-DEC-040's I117 amendment, P4, `held-first`): its held count is the number of items not
 ended that wait on it, through blocked_by links, transitively (`sortyard.kernel.asks.HELD`).
 Between equal counts the one admitted first goes first; that is link order, since an item
-cannot be dispatched before what it is blocked by. An item granted while queued items rank
-before it within the free slots grants them too, ahead of it, so the order holds whichever
-item asks first. The scheduler is outside the item workflow, so the order changes nothing a
-running workflow replays.
+cannot be dispatched before what it is blocked by. Only the first of them is dispatched: one
+that asks while others rank before it is not, whatever slots are free; the queued ones ranked
+before it are granted then (they hold their slots, and are dispatched when they ask), and it
+is dispatched when it asks again with nothing ungranted before it. The scheduler is outside
+the item workflow, so the order changes nothing a running workflow replays.
 
 Admission order is `position`, which admission writes with the item, not the order the items'
 workflows record `admitted`: those run apart and record in any order, so an item whose record
@@ -41,7 +42,7 @@ from sortyard.kernel.asks import HELD
 from sortyard.kernel.capabilities import Lane
 from sortyard.kernel.item import STEP_TIMEOUT, Payload
 from sortyard.kernel.states import StateTable, merged_states
-from sortyard.kernel.store import Connect, pins_ready
+from sortyard.kernel.store import Conn, Connect, pins_ready
 
 SCHEDULER_OWNER = "scheduler"
 DISPATCHED: Payload = {"outcome": "dispatched", "detail": {}}
@@ -84,6 +85,14 @@ _HELD = (
 )
 
 
+def grant(conn: Conn, tenant: str, item: str, lane: str) -> None:
+    conn.execute(
+        "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)"
+        " ON CONFLICT DO NOTHING",
+        (tenant, item, lane),
+    )
+
+
 class Scheduler:
     def __init__(
         self, connect: Connect, lanes: Mapping[str, Lane], table: StateTable | None = None
@@ -118,14 +127,14 @@ class Scheduler:
             if (tenant, item) not in keys:
                 return None
             place = keys.index((tenant, item))
-            # Held-first holds whichever asks first: the queued items ranked before the caller
-            # are granted with it, ahead of it, so one that holds more is not passed over while
-            # a slot is free. One not yet recorded is not: it is not dispatched until it asks.
-            for granted_tenant, granted_item, kind in ranked[: place + 1]:
-                if kind == "queue" or (granted_tenant, granted_item) == (tenant, item):
-                    conn.execute(
-                        "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane)"
-                        " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (granted_tenant, granted_item, lane.name),
-                    )
+            # Held-first holds whichever asks first: an item ranked after another that has no
+            # grant is not dispatched, however many slots are free. The queued items ranked
+            # before it are granted now, so their slots are theirs when they ask; one not yet
+            # recorded is not (it is not dispatched until it asks), and keeps its place.
+            for granted_tenant, granted_item, kind in ranked[:place]:
+                if kind == "queue":
+                    grant(conn, granted_tenant, granted_item, lane.name)
+            if place > 0:
+                return None
+            grant(conn, tenant, item, lane.name)
         return DISPATCHED

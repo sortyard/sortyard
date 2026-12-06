@@ -69,10 +69,11 @@ def test_items_dispatch_in_link_order_within_the_lane_slot_count(connect: Connec
     queued(connect, "E", blocked_by=("B",))
     # Asked last to first. Two slots: A, and C, the next one that nothing holds back. B
     # waits on A although it was created before C; D and E wait for a slot. C asks before A,
-    # and A, which holds B and E, is granted with it: a free slot never passes over it.
-    assert [ask(scheduler, item) for item in "EDC"] == [False, False, True]
-    assert granted(connect) == ["A", "C"]
-    assert [ask(scheduler, item) for item in "BA"] == [False, True]
+    # which holds B and E: C is not dispatched before it, though both fit. A's slot is
+    # granted then, and A is dispatched when it asks; then C, asked again.
+    assert [ask(scheduler, item) for item in "EDC"] == [False, False, False]
+    assert granted(connect) == ["A"]
+    assert [ask(scheduler, item) for item in "BAC"] == [False, True, True]
     assert granted(connect) == ["A", "C"]
     # Asked again, the answer is the same and nothing more is granted.
     assert [ask(scheduler, item) for item in "ABCDE"] == [True, False, True, False, False]
@@ -152,8 +153,10 @@ def test_more_waiters_than_slots_never_puts_more_than_the_slot_count_out_of_the_
 
     merged: list[str] = []
     # A need the whole lane fails: the first two wait on it, and however often the rest are
-    # offered, they stay in the queue. Five items do not drain into the gap.
-    assert sorted(offer_everyone()) == items[:2]
+    # offered, they stay in the queue. Five items do not drain into the gap. Offered last to
+    # first, ITEM-2 is not dispatched before ITEM-1 (held-first): it goes on the next pass.
+    assert offer_everyone() == items[:1]
+    assert offer_everyone() == items[1:2]
     for _ in range(3):
         assert offer_everyone() == []
     assert out_of_the_queue() == items[:2] and granted(connect) == items[:2]
