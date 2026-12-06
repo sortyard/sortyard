@@ -688,6 +688,19 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
         ("withheld-blocking", "security", worker.OUTLINE_TEXT.format(n=2)),
         ("withheld-blocking-2", "data-loss", worker.OUTLINE_TEXT.format(n=1)),
     ]
+    # A level 9 table's own blocking kinds, as the stay's brief named them: a newer worker's
+    # outline of a blocker of a kind SY-DEC-024 does not name stays a blocker, apart, and a
+    # kind the table does not block on is ordinary.
+    custom = [
+        {"key": "withheld", "kind": "license", "text": "2 finding(s) withheld: ..."},
+        {"key": "sqli", "kind": "security", "text": "raw SQL"},
+    ]
+    stay = {"blocking": ["license"]}
+    table = outcome_of("reviewing", result("findings", finding="w", findings=custom), 0.0, stay)
+    assert [(f["key"], f.get("kind"), f["text"]) for f in table["detail"]["findings"]] == [  # type: ignore[index]
+        ("withheld-blocking", "license", worker.OUTLINE_TEXT.format(n=2)),
+        ("withheld", None, worker.OUTLINE_TEXT.format(n=1)),
+    ]
     # An unmarked verify round's outline takes no recorded finding's key: one that shared it
     # would be read by the workflow as naming that finding not fixed, and reopen it.
     taken = {"head": HEAD, "recorded": [{"key": "withheld-blocking"}, {"key": "withheld"}]}

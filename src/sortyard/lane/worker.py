@@ -561,6 +561,10 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if pin and outcome in VERDICTS and isinstance(pin["recorded"], list) != ("fixed" in result):
         return None
     detail: dict[str, Any] = {"head": head}
+    # The kinds that block this review: its table's (level 9, as its brief named them), else
+    # those of SY-DEC-024, so an outline keeps a table's own blocker apart (`_outlined`).
+    listed = (stay or {}).get("blocking")
+    kinds = tuple(map(str, listed)) if isinstance(listed, list) else BLOCKING
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
@@ -572,7 +576,7 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
             # Its keys are kept apart from the recorded ones, which a key it shared would name
             # as not fixed (the kernel's `_verified`) and so reopen.
             taken = [f.get("key") for f in pin.get("recorded") or [] if isinstance(f, Mapping)]
-            detail["new"] = _marked(detail["new"], result, taken)
+            detail["new"] = _marked(detail["new"], result, taken, kinds)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
             found = found if isinstance(found, list) else []
@@ -590,7 +594,7 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
             # of them and its next review is a full one. No verdict is kept from such a result.
             count = dropped if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
             dropped = max(count, len(findings))
-        findings = _marked(findings, result)
+        findings = _marked(findings, result, blocking=kinds)
         key = findings[0]["key"] if findings and isinstance(findings[0], Mapping) else key
         if not isinstance(key, str) or not key.strip():
             return None
@@ -612,13 +616,18 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 KEY_WITHHELD = "withheld (its worker redacted nothing)"
 
 
-def _marked(findings: list[Any], result: Mapping[str, Any], taken: Sequence[Any] = ()) -> list[Any]:
+def _marked(
+    findings: list[Any],
+    result: Mapping[str, Any],
+    taken: Sequence[Any] = (),
+    blocking: Sequence[str] = BLOCKING,
+) -> list[Any]:
     """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
     gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
     which names the recorded findings, names only those a redacting worker gave. An outline's
-    keys are none of `taken` (`_outlined`)."""
+    keys are none of `taken` and its blocking kinds are `blocking` (`_outlined`)."""
     if result.get(REDACTED) is not True:
-        return _outlined(findings, taken)
+        return _outlined(findings, taken, blocking)
     return [{**f, REDACTED: True} if isinstance(f, Mapping) else f for f in findings]
 
 
@@ -656,15 +665,19 @@ def _unclaimed(key: str, taken: set[Any]) -> str:
     return made
 
 
-def _outlined(findings: list[Any], taken: Sequence[Any] = ()) -> list[Any]:
+def _outlined(
+    findings: list[Any], taken: Sequence[Any] = (), kinds: Sequence[str] = BLOCKING
+) -> list[Any]:
     """An unmarked result's findings as a stay keeps them: how many there were, the blocking
     ones apart from the others and by kind, never a key or text the agent wrote
     (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`). Its keys
     are none of `taken` (a verify round's recorded keys): a new finding that shared one would
-    be read as naming that recorded finding not fixed, and reopen it."""
+    be read as naming that recorded finding not fixed, and reopen it. The blocking kinds are
+    `kinds`, the review's table's (level 9): a kind its rules block on that is not one of
+    SY-DEC-024's stays a blocker, apart, and one they do not block on is ordinary."""
     claimed = set(taken)
     found = [f for f in findings if isinstance(f, Mapping)]
-    blocking = [f for f in found if f.get("kind") in BLOCKING]
+    blocking = [f for f in found if f.get("kind") in kinds]
     ordinary = sum(_counted(f) for f in found if f not in blocking)
     outline: list[Any] = []
     # One entry per blocking kind: a table's rules may block on some kinds and not others

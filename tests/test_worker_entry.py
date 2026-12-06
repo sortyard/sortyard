@@ -3965,3 +3965,17 @@ def test_a_verify_rounds_evidence_is_cut_only_where_the_result_ends_and_the_cut_
         verify_answer({"k": True}, [], evidence=evidence[:2]), "f" * 64, ["k"], True
     )
     assert whole["evidence"] == evidence[:2] and "cut" not in whole
+
+
+def test_a_verify_rounds_new_findings_clipped_to_their_slot_are_counted_cut() -> None:
+    """A verify round's new finding is clipped to its slot (`NEW_SHARE`); a clipped one is
+    counted in `cut` with the evidence's, so a shortened text is never shown as whole."""
+    new = [{"key": "long", "text": "x" * 1200}, {"key": "short", "text": "y"}]
+    result = entry._verdict(verify_answer({"k": True}, new), "f" * 64, ["k"], True)
+    assert result["new"][0]["text"] != new[0]["text"] and result["new"][1]["text"] == "y"
+    assert result["cut"] == 1 and result["evidence"] == ["pytest: 3 passed"]
+    evidence = ["a" * 1200, "b" * 1200, "c" * 1500]
+    both = entry._verdict(verify_answer({"k": True}, new, evidence=evidence), "f" * 64, ["k"], True)
+    assert both["cut"] == 2 and len(json.dumps(both).encode()) <= entry.RESULT_BUDGET
+    whole = entry._verdict(verify_answer({"k": True}, new[1:]), "f" * 64, ["k"], True)
+    assert "cut" not in whole

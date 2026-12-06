@@ -1562,7 +1562,8 @@ def _verified(
     """A verify round's result (SY-DEC-024), which fits the termination message by
     construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
     `FIXED_LIMIT` none is answered, so none is fixed); and `new`, the other findings in slots
-    of `NEW_SHARE` bytes (a unique key and clipped text), the blocking ones first. Blocking ones
+    of `NEW_SHARE` bytes (a unique key and clipped text, a clipped one counted in `cut`), the
+    blocking ones first. Blocking ones
     that find no slot are counted in `dropped` and in the last slot, which blocks too (the
     item's next review is then a full one); ordinary ones that find none in `noticed_dropped`.
     The item workflow judges it. Not `redacted` (a secret the launcher named was not removed
@@ -1576,7 +1577,8 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    said = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
+    said = [_finding(f, ANSWER_LIMIT, blocking_kinds) for f in new]
+    written = {id(f): len(f["text"]) for f in said}  # to count those clipped (`cut`)
     hidden = 0 if redacted else sum(f.get("kind") in blocking_kinds for f in said)  # withheld
     found = sorted(
         _withheld(said, redacted, blocking_kinds),
@@ -1600,6 +1602,8 @@ def _verified(
         result["dropped"] = max(result.get("dropped", 0), hidden)
     ordinary = sum(finding.get("kind") not in blocking_kinds for finding in result["new"])
     result["noticed_dropped"] = len(found) - blocking - ordinary
+    if redacted and (cut := sum(len(f["text"]) < written.get(id(f), 0) for f in result["new"])):
+        result["cut"] = cut  # new findings kept shorter than the agent wrote them
     every = len(bits) == len(recorded) and "0" not in bits
     outcome = {"outcome": "approved" if every and not blocking else "findings", **result}
     if redacted:  # its evidence goes with it, so the verify stay keeps its verdict too
@@ -1616,8 +1620,10 @@ def _verify_evidence(evidence: Sequence[Any], result: Mapping[str, Any]) -> dict
     in `evidence_dropped`, and only the last one kept is cut to fit (nothing follows it), which
     is counted in `cut`."""
     said = [_as_kept(_no_surrogates(masked(str(entry).replace("\x00", "")))) for entry in evidence]
-    # `cut` is held while the room is measured, so counting a cut never overruns the budget.
-    kept: dict[str, Any] = {"evidence": [], REDACTED: True, "cut": 1}
+    # `cut` is held while the room is measured, so counting a cut never overruns the budget; it
+    # counts the new findings `result` clipped too.
+    clipped = result.get("cut", 0)
+    kept: dict[str, Any] = {"evidence": [], REDACTED: True, "cut": clipped + 1}
     if said:
         kept["evidence_dropped"] = len(said)
     used = len(json.dumps({**result, **kept}).encode())
@@ -1635,7 +1641,9 @@ def _verify_evidence(evidence: Sequence[Any], result: Mapping[str, Any]) -> dict
             break
     last = len(kept["evidence"]) - 1
     if last < 0 or kept["evidence"][last] == said[last]:
-        kept.pop("cut")  # the last entry kept is whole
+        kept["cut"] = clipped  # the last entry kept is whole
+    if not kept["cut"]:
+        kept.pop("cut")
     if not kept.get("evidence_dropped"):
         kept.pop("evidence_dropped", None)
     kept.pop(REDACTED)
