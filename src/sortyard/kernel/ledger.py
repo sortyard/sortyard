@@ -225,8 +225,11 @@ def queue(
         links = cursor.execute(
             "SELECT l.item_id, l.blocked_by, b.state AS ended FROM sortyard.item_link AS l"
             " JOIN sortyard.item AS i ON i.workspace_id = l.workspace_id AND i.id = l.item_id"
+            " LEFT JOIN sortyard.item_spec AS bs"
+            "   ON (bs.workspace_id, bs.item_id) = (l.workspace_id, l.blocked_by)"
             " LEFT JOIN sortyard.item AS b ON (b.workspace_id, b.id) = (l.workspace_id,"
-            "   l.blocked_by) AND b.state_kind = 'terminal' AND NOT b.state = ANY(%s)"
+            "   l.blocked_by) AND b.state_kind = 'terminal'"
+            "   AND NOT b.state = ANY(COALESCE(bs.merged_states, %s))"
             " WHERE l.workspace_id = %s AND i.project_id = %s",
             (merged_states(), tenant, project),
         ).fetchall()

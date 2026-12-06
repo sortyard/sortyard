@@ -621,10 +621,11 @@ def create_invite(
     return invite
 
 
-def _accepted(assertion: Assertion, now: dt.datetime | None) -> None:
-    """Core's own check of a sign-in (second factor asserted, not expired), as a problem."""
+def _accepted(assertion: Assertion, now: dt.datetime | None, waiver: str | None = None) -> None:
+    """Core's own check of a sign-in (second factor asserted, or waived by the deployer's
+    `waiver`; not expired), as a problem."""
     try:
-        auth_session.accept(assertion, now)
+        auth_session.accept(assertion, now, waiver)
     except AuthRefused as refused:
         raise ApiError(401, "Unauthorized", refused.reason, refused.code) from None
 
@@ -727,8 +728,10 @@ def declare_owner(
 ) -> OwnerClaim:
     """Declare the first owner of a workspace that has none: an issuer and a verified email or
     an expected subject, and a single-use claim code for that human. The declared human holds
-    nothing until they sign in and present the code (`redeem_owner_claim`). A new declaration
-    replaces an earlier unredeemed one of the same workspace."""
+    nothing until they sign in: a matching sign-in claims the workspace by itself
+    (`claim_owner_on_sign_in`), and the code stays an optional way to present it
+    (`redeem_owner_claim`). A new declaration replaces an earlier unredeemed one of the same
+    workspace."""
     issuer, email, subject = issuer.strip(), (email or "").strip(), (subject or "").strip()
     if not issuer:
         raise store.unprocessable("a first owner is declared with the issuer they sign in at")
@@ -841,6 +844,7 @@ def redeem_owner_claim_by_hash(
     code_sha256: str,
     assertion: Assertion,
     now: dt.datetime | None = None,
+    waiver: str | None = None,
 ) -> Member | str:
     """Make the signed-in human of ``assertion`` (second factor asserted, or refused by core)
     the first owner of ``workspace_id``, if they hold its claim code (given by its SHA-256: the
@@ -849,8 +853,9 @@ def redeem_owner_claim_by_hash(
     here), ``claim_used``, ``claim_expired``, ``claim_spent`` (too many mismatched
     presentations), ``claim_mismatch`` (another account or issuer; counted as an attempt) or
     ``owner_exists``. A refusal grants nothing; a mismatch's attempt is written in the caller's
-    transaction, which it is expected to commit (so the reason is answered, not raised)."""
-    _accepted(assertion, now)
+    transaction, which it is expected to commit (so the reason is answered, not raised).
+    ``waiver`` is the configured adapter's waiver of the second factor (I114), if any."""
+    _accepted(assertion, now, waiver)
     # The workspace's first-owner lock before the claim's row, in the order a declaration
     # takes them (`_owners`, then the earlier claims it deletes): no deadlock between the two.
     _first_owner_lock(conn, workspace_id)
@@ -874,6 +879,17 @@ def redeem_owner_claim_by_hash(
             "UPDATE sortyard.owner_claim SET attempts = attempts + 1 WHERE id = %s", [claim_id]
         )
         return "claim_mismatch"
+    return _redeem(conn, workspace_id, claim_id, assertion, "code")
+
+
+def _redeem(
+    conn: Conn, workspace_id: str, claim_id: str, assertion: Assertion, via: str
+) -> Member | str:
+    """Grant the matched claim: the signed-in human becomes the workspace's first owner (an
+    existing membership is promoted, not refused), the
+    claim is marked redeemed (only if still unexpired by the wall clock) and the redemption is
+    audited (``owner.claimed``, with ``via`` saying whether a code or the sign-in alone carried
+    it). Answers the owner, or ``owner_exists`` / ``claim_expired`` with nothing granted."""
     try:
         with conn.transaction():
             if _owners(conn, workspace_id):
@@ -882,7 +898,7 @@ def redeem_owner_claim_by_hash(
             principal_id = ensure_principal(
                 conn, who.issuer, who.subject, who.display_name, who.email
             )
-            made = add_member(conn, workspace_id, principal_id, OWNER, actor=_actor(principal_id))
+            made = _make_owner(conn, workspace_id, principal_id)
             used = conn.execute(
                 "UPDATE sortyard.owner_claim SET redeemed_at = clock_timestamp(),"
                 " redeemed_by = %s WHERE id = %s AND expires_at > clock_timestamp() RETURNING 1",
@@ -899,11 +915,83 @@ def redeem_owner_claim_by_hash(
                 action="update",
                 transition="owner.claimed",
                 before={"id": claim_id, "redeemed": False},
-                after={"id": claim_id, "redeemed": True, "principal_id": principal_id},
-            )
+                after={"id": claim_id, "redeemed": True, "principal_id": principal_id,
+                       "via": via},
+            )  # fmt: skip
             return made
     except _Undo as undo:
         return undo.reason
+
+
+def _make_owner(conn: Conn, workspace_id: str, principal_id: str) -> Member:
+    """The claimant as the workspace's owner: added, or, already a member (an ownerless
+    workspace can have members), their membership promoted to owner, workspace-wide."""
+    found = member(conn, workspace_id, principal_id, lock="UPDATE")
+    if found is None:
+        return add_member(conn, workspace_id, principal_id, OWNER, actor=_actor(principal_id))
+    conn.execute(
+        "UPDATE sortyard.workspace_member SET role = %s, project_scope = NULL"
+        " WHERE workspace_id = %s AND principal_id = %s",
+        [OWNER, workspace_id, principal_id],
+    )
+    made = Member(principal_id, workspace_id, OWNER, None)
+    store.record(
+        conn,
+        workspace_id,
+        _actor(principal_id),
+        "workspace_member",
+        principal_id,
+        action="update",
+        transition="member.role_changed",
+        before=_member_doc(found),
+        after=_member_doc(made),
+    )
+    return made
+
+
+#: `claim_owner_on_sign_in`'s answer when the workspace waits for its declared owner and this
+#: sign-in is another account: the console says so, never whose account it waits for.
+OWNER_PENDING = "owner_pending"
+
+
+def claim_owner_on_sign_in(
+    conn: Conn,
+    workspace_id: str,
+    assertion: Assertion,
+    now: dt.datetime | None = None,
+    waiver: str | None = None,
+) -> Member | str | None:
+    """First-owner sign-in is one click (owner intent I111, amended 2026-12-06): a sign-in with
+    no claim code that matches the workspace's pending declaration (`_matches`: the declared
+    issuer and subject, or the declared email asserted verified) redeems it, audited as a code
+    redemption is (``owner.claimed``, ``via: sign_in``). Only while the workspace has no owner,
+    and only an unredeemed, unexpired claim that is not spent.
+
+    Answers the new owner; or, with nothing granted, a reason the caller may show in place of
+    ``not_a_member`` if the sign-in turns out to hold no membership: `OWNER_PENDING` (an open
+    declaration for another account; no attempt is counted, so others signing in never spend
+    it), ``claim_expired`` or ``claim_spent`` (this account's declaration can no longer be
+    claimed); or None (no open declaration, or the workspace already has an owner)."""
+    _accepted(assertion, now, waiver)
+    if _owners(conn, workspace_id):
+        return None
+    row = conn.execute(
+        "SELECT id, issuer, email, subject, attempts, expires_at <= clock_timestamp()"
+        " FROM sortyard.owner_claim WHERE workspace_id = %s AND redeemed_at IS NULL"
+        " ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+        [workspace_id],
+    ).fetchone()
+    if row is None:
+        return None
+    claim_id, issuer, email, subject, attempts, expired = row
+    if not _matches((issuer, email, subject), assertion):
+        open_ = not expired and attempts < CLAIM_ATTEMPTS
+        return OWNER_PENDING if open_ else None
+    if expired:
+        return "claim_expired"
+    if attempts >= CLAIM_ATTEMPTS:
+        return "claim_spent"
+    return _redeem(conn, workspace_id, claim_id, assertion, "sign_in")
 
 
 # --- acting identities --------------------------------------------------------------------
@@ -1055,10 +1143,13 @@ def start_session(
     assertion: Assertion,
     ttl: dt.timedelta = SESSION_TTL,
     now: dt.datetime | None = None,
+    waiver: str | None = None,
 ) -> Session:
     """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
-    core accepts (second factor asserted), only for a member, and never past the assertion."""
-    _accepted(assertion, now)
+    core accepts (second factor asserted, or waived by the deployer's evidence rule, which the
+    session records; ``waiver`` is the configured adapter's, I114), only for a member, and
+    never past the assertion."""
+    _accepted(assertion, now, waiver)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
     # Rewritten and locked until the session is written: a removal waits for it (and then
@@ -1068,11 +1159,21 @@ def start_session(
     expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"session-{uuid.uuid4().hex}"
+    factor = assertion.second_factor
     conn.execute(
         "INSERT INTO sortyard.principal_session"
-        " (id, workspace_id, principal_id, token_sha256, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s)",
-        [session_id, workspace_id, principal_id, _sha256(token), expires],
+        " (id, workspace_id, principal_id, token_sha256, expires_at,"
+        " second_factor_asserted, second_factor_waiver)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        [
+            session_id,
+            workspace_id,
+            principal_id,
+            _sha256(token),
+            expires,
+            factor.asserted is True,
+            None if factor.asserted is True else factor.waived,
+        ],
     )
     return Session(session_id, found, expires, token)
 

@@ -30,6 +30,7 @@ from sortyard.engine import WorkflowNotFound
 from sortyard.kernel import capabilities
 from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
 from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import StateTable
 from sortyard.lane.jobs import KubeJobs
 from sortyard.secrets.kubernetes import KubernetesCredentialStore
 from sortyard.services import api
@@ -332,11 +333,14 @@ class FakeStarts:
 
     def __init__(self) -> None:
         self.started: list[tuple[str, str, str]] = []
+        #: The state table each item was started on, by item id.
+        self.tables: dict[str, StateTable] = {}
 
-    def __call__(self, tenant: str, item: str, risk_tier: str) -> None:
+    def __call__(self, tenant: str, item: str, risk_tier: str, table: StateTable) -> None:
         if (tenant, item) in {started[:2] for started in self.started}:
             raise ValueError(f"workflow id {workflow_id(tenant, item)!r} is already used")
         self.started.append((tenant, item, risk_tier))
+        self.tables[item] = table
 
 
 def example_kernel() -> handlers.Kernel:

@@ -246,10 +246,16 @@ kernel:
       claims: '{"id_token": {"amr": {"essential": true}}}'
 ```
 
-There is no default evidence rule, and none that accepts a sign-in without a second factor.
-Google sends `amr` only when "Authentication strength claims" is enabled for the client (Google
-Auth Platform, Settings, Advanced; the app must be in production and verified) and requested
-(`claims` above); `amr` must contain `mfa`. While the Secret is missing the API runs with
+There is no default evidence rule, and none that accepts a sign-in without a second factor
+unless the deployer says so. Google sends `amr` only when "Authentication strength claims" is
+enabled for the client (Google Auth Platform, Settings, Advanced; the app must be in production
+and verified) and requested (`claims` above); `amr` must contain `mfa`. Until the app is
+verified, the rule may carry an explicit waiver with its reason, `"accept_without_second_factor":
+"<reason>"`: a sign-in whose token evidences no second factor is then accepted and its session
+recorded as having none (`principal_session.second_factor_asserted` false,
+`second_factor_waiver` the reason). Invites still need a second factor. Remove the key to
+restore strict mode; sessions begun under the waiver can then be found by that column and
+revoked. While the Secret is missing the API runs with
 browser sign-in off; a configuration that is present but wrong stops the API.
 
 The first owner of a workspace (it has none yet) is declared by the operator and claims it by
@@ -260,10 +266,13 @@ kubectl exec deployment/sortyard-api -- sortyard-api --declare-owner ws-acme \
   --issuer https://accounts.google.com --email owner@example.com   # or --subject
 ```
 
-It prints a single-use claim code (24 hours by default, `--claim-ttl`, at most 7 days). The
-owner chooses "I have an owner claim code" on the sign-in screen, enters it and signs in; the
-sign-in must be from that issuer and carry that email as verified (or be that subject). Five
-presentations by another account spend the code. Further people join by invite.
+The declaration lives 24 hours by default (`--claim-ttl`, at most 7 days). The owner just
+presses "Sign in with ..." on the console: a sign-in from that issuer carrying that email as
+verified (or being that subject) claims the workspace, while it still has no owner. Anyone
+else who signs in meanwhile gets nothing and is told the workspace is waiting for its owner
+(not which account). The command also prints a single-use claim code. It is optional: "I have
+an owner claim code" on the sign-in screen presents it with the same match, and five
+presentations by another account spend it. Further people join by invite.
 
 ### Backlog
 

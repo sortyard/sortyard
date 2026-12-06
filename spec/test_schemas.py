@@ -146,8 +146,8 @@ class StructureTest(unittest.TestCase):
             "blocked", "handed_back", "cancelled"])
         self.assertEqual(task["origin"]["enum"],
                          ["human", "sensor", "grooming", "eval-finding", "chain"])
-        stage = load("workflow")["$defs"]["stage"]["properties"]
-        self.assertEqual(stage["executor"]["enum"], ["agent", "deterministic"])
+        self.assertEqual(load("workflow")["properties"]["kind"]["enum"],
+                         ["state-table", "decision-policy"])
         self.assertEqual(set(load("policy")["properties"]["kind"]["enum"]), POLICY_KINDS)
         self.assertEqual(load("policy")["properties"]["enforcement"]["enum"],
                          ["refuse", "warn", "record"])
@@ -231,10 +231,13 @@ class ValidatorTest(unittest.TestCase):
         good = dict(self.docs["secret.schema.json"]["examples"][0])
         self.assert_invalid("secret", {**good, "value": "hunter2"})
 
-    def test_no_human_gate_executor(self):
+    def test_a_workflow_is_a_state_table_or_a_decision_policy(self):
+        # SY-DEC-040: a registry definition is one of the two kinds the first slice stores,
+        # and carries nothing beyond its text, record and adoption.
         wf = json.loads(json.dumps(self.docs["workflow.schema.json"]["examples"][0]))
-        wf["stages"][0]["executor"] = "human-gate"
-        self.assert_invalid("workflow", wf)
+        self.assert_invalid("workflow", {**wf, "kind": "job-graph"})
+        self.assert_invalid("workflow", {**wf, "stages": []})
+        self.assert_invalid("workflow", {**wf, "version": "1.0.0"})
 
     def test_decision_requires_default_and_decide_by(self):
         good = self.docs["decision.schema.json"]["examples"][0]

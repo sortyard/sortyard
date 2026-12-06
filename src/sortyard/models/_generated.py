@@ -130,7 +130,6 @@ __all__ = [
     "ThroughputWindowSubject",
     "VersionedRef",
     "Workflow",
-    "WorkflowStage",
     "Workspace",
     "MODELS",
 ]
@@ -1672,10 +1671,18 @@ class ThroughputWindowSourceEventRange(Model):
 
 @dataclass(frozen=True, kw_only=True)
 class Workflow(Model):
-    """A versioned, declarative stage graph (§3.4). Each stage has a role and an executor type of
-    agent or deterministic; there is deliberately no human-gate executor — humans act through
-    Decision objects. Stage order is the array order; parallelism exists only where a stage
-    declares parallel_with (§3.3a.3). A Chain pins the version it started on.
+    """One adopted version of a workflow definition in the definition registry (owner intent I112;
+    DECISIONS.md SY-DEC-040): the item state table (`state-table`, the format of
+    src/sortyard/kernel/item_states.toml) or the decision policy its decision step consults
+    (`decision-policy`, the format of decision_policy.toml), in the scope of a workspace or, with
+    project_id, of one project. `text` is the TOML as adopted; `record` is the checked record the
+    item workflow runs on. Versions are numbered per scope and kind from 1 and are never changed.
+    A project resolves to its latest version, else its workspace's, else the image's file. An
+    item pins the state table it was admitted under for its whole life. The pre-kernel stage-list
+    shape of this object had no reader and was replaced (SY-DEC-040). The Phase-1 Task and Chain
+    objects' `workflow` references (versioned_ref) belong to the Task surface SY-DEC-039 retires
+    and are not resolved against this store; the design-only /workflows operations that
+    materialised the stage list from git are replaced by the registry's /definitions operations.
     """
 
     SCHEMA_ID: ClassVar[str | None] = "https://sortyard.ai/spec/workflow.schema.json"
@@ -1684,33 +1691,26 @@ class Workflow(Model):
     workspace_id: str
     created_at: str | None = None
     updated_at: str | None = None
+    #: The version number in its scope, from 1, as a decimal string.
     version: str
     content_hash: str | None = None
     #: Where the version was materialised from (§5.1: git mode or DB-only mode).
     source: Literal["git", "db"] | None = None
-    #: Built-ins: feature, incident, release, support (saas-product); change, drift, incident
-    #: (infrastructure); job; design-first.
-    name: str
-    archetype_id: str | None = None
-    requires_design_ref: bool | None = None
-    stages: list[WorkflowStage]
-
-
-@dataclass(frozen=True, kw_only=True)
-class WorkflowStage(Model):
-    name: str
-    role: VersionedRef
-    executor: Literal["agent", "deterministic"]
-    #: Stage names this stage is declared independent of and may run alongside.
-    parallel_with: list[str] | None = None
-    #: Heavy-capped stage (build/verify/proof class).
-    heavy: bool | None = None
-    skills: list[VersionedRef] | None = None
-    context_recipe: VersionedRef | None = None
-    declared_checks: list[str] | None = None
-    #: Branch on a Decision outcome; maps resolution value -> next stage name.
-    branches_on_decision: dict[str, str] | None = None
-    evals: list[VersionedRef] | None = None
+    kind: Literal["state-table", "decision-policy"]
+    #: What the definition is of. The first slice has one: `item`, the delivery item's state table
+    #: and its decision policy.
+    name: str | None = None
+    #: The project whose definition this is; absent for the workspace's own.
+    project_id: str | None = None
+    #: The definition's TOML text, as adopted.
+    text: str
+    #: The checked record: for a state table, sortyard.kernel.states.to_record; for a decision
+    #: policy, {version, rules}.
+    record: dict[str, Any]
+    adopted_by: Actor
+    adopted_at: str | None = None
+    #: Why it was adopted, as the adopter said.
+    reason: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

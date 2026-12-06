@@ -23,6 +23,7 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from sortyard.api import permissions
+from sortyard.kernel import states
 from sortyard.services.claude_signin import CHANNEL, PREFIX
 from tests.api_harness import WS, Api, Response, running_api, task
 from tests.pg import requires_postgres
@@ -206,12 +207,17 @@ def target(op_id: str, role: str = "admin") -> tuple[str, Any]:
         "provider": "anthropic",
         "name": "contract",
         "view_id": "board",
+        "kind": "state-table",
     }
+    if op_id == "getDefinitionVersion":
+        ids = {**ids, "version": "1"}
     if op_id == "removeCredential" and role == "operator":
         # An operator removes a subscription only (SY-DEC-033): aim it at one.
         ids = {**ids, "source": "byos", "provider": "claude"}
     for name, value in ids.items():
         path = path.replace("{" + name + "}", value)
+    if op_id in ("getEffectiveDefinition", "listDefinitionVersions", "getDefinitionVersion"):
+        path += "?project_id=proj-a"  # the project every project-confined token is scoped to
     body: Any = BODIES.get(op_id)
     if op_id == "createTask":
         # A sensor files sensor tasks, a grooming agent grooming tasks (createTask's rule).
@@ -246,6 +252,12 @@ BODIES: dict[str, Any] = {
         },
     },
     "updateProviderConfig": {"provider": "claude", "model": "opus", "effort": "high"},
+    "adoptDefinitionVersion": {
+        "text": states.shipped_text().replace('limit = "10m"', 'limit = "30m"', 1),
+        "project_id": "proj-a",
+        "reason": "the contract test adopts a table",
+    },
+    "checkDefinition": {"text": states.shipped_text()},
     "startCodexSignIn": {"name": "contract"},
     "setCredential": {"files": {"ANTHROPIC_API_KEY": "contract-key"}},
     "startClaudeSignIn": {"name": "contract"},
@@ -368,6 +380,12 @@ SCENARIO: list[tuple[str, str, int]] = [
     ("listCredentials", "viewer", 200),
     ("listViews", "viewer", 200),
     ("getView", "operator", 200),
+    ("getDefaultDefinition", "viewer", 200),
+    ("checkDefinition", "operator", 200),
+    ("adoptDefinitionVersion", "operator", 201),
+    ("listDefinitionVersions", "viewer", 200),
+    ("getDefinitionVersion", "viewer", 200),
+    ("getEffectiveDefinition", "viewer", 200),
     ("removeCredential", "admin", 204),
     ("startClaudeSignIn", "admin", 201),
     ("pollClaudeSignIn", "admin", 200),  # run after the loop, on the flow started in it

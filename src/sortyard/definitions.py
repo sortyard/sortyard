@@ -1,0 +1,382 @@
+"""The definition registry: state tables and decision policies as versioned definitions.
+
+(Owner intent I112; DECISIONS.md SY-DEC-040, first slice entry 1, sy-definitions-registry-store;
+stored in `sortyard.workflow`, migration 0020.) The item state table and the decision policy
+were files in the image, the same for every project, changed only by a release. Here they
+are definitions a workspace or a project adopts: each adoption is an immutable version,
+checked before it is written, with its audit entry and ledger Event in the same transaction.
+The format is unchanged: the same TOML, the same loaders (`sortyard.kernel.states.load`,
+`sortyard.kernel.policy.load`).
+
+A project's definition of a kind resolves to the project's latest version, else the workspace's,
+else the image's file, which is returned byte for byte. Nothing is copied into the database
+until someone adopts a version.
+
+The item workflow (`sortyard.kernel.item`) interprets a table at the rules level it was written
+for (the table's `version`) and keys some of its rules on the state names checking, reviewing
+and fixing. Until those rules are in the table, a table that drops or re-owns one of those
+states, or states another rules level than the running code interprets, is refused here, and so
+is one that names an owner no worker registers (the image table's owners, which every worker is
+held to by `item.register`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from sortyard.api import store
+from sortyard.api.store import Conn, Doc
+from sortyard.kernel import policy, states
+from sortyard.lane.worker import MODES
+
+STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
+KINDS = (STATE_TABLE, DECISION_POLICY)
+#: The states the running workflow keys rules on: a stored table keeps each, with its owner.
+GUARDED = ("checking", "reviewing", "fixing")
+#: What the first slice's definitions are of: the delivery item (spec/workflow.schema.json).
+NAME = "item"
+#: The ledger and audit object kind of an adoption.
+OBJECT_KIND = "workflow"
+
+
+class Refused(ValueError):
+    """The text cannot be adopted. `errors` names every rule found broken."""
+
+    def __init__(self, errors: list[str]) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+
+@dataclass(frozen=True)
+class Definition:
+    """One definition as resolved or stored. `scope` is project, workspace or default; a
+    default has no version, adopter or time."""
+
+    kind: str
+    scope: str
+    project_id: str | None
+    version: int | None
+    text: str
+    record: Mapping[str, Any]
+    adopted_by: Mapping[str, Any] | None = None
+    adopted_at: datetime | None = None
+    reason: str | None = None
+
+    def ref(self) -> Doc:
+        """Which definition this is: kind, scope, project and version."""
+        return {
+            "kind": self.kind,
+            "scope": self.scope,
+            "project_id": self.project_id,
+            "version": self.version,
+        }
+
+    def doc(self) -> Doc:
+        at = self.adopted_at
+        return {
+            **self.ref(),
+            "text": self.text,
+            "adopted_by": dict(self.adopted_by) if self.adopted_by is not None else None,
+            "adopted_at": at.astimezone(UTC).isoformat().replace("+00:00", "Z") if at else None,
+            "reason": self.reason,
+        }
+
+
+def _image_table() -> states.StateTable:
+    return states.shipped()
+
+
+def _policy_record(loaded: policy.Policy) -> dict[str, Any]:
+    return policy.to_record(loaded)
+
+
+def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Every broken rule of a state table's text, and its record when there is none.
+
+    The loader stops at the first rule it finds broken; the slice's own rules below are all
+    reported, as far as the text can be read."""
+    errors: list[str] = []
+    record: dict[str, Any] | None = None
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return [f"not valid TOML: {error}"], None
+    errors += states.errors(text)
+    if not errors:
+        record = states.to_record(states.load(text))
+    image = _image_table()
+    level = raw.get("version")
+    if level != image.version:
+        errors.append(
+            f"version: the table states rules level {level!r}; the running workflow "
+            f"interprets level {image.version}"
+        )
+    body = raw.get("states")
+    body = body if isinstance(body, Mapping) else {}
+    for name in GUARDED:
+        wanted = image.states[name].owner
+        state = body.get(name)
+        if not isinstance(state, Mapping):
+            errors.append(
+                f"state {name!r}: the running workflow keys rules on it; it must stay, "
+                f"owned by {wanted!r}"
+            )
+        elif state.get("owner") != wanted:
+            errors.append(
+                f"state {name!r}: the running workflow keys rules on it; its owner must stay "
+                f"{wanted!r}, not {state.get('owner')!r}"
+            )
+    checking = body.get("checking")
+    if isinstance(checking, Mapping) and "limit" in checking:
+        limit = checking["limit"]
+        if not isinstance(limit, str) or limit in ("none", "same-pass"):
+            errors.append(
+                "state 'checking': its limit must be a duration (a lane's check-limit replaces it)"
+            )
+    # The owners a worker registers (`item.register` holds every worker to the image table's
+    # non-decision owners) and the one decision step: a work state needs the first, a decision
+    # state the second.
+    workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
+    decider = next(s.owner for s in image.states.values() if s.decision)
+    # The executor and the reviewer work in the mode their state's name gives
+    # (`sortyard.lane.worker.MODES`).
+    modes = {name: image.states[name].owner for name in MODES}
+    for name, state in body.items():
+        if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
+            continue
+        owner, deciding = state["owner"], state.get("decision") is True
+        if deciding and owner != decider:
+            errors.append(f"state {name!r}: a decision state is owned by {decider!r}")
+        elif not deciding and owner not in workers:
+            errors.append(
+                f"state {name!r}: no worker registers the owner {owner!r} "
+                f"(known: {sorted(workers)})"
+            )
+        elif owner in modes.values() and modes.get(name) != owner:
+            named = sorted(n for n, o in modes.items() if o == owner)
+            errors.append(
+                f"state {name!r}: the {owner} works in the mode its state's name gives; a "
+                f"state it owns is named one of {named}"
+            )
+    # The running workflow judges a verify round itself and reports approved or findings
+    # (SY-DEC-024): reviewing must handle both, wherever they lead.
+    reviewing = body.get("reviewing")
+    nexts = reviewing.get("next") if isinstance(reviewing, Mapping) else None
+    if isinstance(nexts, Mapping):
+        for verdict in ("approved", "findings"):
+            if verdict not in nexts:
+                errors.append(
+                    f"state 'reviewing': the running workflow reports {verdict!r} from a "
+                    "verify round; next must handle it"
+                )
+    return errors, (record if not errors else None)
+
+
+def check(kind: str, text: str) -> tuple[list[str], dict[str, Any] | None]:
+    """Every broken rule of `text` as a definition of `kind`, and its checked record when it
+    breaks none."""
+    if kind not in KINDS:
+        raise ValueError(f"kind is one of {list(KINDS)}")
+    if not isinstance(text, str) or not text.strip():
+        return ["the definition is empty"], None
+    if "\x00" in text:
+        return ["the definition holds a NUL character, which cannot be stored"], None
+    if kind == STATE_TABLE:
+        found, record = _table_errors(text)
+    else:
+        found = policy.errors(text)
+        record = None if found else _policy_record(policy.load(text))
+    if record is not None and "\\u0000" in json.dumps(record):
+        return ["the definition holds a NUL character (\\u0000), which cannot be stored"], None
+    return found, record
+
+
+def image_text(kind: str) -> str:
+    """The default text of `kind`: the image's state table; the deployment's decision policy
+    (`SORTYARD_DECISION_POLICY`, the chart's kernel.decisionPolicy, which the kernel reads too),
+    else the image's."""
+    if kind == STATE_TABLE:
+        return states.shipped_text()
+    configured = os.environ.get("SORTYARD_DECISION_POLICY")
+    if configured:
+        return pathlib.Path(configured).read_text()
+    return policy.shipped_text()
+
+
+def default(kind: str) -> Definition:
+    """The default definition of `kind`: the file the image ships (the deployment's own decision
+    policy, when it configures one), as it is."""
+    text = image_text(kind)
+    record = (
+        states.to_record(states.load(text))
+        if kind == STATE_TABLE
+        else _policy_record(policy.load(text))
+    )
+    return Definition(kind, "default", None, None, text, record)
+
+
+_COLUMNS = "SELECT doc, recorded_at FROM sortyard.workflow WHERE workspace_id = %s AND id = %s"
+
+
+def definition_id(kind: str, workspace: str, project: str | None) -> str:
+    """The registry id of one scope's definition of `kind` (migration 0020):
+    `<kind>/workspace/<workspace>` or `<kind>/project/<project>`."""
+    return f"{kind}/project/{project}" if project is not None else f"{kind}/workspace/{workspace}"
+
+
+def _definition(row: Mapping[str, Any]) -> Definition:
+    doc = row["doc"]
+    project = doc.get("project_id")
+    return Definition(
+        doc["kind"],
+        "project" if project is not None else "workspace",
+        project,
+        int(doc["version"]),
+        doc["text"],
+        doc["record"],
+        doc["adopted_by"],
+        row["recorded_at"],
+        doc.get("reason"),
+    )
+
+
+def _rows(conn: Conn, workspace: str, kind: str, project: str | None, tail: str, *args: Any) -> Any:
+    with conn.cursor(row_factory=dict_row) as cursor:
+        ident = definition_id(kind, workspace, project)
+        return cursor.execute(_COLUMNS + tail, (workspace, ident, *args)).fetchall()
+
+
+def versions(conn: Conn, workspace: str, kind: str, project: str | None = None) -> list[Definition]:
+    """Every version adopted in one scope (a project's, or the workspace's for None), newest
+    first."""
+    return [_definition(r) for r in _rows(conn, workspace, kind, project, " ORDER BY number DESC")]
+
+
+def version(
+    conn: Conn, workspace: str, kind: str, number: int, project: str | None = None
+) -> Definition | None:
+    rows = _rows(conn, workspace, kind, project, " AND number = %s", number)
+    return _definition(rows[0]) if rows else None
+
+
+def latest(conn: Conn, workspace: str, kind: str, project: str | None = None) -> Definition | None:
+    rows = _rows(conn, workspace, kind, project, " ORDER BY number DESC LIMIT 1")
+    return _definition(rows[0]) if rows else None
+
+
+def resolve(conn: Conn, workspace: str, kind: str, project: str | None) -> Definition:
+    """The definition of `kind` that applies to `project`: the project's latest version, else
+    the workspace's, else the image's."""
+    if project is not None:
+        found = latest(conn, workspace, kind, project)
+        if found is not None:
+            return found
+    return latest(conn, workspace, kind) or default(kind)
+
+
+def adopt(
+    conn: Conn,
+    workspace: str,
+    kind: str,
+    text: str,
+    *,
+    actor: Doc,
+    project: str | None = None,
+    reason: str | None = None,
+) -> tuple[Definition, bool]:
+    """Adopt `text` as the next version of `kind` in a scope. Returns the version and whether it
+    was made: the same text, adopter and reason as the scope's latest version make none and
+    return that one, so a repeated request adopts once; any other adoption is a version of its
+    own. Refused (and nothing written) when the text breaks a rule.
+
+    The row, the audit entry and the ledger Event are written together or not at all.
+    The caller has checked that `project`, when given, is a project of `workspace`."""
+    errors, record = check(kind, text)
+    if errors:
+        raise Refused(errors)
+    assert record is not None
+    # One transaction for the row, its audit entry and its Event: the caller's, which its
+    # rollback undoes, or one of its own on an autocommit connection.
+    if not conn.autocommit:
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+    with conn.transaction():
+        return _adopt(conn, workspace, kind, text, record, actor, project, reason)
+
+
+def _adopt(
+    conn: Conn,
+    workspace: str,
+    kind: str,
+    text: str,
+    record: dict[str, Any],
+    actor: Doc,
+    project: str | None,
+    reason: str | None,
+) -> tuple[Definition, bool]:
+    ident = definition_id(kind, workspace, project)
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"definition:{ident}",))
+    current = latest(conn, workspace, kind, project)
+    if (
+        current is not None
+        and current.text == text
+        and current.adopted_by == dict(actor)
+        and current.reason == reason
+    ):
+        return current, False  # the same request again: one adoption
+    number = (current.version or 0) + 1 if current is not None else 1
+    doc: Doc = {
+        "id": ident,
+        "workspace_id": workspace,
+        "version": str(number),
+        "source": "db",
+        "kind": kind,
+        "name": NAME,
+        **({"project_id": project} if project is not None else {}),
+        "text": text,
+        "record": record,
+        "adopted_by": dict(actor),
+        **({"reason": reason} if reason else {}),
+    }
+    doc["content_hash"] = store.content_hash(doc)
+    with conn.cursor(row_factory=dict_row) as cursor:
+        row = cursor.execute(
+            "INSERT INTO sortyard.workflow (doc) VALUES (%s) RETURNING doc, recorded_at",
+            (Jsonb(doc),),
+        ).fetchone()
+    assert row is not None
+    adopted = _definition(row)
+    store.record(
+        conn,
+        workspace,
+        dict(actor),
+        OBJECT_KIND,
+        ident,
+        action="create",
+        transition="adopt",
+        before=None,
+        after=adopted.ref(),
+        reason=reason,
+        facts=adopted.ref(),
+    )
+    return adopted, True
+
+
+def table_of(definition: Definition) -> states.StateTable:
+    """The state table a stored or default definition holds, from its checked record."""
+    assert definition.kind == STATE_TABLE
+    return states.from_record(definition.record)
+
+
+def policy_of(definition: Definition) -> policy.Policy:
+    assert definition.kind == DECISION_POLICY
+    return policy.from_record(definition.record)
