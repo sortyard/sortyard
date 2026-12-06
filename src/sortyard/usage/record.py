@@ -97,7 +97,8 @@ def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[A
         return (price.cost(*tokens), price) if price else (None, None)
     total, first = Decimal(0), None
     for share in parsed.by_model:
-        price = table.price(parsed.provider, share.model[:NAME_LIMIT])
+        price = table.price(parsed.provider, share.model)  # the whole name: a cut one may
+        # be another model's
         if price is None or (first is not None and price.currency != first.currency):
             return None, None
         first = first or price
@@ -116,10 +117,11 @@ def record(
     """The usage record of a stay. `model` is the model when the output named none (the one
     the launcher chose); `wall_seconds` the worker's own measure when the parser has none;
     `bound` the billing a run binding establishes (SY-DEC-028 (3)), which wins over the parser."""
-    name = (parsed.model or model or "")[:NAME_LIMIT] or None
+    whole = parsed.model or model or None  # priced by its whole name, recorded cut
+    name = (whole or "")[:NAME_LIMIT] or None
     billing: Billing = bound or parsed.billing
     tokens = {field: getattr(parsed, field) for field in TOKEN_FIELDS}
-    listed, price = _listed(parsed, table, name)
+    listed, price = _listed(parsed, table, whole)
     currency = price.currency if price else None
     if wall_seconds is not None and not (math.isfinite(wall_seconds) and wall_seconds >= 0):
         wall_seconds = None

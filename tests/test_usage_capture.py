@@ -1711,3 +1711,30 @@ def test_codex_earlier_shape_middle_task_without_a_count_is_unreadable() -> None
     middle = [*task(1, True), *task(2, False), *task(3, True)]
     with pytest.raises(UsageUnreadable):
         CodexParser().parse("codex", "\n".join(json.dumps(e) for e in middle), 0)
+
+
+def test_a_model_name_past_the_record_limit_is_priced_by_its_whole_name() -> None:
+    """The record cuts a long model name; the price is looked up by the whole one, so a model
+    the table has no price for never takes the rate of another whose name its cut one is."""
+    priced = "m" * 80
+    table = _table("1")
+    table = dataclasses.replace(table, prices=(dataclasses.replace(table.prices[0], model=priced),))
+    usage = record(parsed(model=priced + "-unpriced", input_tokens=1_000_000), table)
+    assert usage["model"] == priced and usage["list_equivalent"] is None
+    assert (usage["cost"]["amount"], usage["cost"]["basis"]) == (None, "unknown")
+    share = (ModelTokens(priced + "-unpriced", 1_000_000, 0, 0, 0),)
+    usage = record(parsed(model=priced + "-unpriced", by_model=share), table)
+    assert usage["cost"]["amount"] is None
+    usage = record(parsed(model=priced, output_tokens=0, cache_read_tokens=0), table)
+    assert usage["cost"]["amount"] == 1.0
+
+
+def test_a_stuck_reason_holding_nul_or_a_lone_surrogate_is_still_stuck_and_writable() -> None:
+    """jsonb holds no NUL nor lone surrogate: each is U+FFFD in the reason, which stays one."""
+    line = json.dumps({"outcome": "stuck", "reason": "a\u0000b" + chr(0xD800)})
+    claude = json.dumps({"type": "result", "result": line})
+    assert worker._stuck(worker._answered(claude)) == "a�b�"
+    assert worker._stuck(json.dumps({"outcome": "stuck", "reason": "\u0000"})) == "�"
+    result = {"outcome": "stuck", "head": HEAD, "reason": "a\u0000b" + chr(0xD800)}
+    reply = outcome_of("fixing", json.dumps(result), 0.0)
+    assert reply is not None and reply["detail"]["reason"] == "a�b�"

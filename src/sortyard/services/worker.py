@@ -888,7 +888,14 @@ def _stuck(answer: str) -> str:
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
     )
-    return reason.strip()[:TEXT_LIMIT] if isinstance(reason, str) else ""
+    if not isinstance(reason, str):
+        return ""
+    # NUL and a lone surrogate decode from a JSON escape but no jsonb holds them: each is
+    # U+FFFD, so the reason is still one (a stuck answer is never pushed past) and is written.
+    return _UNWRITABLE.sub("\ufffd", reason.strip()[:TEXT_LIMIT])
+
+
+_UNWRITABLE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:

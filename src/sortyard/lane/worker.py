@@ -558,7 +558,8 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
-        detail["reason"] = reason[:600]  # as the worker cuts it
+        # as the worker cuts it; NUL and a lone surrogate, which jsonb refuses, are U+FFFD
+        detail["reason"] = re.sub(r"[\x00\ud800-\udfff]", "\ufffd", reason[:600])
     if (usage := _usage_of(result)) is not None:  # the stay's usage (SY-DEC-029), for its run
         detail["usage"] = usage
     return {"outcome": result["outcome"], "detail": detail}
