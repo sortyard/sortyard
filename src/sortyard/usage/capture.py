@@ -4,7 +4,9 @@ status as the agent container sealed them under the digest (SY-DEC-012): the onl
 
 Usage is evidence, not the outcome: nothing here fails the stay. No parser, output with no
 usage, output the parser cannot read, or a parser that breaks: the stay has no usage (`None`,
-never a record of zeros), and the reason is said on standard error.
+never a record of zeros), and the reason is said on standard error. A price table that does
+not load prices nothing: the tokens and a reported cost are still recorded (cost `unknown` or
+as reported).
 """
 
 from __future__ import annotations
@@ -44,7 +46,12 @@ def capture(
         parsed = parser.parse(agent, stdout, exit_code)
         if parsed is None:
             return None
-        made = record(parsed, table(), model=model, wall_seconds=wall_seconds)
+        try:
+            prices = table()
+        except Exception as error:  # no prices: the tokens and a reported cost still stand
+            print(f"usage: no price table: {type(error).__name__}: {error}"[:500], file=sys.stderr)
+            prices = PriceTable(version="", prices=())
+        made = record(parsed, prices, model=model, wall_seconds=wall_seconds)
         json.dumps(made, allow_nan=False)  # ValueError on a number JSON cannot hold
         if not writable(made):  # a NUL or a lone surrogate, which jsonb refuses
             raise UsageUnreadable("the record holds a string jsonb cannot hold")

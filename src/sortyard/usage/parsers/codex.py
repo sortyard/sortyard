@@ -98,13 +98,15 @@ def _stay(totals: list[list[int]]) -> list[int]:
 
 def _lagged(events: list[dict[str, Any]]) -> bool:
     """Whether Codex warned that it dropped events (an `error` event or `error` item whose
-    message says its event stream lagged): a turn's events may be missing."""
+    message says its event stream lagged, or such a notice in the earlier shape's `msg`
+    envelope): a turn's events may be missing."""
     for event in events:
-        item, error = event.get("item"), event.get("error")
+        item, error, msg = event.get("item"), event.get("error"), event.get("msg")
         said = [
             event.get("message"),
             item.get("message") if isinstance(item, dict) else None,
             error.get("message") if isinstance(error, dict) else None,
+            msg.get("message") if isinstance(msg, dict) else None,
         ]
         if any(isinstance(text, str) and "lagged" in text for text in said):
             return True

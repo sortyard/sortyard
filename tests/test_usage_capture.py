@@ -12,6 +12,7 @@ price leaves `list_equivalent` unchanged. The parsers read recorded fixtures
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import pathlib
 from decimal import Decimal, localcontext
@@ -1458,3 +1459,40 @@ def test_a_reported_cost_past_a_floats_range_keeps_its_record() -> None:
     assert money("1e9000") == Decimal("1e9000")
     with pytest.raises(UsageUnreadable):
         money("1e9001")
+
+
+def test_a_legacy_codex_lag_notice_in_its_msg_envelope_makes_the_stay_unreadable() -> None:
+    """The earlier shape carries Codex's notices in its `msg` envelope: a lag said there is a
+    lag, and the last count may be short of the stay's."""
+    total = {"input_tokens": 250, "cached_input_tokens": 0, "output_tokens": 2}
+    for kind in ("error", "stream_error", "warning"):
+        lines = [
+            {"id": "0", "msg": {"type": "task_started"}},
+            {"id": "0", "msg": {"type": kind, "message": "event stream lagged; dropped 3"}},
+            {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": total}}},
+            {"id": "0", "msg": {"type": "task_complete"}},
+        ]
+        with pytest.raises(UsageUnreadable):
+            CodexParser().parse("codex", "\n".join(json.dumps(line) for line in lines), 0)
+
+
+def test_a_price_table_that_does_not_load_keeps_the_tokens_and_the_reported_cost() -> None:
+    def broken() -> PriceTable:
+        raise PriceTableError("the price file has no version")
+
+    parsed = ParsedUsage(
+        provider="anthropic", model="claude-sonnet-4-5", input_tokens=10, output_tokens=5,
+        cache_read_tokens=1, cache_write_tokens=0, wall_seconds=None,
+        reported_cost=Money(Decimal("0.25"), "USD"), billing="api",
+    )  # fmt: skip
+    fake = StrictUsageParser("claude", b"{}", parsed)
+    got = capture("claude", "{}", 0, find=lambda _: fake, table=broken)
+    assert got is not None
+    assert (got["input_tokens"], got["output_tokens"], got["cache_read_tokens"]) == (10, 5, 1)
+    assert got["cost"]["basis"] == "reported" and got["cost"]["amount"] == 0.25
+    assert got["list_equivalent"] is None and "price_version" not in got
+    unpriced = dataclasses.replace(parsed, reported_cost=None)
+    fake = StrictUsageParser("claude", b"{}", unpriced)
+    got = capture("claude", "{}", 0, find=lambda _: fake, table=broken)
+    assert got is not None and got["input_tokens"] == 10
+    assert got["cost"] == {"amount": None, "currency": None, "basis": "unknown"}
