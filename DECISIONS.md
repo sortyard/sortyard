@@ -4019,3 +4019,33 @@ carries it, without building it in this slice:
   slice keeps only checking, reviewing and fixing fixed, and only until their rules are in the
   table. An item pins the whole record it was admitted under, so a planning stage added by a
   later version reaches new items only, as every other change does.
+
+## SY-DEC-041 — A verify round blocks only on what the commits since the last review introduced (2026-12-06)
+
+- **Context:** SY-DEC-024 made every review after the first a verify round, and let any new
+  security or data-loss finding in it block and join the recorded set. Reviewers re-audit the
+  whole change all the same, and label edge cases security or data loss, so the recorded set
+  grows faster than the fixes clear it and the item never ends. Evidence from the ledger,
+  2026-12-05 to 12-06 (item_run, reviewing stays with a verify report): sy-usage-capture, 61
+  verify rounds, recorded set 131 to 191 findings, about 3 new blocking findings a round, never
+  an all-fixed round; sy-observability-export, 54 rounds, recorded 40 to 82 in three hours,
+  unfixed 5 to 24; sy-auth-adapter-boundary and sy-auth-token-adapter, 15 rounds in which every
+  recorded finding was reported fixed and a new blocking finding alone sent the item back to
+  fixing. Owner intent I115 (12-06): how Sortyard ships is the biggest problem.
+- **Choice:** a verify round's brief (`brief`, mode review, `sortyard.lane.worker`) names the
+  head the item's last review gave its verdict on (`since`: the last closed full review, or
+  verify round with its report, from `item_run`; `Items.reviewed_head`) and says what changed
+  since is `git diff <since> <head>`. A new finding blocks only when those commits introduced
+  it; one in code they did not change, which an earlier review could have seen, is kind other:
+  noticed, kept on the run, not blocking (SY-DEC-024 point 5). When that head is the one under
+  review (a recheck with nothing added), every new finding is kind other. `since` rides in the
+  brief and the worker's clone step fetches it by its id when a rebase left it on no branch;
+  one git cannot read leaves the new findings judged as before. With no such head (the first
+  verify round after the full review whose run does not hold one, or a value that is not a
+  commit id) the brief is as before. The kernel and the state table are unchanged: the
+  workflow still blocks on a new security or data-loss finding (`_verified`); what changes is
+  which findings the reviewer reports with those kinds.
+- **Not here:** recorded findings the fixer cannot fix within the item (another repository, a
+  spec change) still need the fixer's stuck (SY-DEC-034) and a person.
+- **To reverse:** drop `reviewed` from the launcher in `sortyard.lane.runtime`; the brief is
+  then the SY-DEC-024 one.
