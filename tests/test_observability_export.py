@@ -15,7 +15,9 @@ import itertools
 import json
 import pathlib
 import re
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -25,6 +27,7 @@ from typing import Any
 import pytest
 from psycopg.types.json import Jsonb
 
+from sortyard import telemetry
 from sortyard.api import auth
 from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, SUCCEEDED, JobsError, JobStatus
 from sortyard.lane.worker import item_label
@@ -937,6 +940,43 @@ def test_the_kernel_serves_no_metrics_without_a_scrape_token() -> None:
         assert unserved.value.code == 404
         assert b"proj-a" not in unserved.value.read()
     finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stalled_scrape_connections_are_bounded_and_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Callers that connect and never finish a request hold at most `SCRAPE_CONNECTIONS`
+    connections, each cut at its deadline; once cut, a scrape is answered again."""
+    monkeypatch.setattr(telemetry, "SCRAPE_TIMEOUT", 30.0)
+    monkeypatch.setattr(telemetry, "SCRAPE_DEADLINE", 1.0)
+    registry = Registry()
+    registry.counter("sortyard_x_total", "x").inc()
+    server = serve_metrics(registry, "127.0.0.1", 0, token="s3cret")
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/metrics"
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer s3cret"})
+    stalled = [socket.create_connection(("127.0.0.1", port)) for _ in range(10)]
+    try:
+        for conn in stalled:
+            conn.sendall(b"GET /metrics HTTP/1.1\r\n")  # and never the rest
+        time.sleep(0.3)
+        assert threading.active_count() < 10 + 2 * telemetry.SCRAPE_CONNECTIONS
+        refused = 0
+        for conn in stalled:
+            conn.settimeout(5)
+            started = time.monotonic()
+            try:
+                closed = conn.recv(1) == b""
+            except OSError:
+                closed = True
+            assert closed and time.monotonic() - started < 5
+            refused += 1
+        assert refused == len(stalled)
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            assert b"sortyard_x_total 1" in reply.read()
+    finally:
+        for conn in stalled:
+            conn.close()
         server.shutdown()
         server.server_close()
 

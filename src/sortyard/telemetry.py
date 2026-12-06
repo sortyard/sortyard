@@ -20,12 +20,14 @@ nothing reads them back.
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
 import math
 import os
+import socket
 import threading
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -168,6 +170,52 @@ def authorized(header: str | None, token: str | None) -> bool:
     return hmac.compare_digest((header or "").encode(), f"Bearer {token}".encode())
 
 
+# A scrape listener's bounds: connections handled at once (one more is closed unread), and the
+# seconds a connection may take, per read or write and in all.
+SCRAPE_CONNECTIONS = 4
+SCRAPE_TIMEOUT = 5.0
+SCRAPE_DEADLINE = 10.0
+
+
+class _ScrapeServer(ThreadingHTTPServer):
+    """A `ThreadingHTTPServer` holding at most `SCRAPE_CONNECTIONS` connections, each closed
+    `SCRAPE_DEADLINE` seconds after it was accepted: the listener takes any caller on the
+    network, so a caller that opens connections and never finishes them holds a bounded few
+    threads, briefly."""
+
+    daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(SCRAPE_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        deadline = threading.Timer(SCRAPE_DEADLINE, _cut, (request,))
+        deadline.daemon = True
+        deadline.start()
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            deadline.cancel()
+            self._slots.release()
+
+
+def _cut(request: Any) -> None:
+    """End a connection past its deadline: a read or write blocked on it returns at once."""
+    with contextlib.suppress(OSError):
+        request.shutdown(socket.SHUT_RDWR)
+
+
 def serve_metrics(
     registry: Registry, host: str, port: int, token: str | None = None
 ) -> ThreadingHTTPServer:
@@ -189,11 +237,13 @@ def serve_metrics(
                 self.end_headers()
                 self.wfile.write(body)
 
+        # Each read and write of a scrape waits at most this long (a socket timeout).
+        timeout = SCRAPE_TIMEOUT
+
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
+    server = _ScrapeServer((host, port), Handler)
     threading.Thread(target=server.serve_forever, name="metrics", daemon=True).start()
     return server
 
