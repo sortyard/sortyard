@@ -63,7 +63,7 @@ import queue
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -89,7 +89,7 @@ OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed
 # a write not committing by then is abandoned (it rolls back) and the Job is counted here.
 OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
-_RECLAIMERS = 4  # claims again of Jobs whose owed write did not commit, alive at once, at most
+_RECLAIMERS = 4  # threads claiming again Jobs whose owed write did not commit, at most
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed", "_owing")  # what a call holds of its own, never kept past it
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
@@ -240,7 +240,11 @@ class KernelTelemetry:
         # The owed-row writers alive (`owe_ended`): a cleanup finding none free writes no
         # owed row (its Jobs are counted in this process), so stalled writers never pile up.
         self._writers = threading.BoundedSemaphore(_OWE_WRITERS)
-        self._reclaimers = threading.BoundedSemaphore(_RECLAIMERS)
+        # Jobs to claim again (their owed write did not commit), in order, and the threads
+        # claiming them (`_RECLAIMERS` at most); `drain` waits for both to empty.
+        self._reclaimed = threading.Condition()
+        self._reclaims: deque[tuple[str, dict[str, str], Payload]] = deque()
+        self._reclaiming = 0
         # The Jobs this process counted with no claim in the ledger (their claim failed): a
         # cleanup listing one ended later writes it counted, never owed, so no sweep counts it
         # again. And the Jobs a cleanup is writing owed (each its write): a claim failing while
@@ -395,10 +399,13 @@ class KernelTelemetry:
             return done.wait_for(lambda: self._backlog.unfinished_tasks == 0, timeout)
 
     def drain(self, timeout: float = 30.0) -> None:
-        """At shutdown: the counts waiting for labels counted and the spans buffered sent,
-        within about `timeout` seconds."""
+        """At shutdown: the counts waiting for labels counted, the Jobs waiting to be claimed
+        again claimed, and the spans buffered sent, within about `timeout` seconds."""
         deadline = time.monotonic() + timeout
         try:
+            self.settled(max(0.0, deadline - time.monotonic()))
+            # Jobs being claimed again: their counts are in no queue `settled` waits for.
+            self.reclaimed(max(0.0, deadline - time.monotonic()))
             self.settled(max(0.0, deadline - time.monotonic()))
             self.tracer.close(max(0.0, deadline - time.monotonic()))
         except Exception:  # telemetry never fails what it watches
@@ -936,34 +943,67 @@ class KernelTelemetry:
         self, name: str, labels: dict[str, str], written: bool, stay: Payload | None
     ) -> None:
         """The owed write a count was deferred to has ended: written, the sweep counts the Job;
-        not written, the ledger is asked again on a thread of its own (`_reclaim`), never on
+        not written, the ledger is asked again (`_reclaim`) on a reclaiming thread, never on
         the labelling thread, whose backlog a stalled label read can hold, nor on the write's
-        or deadline's. With `_RECLAIMERS` such claims alive already (stalled), the Job is
-        counted here at once, unclaimed."""
+        or deadline's. At most `_RECLAIMERS` such threads are alive; a Job finding them all
+        busy waits its turn in `_reclaims` (its count still decided by the ledger, never made
+        here unclaimed for want of a thread), and `drain` waits for every one of them."""
         if written:
             return
-        if stay is None or "_connect" not in stay or not self._reclaimers.acquire(False):
+        if stay is None or "_connect" not in stay:
             self._settle_unclaimed(labels, False, False, name)
             return
-        gate = _Owing()  # the claim, too, is bounded by a deadline: abandoned, counted here
-        gate.then(lambda done: None if done else self._settle_unclaimed(labels, False, False, name))
+        with self._reclaimed:
+            if len(self._reclaims) >= _BACKLOG:
+                full = True  # a backlog past any cleanup's: counted here, unclaimed
+            else:
+                full = False
+                self._reclaims.append((name, labels, stay))
+            start = not full and self._reclaiming < _RECLAIMERS
+            if start:
+                self._reclaiming += 1
+        if full:
+            self._settle_unclaimed(labels, False, False, name)
+            return
+        if not start:
+            return  # a reclaiming thread alive takes it next
+        try:
+            threading.Thread(target=self._reclaiming_loop, name="job-reclaim", daemon=True).start()
+        except Exception:
+            log.exception("telemetry of an owed Job")
+            self._reclaiming_loop()  # no thread: claimed here, each bounded by its deadline
 
-        def reclaim() -> None:
+    def _reclaiming_loop(self) -> None:
+        """Claim again, one after another, the Jobs waiting in `_reclaims`."""
+        while True:
+            with self._reclaimed:
+                if not self._reclaims:
+                    self._reclaiming -= 1
+                    self._reclaimed.notify_all()
+                    return
+                name, labels, stay = self._reclaims.popleft()
             try:
-                gate.settle(self._reclaim(name, labels, stay, gate))
+                self._reclaim_bounded(name, labels, stay)
             except Exception:  # telemetry never fails what it watches
                 log.exception("telemetry of an owed Job")
-                gate.settle(False)
-            finally:
-                self._reclaimers.release()
 
-        try:
-            threading.Thread(target=reclaim, name="job-reclaim", daemon=True).start()
-        except Exception:
-            self._reclaimers.release()
-            gate.settle(False)
-            return
+    def _reclaim_bounded(self, name: str, labels: dict[str, str], stay: Payload) -> None:
+        gate = _Owing()  # the claim, too, is bounded by a deadline: abandoned, counted here
+        gate.then(lambda done: None if done else self._settle_unclaimed(labels, False, False, name))
         gate.bound()
+        try:
+            gate.settle(self._reclaim(name, labels, stay, gate))
+        except Exception:
+            log.exception("telemetry of an owed Job")
+            gate.settle(False)
+
+    def reclaimed(self, timeout: float | None = None) -> bool:
+        """Wait for every Job waiting to be claimed again to be claimed (or counted here);
+        True when none waits."""
+        with self._reclaimed:
+            return self._reclaimed.wait_for(
+                lambda: not self._reclaims and self._reclaiming == 0, timeout
+            )
 
     def _reclaim(self, name: str, labels: dict[str, str], stay: Payload, gate: _Owing) -> bool:
         """Claim the Job `name` again, its deferred owed write not committed: claimed already

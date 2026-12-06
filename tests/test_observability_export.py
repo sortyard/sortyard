@@ -2487,3 +2487,74 @@ def test_a_deferred_count_whose_owed_write_failed_is_made_while_the_labeller_sta
     restarted.recount_jobs(connect)
     assert restarted.job_outcomes.value(outcome="failed") == 0
     assert telemetry.job_outcomes.value(outcome="failed") == 1
+
+
+class _GatedClaims:
+    """A ledger whose Job claims each succeed once its gate (by Job name) opens."""
+
+    def __init__(self) -> None:
+        self.gates: dict[str, threading.Event] = {}
+        self.claimed: list[str] = []
+
+    def __call__(self) -> Any:
+        ledger = self
+
+        class Conn:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 5:
+                    name = str(params[2])
+                    ledger.gates.setdefault(name, threading.Event()).wait(10)
+                    ledger.claimed.append(name)
+
+                class Rows:
+                    def fetchone(self) -> Any:
+                        return (1,)
+
+                return Rows()
+
+        return Conn()
+
+
+def _reclaim_labels(reason: str) -> dict[str, str]:
+    return {"project": "p", "lane": "l", "stage": "s", "outcome": "failed", "reason": reason}
+
+
+def test_a_reclaim_finding_every_thread_busy_waits_for_the_ledger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With every reclaiming thread held by a slow claim, a further Job whose owed write did
+    not commit is not counted at once (unclaimed, another kernel may count it): it waits its
+    turn and is counted once, by its claim."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    ledger, telemetry = _GatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    ledger.gates["sy-a-1"] = threading.Event()
+    telemetry._owing_ended("sy-a-1", _reclaim_labels("One"), False, stay)
+    telemetry._owing_ended("sy-a-2", _reclaim_labels("Two"), False, stay)
+    time.sleep(0.2)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Two") == 0
+    ledger.gates["sy-a-1"].set()
+    ledger.gates.setdefault("sy-a-2", threading.Event()).set()
+    assert telemetry.reclaimed(5)
+    assert ledger.claimed == ["sy-a-1", "sy-a-2"]
+    assert telemetry.job_outcomes.value(outcome="failed", reason="One") == 1
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Two") == 1
+
+
+def test_drain_waits_for_jobs_being_claimed_again() -> None:
+    """A Job being claimed again at shutdown is counted before drain returns."""
+    ledger, telemetry = _GatedClaims(), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    gate = ledger.gates["sy-b-1"] = threading.Event()
+    telemetry._owing_ended("sy-b-1", _reclaim_labels("Late"), False, stay)
+    threading.Timer(0.2, gate.set).start()
+    telemetry.drain(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="Late") == 1
