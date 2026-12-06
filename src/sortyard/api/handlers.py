@@ -13,6 +13,7 @@ Every mutation writes an AuditLog entry and a ledger Event.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -1787,24 +1788,30 @@ def link_cycle(conn: Any, tenant: str, item: str, blocked_by: Iterable[str]) -> 
     for waiting, blocker in rows:
         edges.setdefault(waiting, set()).add(blocker)
     edges[item] = set(blocked_by)
+    # Depth first without recursion, so a chain of any length is walked: each frame is a node
+    # and the blockers of it still to try.
     path = [item]
+    stack = [iter(sorted(edges.get(item, ())))]
     seen: set[str] = set()
-
-    def walk(node: str) -> bool:
-        for nxt in sorted(edges.get(node, ())):
-            if nxt == item:
-                path.append(item)
-                return True
-            if nxt in seen:
-                continue
-            seen.add(nxt)
-            path.append(nxt)
-            if walk(nxt):
-                return True
+    while stack:
+        nxt = next(stack[-1], None)
+        if nxt is None:
+            stack.pop()
             path.pop()
-        return False
+            continue
+        if nxt == item:
+            return [*path, item]
+        if nxt in seen:
+            continue
+        seen.add(nxt)
+        path.append(nxt)
+        stack.append(iter(sorted(edges.get(nxt, ()))))
+    return None
 
-    return path if walk(item) else None
+
+def _json(value: Any) -> str:
+    """`value` as canonical JSON text, the form two inputs are compared in."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
 @handles("amendItem")
@@ -1826,10 +1833,24 @@ def amend_item(req: Request) -> Reply:
     # which its workflow's record step updates: a start recorded first refuses the amendment, an
     # amendment committed first is what the start reads.
     req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"item_link:{tenant}",))
+    # Then its lane's lock, which the scheduler holds from reading readiness (the links) to
+    # granting the slot: a grant is either seen here (409) or made after this commits, on the
+    # amended links. The lane is written once, at admission.
+    lane = req.conn.execute(
+        "SELECT lane FROM sortyard.item_spec WHERE workspace_id = %s AND item_id = %s",
+        (tenant, item_id),
+    ).fetchone()
+    if lane is not None:
+        req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{lane[0]}",))
     item = req.conn.execute(
         "SELECT i.state, i.state_kind, s.spec, s.item_id IS NOT NULL,"
         "       EXISTS (SELECT 1 FROM sortyard.item_slot AS t"
-        "               WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id)),"
+        "               WHERE (t.workspace_id, t.item_id) = (i.workspace_id, i.id))"
+        # A stay in work before (an escalation frees the slot and a recheck queues it again):
+        # it has started work, so it is not amended here either.
+        "       OR EXISTS (SELECT 1 FROM sortyard.item_run AS r"
+        "               WHERE (r.workspace_id, r.item_id) = (i.workspace_id, i.id)"
+        "                 AND r.state_kind = 'work'),"
         "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
         "         WHERE (l.workspace_id, l.item_id) = (i.workspace_id, i.id) ORDER BY 1)"
         " FROM sortyard.item AS i LEFT JOIN sortyard.item_spec AS s"
@@ -1838,8 +1859,8 @@ def amend_item(req: Request) -> Reply:
         (tenant, item_id),
     ).fetchone()
     assert item is not None
-    state, kind, admitted_spec, has_spec, slotted, links = item
-    if (kind is not None and kind != "queue") or slotted:
+    state, kind, admitted_spec, has_spec, worked, links = item
+    if (kind is not None and kind != "queue") or worked:
         raise conflict(
             f"item {item_id!r} is in work (state {state}): it is amended here only while it is"
             " queued; an amendment in flight is a decision answer, asked for with"
@@ -1858,13 +1879,23 @@ def amend_item(req: Request) -> Reply:
     }
     inputs = {**previous, **asked}
     changed = {key: {"from": previous[key], "to": inputs[key]} for key in AMENDABLE}
-    changed = {key: value for key, value in changed.items() if value["from"] != value["to"]}
+    # Compared as JSON, not as Python values: true is not 1, nor 1.0 the same text as 1.
+    changed = {
+        key: value for key, value in changed.items() if _json(value["from"]) != _json(value["to"])
+    }
     if not changed:  # the same inputs again: nothing is written
         return Reply(200, {"item_id": item_id, "version": version, "inputs": previous})
     if "blocked_by" in changed:
         new_links = inputs["blocked_by"]
         if item_id in new_links:
-            raise unprocessable(f"{item_id} cannot be blocked by itself", "cycle")
+            loop = [item_id, item_id]
+            raise ApiError(
+                422,
+                "Unprocessable Content",
+                f"{item_id} cannot be blocked by itself: {' -> '.join(loop)}",
+                "cycle",
+                {"cycle": loop},
+            )
         known = {
             row[0]
             for row in req.conn.execute(

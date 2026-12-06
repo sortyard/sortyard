@@ -11,6 +11,8 @@ amended in place through the API (amendItem).
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -163,7 +165,9 @@ def test_a_link_change_that_would_make_a_cycle_is_refused_naming_the_cycle(api: 
     assert reply.body["reason_code"] == "cycle"
     assert reply.body["cycle"] == ["cyc-a", "cyc-c", "cyc-b", "cyc-a"]
     assert "cyc-a -> cyc-c -> cyc-b -> cyc-a" in reply.body["detail"]
-    assert amend(api, "cyc-a", blocked_by=["cyc-a"]).body["reason_code"] == "cycle"
+    itself = amend(api, "cyc-a", blocked_by=["cyc-a"])
+    assert (itself.status, itself.body["reason_code"]) == (422, "cycle")
+    assert itself.body["cycle"] == ["cyc-a", "cyc-a"]
     # Nothing was written.
     assert api.ws("GET", "/items/cyc-a", "viewer").body["blocked_by"] == []
     assert api.ws("GET", "/items/cyc-a", "viewer").body["input_version"] == 1
@@ -201,3 +205,105 @@ def test_before_migration_0022_items_read_as_admitted_and_amending_answers_503(a
         assert (reply.status, reply.body["reason_code"]) == (503, "migration")
     finally:
         store._INPUTS_READY = False  # the next test's database has 0022
+
+
+def test_a_cycle_along_a_long_chain_is_named_without_running_out_of_stack() -> None:
+    """The walk is not recursive: a chain longer than Python's recursion limit is walked."""
+    length = 5000
+    rows = [(f"n{i}", f"n{i + 1}") for i in range(length)]
+
+    class Rows:
+        def execute(self, *_: Any) -> Any:
+            return self
+
+        def fetchall(self) -> list[tuple[str, str]]:
+            return rows
+
+    cycle = handlers.link_cycle(Rows(), WS, f"n{length}", ["n0"])
+    assert cycle is not None and len(cycle) == length + 2
+    assert cycle[0] == cycle[-1] == f"n{length}" and cycle[1:4] == ["n0", "n1", "n2"]
+    assert handlers.link_cycle(Rows(), WS, "other", ["n0"]) is None
+
+
+def test_a_change_of_json_type_is_a_change(api: Api) -> None:
+    """1 and true are equal in Python, not in JSON: changing one to the other is an amendment."""
+    admit(api, "amend-typed")
+    first = amend(api, "amend-typed", spec={**SPEC, "flag": 1})
+    assert (first.status, first.body["version"]) == (200, 2), first.body
+    reply = amend(api, "amend-typed", spec={**SPEC, "flag": True})
+    assert (reply.status, reply.body["version"]) == (200, 3), reply.body
+    assert reply.body["inputs"]["spec"]["flag"] is True
+    got = api.ws("GET", "/items/amend-typed", "viewer").body
+    assert got["spec"]["flag"] is True and got["input_version"] == 3
+
+
+def test_an_item_queued_again_after_work_refuses(api: Api) -> None:
+    """An escalation gives the slot back and a recheck queues the item again: it has started
+    work, so an amendment is still a decision answer (409)."""
+    admit(api, "requeued")
+    enter(api.db, "requeued", "admitted")
+    enter(api.db, "requeued", "building")
+    enter(api.db, "requeued", "escalated")
+    enter(api.db, "requeued", "decision")
+    enter(api.db, "requeued", "admitted")
+    reply = amend(api, "requeued", spec=NEW_SPEC)
+    assert (reply.status, reply.body["reason_code"]) == (409, "in_work"), reply.body
+    assert "an amendment in flight is a decision answer" in reply.body["detail"]
+
+
+def test_links_moved_by_a_replacement_are_a_new_input_version(api: Api) -> None:
+    """Admission with replaces moves what waited on the replaced item: each moved item gets a
+    version holding its new links, so no version is read with links it was not written with."""
+    admit(api, "old")
+    admit(api, "waiter", ["old"])
+    assert amend(api, "waiter", priority=4).body["version"] == 2
+    for state in ("admitted", "decision", "withdrawn"):
+        enter(api.db, "old", state)
+    body = {
+        "id": "new",
+        "project_id": "proj-a",
+        "title": "new",
+        "lane": LANE.name,
+        "repository": "walwarden/app",
+        "spec": SPEC,
+        "replaces": "old",
+    }
+    assert api.ws("POST", "/items", "operator", body).status == 201
+    got = api.ws("GET", "/items/waiter", "viewer").body
+    assert (got["blocked_by"], got["input_version"], got["priority"]) == (["new"], 3, 4)
+    with api.db() as conn:
+        stored = conn.execute(
+            "SELECT version, blocked_by, priority FROM sortyard.item_input"
+            " WHERE workspace_id = %s AND item_id = %s ORDER BY version",
+            (WS, "waiter"),
+        ).fetchall()
+    assert stored == [(2, ["old"], 4), (3, ["new"], 4)]
+    reply = amend(api, "waiter", blocked_by=[])
+    assert reply.body["version"] == 4
+    timeline = api.ws("GET", "/items/waiter/timeline", "viewer").body["items"]
+    last = [e for e in timeline if e["transition"]["name"] == "amend"][-1]
+    assert last["facts"]["changed"] == {"blocked_by": {"from": ["new"], "to": []}}
+
+
+def test_an_amendment_waits_for_the_scheduler_holding_its_lane(api: Api) -> None:
+    """The scheduler reads readiness and grants the slot under its lane's lock: an amendment
+    takes that lock too, so the scheduler cannot grant on links read before it."""
+    admit(api, "laned")
+    admit(api, "blocker")
+    replies: list[Any] = []
+    with api.db() as holder, holder.transaction():
+        holder.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"lane:{LANE.name}",))
+        worker = threading.Thread(
+            target=lambda: replies.append(amend(api, "laned", blocked_by=["blocker"]))
+        )
+        worker.start()
+        time.sleep(1.0)
+        assert worker.is_alive() and not replies  # waiting on the lane lock
+        # The scheduler grants while it holds the lock: the amendment then sees the grant.
+        holder.execute(
+            "INSERT INTO sortyard.item_slot (workspace_id, item_id, lane) VALUES (%s, %s, %s)",
+            (WS, "laned", LANE.name),
+        )
+    worker.join(30)
+    assert replies and replies[0].status == 409, replies
+    assert api.ws("GET", "/items/laned", "viewer").body["blocked_by"] == []

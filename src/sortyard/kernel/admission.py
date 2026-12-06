@@ -28,7 +28,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
-from sortyard.kernel.store import Conn, merged_of, pins_ready
+from sortyard.kernel.store import Conn, inputs_ready, latest_input, merged_of, pins_ready
 
 
 @dataclass(frozen=True)
@@ -249,10 +249,19 @@ def admit(
             " VALUES (%s, %s, %s)",
             (asked.tenant, asked.item, blocker),
         )
-    conn.execute(  # what waited on the replaced item waits on this one
-        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s",
+    waiting = conn.execute(  # what waited on the replaced item waits on this one
+        "UPDATE sortyard.item_link SET blocked_by = %s WHERE workspace_id = %s AND blocked_by = %s"
+        " RETURNING item_id",
         (asked.item, asked.tenant, asked.replaces),
-    )
+    ).fetchall()
+    for (other,) in sorted(set(waiting)):  # each a new input version: its links changed
+        relinked(
+            conn,
+            asked.tenant,
+            other,
+            {"admission": asked.item, "replaces": asked.replaces},
+            f"{asked.item} replaces {asked.replaces}",
+        )
     spec = (asked.tenant, asked.item, *wanted[4:7], Jsonb(needs), Jsonb(wanted[8]), *wanted[9:])
     if not ready:  # the database before migration 0021: the item pins nothing, as before
         conn.execute(
@@ -289,3 +298,39 @@ def relink(conn: Conn, tenant: str, item: str, blocked_by: list[str]) -> None:
             " VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
             (tenant, item, link),
         )
+
+
+def relinked(conn: Conn, tenant: str, item: str, by: Mapping[str, Any], reason: str) -> None:
+    """Append an input version of `item` holding its links of now (sortyard.item_link) and its
+    latest other inputs, after a link writer other than amendItem changed them, so that no
+    version is read with links it was not written with. Nothing for an item admitted without a
+    spec, or before migration 0022."""
+    if not inputs_ready(conn):
+        return
+    row = conn.execute(
+        "SELECT COALESCE(v.version, 1), COALESCE(v.spec, s.spec), v.scope, v.priority,"
+        "       ARRAY(SELECT l.blocked_by FROM sortyard.item_link AS l"
+        "         WHERE (l.workspace_id, l.item_id) = (s.workspace_id, s.item_id) ORDER BY 1)"
+        " FROM sortyard.item_spec AS s"
+        f"{latest_input('s', True)}"
+        " WHERE s.workspace_id = %s AND s.item_id = %s",
+        (tenant, item),
+    ).fetchone()
+    if row is None:
+        return
+    version, spec, scope, priority, links = row
+    conn.execute(
+        "INSERT INTO sortyard.item_input (workspace_id, item_id, version, spec, scope, blocked_by,"
+        " priority, amended_by, reason) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (
+            tenant,
+            item,
+            version + 1,
+            Jsonb(spec),
+            Jsonb(scope) if scope is not None else None,
+            list(links),
+            priority,
+            Jsonb(dict(by)),
+            reason,
+        ),
+    )
