@@ -3741,3 +3741,21 @@ def test_an_extension_fix_ending_in_a_plain_turn_completed_log_is_pushed(
             brief["provider"] = provider
         reason = str(worker.push(brief, work, state)["reason"])
         assert (reason == "WorkerError: git reached") is pushed, reason
+
+
+def test_a_plain_turn_completed_log_after_a_stuck_line_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fix's standalone stuck line followed by a cleanup log typed `turn.completed` (no usage):
+    the log is no Codex event when the answer is read either, so the stuck line is the answer
+    and the fix is not pushed."""
+    monkeypatch.setattr(worker, "git", lambda *a, **k: (_ for _ in ()).throw(
+        worker.WorkerError("git reached")))  # fmt: skip
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    stuck = '{"outcome":"stuck","reason":"needs a spec change"}'
+    output = stuck + '\n{"type":"turn.completed"}'
+    assert worker._stuck(worker._answered(output, verdict=False))
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    result = worker.push(brief, work, state)
+    assert result.get("reason") != "WorkerError: git reached", result

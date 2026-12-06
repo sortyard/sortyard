@@ -1099,12 +1099,17 @@ def _exec_event(event: object) -> bool:
     """Whether `event` is a Codex `exec --json` event: one of its types (`_EXEC_TYPES`), an
     `item.` one holding the item it reports (an object with a string `type`). A log line
     whose own type merely begins `item.`, `turn.` or `thread.` (`{"type":"item.saved"}`) is
-    no event of Codex's."""
+    no event of Codex's; nor is a `turn.completed` without its `usage` object: Codex's own
+    completion always carries its turn's usage, so a plain log line typed `turn.completed` (a
+    cleanup log after a fix's stuck line, say) is read as a log, the same rule everywhere (the
+    answer read, the push held for a dropped Codex answer)."""
     if not isinstance(event, Mapping):
         return False
     kind = event.get("type")
     if not isinstance(kind, str) or kind not in _EXEC_TYPES:  # a list or object there: no type
         return False
+    if kind == "turn.completed":
+        return isinstance(event.get("usage"), Mapping)
     if kind.startswith("item."):
         item = event.get("item")
         return isinstance(item, Mapping) and isinstance(item.get("type"), str)
@@ -1464,10 +1469,8 @@ def _codex_stream(answer: str) -> bool:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
         return False
-    if isinstance(last, Mapping) and last.get("type") == "turn.completed":
-        # Codex's own completion always carries its turn's usage: a plain log line typed
-        # `turn.completed` (another agent's, say) is no event of Codex's.
-        return isinstance(last.get("usage"), Mapping)
+    # Codex's own completion always carries its turn's usage: a plain log line typed
+    # `turn.completed` (another agent's, say) is no event of Codex's (`_exec_event`).
     return _exec_event(last)
 
 
@@ -1577,6 +1580,8 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
         if not isinstance(event, Mapping):
             continue
         kind = event.get("type")
+        if not _exec_event(event):
+            continue  # a log line (a plain `turn.completed` one, say): no turn's boundary
         if kind in ("turn.started", "thread.started") or (
             kind in ("turn.completed", "turn.failed") and index < len(lines) - 1
         ):
