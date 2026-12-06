@@ -32,7 +32,8 @@ observability:
   otlpEndpoint: ""
   # The bearer token a scrape of /metrics must carry, on the API and the kernel
   # (SORTYARD_METRICS_TOKEN): the key `key` of an existing Secret in the release namespace.
-  # Empty: a scrape needs network reach only.
+  # Empty: the kernel's /metrics needs network reach only, and the API serves no /metrics
+  # (its port is every caller's).
   metricsToken:
     existingSecret: ""
     key: token

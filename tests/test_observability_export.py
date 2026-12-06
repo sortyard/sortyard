@@ -34,6 +34,17 @@ from tests.api_harness import ITEM, OTHER_WS, WS, role_binding, running_api
 from tests.pg import requires_postgres
 from tests.runtime_harness import Service, World, drive, world
 
+SCRAPE = "scrape-token"
+
+
+def scrape(base: str) -> Any:
+    """The API's /metrics, read with the scrape token (the API serves none without one)."""
+    request = urllib.request.Request(
+        base + "/metrics", headers={"Authorization": f"Bearer {SCRAPE}"}
+    )
+    return urllib.request.urlopen(request, timeout=5)
+
+
 HAPPY = ["admitted", "preflight", "building", "checking", "reviewing", "merging", "merged"]
 WHERE = {"project": "proj-a", "lane": "walwarden"}
 
@@ -56,7 +67,10 @@ def transitions(w: World, item: str) -> list[tuple[str | None, str]]:
 
 
 @requires_postgres
-def test_item_lifecycle_and_a_failed_job_are_exported(tmp_path: pathlib.Path) -> None:
+def test_item_lifecycle_and_a_failed_job_are_exported(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SORTYARD_METRICS_TOKEN", SCRAPE)
     telemetry = KernelTelemetry()
 
     async def scenario() -> None:
@@ -86,7 +100,7 @@ def test_item_lifecycle_and_a_failed_job_are_exported(tmp_path: pathlib.Path) ->
                 await service.kill()
             assert w.path("ITEM-1") == HAPPY
             # The admissions, by the project their body names (no path parameter has it).
-            with urllib.request.urlopen(w.api.base + "/metrics", timeout=5) as reply:
+            with scrape(w.api.base) as reply:
                 api_text = reply.read().decode()
             assert 'operation="admitItem",project="proj-a",status="201"} 2' in api_text
             one, two = transitions(w, "ITEM-1"), transitions(w, "ITEM-2")
@@ -234,6 +248,7 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         return tracer
 
     monkeypatch.setattr(Tracer, "from_env", keep)
+    monkeypatch.setenv("SORTYARD_METRICS_TOKEN", SCRAPE)
     caller = "00-" + "1" * 32 + "-" + "2" * 16 + "-01"
     for api in running_api():
         assert api.ws("GET", "/projects/proj-a/queue", "viewer").status == 200
@@ -291,7 +306,10 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         )
         with urllib.request.urlopen(request, timeout=5) as reply:
             assert reply.status == 200
-        with urllib.request.urlopen(api.base + "/metrics", timeout=5) as reply:
+        with pytest.raises(urllib.error.HTTPError) as unscraped:
+            urllib.request.urlopen(api.base + "/metrics", timeout=5)
+        assert unscraped.value.code == 401
+        with scrape(api.base) as reply:
             assert reply.headers["Content-Type"].startswith("text/plain; version=0.0.4")
             text = reply.read().decode()
         series = 'operation="getProjectQueue",project="proj-a"'
@@ -619,7 +637,7 @@ def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
         owner(stay)  # the timed-out stay's cleanup is retried, its Job kept
     # Its per-job token Secret goes now all the same, and the batch's other Jobs with it.
     assert list(jobs.jobs) == [name]
-    assert jobs.secrets_deleted == [name]
+    assert name in jobs.secrets_deleted
     jobs.away = False
     owner(stay)  # the retry reads it, then deletes it
     assert not jobs.jobs
@@ -752,3 +770,42 @@ def test_an_unread_jobs_secret_goes_before_the_next_job_is_read() -> None:
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert calls.index(("secret", first)) < calls.index(("read", second))
+
+
+def test_every_secret_of_a_cleanup_goes_before_any_job_is_read_or_labelled() -> None:
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    first, second = (f"sy-{label}-{n}" for n in (1, 2))
+    calls: list[tuple[str, str]] = []
+
+    class Slow(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            calls.append(("read", name))
+            return super().status(name)
+
+        def delete_secret(self, name: str) -> None:
+            calls.append(("secret", name))
+            super().delete_secret(name)
+
+    jobs = Slow()
+    jobs.jobs[first] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.jobs[second] = JobStatus(SUCCEEDED)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
+    owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
+    owner(stay)
+    assert calls[:2] == [("secret", first), ("secret", second)]
+    assert not jobs.jobs
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+@requires_postgres
+def test_the_api_serves_no_metrics_without_a_scrape_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SORTYARD_METRICS_TOKEN", raising=False)
+    for api in running_api():
+        assert api.ws("GET", "/projects/proj-a/queue", "viewer").status == 200
+        with pytest.raises(urllib.error.HTTPError) as unserved:
+            urllib.request.urlopen(api.base + "/metrics", timeout=5)
+        assert unserved.value.code == 404
+        assert b"proj-a" not in unserved.value.read()

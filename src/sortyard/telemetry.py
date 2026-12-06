@@ -5,7 +5,8 @@ standard library alone:
 
 - **metrics** in the Prometheus text exposition format (version 0.0.4), served at
   `GET /metrics`: by the API on its own port, by the kernel on `SORTYARD_METRICS_PORT`. A scrape
-  needs network reach only, or the bearer token in `SORTYARD_METRICS_TOKEN` when one is set;
+  carries the bearer token in `SORTYARD_METRICS_TOKEN` when one is set; with none, the kernel's
+  needs network reach only and the API (whose port every caller reaches) serves none;
 - **traces** over OTLP/HTTP (JSON encoding) to `OTEL_EXPORTER_OTLP_ENDPOINT` (or
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full URL), the OpenTelemetry Collector's own
   receiver, when one is set. Spans wait in a bounded outbox and are sent by one background

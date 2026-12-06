@@ -419,19 +419,22 @@ class _CountedJobs:
         """Delete the Jobs `names`, each counted first when it ended unobserved (its stay timed
         out before its end was seen).
 
-        One whose end cannot be read loses its per-job secret now, so the token never waits on
-        telemetry, but the Job itself is kept. Each Job is handled on its own: no unread Job and
-        no refused delete keeps another Job's secret or delete waiting. Then the cleanup fails
-        as a delete the cluster refused does, and is retried, so no terminal Job goes uncounted."""
+        Every per-job secret goes first, before any Job is read or labelled, so no token's
+        revocation waits on telemetry. Then each Job is read and deleted on its own; one whose
+        end cannot be read is kept, and no unread Job and no refused delete keeps another
+        waiting. Then the cleanup fails as a delete the cluster refused does, and is retried,
+        so no terminal Job goes uncounted."""
         unread: set[str] = set()
         first: Exception | None = None
         for name in names:
-            # Each Job read and then acted on before the next is read: a slow or refused read
-            # of one keeps no other Job's per-job secret waiting.
+            try:
+                self._inner.delete_secret(name)
+            except Exception as error:
+                first = first or error
+        for name in names:
             try:
                 if self.settle(name) == "unread":
                     unread.add(name)
-                    self._inner.delete_secret(name)
                 else:
                     self._inner.delete(name)
             except Exception as error:

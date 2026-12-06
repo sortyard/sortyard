@@ -6,7 +6,8 @@ Endpoints:
   GET /v1/info   name, version and the services of this package.
   GET /metrics   the service's metrics in the Prometheus text format (sortyard.telemetry):
                  requests and their durations by operation, project and status. A scrape
-                 carries the bearer token SORTYARD_METRICS_TOKEN when one is set. The project
+                 carries the bearer token SORTYARD_METRICS_TOKEN; with none set, nothing is
+                 served (404), as this port is every caller's. The project
                  label is the path's, the path item's stored one or the admission body's, and
                  only one the database holds, read once the caller was let through (empty on a
                  401). Each request is also one span sent to the OTLP collector named by
@@ -456,9 +457,13 @@ class Handler(BaseHTTPRequestHandler):
                     {"status": "unavailable", "database": "unreachable"},
                 )
         elif path == "/metrics":
-            if not telemetry.authorized(
-                self.headers.get("Authorization"), self.server.metrics_token
-            ):
+            # On the API's own port, which every caller reaches: its project-labelled series
+            # are served only behind the scrape token, never to anyone when none is set.
+            token = self.server.metrics_token
+            if not token:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "metrics_need_scrape_token"})
+                return
+            if not telemetry.authorized(self.headers.get("Authorization"), token):
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                 return
             body = self.server.metrics.render().encode()
