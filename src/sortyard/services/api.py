@@ -20,8 +20,8 @@ that engine. Without both settings admission is answered 503.
 Browser sign-in (owner intent I111): ``/v1/auth``, ``/v1/auth/start``, ``/v1/auth/callback`` and
 ``/v1/auth/sign-out`` sign people in through the configured auth adapter and keep the session as a
 cookie (sortyard.api.signin, on with SORTYARD_AUTH_PUBLIC_URL). ``sortyard-api --declare-owner
-<workspace> --issuer URL --email ADDRESS`` (or ``--subject``) prints the single-use code a
-workspace's first owner claims it with.
+<workspace> --issuer URL --email ADDRESS`` (or ``--subject``) declares a workspace's first owner,
+who claims it by signing in; it prints an optional single-use claim code too.
 
 Operator credential (machines and break-glass): ``sortyard-api --issue-operator-token
 <role-binding-id>`` prints a bearer token for an admin/operator/viewer/filer RoleBinding. The
@@ -546,7 +546,8 @@ def declare_owner(
     config: Config, workspace_id: str, issuer: str, email: str, subject: str, ttl_seconds: int
 ) -> int:
     """Declare a workspace's first owner and print the single-use claim code for that human
-    (SY-DEC-028 (4).3): they sign in to the console with it ("I have an owner claim code")."""
+    (SY-DEC-028 (4).3, amended for I111): their matching sign-in claims the workspace by
+    itself; the code is optional ("I have an owner claim code")."""
     try:
         with psycopg.connect(config.conninfo()) as conn:
             claim = principals.declare_owner(
