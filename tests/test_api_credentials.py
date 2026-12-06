@@ -582,3 +582,25 @@ def test_a_shared_credential_stored_under_a_personal_shape_stays_the_workspaces(
     r = api.ws("PUT", "/credentials/byos/claude/p-89abcdef-new", "admin", token)
     assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
     assert api.ws("DELETE", "/credentials/byos/claude/signed-in-elsewhere", "admin").status == 204
+
+
+@requires_postgres
+def test_a_shared_credential_registered_to_another_workspace_is_not_removed_here(
+    api: Api,
+) -> None:
+    """A backing store reused after the credential workspace changed: a value registered as
+    another workspace's shared credential is not this workspace's to rotate or remove."""
+    slot = "byos/claude/theirs"
+    with api.db() as conn:
+        conn.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot)"
+            " VALUES (%s, %s, 'workspace', NULL, 'claude', 'subscription', 'theirs', %s)",
+            [slot, OTHER_WS, slot],
+        )
+    _store_raw(api, "byos/claude", "theirs", b"theirs")
+    token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
+    for method in ("PUT", "DELETE"):
+        r = api.ws(method, f"/credentials/{slot}", "admin", token)
+        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    assert _registered(api, slot) == [(slot, OTHER_WS, "workspace", "claude", "subscription")]

@@ -22,6 +22,9 @@ CREATE TABLE sortyard.model_credential (
     slot text NOT NULL UNIQUE,
     expires_at timestamptz,
     revoked_at timestamptz,
+    -- Registered before its value is written (a personal credential being added): its slot is
+    -- personal from then on, so no value stored there is taken for a shared one; not usable.
+    pending boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );

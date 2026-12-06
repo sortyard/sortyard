@@ -195,7 +195,7 @@ def set_credential(req: Request) -> Reply:
     _serialize(req, slot)
     existed = bool(_call(lambda: credentials.describe(slot))["set"])
     # One principal's own (SY-DEC-028 (3)): no role acts on another's personal credential here.
-    credential_precedence.check_shared_slot(req.conn, slot, stored=existed)
+    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=existed)
     # Audited first, inside the request's transaction: a failed store write rolls it back.
     store.record(
         req.conn,
@@ -236,7 +236,7 @@ def remove_credential(req: Request) -> Reply:
     _serialize(req, slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)
-    credential_precedence.check_shared_slot(req.conn, slot, stored=True)
+    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=True)
     store.record(
         req.conn,
         req.workspace_id,

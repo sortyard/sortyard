@@ -168,7 +168,7 @@ def _shared_only(req: Request, store_: CredentialStore, slot: str) -> None:
         stored = bool(store_.describe(slot).get("set"))
     except CredentialStoreError as error:
         raise ApiError(503, "Service Unavailable", str(error), "credential_store") from None
-    credential_precedence.check_shared_slot(req.conn, slot, stored=stored)
+    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=stored)
 
 
 def _typed_name(body: Doc) -> str:
@@ -289,8 +289,8 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
-    if slot in credential_precedence.personal_slots(req.conn):
-        reason = "signed in, but the credential's name is a personal credential's now"
+    if (taken := credential_precedence.foreign_slot(req.conn, req.workspace_id, slot)) is not None:
+        reason = f"signed in, but the credential is not the workspace's to write: {taken}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
         # The write names the flow, so a retry can tell that it happened.

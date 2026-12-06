@@ -504,7 +504,7 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
             if owner_role == role:
                 continue
             with refused("role" if role == "viewer" else "not_owner"):
-                cp.remove_credential(conn, actor, None, theirs.id)
+                cp.remove_credential(conn, actor, None, theirs.id, secrets=secrets)  # type: ignore[arg-type]
             with refused("role" if role == "viewer" else "not_owner"):
                 put(
                     conn,
@@ -518,12 +518,12 @@ def test_the_credential_rows_of_the_permissions_table(conn: psycopg.Connection[A
     # An acting identity narrows: without the right it may not write its principal's own.
     twin = p.create_identity(conn, roles["member"], "twin", "twin", [p.VIEW])
     with refused("narrowed"):
-        cp.remove_credential(conn, roles["member"], twin, personal["member"].id)
-    cp.remove_credential(conn, roles["member"], None, personal["member"].id)
+        cp.remove_credential(conn, roles["member"], twin, personal["member"].id, secrets=secrets)  # type: ignore[arg-type]
+    cp.remove_credential(conn, roles["member"], None, personal["member"].id, secrets=secrets)  # type: ignore[arg-type]
     # A credential of another workspace is not found from here.
     other = join(conn, "olga", "owner", OTHER_WS)
     with refused("not_found"):
-        cp.remove_credential(conn, other, None, personal["owner"].id)
+        cp.remove_credential(conn, other, None, personal["owner"].id, secrets=secrets)  # type: ignore[arg-type]
     # Each write left its paper trail; no value is in it.
     trail = conn.execute(
         "SELECT doc::text FROM sortyard.audit_log WHERE doc->'object'->>'kind' = 'model_credential'"
@@ -680,7 +680,7 @@ def test_removal_revokes_personal_credentials_and_pins_to_them_stop(
     p.add_member(conn, WS, alice.principal_id, "member", actor=SYSTEM)
     assert cp.resolve_run(conn, build.id).reason == "pin_revoked"
     # A removed credential is a missing pin; the setting unset falls back to the order.
-    cp.remove_credential(conn, owner, None, "byos/claude/team")
+    cp.remove_credential(conn, owner, None, "byos/claude/team", secrets=FakeSecrets())  # type: ignore[arg-type]
     cp.put_setting(
         conn, WS, "item", "it-3", Setting(credential_pin="byos/claude/team"), actor=SYSTEM
     )
@@ -972,3 +972,135 @@ def test_the_lane_runtime_binds_and_resolves_each_model_stage_run(
         }
     )
     assert "stage_run" not in recorded[-1]["detail"]
+
+
+# --- the fixes of the second review of this entry -----------------------------------------
+
+
+class _WatchedSecrets(FakeSecrets):
+    """A store whose write looks, from another connection (the kernel's pool, `sync_shared`),
+    at what the registry has committed for the slot written."""
+
+    def __init__(self, dsn: str, fail: bool = False) -> None:
+        super().__init__()
+        self.dsn, self.fail = dsn, fail
+        self.seen: list[tuple[Any, ...] | None] = []
+
+    def put(self, slot: str, files: dict[str, bytes], revision: str | None = None) -> Any:
+        with psycopg.connect(self.dsn) as other:
+            row = other.execute(
+                "SELECT scope, pending FROM sortyard.model_credential WHERE id = %s", [slot]
+            ).fetchone()
+        self.seen.append(None if row is None else tuple(row))
+        if self.fail:
+            raise RuntimeError("the store is down")
+        return super().put(slot, files, revision)
+
+
+@requires_postgres
+def test_a_personal_value_is_written_only_once_its_row_is_committed(
+    conn: psycopg.Connection[Any],
+) -> None:
+    alice = join(conn, "alice", "member")
+    slot = f"byos/claude/{personal_name(WS, alice.principal_id, 'mine')}"
+    broken = _WatchedSecrets(conn.info.dsn, fail=True)
+    with pytest.raises(RuntimeError):
+        put(
+            conn,
+            alice,
+            scope="personal",
+            provider="claude",
+            kind="subscription",
+            name="mine",
+            secrets=broken,
+        )
+    # Committed as personal before the write: nothing reading the store takes it for shared.
+    assert broken.seen == [("personal", True)]
+    # The failed write leaves it pending: still personal, never resolved, not in the audit.
+    pending = cp.get_credential(conn, slot)
+    assert pending is not None and pending.pending and slot in cp.personal_slots(conn)
+    got = resolve(
+        stage="build",
+        provider="claude",
+        binding=Binding(WS, alice.principal_id),
+        member=alice,
+        identity=None,
+        credentials=[pending],
+        stage_setting=pin(slot),
+    )
+    assert got.reason == "pin_missing"
+    got = resolve(
+        stage="build",
+        provider="claude",
+        binding=Binding(WS, alice.principal_id),
+        member=alice,
+        identity=None,
+        credentials=[pending],
+    )
+    assert got.reason == "no_credential"
+    trail = conn.execute(
+        "SELECT count(*) FROM sortyard.audit_log WHERE doc->'object'->>'id' = %s", [slot]
+    ).fetchone()
+    assert trail is not None and trail[0] == 0
+    # A retry writes it and makes it usable, recorded as added.
+    watched = _WatchedSecrets(conn.info.dsn)
+    made, added = put(
+        conn,
+        alice,
+        scope="personal",
+        provider="claude",
+        kind="subscription",
+        name="mine",
+        secrets=watched,
+    )
+    assert added and not made.pending and slot in watched.values
+    assert watched.seen == [("personal", True)]
+    # Rotation writes under the committed, usable row.
+    _, added = put(
+        conn,
+        alice,
+        scope="personal",
+        provider="claude",
+        kind="subscription",
+        name="mine",
+        secrets=watched,
+    )
+    assert not added and watched.seen[-1] == ("personal", False)
+    # Inside a caller's transaction it refuses: its first commit would be the caller's.
+    with conn.transaction(), pytest.raises(RuntimeError):
+        put(conn, alice, scope="personal", provider="claude", kind="key", name="mine")
+
+
+@requires_postgres
+def test_removing_a_credential_removes_its_value_or_nothing(
+    conn: psycopg.Connection[Any],
+) -> None:
+    alice = join(conn, "alice", "member")
+    secrets = FakeSecrets()
+    made, _ = put(
+        conn, alice, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+    )
+    with pytest.raises(TypeError):  # no store: no removal that would leave the value behind
+        cp.remove_credential(conn, alice, None, made.id)  # type: ignore[call-arg]
+
+    class Down(FakeSecrets):
+        def remove(self, slot: str) -> None:
+            raise RuntimeError("the store is down")
+
+    with pytest.raises(RuntimeError):
+        cp.remove_credential(conn, alice, None, made.id, secrets=Down())  # type: ignore[arg-type]
+    assert made.id in cp.personal_slots(conn)  # the row stays while the value may
+    cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
+    assert made.id not in secrets.values and cp.get_credential(conn, made.id) is None
+
+
+@requires_postgres
+def test_a_shared_slot_of_another_workspace_is_not_this_ones(
+    conn: psycopg.Connection[Any],
+) -> None:
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="team")
+    with refused("credential_slot"):
+        cp.check_shared_slot(conn, WS, theirs.id, stored=True)
+    cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True)
+    cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True)

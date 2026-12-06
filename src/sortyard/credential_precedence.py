@@ -80,6 +80,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import psycopg
+import psycopg.pq
 from psycopg.types.json import Jsonb
 
 from sortyard import principals as p
@@ -141,6 +143,8 @@ class Credential:
     name: str
     expires_at: dt.datetime | None = None
     revoked_at: dt.datetime | None = None
+    #: Registered, its value not written yet (a personal credential being added): not usable.
+    pending: bool = False
 
     def body(self) -> dict[str, Any]:
         return {
@@ -234,7 +238,7 @@ def _pin(
         return _stop(
             step, PIN_UNAUTHORIZED, f"the bound principal may not use it: {allowed.detail}"
         )
-    if stored is not None and found.id not in stored:
+    if found.pending or (stored is not None and found.id not in stored):
         return _stop(step, PIN_MISSING, f"nothing is stored for credential {pin!r}")
     if found.revoked_at is not None:
         return _stop(step, PIN_REVOKED, f"{pin!r} is revoked")
@@ -322,6 +326,7 @@ def resolve(
         return (
             c.workspace_id == binding.workspace_id
             and c.provider == provider
+            and not c.pending
             and c.revoked_at is None
             and (c.expires_at is None or c.expires_at > now)
             and (held is None or c.id in held)
@@ -340,7 +345,9 @@ def resolve(
 
 # --- credentials: set, rotate, remove -----------------------------------------------------
 
-_COLUMNS = "id, workspace_id, scope, owner_id, provider, kind, name, expires_at, revoked_at"
+_COLUMNS = (
+    "id, workspace_id, scope, owner_id, provider, kind, name, expires_at, revoked_at, pending"
+)
 
 
 def _credential(row: Any) -> Credential:
@@ -398,7 +405,6 @@ def _write_right(scope: str, owner_id: str | None, workspace_id: str) -> tuple[s
     return p.SHARED_CREDENTIAL_WRITE, Resource("model_credential", workspace_id)
 
 
-@p._atomic
 def set_credential(
     conn: Conn,
     actor: Member,
@@ -415,24 +421,103 @@ def set_credential(
 ) -> tuple[Credential, bool]:
     """Add or rotate a credential: a shared one (an owner's or admin's) or a personal one (its
     owner's: ``owner_id``, default the actor). The value, required, goes to ``secrets`` only;
-    the registry keeps its metadata, and is never left naming a slot with no value. Answers
-    the credential and whether it was added (False: rotated). A slot held by another
-    credential (another workspace's or owner's, or a shared one stored there outside the
-    registry) is refused, never written over."""
+    the registry keeps its metadata. Answers the credential and whether it was added (False:
+    rotated). A slot held by another credential (another workspace's or owner's, or a shared
+    one stored there outside the registry) is refused, never written over.
+
+    A value is written only while its registry row is committed and locked: what is personal
+    is the registry's, so a personal value the store held before its row was visible would be
+    taken for a shared one (the kernel's pool, `sync_shared`). A new personal credential is
+    therefore first committed as ``pending`` (registered, not usable), then its value written
+    and the row made usable in a second transaction; a failed write leaves it pending, its slot
+    still personal, and a retry rotates it. It runs its own transactions: never call it inside
+    one."""
+    if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        raise RuntimeError("set_credential commits as it goes: call it outside a transaction")
+    with conn.transaction():
+        actor, identity, owner, slot = _may_set(
+            conn, actor, identity, scope, provider, kind, name, files, owner_id
+        )
+        before = _slot_held(conn, actor, scope, owner, slot, secrets)
+        if before is None and scope == PERSONAL:  # committed before any value is written
+            conn.execute(
+                "INSERT INTO sortyard.model_credential (id, workspace_id, scope, owner_id,"
+                " provider, kind, name, slot, expires_at, pending)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true)",
+                [slot, actor.workspace_id, scope, owner, provider, kind, name, slot, expires_at],
+            )
+    with conn.transaction():
+        actor, identity, owner, slot = _may_set(
+            conn, actor, identity, scope, provider, kind, name, files, owner_id
+        )
+        held = _slot_held(conn, actor, scope, owner, slot, secrets)
+        if scope == PERSONAL and held is None:  # removed in between: nothing is written
+            raise store.conflict(f"{slot!r} was removed while it was written", "credential_slot")
+        row = conn.execute(
+            "INSERT INTO sortyard.model_credential"
+            " (id, workspace_id, scope, owner_id, provider, kind, name, slot, expires_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (id) DO UPDATE SET updated_at = now(), revoked_at = NULL,"
+            " expires_at = EXCLUDED.expires_at, pending = false"
+            f" RETURNING {_COLUMNS}",
+            [slot, actor.workspace_id, scope, owner, provider, kind, name, slot, expires_at],
+        ).fetchone()
+        made = _credential(row)
+        added = before is None or before.pending
+        store.record(
+            conn,
+            actor.workspace_id,
+            p._actor(actor.principal_id),
+            AUDIT_KIND,
+            slot,
+            action="create" if added else "update",
+            transition="credential.added" if added else "credential.rotated",
+            before=None if added or before is None else before.body(),
+            after=made.body(),
+        )
+        # Last, under the row's lock: a failed store write rolls this transaction back.
+        secrets.put(slot, {k: v.encode() for k, v in files.items()})
+    return made, added
+
+
+def _may_set(
+    conn: Conn,
+    actor: Member,
+    identity: ActingIdentity | None,
+    scope: str,
+    provider: str,
+    kind: str,
+    name: str,
+    files: Mapping[str, str],
+    owner_id: str | None,
+) -> tuple[Member, ActingIdentity | None, str | None, str]:
+    """`set_credential`'s checks: the right, the slot and the value's keys."""
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
     owner = (owner_id or actor.principal_id) if scope == PERSONAL else None
     right, resource = _write_right(scope, owner, actor.workspace_id)
     can(actor, identity, right, resource).require()
     slot = slot_of(scope, owner, provider, kind, name, actor.workspace_id)
-    store_kind, _, stored_name = slot.rpartition("/")
-    keys = keys_of(store_kind)
+    keys = keys_of(slot.rpartition("/")[0])
     if (
         not isinstance(files, Mapping)
         or set(files) != set(keys)
         or not all(isinstance(v, str) and v for v in files.values())
     ):
         raise store.unprocessable(f"files must carry exactly the keys {list(keys)}")
+    return actor, identity, owner, slot
+
+
+def _slot_held(
+    conn: Conn,
+    actor: Member,
+    scope: str,
+    owner: str | None,
+    slot: str,
+    secrets: CredentialStore,
+) -> Credential | None:
+    """The credential registered at ``slot``, locked; refused when it is another's, or when a
+    personal slot nothing is registered at holds a value stored outside the registry."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential:{slot}"])
     before = get_credential(conn, slot, lock=True)
     if before is not None and (before.workspace_id, before.scope, before.owner_id) != (
@@ -441,34 +526,11 @@ def set_credential(
         owner,
     ):
         raise store.conflict(f"{slot!r} is another credential's slot", "credential_slot")
+    store_kind, _, stored_name = slot.rpartition("/")
     if before is None and scope == PERSONAL and _set_in(secrets, store_kind, stored_name):
         # Stored outside the registry: a shared credential under a name of this shape.
         raise store.conflict(f"{slot!r} holds another credential", "credential_slot")
-    row = conn.execute(
-        "INSERT INTO sortyard.model_credential"
-        " (id, workspace_id, scope, owner_id, provider, kind, name, slot, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
-        " ON CONFLICT (id) DO UPDATE SET updated_at = now(), revoked_at = NULL,"
-        " expires_at = EXCLUDED.expires_at"
-        f" RETURNING {_COLUMNS}",
-        [slot, actor.workspace_id, scope, owner, provider, kind, name, slot, expires_at],
-    ).fetchone()
-    made = _credential(row)
-    added = before is None
-    store.record(
-        conn,
-        actor.workspace_id,
-        p._actor(actor.principal_id),
-        AUDIT_KIND,
-        slot,
-        action="create" if added else "update",
-        transition="credential.added" if added else "credential.rotated",
-        before=None if before is None else before.body(),
-        after=made.body(),
-    )
-    # Last, inside the transaction: a failed store write rolls the registry and audit back.
-    secrets.put(slot, {k: v.encode() for k, v in files.items()})
-    return made, added
+    return before
 
 
 def _set_in(secrets: CredentialStore, store_kind: str, name: str) -> bool:
@@ -482,10 +544,13 @@ def remove_credential(
     identity: ActingIdentity | None,
     credential_id: str,
     *,
-    secrets: CredentialStore | None = None,
+    secrets: CredentialStore,
 ) -> Credential:
     """Remove a credential: a shared one is an owner's or admin's to remove, a personal one its
-    owner's alone. A pin naming it is `pin_missing` from then on."""
+    owner's alone. A pin naming it is `pin_missing` from then on. Its value is removed from
+    ``secrets`` (required) before the registry row goes: a personal value left in the store
+    without its row would be taken for a shared credential (the kernel's pool, `sync_shared`).
+    A failed removal rolls the row back; a failed commit leaves a row with no value, unusable."""
     actor = p._current(conn, actor)
     identity = p._stored_identity(conn, actor, identity)
     found = get_credential(conn, credential_id, lock=True)
@@ -505,8 +570,8 @@ def remove_credential(
         before=found.body(),
         after=None,
     )
-    if secrets is not None:
-        secrets.remove(credential_id)
+    # Last, inside the transaction: the row (locked) is gone only once the value is.
+    secrets.remove(credential_id)
     return found
 
 
@@ -533,15 +598,31 @@ def personal_slots(conn: Conn) -> frozenset[str]:
     return frozenset(r[0] for r in rows)
 
 
-def check_shared_slot(conn: Conn, slot: str, *, stored: bool) -> None:
+def foreign_slot(conn: Conn, workspace_id: str, slot: str) -> str | None:
+    """Why ``slot`` is not ``workspace_id``'s to write or remove as a shared credential: it is
+    registered as a personal credential, or as another workspace's (a backing store reused
+    after the credential workspace changed); None when it is not."""
+    row = conn.execute(
+        "SELECT scope, workspace_id FROM sortyard.model_credential WHERE id = %s", [slot]
+    ).fetchone()
+    if row is None:
+        return None
+    if row[0] == PERSONAL:
+        return f"{slot!r} is a personal credential, not one of the workspace's"
+    if row[1] != workspace_id:
+        return f"{slot!r} is another workspace's credential"
+    return None
+
+
+def check_shared_slot(conn: Conn, workspace_id: str, slot: str, *, stored: bool) -> None:
     """Refuse a workspace operation (the credential API, a subscription sign-in) on ``slot``
-    when it is a personal credential's, or, for a credential not ``stored`` yet, when its name
-    has the shape reserved for personal ones. A shared credential stored under such a name
-    before the reservation stays the workspace's to rotate and remove."""
-    if slot in personal_slots(conn):
-        raise store.unprocessable(
-            f"{slot!r} is a personal credential, not one of the workspace's", "credential_slot"
-        )
+    when the registry holds it as a personal credential or as another workspace's, or, for a
+    credential not ``stored`` yet, when its name has the shape reserved for personal ones. A
+    shared credential stored under such a name before the reservation stays the workspace's
+    to rotate and remove."""
+    why = foreign_slot(conn, workspace_id, slot)
+    if why is not None:
+        raise store.unprocessable(why, "credential_slot")
     if not stored and is_reserved(slot.rpartition("/")[2]):
         raise store.unprocessable(
             f"{slot.rpartition('/')[2]!r} is a reserved (personal) credential name",
