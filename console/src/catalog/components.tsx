@@ -60,7 +60,8 @@ const BoardItem = z
     age_seconds: z.union([z.number().int().min(0), path]).nullable().optional(),
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
-    ended_blockers: z.union([z.record(z.string(), Text), path]).nullable().optional(),
+    // A map never keyed `@path` (the schema's propertyNames): such an object is the binding.
+    ended_blockers: z.union([path, z.record(z.string().refine((k) => k !== "@path"), Text)]).nullable().optional(),
   })
   .passthrough();
 

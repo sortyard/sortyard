@@ -96,6 +96,20 @@ def test_the_board_is_a_valid_builtin_view_at_its_route() -> None:
         assert "viewer" in permissions.OPERATIONS[name].roles
 
 
+def test_a_board_item_s_ended_blockers_may_be_a_binding_or_a_map() -> None:
+    # {"@path": ...} is the PathBinding only, never also a one-entry map (oneOf, exactly one).
+    for ended in ({"@path": "/queue/ended_blockers"}, {"b-1": "withdrawn"}, None):
+        spec = json.loads(json.dumps(board()["spec"]))
+        (queue,) = (
+            c
+            for m in spec["a2ui"]
+            for c in m.get("updateComponents", {}).get("components", [])
+            if c["component"] == "Board"
+        )
+        queue["items"] = [{"id": "i-1", "title": "t", "state": "queued", "ended_blockers": ended}]
+        assert views.errors(spec) == [], ended
+
+
 @requires_postgres
 def test_every_binding_resolves_against_the_api_for_a_viewer(api: Api) -> None:
     model: dict[str, Any] = {}

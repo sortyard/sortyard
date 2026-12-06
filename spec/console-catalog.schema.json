@@ -674,6 +674,12 @@
           "oneOf": [
             {
               "type": "object",
+              "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
+              "propertyNames": {
+                "not": {
+                  "const": "@path"
+                }
+              },
               "additionalProperties": {
                 "$ref": "#/$defs/TextValue"
               }
