@@ -50,7 +50,7 @@ from typing import Any
 from sortyard.kernel.item import Owner, Payload, Record
 from sortyard.kernel.observer import Look
 from sortyard.kernel.store import Conn
-from sortyard.lane.jobs import RUNNING, JobStatus, job_phase
+from sortyard.lane.jobs import RUNNING, JobsError, JobStatus, job_phase
 from sortyard.lane.jobs import Jobs as JobsPort
 from sortyard.lane.runtime import Runtime
 from sortyard.lane.worker import item_label
@@ -403,21 +403,24 @@ class _CountedJobs:
             return "unread"
 
     def _read_before_delete(self, names: list[str]) -> None:
-        """A Job that ended unobserved (its stay timed out first) is counted before it goes."""
-        for name in names:
-            self.settle(name)
+        """A Job that ended unobserved (its stay timed out first) is counted before it goes.
+
+        One whose end cannot be read is not deleted: the cleanup fails as a delete the cluster
+        refused does, and is retried, so no terminal Job goes uncounted."""
+        unread = [name for name in names if self.settle(name) == "unread"]
+        if unread:
+            raise JobsError(f"cannot read {', '.join(unread)} before deleting it")
 
     def delete(self, name: str) -> None:
         self._read_before_delete([name])
         self._inner.delete(name)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
-        try:
-            names = self._inner.earlier(item, dispatch)
-        except Exception:
-            names = []
+        # The Jobs deleted are exactly the Jobs read: listed once, each read, then each deleted.
+        names = self._inner.earlier(item, dispatch)
         self._read_before_delete(names)
-        self._inner.delete_earlier(item, dispatch)
+        for name in names:
+            self._inner.delete(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

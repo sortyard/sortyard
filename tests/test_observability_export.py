@@ -262,6 +262,14 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
             foreign = auth.issue_operator_token(conn, "rb-theirs").token
         denied = api.call("GET", f"/v1/workspaces/{WS}/items/{ITEM}", token=foreign)
         assert denied.status == 403
+        # So is a token of this workspace confined to another project, refused by the handler.
+        confined = role_binding("rb-confined", "operator", "op-confined", "viewer")
+        confined["scope"] = {"kind": "project", "ref": "proj-b"}
+        with api.db() as conn:
+            conn.execute("INSERT INTO sortyard.role_binding (doc) VALUES (%s)", [Jsonb(confined)])
+            scoped = auth.issue_operator_token(conn, "rb-confined").token
+        out_of_scope = api.call("GET", f"/v1/workspaces/{WS}/items/{ITEM}", token=scoped)
+        assert out_of_scope.status == 403
         request = urllib.request.Request(
             api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
             headers={"Authorization": f"Bearer {api.tokens['viewer']}", "traceparent": caller},
@@ -280,7 +288,7 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert 'operation="getItem",project="proj-b"' not in text
         assert 'operation="listItemProjects",project="",status="200"} 1' in text
         assert 'project="proj-b"' not in text
-        assert 'operation="getItem",project="",status="403"} 1' in text
+        assert 'operation="getItem",project="",status="403"} 2' in text
         assert 'project="proj-a",status="403"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
 
@@ -288,15 +296,17 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         (tracer,) = [t for t in made if t.service == "sortyard-api"]
         spans = tracer.spans()
         assert sum(1 for s in spans if s["name"] == "getProjectQueue") == 9
-        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 4
+        assert sum(1 for s in spans if s["name"] in ("getItem", "admitItem")) == 5
         proj_b = {"key": "sortyard.project", "value": {"stringValue": "proj-b"}}
         assert all(proj_b not in s["attributes"] for s in spans)
-        (refusal,) = [
+        refusals = [
             s
             for s in spans
             if {"key": "http.response.status_code", "value": {"intValue": "403"}} in s["attributes"]
         ]
-        assert all(a["key"] != "sortyard.project" for a in refusal["attributes"])
+        assert len(refusals) == 2
+        for refusal in refusals:
+            assert all(a["key"] != "sortyard.project" for a in refusal["attributes"])
         (joined,) = [s for s in spans if s.get("parentSpanId") == "2" * 16]
         assert joined["traceId"] == "1" * 32 and joined["name"] == "getProjectQueue"
         assert joined["kind"] == 2
@@ -362,9 +372,12 @@ class FakeJobs:
         mine = [n for n in self.jobs if n.startswith(f"sy-{item}-")]
         return [n for n in mine if int(n.split("-")[2]) < dispatch]
 
+    def delete(self, name: str) -> None:
+        self.jobs.pop(name, None)
+
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for name in self.earlier(item, dispatch):
-            del self.jobs[name]
+            self.delete(name)
 
 
 def _transition(sequence: int, at: datetime, **more: Any) -> dict[str, Any]:
@@ -515,6 +528,45 @@ def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is
     counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
     telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)(stay)
+    assert not jobs.jobs
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+
+    class ReadsAway(FakeJobs):
+        """The cluster lists the item's Jobs but answers no read of one."""
+
+        away = True
+
+        def status(self, name: str) -> JobStatus | None:
+            if self.away:
+                raise JobsError("GET pods answered 503")
+            return super().status(name)
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            raise JobsError("GET job answered 503")
+
+    jobs = ReadsAway()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
+    owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
+    with pytest.raises(JobsError):
+        owner(stay)  # the timed-out stay's cleanup is retried, its Job kept
+    assert list(jobs.jobs) == [name]
+    jobs.away = False
+    owner(stay)  # the retry reads it, then deletes it
     assert not jobs.jobs
     assert (
         telemetry.job_outcomes.value(
