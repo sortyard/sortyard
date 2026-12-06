@@ -1303,10 +1303,15 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
 
 
 def _verdict(
-    answer: str, head: str, recorded: Sequence[str] | None = None, redacted: bool = False
+    answer: str,
+    head: str,
+    recorded: Sequence[str] | None = None,
+    redacted: bool = False,
+    blocking: Sequence[str] = BLOCKING,
 ) -> dict[str, Any]:
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
-    keys of the recorded findings (a verify round's brief names them) it is a verify result.
+    keys of the recorded findings (a verify round's brief names them) it is a verify result,
+    packed by the kinds that block the item's review (`blocking`: its table's, from level 9).
     It carries `REDACTED` only when `redacted`: the answer had the secrets the launcher named
     removed from it (a launcher from before redaction names none). Otherwise an approve carries
     its outcome alone, and findings are reported `_withheld`: what they say could show a secret,
@@ -1319,7 +1324,7 @@ def _verdict(
     if not isinstance(verdict, Mapping):
         raise WorkerError("the review answer does not end with a JSON object")
     if recorded is not None:
-        return _verified(verdict, head, recorded, redacted)
+        return _verified(verdict, head, recorded, redacted, blocking)
     findings = verdict.get("findings")
     if verdict.get("verdict") == "approve" and not findings:
         _evidenced(verdict, APPROVAL_EVIDENCE)
@@ -1445,7 +1450,7 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
             raise WorkerError(f"the review approves with an empty {part}: not an approval")
 
 
-def _finding(finding: Any, limit: int) -> dict[str, str]:
+def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
     `limit` characters, and its kind when it says one the protocol has: one that blocks a verify
     round, or `other` (an ordinary finding the reviewer marked so, which the verdict keeps)."""
@@ -1455,7 +1460,8 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": _no_surrogates(masked(text).strip()[:limit])}
-    if isinstance(finding, Mapping) and finding.get("kind") in KINDS:
+    kind = finding.get("kind") if isinstance(finding, Mapping) else None
+    if kind in KINDS or kind in blocking:
         kept["kind"] = finding["kind"]
     return kept
 
@@ -1467,7 +1473,9 @@ WITHHELD_TEXT = (
 )
 
 
-def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str]]:
+def _withheld(
+    found: list[dict[str, str]], redacted: bool, blocking_kinds: Sequence[str] = BLOCKING
+) -> list[dict[str, str]]:
     """`found` as the result carries it. When the answer was not marked `redacted` (a launcher
     from before redaction named no secret, or a named file was not read) each key and text is
     what the answer said and could show a secret, and the result is printed and written to the
@@ -1479,7 +1487,7 @@ def _withheld(found: list[dict[str, str]], redacted: bool) -> list[dict[str, str
     still findings: they are not lost to a failed Job."""
     if redacted:
         return found
-    blocking = [f for f in found if f.get("kind") in BLOCKING]
+    blocking = [f for f in found if f.get("kind") in blocking_kinds]
     ordinary = len(found) - len(blocking)
     # One per blocking kind: a table's rules may block on one kind and not another (version 9's
     # review.blocking), so no blocking finding is counted under another's kind.
@@ -1545,7 +1553,11 @@ def _clip(text: str, share: int) -> str:
 
 
 def _verified(
-    verdict: Mapping[str, Any], head: str, recorded: Sequence[str], redacted: bool = False
+    verdict: Mapping[str, Any],
+    head: str,
+    recorded: Sequence[str],
+    redacted: bool = False,
+    blocking_kinds: Sequence[str] = BLOCKING,
 ) -> dict[str, Any]:
     """A verify round's result (SY-DEC-024), which fits the termination message by
     construction: `fixed`, one byte per recorded finding in the brief's order ("1": fixed; past
@@ -1563,21 +1575,29 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    said = [_finding(f, TEXT_LIMIT) for f in new]
-    hidden = 0 if redacted else sum(f.get("kind") in BLOCKING for f in said)  # withheld
-    found = sorted(_withheld(said, redacted), key=lambda f: f.get("kind") not in BLOCKING)
+    said = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
+    hidden = 0 if redacted else sum(f.get("kind") in blocking_kinds for f in said)  # withheld
+    found = sorted(
+        _withheld(said, redacted, blocking_kinds),
+        key=lambda f: f.get("kind") not in blocking_kinds,
+    )
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     slots = (RESULT_BUDGET - VERIFY_FRAME - len(bits)) // NEW_SHARE
-    blocking = sum(finding.get("kind") in BLOCKING for finding in found)
+    blocking = sum(finding.get("kind") in blocking_kinds for finding in found)
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": found[:slots]}
     if blocking > slots:
         result["dropped"] = blocking - slots + 1
-        more = f"{result['dropped']} more security or data-loss findings did not fit"
-        result["new"][-1] = {"key": "more-blocking-findings", "text": more, "kind": "security"}
+        named = " or ".join(blocking_kinds)  # the item's own blocking kinds, not always security
+        more = f"{result['dropped']} more {named} findings did not fit"
+        result["new"][-1] = {
+            "key": "more-blocking-findings",
+            "text": more,
+            "kind": blocking_kinds[0],
+        }
     if hidden:  # withheld blocking findings are not the record: the next review is a full one
         result["dropped"] = max(result.get("dropped", 0), hidden)
-    ordinary = sum(finding.get("kind") not in BLOCKING for finding in result["new"])
+    ordinary = sum(finding.get("kind") not in blocking_kinds for finding in result["new"])
     result["noticed_dropped"] = len(found) - blocking - ordinary
     every = len(bits) == len(recorded) and "0" not in bits
     outcome = {"outcome": "approved" if every and not blocking else "findings", **result}
@@ -2670,7 +2690,9 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         if tip != [before]:  # the verdict would be for a commit no longer the head: none
             return {"outcome": "moved", "head": before}
     if mode == "review":
-        return _verdict(answer, before, brief.get("recorded"), redacted)
+        kinds = brief.get("blocking")
+        blocking = tuple(map(str, kinds)) if isinstance(kinds, list) else BLOCKING
+        return _verdict(answer, before, brief.get("recorded"), redacted, blocking)
     if not stopped and mode == "fix" and "history" in brief and (reason := _stuck(answer)):
         # It ends the loop: nothing is pushed. Only a brief carrying the rounds is a fix of
         # the current table (SY-DEC-034): an older brief has no stuck outcome to give, and

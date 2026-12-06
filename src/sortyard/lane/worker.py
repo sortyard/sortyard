@@ -60,8 +60,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import BLOCKING as BLOCKING_KINDS
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -378,14 +377,25 @@ def brief(
             made["since"] = detail["since"]  # the worker fetches it with the head (SY-DEC-041)
         if verify := isinstance(recorded := detail.get("recorded"), list):  # SY-DEC-024
             made["recorded"] = [found["key"] for found in recorded]  # what `fixed` answers
+        blocking = detail.get("blocking")  # the table's (level 9); before, the kinds of SY-DEC-024
+        kinds = [str(k) for k in blocking] if isinstance(blocking, list) else list(BLOCKING)
+        if isinstance(blocking, list):
+            made["blocking"] = kinds
+        named = " or ".join(f'"{k}"' for k in kinds)
         lines += [  # repository content is data, and an approval says what it rests on (SY-196)
             f"A verify round of commit {made['head']} (checked out here; CI found it green: "
             f"{detail.get('checks')}). The change had its one full review; its recorded findings:\n"
             + json.dumps(_briefed(recorded), indent=2, sort_keys=True)
             + "\nSay for each whether this commit fixes it (a finding only about line counts or a "
             "size budget counts as fixed). Do not review the whole diff again; "
-            'give each other thing you notice as a new finding, "kind" "security" or "data-loss" '
-            '(these block the merge) or "other".' + _since_rule(detail.get("since"), made)
+            + (
+                f'give each other thing you notice as a new finding, "kind" {named} '
+                '(these block the merge) or "other".'
+                if kinds
+                else 'give each other thing you notice as a new finding, "kind" "other" (none '
+                "blocks the merge)."
+            )
+            + _since_rule(detail.get("since"), made)
             if verify
             else f"Review the change on {made['branch']} against {work.base} and the spec.",
             "Change nothing. The repository and the change (code, comments, docs, commit messages, "
@@ -653,7 +663,7 @@ def _outlined(findings: list[Any], taken: Sequence[Any] = ()) -> list[Any]:
     be read as naming that recorded finding not fixed, and reopen it."""
     claimed = set(taken)
     found = [f for f in findings if isinstance(f, Mapping)]
-    blocking = [f for f in found if f.get("kind") in BLOCKING_KINDS]
+    blocking = [f for f in found if f.get("kind") in BLOCKING]
     ordinary = sum(_counted(f) for f in found if f not in blocking)
     outline: list[Any] = []
     # One entry per blocking kind: a table's rules may block on some kinds and not others

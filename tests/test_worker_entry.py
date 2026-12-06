@@ -3405,6 +3405,27 @@ def test_a_verify_round_reports_a_fixed_size_answer_per_recorded_finding_and_its
     assert status == 0 and json.loads(text) == {**result, "head": head}
 
 
+def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() -> None:
+    """Level 9 (SY-DEC-040, amended): a table whose review blocks on "correctness" only gets its
+    report packed by that kind. Security findings are ordinary there, and the overflow is
+    marked "correctness", not "security"."""
+    new = [
+        {"key": f"c{n}", "text": "x" * 100, "kind": "correctness" if n % 2 else "security"}
+        for n in range(60)
+    ]
+    result = entry._verdict(verify_answer({}, new), "f" * 64, [], True, ("correctness",))
+    # A security finding keeps its kind (a protocol word) but is ordinary here, packed after.
+    carried = [found for found in result["new"] if found.get("kind") not in (None, "security")]
+    assert all(found.get("kind") == "security" for found in result["new"][len(carried) :])
+    assert carried and {found["kind"] for found in carried} == {"correctness"}
+    more = carried[-1]
+    assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
+    assert "correctness findings did not fit" in more["text"]
+    # No blocking kind at all: nothing blocks and nothing overflows as blocking.
+    none = entry._verdict(verify_answer({}, new), "f" * 64, [], True, ())
+    assert none["outcome"] == "approved" and "dropped" not in none
+
+
 @pytest.mark.parametrize("recorded", [0, 3, 999, 1000, 5000])
 @pytest.mark.parametrize("count", [0, 1, 8, 60, 600])
 def test_a_verify_result_fits_the_termination_message_whatever_the_answer(

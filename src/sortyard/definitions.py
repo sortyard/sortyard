@@ -36,22 +36,40 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import policy, states
+from sortyard.kernel import item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 KINDS = (STATE_TABLE, DECISION_POLICY)
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
-#: The rules levels a table may be adopted at. The workflow reads level 9 too (every path rule a
-#: table key), but this release neither ships nor stores it: the release before it reads only
-#: level 8, and a stored or pinned level 9 table would stop admission and replay there after a
-#: rollback. The release after this one, once this one is the rollback floor, ships level 9 and
-#: adds it here (SY-DEC-040, amended).
-LEVELS = (8,)
-#: The rules levels a stored table is admitted from: every level the workflow reads, so that this
-#: release admits from what the next one stores if it is rolled back to.
+#: The rules levels a stored table is admitted from: every level the workflow reads.
 READ = (8, states.RULES_IN_TABLE)
+#: The deployment setting that names the highest rules level the registry adopts (chart value
+#: `definitions.adoptLevel`). A new level is read by one release and adopted once that release
+#: is the rollback floor: then this setting moves, not the code (SY-DEC-040, amended). Unset,
+#: every level this release reads is adopted.
+ADOPT_LEVEL_ENV = "SORTYARD_ADOPT_LEVEL"
+
+
+def item_kinds() -> tuple[str, ...]:
+    """The finding kinds a table's review may block on (SY-DEC-024's, which every worker
+    image carries on a finding)."""
+    return item.BLOCKING
+
+
+def adoptable() -> tuple[int, ...]:
+    """The rules levels a table may be adopted at under this deployment's setting."""
+    raw = os.environ.get(ADOPT_LEVEL_ENV, "").strip()
+    if not raw:
+        return READ
+    try:
+        top = int(raw)
+    except ValueError:  # a setting that is no level adopts nothing, and each refusal names it
+        return ()
+    return tuple(level for level in READ if level <= top)
+
+
 #: What the first slice's definitions are of: the delivery item (spec/workflow.schema.json).
 NAME = "item"
 #: The ledger and audit object kind of an adoption.
@@ -125,10 +143,12 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         record = states.to_record(states.load(text))
     image = _image_table()
     level = raw.get("version")
-    if level == states.RULES_IN_TABLE and level not in levels:
+    if level in READ and level not in levels:
         errors.append(
-            f"version: rules level {level} is read by this release but not yet adopted; it can be "
-            "stored once no release that reads only level 8 can be rolled back to"
+            f"version: rules level {level} is read by this release but not adopted under the "
+            f"setting {ADOPT_LEVEL_ENV} (chart definitions.adoptLevel), which adopts up to level "
+            f"{max(levels, default=0)}; it is raised once no release that cannot read level "
+            f"{level} can be rolled back to"
         )
     elif level not in levels:
         errors.append(
@@ -137,6 +157,18 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
         )
     body = raw.get("states")
     body = body if isinstance(body, Mapping) else {}
+    # Which finding kinds block is the project's, among those every worker image carries: an
+    # image before level 9 keeps only these kinds on a finding, so another kind would reach the
+    # workflow without its kind and pass (a later level adds kinds with the image that carries
+    # them, SY-DEC-040).
+    for name, state in body.items():
+        review = state.get("review") if isinstance(state, Mapping) else None
+        kinds = review.get("blocking") if isinstance(review, Mapping) else None
+        if isinstance(kinds, list) and (odd := [k for k in kinds if k not in item_kinds()]):
+            errors.append(
+                f"state {name!r}: review.blocking names {odd}; a finding kind that blocks is one "
+                f"of {list(item_kinds())}"
+            )
     # The slice limit (SY-DEC-040, section 5 and the I117 amendment): a table cannot drop or
     # re-own checking, reviewing or fixing, at any level. Level 8 also keys its rules on them.
     guarded = GUARDED
@@ -221,11 +253,12 @@ def _table_errors(text: str, levels: tuple[int, ...]) -> tuple[list[str], dict[s
 
 
 def check(
-    kind: str, text: str, levels: tuple[int, ...] = LEVELS
+    kind: str, text: str, levels: tuple[int, ...] | None = None
 ) -> tuple[list[str], dict[str, Any] | None]:
     """Every broken rule of `text` as a definition of `kind`, and its checked record when it
     breaks none. `levels` are the state-table rules levels accepted: those a table may be adopted
-    at, or, for a stored table checked again at admission, `READ`."""
+    at (`adoptable()`, the default), or, for a stored table checked again at admission, `READ`."""
+    levels = adoptable() if levels is None else levels
     if kind not in KINDS:
         raise ValueError(f"kind is one of {list(KINDS)}")
     if not isinstance(text, str) or not text.strip():
