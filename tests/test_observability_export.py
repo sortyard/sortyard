@@ -1327,3 +1327,25 @@ def test_a_secret_a_launch_retry_recreates_while_its_job_stands_goes_after_the_j
         assert calls.index(("job", name)) < calls.index(
             ("secret", name), calls.index(("secret", name)) + 1
         )
+
+
+def test_a_secret_put_back_goes_even_when_its_jobs_configmap_delete_fails() -> None:
+    """The Job goes and then its ConfigMap, which fails: the cleanup fails (and is retried), but
+    the Secret a launch's retry put back while the Job stood is still looked for and deleted."""
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+
+    class ConfigMapRefused(FakeJobs):
+        def delete_job(self, name: str) -> None:
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            super().delete_job(name)  # the Job is gone
+            raise JobsError("DELETE configmaps answered 500")
+
+    jobs = ConfigMapRefused()
+    jobs.jobs[name] = JobStatus(SUCCEEDED)
+    jobs.secrets.add(name)
+    with pytest.raises(JobsError, match="configmaps"):
+        telemetry.jobs(jobs).delete_earlier(label, 5)  # type: ignore[arg-type]
+    assert not jobs.jobs and not jobs.secrets
+    assert jobs.secrets_deleted == [name, name]

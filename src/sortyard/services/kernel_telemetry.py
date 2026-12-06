@@ -559,7 +559,8 @@ class _CountedJobs:
         its Job goes; when that fails too, the Job stays (as `KubeJobs.delete` keeps it), so the
         cleanup's retry, which lists Jobs, finds it and its secret again. A launch's retry recreates
         the secret only while its Job stands (it puts back what a running Job lacks), so once the
-        Jobs are gone each of their secrets is deleted once more: each is read (its metadata only)
+        Jobs' deletes are done (failed ones too: the Job may be gone though its ConfigMap stayed)
+        each of their secrets is deleted once more: each is read (its metadata only)
         and deleted only when it is there again, so no Secret is deleted twice, and one recreated
         while its Job stood, up to the moment it went, goes then. That read comes after every Job's
         delete, so no secret call (no read at all) holds any Job's delete. Then the Jobs are read by
@@ -648,9 +649,11 @@ class _CountedJobs:
                         continue
                 try:
                     self._inner.delete_job(name)
-                    gone.append(name)
                 except Exception as error:
                     first = first or error
+                # Its secret is looked for again even when the delete failed: the Job may be gone
+                # (its ConfigMap, deleted after it, failed), and a secret put back must go too.
+                gone.append(name)
         with back:
             cut = True
         for name in gone if secrets else ():
