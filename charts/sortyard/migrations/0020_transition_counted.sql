@@ -27,6 +27,15 @@ CREATE TABLE sortyard.job_counted (
     workspace_id text NOT NULL,
     job_name text NOT NULL,
     counted_at timestamptz NOT NULL DEFAULT now(),
+    -- A Job a cleanup lists ended is written here owed (counted false) before it is deleted,
+    -- with what its count needs (its item, the state of the stay, how it ended): a kernel that
+    -- stops before counting it leaves it owed, and the next kernel's sweep counts it.
+    item_id text,
+    stay_state text,
+    phase text,
+    reason text,
+    counted boolean NOT NULL DEFAULT true,
     PRIMARY KEY (workspace_id, job_name)
 );
 CREATE INDEX job_counted_at ON sortyard.job_counted (counted_at);
+CREATE INDEX job_counted_owed ON sortyard.job_counted (counted_at) WHERE NOT counted;

@@ -488,6 +488,8 @@ class FakeLedger:
         self.counted: dict[str, int] = {}
         # sortyard.job_counted: the Jobs claimed as counted ended.
         self.jobs_counted: set[tuple[str, str]] = set()
+        # Its rows owed (counted false): a cleanup's Jobs listed ended, not yet counted.
+        self.jobs_owed: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._claiming = threading.Lock()
 
     def __call__(self) -> FakeLedger:
@@ -516,11 +518,20 @@ class FakeLedger:
                 if sequence > self.counted.get(item, 0)
             ]
             return _Row(None, pending[: params[0]])
-        elif "job_counted" in sql:
+        elif "job_counted" in sql and "counted)" in sql:  # a cleanup's Job, owed
             with self._claiming:
-                if tuple(params) not in self.jobs_counted:
-                    self.jobs_counted.add(tuple(params))
-                    row = (params[1],)
+                if tuple(params[:2]) not in self.jobs_counted:
+                    self.jobs_owed.setdefault(tuple(params[:2]), tuple(params))
+        elif "job_counted WHERE NOT counted" in sql:  # the Jobs owed
+            with self._claiming:
+                return _Row(None, list(self.jobs_owed.values())[: params[0]])
+        elif "job_counted" in sql:
+            key = tuple(params[2:])
+            with self._claiming:
+                if key not in self.jobs_counted:
+                    self.jobs_counted.add(key)
+                    self.jobs_owed.pop(key, None)
+                    row = (key[1],)
         elif "transition_counted" in sql:
             _, item, sequence = params
             with self._claiming:
@@ -1302,7 +1313,7 @@ def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> 
 
     class Stalled(FakeLedger):
         def execute(self, sql: str, params: Any = ()) -> _Row:
-            if "transition_counted" not in sql and "r.sequence - 1" not in sql:
+            if not any(k in sql for k in ("transition_counted", "r.sequence - 1", "counted)")):
                 reading.set()  # a label read
                 release.wait(5)
             return super().execute(sql, params)
@@ -1723,3 +1734,49 @@ def test_a_transition_whose_count_failed_is_counted_by_a_restarted_kernel() -> N
     restarted.retry_owed()  # what its sweep timer does
     assert ledger.counted == {"ITEM-9": 6}
     assert restarted.transitions.value(project="proj-a", lane="walwarden") == 2
+
+
+def test_a_job_a_cleanup_deletes_is_owed_so_a_kernel_stopped_first_loses_no_count() -> None:
+    """The cleanup lists a Job failed and deletes it; the kernel stops before its labelling
+    thread counts it. Its outcome was written owed before the Job's delete: the next kernel's
+    sweep counts it, with its labels and reason, once."""
+    ledger = FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    stopped = KernelTelemetry()
+    stopped._later = lambda work: None  # type: ignore[method-assign]  # stops before labelling
+    jobs = FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    counted = stopped.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    stopped._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert not jobs.jobs and name in jobs.secrets_deleted
+    assert stopped.job_outcomes.value(outcome="failed") == 0
+
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    restarted.recount_jobs(connect)
+    assert (
+        restarted.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
+        )
+        == 1
+    )
+    assert not ledger.jobs_owed
+
+
+def test_a_job_a_cleanup_owes_and_counts_is_not_counted_again_by_the_sweep() -> None:
+    ledger = FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    telemetry.recount_jobs(connect)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+    assert not ledger.jobs_owed
