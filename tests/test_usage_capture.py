@@ -3361,3 +3361,70 @@ def test_claude_an_undated_init_alias_of_two_dated_models_is_the_one_usage_count
     output = json.dumps(init) + "\n" + json.dumps(result)
     with pytest.raises(UsageUnreadable):
         ClaudeCodeParser().parse("claude", output, 0)
+
+
+def test_a_resumed_claude_result_with_a_blank_uuid_gives_no_verdict() -> None:
+    """A resumed session's result whose `uuid` is empty or blank names no result of its own:
+    nothing tells it from a replay, so it gives no verdict."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    init = {"type": "system", "subtype": "init", "model": "m", "session_id": "s1"}
+    first = {**RESULT, "session_id": "s1", "uuid": "a", "result": '{"verdict":"findings"}'}
+    for blank in ("", "   "):
+        again = [init, first, init, {**first, "uuid": blank, "result": approve}]
+        assert worker._answered("\n".join(json.dumps(event) for event in again)) == ""
+        unnamed = [
+            init,
+            {**first, "uuid": blank},
+            init,
+            {**first, "uuid": blank, "result": approve},
+        ]
+        assert worker._answered("\n".join(json.dumps(event) for event in unnamed)) == ""
+
+
+def test_an_earlier_shape_completion_after_shutdown_is_no_verdict() -> None:
+    """Submission 0 started, the session shut down, then a completion for id 0: it is no
+    answer of the started task, so its approval is no verdict and its stuck line no answer."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    started = {"id": "0", "msg": {"type": "task_started"}}
+    shutdown = {"id": "", "msg": {"type": "shutdown_complete"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    crossed = _legacy([started, shutdown, done])
+    assert worker._answered(crossed) == ""
+    assert worker._legacy_unfinished(crossed)
+    assert worker._answered(_legacy([started, done, shutdown])) == approve
+
+
+def test_claude_a_dated_model_lacking_a_count_usage_gives_is_the_init_alias() -> None:
+    """Two dated models share the init event's alias; the one whose output count is
+    `usage`'s lacks an input count, which `usage` gives: it is the init model, not refused."""
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    result = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "usage": {"input_tokens": 5, "output_tokens": 70},
+        "modelUsage": {
+            "claude-sonnet-4-5-20250929": {"outputTokens": 70},
+            "claude-sonnet-4-5-20251120": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+
+
+def test_a_multi_model_record_dates_its_price_by_the_main_models_entry() -> None:
+    """Models priced by entries of different dates: `price_as_of` is the main model's entry's,
+    never a side model's, and each model's entry date is kept."""
+    entry = (
+        '[[price]]\nprovider = "anthropic"\nmodel = "{model}"\ninput = 1\noutput = 0\n'
+        'cache_read = 0\ncache_write = 0\ncurrency = "USD"\nas_of = "{date}"\nsource = "s"\n'
+    )
+    table = parse_table(
+        'version = "v"\n'
+        + entry.format(model="side", date="2026-01-01")
+        + entry.format(model="main", date="2026-12-01")
+    )
+    shares = (ModelTokens("side", 1, 0, 0, 0), ModelTokens("main", 2, 0, 0, 0))
+    usage = record(parsed(model="main", input_tokens=3, by_model=shares), table)
+    assert usage["price_as_of"] == "2026-12-01"
+    assert usage["price_as_of_by_model"] == {"side": "2026-01-01", "main": "2026-12-01"}

@@ -1258,9 +1258,10 @@ def _own_session(lines: Sequence[str]) -> bool:
     results alone, nothing telling an order from a replay), or one repeating an earlier result
     (its `uuid`, an invocation's result being its own: a resumed session's result replayed) is
     no final answer either. With an earlier result of its own session (a resumed invocation), it
-    must name a `uuid` of its own, else nothing tells it from a replay. The result seen is then
-    not proven the final one, and gives no verdict. Telemetry of an earlier result's own session
-    after it (`_claude_telemetry`) is still that invocation's, no event of this one."""
+    must name a `uuid` of its own (a non-blank string), else nothing tells it from a replay.
+    The result seen is then not proven the final one, and gives no verdict. Telemetry of an
+    earlier result's own session after it (`_claude_telemetry`) is still that invocation's, no
+    event of this one."""
     ended = json.loads(lines[-1])
     session, uuid = ended.get("session_id"), ended.get("uuid")
     events: list[tuple[int, Mapping[str, Any]]] = []
@@ -1272,9 +1273,11 @@ def _own_session(lines: Sequence[str]) -> bool:
         if _claude_result(event) or _claude_session_event(event):
             events.append((index, event))
     results = [event for _, event in events if _claude_result(event)]
-    if any(isinstance(uuid, str) and event.get("uuid") == uuid for event in results):
+    if not isinstance(uuid, str) or not uuid.strip():
+        uuid = None  # an empty or blank `uuid` names no result: nothing to tell it by
+    if uuid is not None and any(event.get("uuid") == uuid for event in results):
         return False  # an earlier result repeated: a replay, no answer of its own
-    if not isinstance(uuid, str) and any(event.get("session_id") == session for event in results):
+    if uuid is None and any(event.get("session_id") == session for event in results):
         return False  # a resumed session's result naming nothing to tell it from a replay
     last = max((i for i, event in events if _claude_result(event)), default=-1)
     own = [event for i, event in events if i > last and not _claude_telemetry(event, lines[:i])]
@@ -1290,8 +1293,8 @@ def _own_completion(lines: Sequence[str]) -> bool:
     submission's completion (or one with no task started, or one where neither event names
     its submission, so nothing ties them) carries another answer than the started task's,
     which never completed: its `last_agent_message` is neither a verdict nor a fix's stuck
-    line. A `session_configured` between them (another session, its ids numbered afresh)
-    ties them neither."""
+    line. A `session_configured` between them (another session, its ids numbered afresh), or
+    a `shutdown_complete` (the session ended before the completion came), ties them neither."""
     ended = json.loads(lines[-1]).get("id")
     if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
         return False
@@ -1301,9 +1304,10 @@ def _own_completion(lines: Sequence[str]) -> bool:
         except (ValueError, RecursionError):
             continue
         msg = _legacy_msg(event)
-        if msg is not None and msg.get("type") == "session_configured":
-            # A session began after the task last started: Codex numbers each session's
-            # submissions afresh, so that task's id ties nothing to this completion.
+        if msg is not None and msg.get("type") in ("session_configured", "shutdown_complete"):
+            # A session began, or the session ended, after the task last started: Codex
+            # numbers each session's submissions afresh, so that task's id ties nothing to
+            # this completion (one after the shutdown is no answer of that session's).
             return False
         if msg is not None and msg.get("type") in ("task_started", "task_complete"):
             return msg.get("type") == "task_started" and event.get("id") == ended

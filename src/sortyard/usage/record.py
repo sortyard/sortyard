@@ -87,23 +87,30 @@ def _given(reported: Money) -> dict[str, Any]:
     return _exactly(reported.amount, reported.currency[:NAME_LIMIT])
 
 
-def _listed(parsed: ParsedUsage, table: PriceTable, name: str | None) -> tuple[Any, Any]:
-    """The tokens at list price, its currency and the price entry that dates it: by model when
-    the parser gives each model's share (each at its own price; none when one has no price or
-    their currencies differ), else all of them at the price of `name`."""
+def _listed(
+    parsed: ParsedUsage, table: PriceTable, name: str | None
+) -> tuple[Any, Any, dict[str, str]]:
+    """The tokens at list price, its currency, the price entry that dates it, and each priced
+    model's entry date: by model when the parser gives each model's share (each at its own
+    price; none when one has no price or their currencies differ; the dating entry is the main
+    model's, `name`, never a side model's), else all of them at the price of `name`."""
     if not parsed.by_model:
         price = table.price(parsed.provider, name)
         tokens = [getattr(parsed, field) for field in TOKEN_FIELDS]
-        return (price.cost(*tokens), price) if price else (None, None)
-    total, first = Decimal(0), None
+        return (price.cost(*tokens), price, {}) if price else (None, None, {})
+    total, first, main = Decimal(0), None, None
+    dates: dict[str, str] = {}
     for share in parsed.by_model:
         price = table.price(parsed.provider, share.model)  # the whole name: a cut one may
         # be another model's
         if price is None or (first is not None and price.currency != first.currency):
-            return None, None
+            return None, None, {}
         first = first or price
+        if share.model == name:
+            main = price
+        dates[share.model[:NAME_LIMIT]] = price.as_of
         total = _sum(total, price.cost(*(getattr(share, field) for field in TOKEN_FIELDS)))
-    return total, first
+    return total, main or first, dates
 
 
 def record(
@@ -121,7 +128,7 @@ def record(
     name = (whole or "")[:NAME_LIMIT] or None
     billing: Billing = bound or parsed.billing
     tokens = {field: getattr(parsed, field) for field in TOKEN_FIELDS}
-    listed, price = _listed(parsed, table, whole)
+    listed, price, dates = _listed(parsed, table, whole)
     currency = price.currency if price else None
     if wall_seconds is not None and not (math.isfinite(wall_seconds) and wall_seconds >= 0):
         wall_seconds = None
@@ -157,7 +164,9 @@ def record(
         made["reported_cost"] = _given(reported)
     if price is not None:
         made["price_version"] = table.version  # whole: the loader refuses a longer one
-        made["price_as_of"] = price.as_of
+        made["price_as_of"] = price.as_of  # the main model's entry's
+        if len(set(dates.values())) > 1:  # models priced by entries of other dates: each's
+            made["price_as_of_by_model"] = dates
     return made
 
 

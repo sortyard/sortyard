@@ -407,8 +407,9 @@ def _same_model(
     date (`claude-sonnet-4-5`) is the one dated model listed (`claude-sonnet-4-5-20250929`),
     and a dated name the one listed without its date; the same model, never two. When more
     than one dated model listed shares the alias, the init event's is the one whose counts
-    are `usage`'s (the main model's); none or several such, which one is not there: the alias
-    is none of them besides, never a further model counted again (unreadable)."""
+    are `usage`'s (the main model's; a count it lacks given by `usage`); none or several
+    such, which one is not there: the alias is none of them besides, never a further model
+    counted again (unreadable)."""
     names = [name for name, _ in named]
     if init is None or init in names:
         return init
@@ -425,8 +426,10 @@ def _same_model(
     agreeing = [
         name
         for name in same
-        if "input_tokens" in counts[name]
-        and "output_tokens" in counts[name]
+        if all(
+            mine in counts[name] or mine in given_usage
+            for mine in ("input_tokens", "output_tokens")
+        )
         and any(mine in given_usage for mine in counts[name])
         and all(given_usage[m] == n for m, n in counts[name].items() if m in given_usage)
     ]
