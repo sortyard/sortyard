@@ -22,9 +22,12 @@ GitHub token:
   for a brief from before it), counted from the start of `clone` (which leaves that time in
   the workspace, `CLOCK`). A command still running then, even one that closed its standard
   output, is stopped: SIGTERM, then a grace to commit what it has and exit (`STOP_GRACE`, at
-  most a fifth of the seconds the agent is not given), then SIGKILL; its exit status is then
-  `LIMIT_STATUS` (124, as timeout(1) gives), as it is for a command that stopped itself at its
-  limit and exited 124. The command's answer is what its own process wrote to its standard
+  most a fifth of the seconds the agent is not given), then SIGKILL. Its status is
+  `LIMIT_STATUS` (124, as timeout(1) gives) only when the command itself exits 124 once told to
+  stop, as a command that stops itself at its limit does: 124 says its work is committed and
+  whatever it checks of it has passed (estate-agent's credential check, say). Any other exit,
+  or SIGKILL, is that status with " (stopped at its limit)", and nothing is pushed for it.
+  The command's answer is what its own process wrote to its standard
   output, read from a socket and held in memory: a review's verdict, or the capacity line.
   When the command has exited, every process it left is killed, and only then is the sentinel
   written: the exit status and the answer, with a keyed digest of both. The container exits 0.
@@ -731,7 +734,8 @@ def _run(
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
     to our output; only the command's own pieces are its answer. A command still running after
     `limit` seconds (whether or not its output is still open) is stopped: SIGTERM, then after
-    `grace` seconds SIGKILL. Its status is then `LIMIT_STATUS`, and it has no answer."""
+    `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
+    exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
     until = None if limit is None else time.monotonic() + limit
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
@@ -740,16 +744,18 @@ def _run(
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
         except subprocess.TimeoutExpired:
             print("the agent command ran past its limit: stopped", file=sys.stderr)
-            _stop(child, output, grace)
-            return LIMIT_STATUS, ""
+            code = _stop(child, output, grace)
+            return (
+                LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
+            ), ""
     return str(child.returncode), answer.decode(errors="replace")
 
 
-def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> None:
+def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> int:
     """Stop the command at its limit: SIGTERM, read what it writes while it commits for up to
     `grace` seconds, then SIGKILL. The signals go to its pid, which nothing has reaped (not
     through `Popen`, which would reap a command that ended meanwhile, losing its exit to
-    `collect`); it is reaped here, at the end."""
+    `collect`); it is reaped here, at the end, and its exit status returned."""
     until = time.monotonic() + grace
     with contextlib.suppress(ProcessLookupError):
         os.kill(child.pid, signal.SIGTERM)
@@ -759,7 +765,7 @@ def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) ->
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.kill(child.pid, signal.SIGKILL)
-        child.wait()
+    return child.wait()
 
 
 def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None, float]:

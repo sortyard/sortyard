@@ -136,7 +136,7 @@ elif action.startswith("hang:"):
 
     def stop(*_):
         commit(action.split(":", 1)[1])
-        sys.exit(0)
+        sys.exit(124)  # stopped, its work committed: the one status a stopped run is pushed for
 
     signal.signal(signal.SIGTERM, stop)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})

@@ -459,9 +459,10 @@ The agent is given 5 minutes less (half the deadline, when that is shorter):
 commits its work and exits before then has that work pushed and reported as usual. One still
 running then is stopped (SIGTERM, then up to a minute to commit what it has and exit, then
 SIGKILL; the seconds count from the clone's start),
-and an agent that stops itself at its limit exits 124 (as `timeout` does). Either way what it
-committed is pushed to the work branch before the Job's deadline, and the Job reports a failed
-result naming the pushed head: the stay's limit and default apply as before. The item's next
+and an agent that stops itself at its limit exits 124 (as `timeout` does). Exit 124, then or
+when told to stop, says its work is committed and its own checks passed: only then is what it
+committed pushed to the work branch before the Job's deadline (any other exit, or SIGKILL,
+pushes nothing), and the Job reports a failed result naming the pushed head: the stay's limit and default apply as before. The item's next
 build starts from that branch instead of the base, and is told it is continuing earlier work;
 a build that then adds nothing reports that work as built (DECISIONS.md SY-DEC-037).
 

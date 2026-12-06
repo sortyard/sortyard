@@ -250,10 +250,25 @@ def test_a_build_stopped_at_its_limit_pushes_its_work_and_the_next_build_starts_
     assert seen(tmp_path)["head"] == first  # it started from the pushed work
     assert seen(tmp_path)["env"]["SORTYARD_LIMIT_SECONDS"] == "1"
 
-    # Stopped with nothing committed: nothing is pushed, and the branch keeps its work.
+    # Stopped, it does not say its work is kept (it dies of SIGTERM rather than exit 124): nothing
+    # is pushed, whatever it committed, and the branch keeps its work.
     idle = brief(bare, "build", agent_command(tmp_path, "say:x"), agent_seconds=1)
-    idle["agent"] = [sys.executable, "-c", "import signal\nwhile True: signal.pause()"]
+    idle["agent"] = [
+        sys.executable,
+        "-c",
+        "import pathlib, signal, subprocess\n"
+        "pathlib.Path('unchecked.txt').write_text('x')\n"
+        "subprocess.run(['git', 'add', '.'], check=True)\n"
+        "subprocess.run(['git', 'commit', '-qm', 'unchecked'], check=True)\n"
+        "while True: signal.pause()",
+    ]
     status, text = run_worker(tmp_path / "job3", idle)
+    assert (status, json.loads(text)["outcome"]) == (1, "failed")
+    assert "stopped at its limit" in json.loads(text)["reason"]
+    assert remote_head(bare, BRANCH) == second
+    # One that exits 124 with nothing committed pushes nothing either.
+    empty = brief(bare, "build", [sys.executable, "-c", "raise SystemExit(124)"])
+    status, text = run_worker(tmp_path / "job3b", empty)
     assert (status, json.loads(text)["outcome"]) == (1, "failed")
     assert "nothing committed" in json.loads(text)["reason"]
     assert remote_head(bare, BRANCH) == second
@@ -1513,7 +1528,7 @@ def _signals_agent(tmp_path: pathlib.Path, on_term: str) -> tuple[list[str], pat
         "    subprocess.run(['git', 'add', 'work.txt'], check=True)\n"
         "    subprocess.run(['git', '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit',\n"
         "                    '-qm', 'wip'], check=True)\n"
-        "    sys.exit(0)\n"
+        "    sys.exit(124)\n"
         f"signal.signal(signal.SIGTERM, {'stop' if on_term == 'commit' else 'signal.SIG_IGN'})\n"
         "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
         "while True:\n"
@@ -1535,8 +1550,8 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
     tmp_path: pathlib.Path,
 ) -> None:
     """The entry point stops a command at its limit, even one that closed its standard output
-    (SY-DEC-037): SIGTERM, a grace in which the command commits what it has, and status 124
-    whatever the command then exits with."""
+    (SY-DEC-037): SIGTERM, a grace in which the command commits what it has; status 124 as the
+    command exits 124, saying its work is kept."""
     argv, repo = _signals_agent(tmp_path, "commit")
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     status, answer = _blocked(lambda: entry._run(argv, "", repo, env, limit=0.0, grace=60.0))
@@ -1546,12 +1561,12 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
 
 
 def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:
-    """A command that ignores SIGTERM is killed once its grace has passed; its status is still
-    124, and nothing it would have done on SIGTERM happened."""
+    """A command that ignores SIGTERM is killed once its grace has passed. It never said its
+    work is kept: its status is SIGKILL's, marked as stopped, never 124, so nothing is pushed."""
     argv, repo = _signals_agent(tmp_path, "ignore")
     began = time.monotonic()
     status, _ = _blocked(lambda: entry._run(argv, "", repo, dict(os.environ), limit=0.0, grace=0.0))
-    assert status == entry.LIMIT_STATUS and time.monotonic() - began < 30
+    assert status == "-9 (stopped at its limit)" and time.monotonic() - began < 30
     assert not (repo / "work.txt").exists()
 
 

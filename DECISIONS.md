@@ -2644,9 +2644,11 @@ the entry's existing spec that this record requires before it is admitted.
 - **Decision:** the agent of a worker Job is given `PUSH_MARGIN` (300) seconds fewer than the
   Job's deadline (half the deadline when that is shorter): `agent_seconds` in the brief,
   `SORTYARD_LIMIT_SECONDS` in its environment. The entry point stops a command still running
-  then (SIGTERM, `STOP_GRACE` 60 s to commit and exit, SIGKILL), and its status is 124, as it is
-  for a command that stops itself at its limit and exits 124. A build or a fix stopped so has
-  its commits pushed to `sortyard/<item id>` as any other, under the same lease, and then
+  then (SIGTERM, `STOP_GRACE` 60 s to commit and exit, SIGKILL). Its status is 124 only when the
+  command itself exits 124 (told to stop, or stopping itself at its limit): that says its work
+  is committed and its own guards passed (estate-agent's branch and credential checks, after
+  which it holds off any further stop); any other exit, or SIGKILL, pushes nothing. A build or a
+  fix stopped so has its commits pushed to `sortyard/<item id>` as any other, under the same lease, and then
   reports a failed result naming the pushed head: no outcome, so the state's limit and default
   apply unchanged (no state table version; the time limits stay, and no round or attempt cap
   is added: I102). A build whose branch is on the remote with commits beyond the base starts
@@ -2670,8 +2672,9 @@ the entry's existing spec that this record requires before it is admitted.
   what is left even for a short failover Job, and a failover with under `MIN_RUN` (120) seconds
   of the stay left is not launched: the stay's capacity outcome stands, as for no credential.
 - **Checks:** `tests/test_worker_entry.py`: a build that exits 124, and one the entry point
-  stops at `agent_seconds`, have their commits pushed and report failed with the head; one
-  stopped with nothing committed pushes nothing; the next build starts from the pushed head,
+  stops at `agent_seconds` that commits and exits 124, have their commits pushed and report
+  failed with the head; one that dies of the stop, or is killed after its grace, pushes nothing
+  it committed; one stopped with nothing committed pushes nothing; the next build starts from the pushed head,
   is told so, and builds on it; a continued build adding nothing is `built` at the earlier
   head; a fix stopped at its limit pushes too; a review does not. `tests/test_lane_worker.py`:
   the Job's deadline is the stay's limit and the agent is told `PUSH_MARGIN` seconds fewer.
