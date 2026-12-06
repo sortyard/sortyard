@@ -1030,8 +1030,9 @@ def _events(answer: str) -> list[str]:
     without the lines after them that are no JSON object (a plain log line, JSON null, a
     string, an array): such a line is no event, so neither a verdict nor a stuck line, and
     carries no answer either. The last line is then the stream's last event, whose answer a
-    trailing one must not hide. The lines as they are when what is left does not end with a
-    Codex event: a line that is no object then ends the output as it is."""
+    trailing one must not hide; so too after Claude Code's result object (`_claude_result`).
+    The lines as they are when what is left does not end with a Codex event or Claude's
+    result: a line that is no object then ends the output as it is."""
     lines = [line for line in answer.split("\n") if line.strip()]
     end = len(lines)
     while end:
@@ -1048,7 +1049,14 @@ def _events(answer: str) -> list[str]:
         last = json.loads(lines[end - 1])
     except (ValueError, RecursionError):
         return lines
-    return lines[:end] if _codex_event(last) else lines
+    return lines[:end] if _codex_event(last) or _claude_result(last) else lines
+
+
+def _claude_result(event: object) -> bool:
+    """Whether `event` is Claude Code's result object (`--output-format json` or the last
+    event of `stream-json`): a plain log line after it carries no answer either, so its
+    `result` (a fix's stuck line, say) is still the answer."""
+    return isinstance(event, Mapping) and event.get("type") == "result"
 
 
 def _own_completion(lines: Sequence[str]) -> bool:
@@ -1076,7 +1084,8 @@ def _own_completion(lines: Sequence[str]) -> bool:
 def _legacy_unfinished(answer: str) -> bool:
     """Whether the command's output ends with an earlier-shape Codex event (after the events
     that carry no answer, `_events`) that is not a `task_complete` completing the task last
-    started (`_own_completion`): the started task's answer is not in it."""
+    started (`_own_completion`) with its message (`last_agent_message` a string): the
+    started task's answer is not in it."""
     lines = _events(answer)
     try:
         last = json.loads(lines[-1]) if lines else None
@@ -1085,7 +1094,11 @@ def _legacy_unfinished(answer: str) -> bool:
     msg = last.get("msg") if isinstance(last, Mapping) else None
     if not isinstance(msg, Mapping):
         return False
-    return msg.get("type") != "task_complete" or not _own_completion(lines)
+    return (
+        msg.get("type") != "task_complete"
+        or not _own_completion(lines)
+        or not isinstance(msg.get("last_agent_message"), str)
+    )
 
 
 def _codex_stream(answer: str) -> bool:
@@ -1130,7 +1143,10 @@ def _answered(answer: str, verdict: bool = True) -> str:
         if not _own_completion(lines):
             return ""  # another submission's completion: the started task's answer is not it
         said = msg.get("last_agent_message")
-        return said if isinstance(said, str) else answer
+        # A completion with no message of its own (null, missing) gave no answer: an earlier
+        # message in the stream is not proven final, so it is neither a verdict nor the fix's
+        # answer, and a fix is not pushed past it (`_legacy_unfinished`).
+        return said if isinstance(said, str) else ""
     if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message

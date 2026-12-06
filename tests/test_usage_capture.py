@@ -2197,3 +2197,39 @@ def test_a_price_table_version_or_date_past_the_label_limit_is_no_table() -> Non
     version = "v" * 80
     table = parse_table(text.replace('"test-1"', f'"{version}"'))
     assert table.version == version
+
+
+@pytest.mark.parametrize("trailer", ["claude: session ended", "null", '"text"', "[1, 2]"])
+def test_a_line_that_is_no_event_after_claudes_result_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, trailer: str
+) -> None:
+    """A plain log line or JSON that is no object after Claude Code's result carries no
+    answer: the result's stuck line is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": stuck}
+    output = "\n".join([json.dumps(result), trailer])
+    assert worker._events(output) == output.split("\n")[:-1]
+    assert worker._answered(output) == stuck
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize("message", ["null", "absent", "1"])
+def test_an_earlier_shape_completion_with_no_message_pushes_no_fix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, message: str
+) -> None:
+    """The task's own completion gives no `last_agent_message` (null, missing, no string): a
+    stuck answer seen earlier may be its answer, so nothing proves the fix may be pushed, and
+    the completion gives no verdict."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    complete: dict[str, Any] = {"type": "task_complete"}
+    if message != "absent":
+        complete["last_agent_message"] = json.loads(message)
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "agent_message", "message": stuck}},
+        {"id": "0", "msg": complete},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
