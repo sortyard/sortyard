@@ -2779,3 +2779,56 @@ def test_the_shutdown_write_skips_a_job_whose_claim_is_in_flight(
     assert telemetry._owe_waiting(2.0) is True
     assert [row[1] for row in ledger.owed] == ["sy-f-2"]
     assert [entry[0] for entry in telemetry._reclaims] == ["sy-f-1"]
+
+
+def test_a_shutdown_write_that_stalls_past_its_wait_puts_its_jobs_back_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At drain, a shutdown write whose connection stalls past the time it is waited for is
+    abandoned: its Jobs go back to wait for a reclaiming thread at once (never hidden until the
+    writer ends), and when the connection resumes the write rolls back, leaving no owed row
+    beside a Job a reclaiming thread may claim."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    ledger, telemetry = _OwingGatedClaims(), KernelTelemetry()
+    resume, ended = threading.Event(), threading.Event()
+    rolled_back: list[bool] = []
+
+    def connect() -> Any:
+        resume.wait(5)  # the connection stalls
+        rows: list[tuple[Any, ...]] = []
+
+        class Conn:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                rolled_back.append(exc[0] is not None)
+                if exc[0] is None:
+                    ledger.owed.extend(rows)  # committed
+                ended.set()
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 7:
+                    rows.append(tuple(params))
+                return None
+
+        return Conn()
+
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": connect}
+    with telemetry._reclaimed:
+        telemetry._reclaims.append(("sy-g-1", _reclaim_labels("Stalled"), stay))
+        telemetry._reclaiming = telemetry._reclaim_threads = 1  # no thread is started
+    try:
+        assert telemetry._owe_waiting(0.2) is False
+        assert [entry[0] for entry in telemetry._reclaims] == ["sy-g-1"]
+        assert not telemetry._owing_out
+    finally:
+        resume.set()
+    assert ended.wait(5)
+    assert rolled_back == [True]
+    assert ledger.owed == []
+    assert [entry[0] for entry in telemetry._reclaims] == ["sy-g-1"]

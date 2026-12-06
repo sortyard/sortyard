@@ -1115,15 +1115,21 @@ class KernelTelemetry:
             )
             groups.setdefault(id(stay["_connect"]), (stay["_connect"], []))[1].append(row)
         written: set[str] = set()
+        pending = {entry[0] for entry in waiting}  # neither written nor put back yet
+        committing: set[str] = set()  # past the abandonment check: may yet land
+        abandoned = [False]
         done = threading.Event()
         left: list[tuple[str, dict[str, str], Payload]] = []
 
         def restore() -> None:
-            # Once the write has ended (never while it may still commit, so a Job is never
-            # claimed, and counted here on a failed claim, with its owed row about to land).
+            # The Jobs not written, put back to wait for a reclaiming thread: never one whose
+            # owed row may still land (its group committing), so a Job is never claimed, and
+            # counted here on a failed claim, beside an owed row the sweep counts again.
             with self._reclaimed:
-                left.extend(entry for entry in waiting if entry[0] not in written)
-                self._reclaims.extendleft(reversed(left))
+                back = [e for e in waiting if e[0] in pending and e[0] not in committing]
+                pending.difference_update(entry[0] for entry in back)
+                left.extend(back)
+                self._reclaims.extendleft(reversed(back))
                 self._owing_out = False
                 self._reclaimed.notify_all()
             self._start_reclaimer()  # Jobs left waiting are claimed once a place is free
@@ -1131,15 +1137,31 @@ class KernelTelemetry:
         def write() -> None:
             try:
                 for connect, rows in groups.values():
+                    names = {str(row[1]) for row in rows}
+                    with self._reclaimed:
+                        if abandoned[0]:
+                            break  # given up on (and its Jobs put back) by the drain
                     try:
                         with connect() as conn:
                             conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
                             for row in rows:
                                 conn.execute(_JOB_OWE, row)
+                            with self._reclaimed:
+                                if abandoned[0]:
+                                    # Its Jobs are back in the queue: roll back, no owed row.
+                                    raise _Abandoned(",".join(sorted(names)))
+                                committing.update(names)
                         with self._reclaimed:
-                            written.update(str(row[1]) for row in rows)
+                            written.update(names)
+                            pending.difference_update(names)
                     except Exception:
                         log.debug("no owed rows for Jobs to claim again", exc_info=True)
+                    finally:
+                        with self._reclaimed:
+                            committing.difference_update(names)
+                            late = abandoned[0]
+                        if late:
+                            restore()  # a commit the drain stopped waiting for failed
             finally:
                 restore()
                 done.set()
@@ -1151,6 +1173,12 @@ class KernelTelemetry:
             restore()
             done.set()
         if not done.wait(timeout):
+            # The write stalled (its connection, say): it is abandoned, rolling back if it
+            # resumes, and the Jobs it holds go back at once, never hidden from a reclaiming
+            # thread until it ends. Only a group already at its commit stays with it.
+            with self._reclaimed:
+                abandoned[0] = True
+            restore()
             with self._reclaimed:
                 unwritten = sum(1 for entry in waiting if entry[0] not in written)
             log.warning("telemetry: %d Job outcomes not written owed at shutdown", unwritten)
