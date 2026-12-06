@@ -62,6 +62,13 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
         ),
         # Re-owning one.
         (edited(TABLE, 'owner = "ci-adapter"', 'owner = "executor"'), "state 'checking'"),
+        # A state the executor owns under a name that gives it no mode.
+        (
+            TABLE.replace("[states.building]", "[states.constructing]").replace(
+                '"building"', '"constructing"'
+            ),
+            "state 'constructing'",
+        ),
         # An owner no worker registers.
         (edited(TABLE, 'owner = "merge-adapter"', 'owner = "deployer"'), "state 'merging'"),
         # A queue owned by the decision step, which no worker dispatches.

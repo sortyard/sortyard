@@ -40,6 +40,11 @@ from referencing.jsonschema import DRAFT202012
 SPEC = pathlib.Path(__file__).resolve().parent.parent / "spec"
 OPENAPI_ID = "https://sortyard.ai/spec/openapi.json"
 OPENAPI = json.loads((SPEC / "openapi.json").read_text())
+# The definitions an item admitted with nothing adopted runs under: the image's (SY-DEC-040).
+DEFAULTS = {
+    kind: {"kind": kind, "scope": "default", "project_id": None, "version": None}
+    for kind in ("state-table", "decision-policy")
+}
 SERVED = ("admitItem", "getProjectQueue", "getItem", "getItemTimeline", "requestItemChange")
 WHEN = "2026-11-24T20:00:00Z"
 PROBLEM = "application/problem+json"
@@ -381,12 +386,13 @@ class FakeKernelApi:
             "reason": None,
             "entered_at": WHEN,
             "detail": {},
+            "definitions": DEFAULTS,
         }
 
     def _get_item_timeline(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None
     ) -> tuple[int, Any]:
-        return 200, {"items": list(self._item(params, project).events)}
+        return 200, {"items": list(self._item(params, project).events), "definitions": DEFAULTS}
 
     def _request_item_change(
         self, params: Mapping[str, str], body: dict[str, Any], role: str, project: str | None

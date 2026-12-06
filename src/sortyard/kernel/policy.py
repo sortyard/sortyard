@@ -65,6 +65,16 @@ def load(text: str) -> Policy:
     return Policy(tuple(dict(rule) for rule in rules))
 
 
+def to_record(policy: Policy) -> dict[str, Any]:
+    """The policy as plain JSON values: what an item pins and its decision step reads back."""
+    return {"version": 1, "rules": [dict(rule) for rule in policy.rules]}
+
+
+def from_record(record: Mapping[str, Any]) -> Policy:
+    """A policy from `to_record`'s output. Nothing is checked: it was, when it was adopted."""
+    return Policy(tuple(dict(rule) for rule in record["rules"]))
+
+
 def shipped_text() -> str:
     """The text of the decision policy this package ships."""
     return resources.files("sortyard.kernel").joinpath("decision_policy.toml").read_text()
