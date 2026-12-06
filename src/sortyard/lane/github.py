@@ -20,7 +20,11 @@ Built on the port:
   it answers `merged` without merging again when it is already merged. A branch that is
   behind is updated at once. A head with other new commits answers `moved`. What cannot clear
   by itself (GitHub reports a conflict, the pull request is closed, a draft, missing, on
-  another base, blocked, or refused by the merge call) answers `conflict` with a finding.
+  another base, blocked) answers `conflict` with a finding. A merge GitHub refuses (405, 409,
+  422) with the head unchanged waits, and the next observation looks at the pull request from the
+  start; the same head refused three times in a row with no branch update between answers
+  `conflict` ("merge refused"). That count is kept in the stay's detail (`refusals`), saved
+  by the adapter's `count` and read back from the call, so it survives a restart.
 - `RepositoryProbe`, the preflight probe of a `repository` need: pushes and deletes a scratch
   ref with a token minted for that one repository, and for a repository declared with
   workflow-files asks for, and checks it was given, the workflows permission.
@@ -30,7 +34,8 @@ workflow's call and answers at once when GitHub already knows the result; otherw
 nothing and the stay stays open. `observe` is the same look for a poller: it returns an
 `Observation` whose `outcome` is none while the stay is open (`detail["waiting"]` says why) and
 whose `reply()` is what to send with `send_outcome`. Both are safe to call twice for one
-dispatch: nothing is remembered between calls, and the pull request of an item is found each
+dispatch: nothing is remembered between calls (what must be, the merge adapter saves on the
+stay), and the pull request of an item is found each
 time by its branch name, `sortyard/<item id>`.
 
 A token is never printed or returned in an error: `Token` hides its value from `repr`, and a
@@ -48,6 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Protocol, TypeVar
 
@@ -63,6 +69,10 @@ API_VERSION = "2022-11-28"
 CI_OWNER = "ci-adapter"
 MERGE_OWNER = "merge-adapter"
 UPDATE_BRANCH_ACTION = "update-branch"
+# The merging stay's detail key that counts GitHub's refusals of one head ({"head", "count"}),
+# and how many in a row, with no branch update between, are a finding.
+REFUSALS = "refusals"
+REFUSED_LIMIT = 3
 # Check conclusions that count as passed; any other conclusion of a completed check failed.
 PASSED = frozenset({"success", "neutral", "skipped"})
 # The `mergeable_state` values GitHub gives a pull request it would merge now.
@@ -70,6 +80,11 @@ MERGEABLE_STATES = frozenset({"clean", "unstable", "has_hooks"})
 SCRATCH_PREFIX = "refs/heads/sortyard-probe/"
 CHECKS_FAILED = "checks failed: "
 NO_RUN = "no check run started for head "
+# The detail key saying whether the check names in it (`failed`, `checks`, a finding or wait that
+# lists them) are configured ones (`Target.checks`, the base's required checks): True. Otherwise
+# they are whatever names the head's check runs gave GitHub, text the branch's code chose, and
+# the API's history of an item's stays withholds them (listItemRuns).
+CHECKS_CONFIGURED = "checks_configured"
 DEPENDENCY = "dependency:github-actions"  # the need checking waits on while Actions is down
 # What the adapters that update or merge a pull request ask for.
 WRITES: Mapping[str, str] = {"contents": "write", "pull_requests": "write", "checks": "read"}
@@ -423,6 +438,12 @@ class Target:
 TargetLookup = Callable[[str, str], Target]
 # The CI provider's status: true when down, false when operational, none when it was not read.
 Outage = Callable[[], bool | None]
+# Count in the detail of the open stay a call describes (tenant, item, dispatch), under a key:
+# `count(call, key, head, said)` adds one refusal of `head` (another head starts again at one),
+# or resets the count to zero when `said` is None, in one step of the store, so observations of
+# one stay at once each count; it answers the count saved, which the next observation reads back
+# in the call's detail, or None when nothing was saved (no store, or the stay was left).
+Count = Callable[[Payload, str, str, str | None], int | None]
 
 
 def branch_of(item: str) -> str:
@@ -496,22 +517,35 @@ class _Adapter:
     ) -> Observation:
         raise NotImplementedError
 
-    def _checks(self, token: Token, target: Target, pull: Pull) -> tuple[str, list[str]]:
+    def _red(
+        self, call: Payload, token: Token, target: Target, pull: Pull, names: list[str]
+    ) -> dict[str, Any]:
+        """A red head's finding, failed checks and what they said (a port's `failed_output`)."""
+        read = getattr(self._port, "failed_output", lambda *_: "output unavailable: not read")
+        said = read(token, target.repository, pull.head, names, call)
+        return {"finding": CHECKS_FAILED + ", ".join(names), "failed": names, "output": said}
+
+    def _checks(
+        self, token: Token, target: Target, pull: Pull
+    ) -> tuple[str, list[str], dict[str, bool]]:
         """`green`, `red` or `pending` for the pull request's head, with the checks that say so
-        (the failed ones for `red`). The latest run of each name is the one that counts."""
+        (the failed ones for `red`). The latest run of each name is the one that counts. The
+        third is the detail entry saying whether those names are configured (`CHECKS_CONFIGURED`):
+        with none configured they are the names GitHub reported for the head's runs."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
+        named = {CHECKS_CONFIGURED: names is not None}
         runs = self._port.checks(token, target.repository, pull.head)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
         wanted = sorted(latest if names is None else set(names))
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
-            return "red", failed
+            return "red", failed, named
         # A wanted check with no run has not reported: it is pending, not passed.
         if any(name not in latest or not latest[name].done for name in wanted):
-            return "pending", wanted
-        return ("pending" if names is None and not wanted else "green"), wanted
+            return "pending", wanted, named
+        return ("pending" if names is None and not wanted else "green"), wanted, named
 
 
 class CiAdapter(_Adapter):
@@ -538,38 +572,48 @@ class CiAdapter(_Adapter):
     ) -> Observation:
         if pull.merged:
             return _waiting("pull request is already merged", **seen)
-        state, names = self._checks(token, target, pull)
+        state, names, named = self._checks(token, target, pull)
         if (
             state == "red"
             and not call.get("runless")
             and self._updated(token, target.repository, pull)
         ):
-            return _waiting("red: branch updated from its base", failed=names, **seen)
+            return _waiting("red: branch updated from its base", failed=names, **named, **seen)
         if state == "red":
-            # What the failed checks said: a call beyond `GitHub` (services.check_output has it).
-            read = getattr(self._port, "failed_output", lambda *_: "output unavailable: not read")
-            said = read(token, target.repository, pull.head, names, call)
-            finding = CHECKS_FAILED + ", ".join(names)
-            return Observation("red", {**seen, "finding": finding, "failed": names, "output": said})
+            return Observation(
+                "red", {**seen, **named, **self._red(call, token, target, pull, names)}
+            )
         if state == "pending":
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
                 return Observation("red", {**seen, "finding": NO_RUN + pull.head})
             return _waiting("checks pending" if names else "no check has reported", **seen)
-        return Observation("green", {**seen, "checks": names})
+        return Observation("green", {**seen, **named, "checks": names})
 
 
 class MergeAdapter(_Adapter):
     """The `merge-adapter` owner of `merging`.
 
-    Nothing waits here on something that cannot clear by itself: a head with new commits
-    answers `moved` (back to checking and review), and what only a change to the pull request
-    can clear answers `conflict` with a finding that is the same on every look, so the
-    repeat-finding limit of `fixing` bounds it.
+    Nothing waits here on what cannot clear by itself: new commits answer `moved` (back to
+    checking and review); what only a change can clear, `conflict` with a finding the same on
+    every look (SY-DEC-034), and a red head's check output as checking gives it to the fix.
     """
 
-    def __init__(self, port: GitHub, target_of: TargetLookup, *, method: str = "squash") -> None:
+    def __init__(
+        self,
+        port: GitHub,
+        target_of: TargetLookup,
+        *,
+        method: str = "squash",
+        count: Count = lambda call, key, head, said: None,
+    ) -> None:
         super().__init__(port, target_of)
-        self._method = method
+        self._method, self._count = method, count
+
+    def _update(self, call: Payload, token: Token, repository: str, pull: Pull) -> bool:
+        """A branch update, with the refusal count reset when it is requested: a response
+        that comes late cannot leave a streak from before it."""
+        self._count(call, REFUSALS, pull.head, None)
+        return self._updated(token, repository, pull)
 
     def _stuck(self, why: str, **seen: Any) -> Observation:
         return Observation("conflict", {**seen, "finding": why})
@@ -593,7 +637,8 @@ class MergeAdapter(_Adapter):
         self, call: Payload, target: Target, token: Token, pull: Pull, seen: dict[str, Any]
     ) -> Observation:
         repository = target.repository
-        reviewed = (call.get("detail") or {}).get("head")
+        stay = call.get("detail") or {}
+        reviewed = stay.get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
@@ -604,14 +649,19 @@ class MergeAdapter(_Adapter):
         if pull.mergeable is None or pull.mergeable_state == "unknown":
             return _waiting("GitHub has not said yet whether it merges", **seen)
         behind = pull.mergeable_state == "behind"
+        # The refusals counted before this look; none once it requests a branch update at all.
+        before = stay.get(REFUSALS)
         if behind or call.get("action") == UPDATE_BRANCH_ACTION:
-            if self._updated(token, repository, pull):
+            before = {"head": pull.head, "count": 0}
+            if self._update(call, token, repository, pull):
                 return _waiting("branch updated from its base", **seen)
             if behind:
                 return _waiting("branch update under way", **seen)
-        state, names = self._checks(token, target, pull)
+        state, names, named = self._checks(token, target, pull)
         if state == "red":
-            return self._stuck(CHECKS_FAILED + ", ".join(names), **seen)
+            return Observation(
+                "conflict", {**seen, **named, **self._red(call, token, target, pull, names)}
+            )
         if state == "pending":
             return _waiting("checks pending on the head to merge", **seen)
         if pull.mergeable_state not in MERGEABLE_STATES:
@@ -626,17 +676,26 @@ class MergeAdapter(_Adapter):
             now = self._port.find_pull(token, repository, branch_of(call["item"]))
             if now is not None and now.merged:
                 return Observation("merged", {**seen, "sha": now.merge_sha})
-            if error.status == 409 or now is None or now.head != pull.head:
+            if now is None or now.head != pull.head:
                 return _waiting("the head moved under the merge", **seen)
-            if now.mergeable_state == "behind":
-                # Another pull request merged into a strict base after this one was found
-                # mergeable: the next observation updates the branch.
-                return _waiting("base moved; the branch is updated next", **seen)
-            if now.mergeable is None or now.mergeable_state == "unknown":
-                # GitHub is recomputing (another pull request merged into the base): it has
-                # not answered yet, so say nothing; the next observation reads it again.
-                return _waiting("GitHub is recomputing after the refusal", **seen)
-            return self._stuck(f"merge refused: {error.said}", **seen)
+            # The same head refused: the next look starts over. Only REFUSED_LIMIT refusals of it in
+            # a row, no branch update between, are a finding; counted by the stay (`count`), or
+            # without a store from the call's detail, plus this refusal.
+            count = self._count(call, REFUSALS, pull.head, error.said)
+            if count is None:
+                count = 0
+                if isinstance(before, Mapping) and before.get("head") == pull.head:
+                    with suppress(TypeError, ValueError):
+                        count = max(0, int(before.get("count") or 0))
+                count += 1
+            refusals = {REFUSALS: {"head": pull.head, "count": count, "said": error.said}}
+            if count >= REFUSED_LIMIT:
+                # The same finding on every look, however many refusals the stay has counted.
+                refusals[REFUSALS]["count"] = REFUSED_LIMIT
+                return self._stuck(f"merge refused: {error.said}", **seen, **refusals)
+            return _waiting(
+                "merge refused; the pull request is read again next", **seen, **refusals
+            )
         return Observation("merged", {**seen, "sha": merged})
 
 

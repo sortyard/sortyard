@@ -29,7 +29,10 @@ afterEach(() => {
 });
 
 async function signIn() {
-  fireEvent.change(screen.getByLabelText("API token"), { target: { value: "sy_secret" } });
+  // The token field shows once the startup check found no session (waited for only then: a
+  // test on fake timers has it already).
+  const field = screen.queryByLabelText("API token") ?? (await screen.findByLabelText("API token"));
+  fireEvent.change(field, { target: { value: "sy_secret" } });
   fireEvent.click(screen.getByText("Sign in"));
 }
 
@@ -66,13 +69,17 @@ test("a 401 on any call returns to sign-in", async () => {
   expect(sessionStorage.getItem("sortyard.token")).toBeNull();
 });
 
-test("every request carries the bearer token", async () => {
+test("every request after a token sign-in carries the bearer token", async () => {
   const fn = mockApi();
   render(<App />);
+  await screen.findByLabelText("API token");
+  // Before it: the check for an identity-provider session cookie, and the sign-in options.
+  const before = fn.mock.calls.length;
   await signIn();
   await screen.findByText("p1");
-  expect(fn.mock.calls.length).toBeGreaterThanOrEqual(2);
-  for (const [, init] of fn.mock.calls)
+  const after = fn.mock.calls.slice(before);
+  expect(after.length).toBeGreaterThanOrEqual(2);
+  for (const [, init] of after)
     expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer sy_secret");
 });
 
@@ -179,10 +186,12 @@ test("a stalled session check: Sign out at once, Retry after 10 s", async () => 
 });
 
 test("a fresh sign-in whose session check stalls shows Sign out and, after 10 s, Retry", async () => {
+  mockApi();
+  render(<App />);
+  await screen.findByLabelText("API token");
   vi.useFakeTimers();
   try {
     slow();
-    render(<App />);
     await signIn();
     expect(screen.getByText("Sign out")).toBeTruthy();
     expect(screen.queryByText("Retry")).toBeNull();
@@ -295,13 +304,18 @@ test("a malformed URL fragment shows the no-view state, not a blank page", async
 });
 
 test("choosing a view clears a malformed fragment's no-view state", async () => {
-  mockApi();
+  // The view list has not answered yet when the late hashchange below arrives.
+  const f = mockApi();
+  const inner = f.getMockImplementation()!;
+  f.mockImplementation(async (url: string, init?: RequestInit) => (String(url).includes("/views") ? new Promise<Response>(() => {}) : inner(url, init)));
   window.location.hash = "#/overview/%";
   render(<App />);
   await signIn();
   await screen.findByRole("status");
   expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  // A hashchange still queued from setting the fragment arrives after the choice.
+  fireEvent(window, new HashChangeEvent("hashchange"));
   expect(screen.queryByRole("status")).toBeNull();
   expect(screen.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBe("page");
   window.location.hash = "";

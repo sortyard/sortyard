@@ -95,7 +95,7 @@ function StageCard({
         <form onSubmit={save} className="flex flex-col gap-3">
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-provider`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-provider`} className="font-medium text-slate-700 dark:text-slate-200">
                 Provider
               </label>
               <Select id={`${ids}-provider`} value={provider} disabled={locked} onChange={(e) => setProvider(e.target.value)}>
@@ -107,7 +107,7 @@ function StageCard({
               </Select>
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-model`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-model`} className="font-medium text-slate-700 dark:text-slate-200">
                 Model
               </label>
               <Input
@@ -122,7 +122,7 @@ function StageCard({
               />
             </div>
             <div className="flex flex-col gap-1">
-              <label htmlFor={`${ids}-effort`} className="font-medium text-slate-700">
+              <label htmlFor={`${ids}-effort`} className="font-medium text-slate-700 dark:text-slate-200">
                 Effort
               </label>
               <Select id={`${ids}-effort`} value={effort} disabled={locked} onChange={(e) => setEffort(e.target.value)}>
@@ -135,16 +135,16 @@ function StageCard({
               </Select>
             </div>
           </div>
-          {!modelOk && <p className="text-red-600">A model is letters, digits and . _ : / - (up to 128).</p>}
+          {!modelOk && <p className="text-red-600 dark:text-red-400">A model is letters, digits and . _ : / - (up to 128).</p>}
           {entry.applied ? (
-            <p className="text-xs text-slate-500">In effect: worker Jobs of this stage run on it.</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">In effect: worker Jobs of this stage run on it.</p>
           ) : (
             <p className="text-xs text-amber-700 dark:text-amber-400">
               Not in effect{entry.reason ? `: ${entry.reason}` : "."}
             </p>
           )}
           {entry.source === "stored" && entry.updated_at && (
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Updated by {who(entry.updated_by)} at {when(entry.updated_at)}
             </p>
           )}
@@ -204,7 +204,7 @@ export function Providers({ session }: { session: Session }) {
           </Button>
         </Alert>
       )}
-      {!entries && !failed && <p className="text-sm text-slate-500">Loading…</p>}
+      {!entries && !failed && <p className="text-sm text-slate-500 dark:text-slate-400">Loading…</p>}
       {entries && (
         <div className="grid gap-4 lg:grid-cols-2">
           {entries.map((e) => (

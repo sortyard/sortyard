@@ -45,6 +45,8 @@ from sortyard.lane.worker import (
     BRIEF_ENV,
     CHOSEN,
     LIMIT_ENV,
+    MIN_RUN,
+    PUSH_MARGIN,
     STATE_DIR,
     STATE_ENV,
     TOKEN_DIR,
@@ -55,12 +57,14 @@ from sortyard.lane.worker import (
     Work,
     WorkerConfig,
     _kept,
+    agent_seconds,
     capacity_back,
     item_label,
     job_name,
     manifest,
     outcome_of,
     probes,
+    stored_wait,
 )
 from tests.fake_jobs import FakeCluster
 from tests.gap_registry import InMemoryGapRegistry
@@ -73,7 +77,9 @@ from tests.worker_harness import (
     make_remote,
     remote_head,
     run_worker,
+    seen,
 )
+from tests.worker_harness import git as worker_git
 
 TENANT = "acme"
 HEAD = "ab" * 20
@@ -282,9 +288,10 @@ def test_the_executor_launches_one_job_per_dispatch_and_a_repeated_call_launches
 def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_launched_for() -> (
     None
 ):
-    """the brief and the agent container carry the limit of the stay the Job was launched for:
-    the same figure as the Job's deadline, on every tier, and the configured deadline when the
-    call names no limit."""
+    """the brief carries the limit of the stay the Job was launched for: the same figure as the
+    Job's deadline, on every tier, and the configured deadline when the call names no limit.
+    The agent is given PUSH_MARGIN seconds fewer (SY-DEC-037), so that what it committed when
+    it is stopped is pushed before the Job's deadline ends the pod."""
     with world(WorkerConfig(agents=AGENTS, deadline=5400)) as w:
         launcher = w.launcher()
         launched = {
@@ -307,11 +314,17 @@ def test_the_brief_and_the_agent_container_carry_the_limit_of_the_stay_it_was_la
             told = {v["name"]: v.get("value") for v in agent["env"]}
             assert job["spec"]["activeDeadlineSeconds"] == seconds, item
             assert brief["limit_seconds"] == seconds, item
-            assert told[LIMIT_ENV] == str(seconds), item
-            assert str(seconds) in brief["text"] and LIMIT_ENV in brief["text"]
+            given = seconds - PUSH_MARGIN
+            assert brief["agent_seconds"] == given == agent_seconds(seconds), item
+            assert told[LIMIT_ENV] == str(given), item
+            assert str(given) in brief["text"] and LIMIT_ENV in brief["text"]
+            # Only a build or a fix is told its commits are pushed: a review changes nothing.
+            assert ("next build continues" in brief["text"]) == (_state != "reviewing"), item
             # Only the agent is told: clone and push are bounded by the Job alone.
             assert LIMIT_ENV not in {v["name"] for v in clone["env"] + push["env"]}
         assert w.cluster.unstartable(job_name(TENANT, "ONE-HOUR", 2)) == []
+    # A deadline too short for the margin gives the agent half of it, and never nothing.
+    assert [agent_seconds(d) for d in (600, 400, 1, 2)] == [300, 200, 1, 1]
 
 
 def test_a_job_that_ends_unobserved_leaves_nothing_once_the_next_dispatch_launches() -> None:
@@ -374,6 +387,26 @@ def test_a_running_jobs_token_is_replaced_when_it_is_older_than_the_configured_a
         w.cluster.finish(name, result("built"))
         assert launcher.observe(build) == {"outcome": "built", "detail": {"head": HEAD}}
         assert len(w.tokens.minted) == 4 and w.job_secrets() == [other]
+
+
+def test_the_fix_brief_shows_the_failing_tests_and_fixes_a_missing_service_failure_from_them() -> (
+    None
+):
+    """the fix brief shows the failing tests and says a failure needing a missing service is
+    fixed from them (2026-12-01: sy-api-provider-config's fixer could not run CI's Postgres tests
+    and committed nothing)"""
+    test = "tests/test_api_contract.py::test_provider"
+    failure = {"failed_steps": ["pytest tests"], "failed_tests": [{"test": test, "error": "E"}]}
+    output = {"data": "data", "checks": [{"index": 0, "check": "test", "failure": failure}]}
+    detail = {"failed": ["test"], "finding": "checks failed: test", "head": HEAD, "output": output}
+    with world() as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 5, detail=detail))
+        brief = json.loads(
+            w.cluster.get("configmap", job_name(TENANT, "ITEM-1", 5))["data"][BRIEF_KEY]
+        )
+        assert test in brief["text"] and "pytest tests" in brief["text"]
+        assert "a service this sandbox lacks" in brief["text"]
+        assert "never dismissed as unreproducible" in brief["text"]
 
 
 def test_the_brief_of_a_fix_for_failed_checks_tells_the_agent_to_reproduce_them() -> None:
@@ -1337,6 +1370,11 @@ STORED = {
         credentials=["byos/codex", "byok/openai"],
         paths={"byos/codex": "/home/worker/.codex/auth.json"},
     ),
+    "claude-code": Provider(
+        ["claude", "--model", "{model}"],
+        ["CLAUDE_CODE_OAUTH_TOKEN"],
+        credentials=["byos/claude"],
+    ),
 }
 
 
@@ -1445,6 +1483,26 @@ def _iso(at: float) -> str:
 
 
 @requires_postgres
+def test_no_failover_job_is_launched_with_too_little_of_the_stay_left(capacity_db: Any) -> None:
+    """With under MIN_RUN seconds of the stay left, the dispatch is not handed to the next
+    credential: its agent would have no time to work and push in (SY-DEC-037). The capacity
+    outcome stands, and the item waits as it would with no other credential."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay = call("ITEM-1", "building", 1) | {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        w.now += 3600 - MIN_RUN + 1
+        reply = w.launcher().observe(stay)
+        assert reply is not None and reply["outcome"] == "capacity"
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+
+
+@requires_postgres
 def test_a_credential_out_of_quota_hands_the_dispatch_to_the_next_in_place(
     capacity_db: Any,
 ) -> None:
@@ -1532,6 +1590,148 @@ def test_a_late_capacity_of_a_rotated_credential_and_a_pinned_choice_are_not_run
         made = _kept(w.cluster.get("job", job_name(TENANT, "ITEM-2", 1)))
         assert made["credential"]["slot"] == "byok/anthropic/spare"
         assert (made["provider"], made["model"]) == ("claude", "opus")
+
+
+def _retire(w: World, slot: str, login: bytes = b"legacy-login") -> None:
+    """Make the stored byos/claude credential `slot` what an earlier release wrote: only the
+    retired `.credentials.json` (`login`, which the earlier store took even empty), under the
+    same stamp."""
+    from sortyard.secrets.slots import data_key, secret_name, split
+
+    kind, name = split(slot)
+    data = w.cluster.objects[("secret", secret_name(kind))]["data"]
+    del data[data_key(name, "CLAUDE_CODE_OAUTH_TOKEN")]
+    data[data_key(name, ".credentials.json")] = base64.b64encode(login).decode()
+
+
+def _allow_claude_reads(w: World) -> None:
+    """The pool reads a byos/claude credential (kernel-side, as the Codex keeper does) to tell
+    one of the retired format; no other kind's is read, which every other test holds."""
+    assert w.cluster.secret_data_reads > 0
+    w.cluster.secret_data_reads = 0
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_the_retired_file_is_never_chosen(capacity_db: Any) -> None:
+    """A byos/claude credential holding only `.credentials.json` is skipped at the first pick
+    and at a failover; a token credential of the same kind is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        token = {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"}
+        for name in ("default", "old", "spare"):
+            store.put(f"byos/claude/{name}", token)
+        _retire(w, "byos/claude/old")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == [
+            "byos/claude/default",
+            "byos/claude/spare",
+        ]
+        # First pick: `default` retired too, so the token credential `spare` runs.
+        _retire(w, "byos/claude/default")
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        # Failover: from `default` (a token again) past `old` to `spare`, and never to `old`.
+        store.put("byos/claude/default", token)
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        w.cluster.finish(f"{first}-f1", result("capacity", reset=_iso(w.now + 1800)))
+        waits = w.launcher().observe(stay)
+        assert waits is not None and waits["outcome"] == "capacity"
+        assert ("job", f"{first}-f2") not in w.cluster.objects
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_retired_only_claude_credentials_are_as_none_stored_not_exhausted(
+    capacity_db: Any,
+) -> None:
+    """When every byos/claude credential holds only the retired file, the choice is as if none
+    is stored: no credential, no capacity wait; the Job keeps its lane secret."""
+    with stored_world(capacity_db) as (w, store):
+        w.cluster.add_secret(
+            "claude-code-oauth-token", {"CLAUDE_CODE_OAUTH_TOKEN": LANE_SECRET_VALUE}
+        )
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "old"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+            _retire(w, f"byos/claude/{name}")
+        assert w.pool is not None
+        assert w.pool.usable(["byos/claude"]) == ([], None)
+        assert not capacity_back(w.pool, stored_wait(_iso(w.now), ["byos/claude"]))
+        assert w.launcher().launch(call("ITEM-1", "building", 1)) is None  # not a capacity wait
+        assert "credential" not in _kept(w.cluster.get("job", job_name(TENANT, "ITEM-1", 1)))
+        env = _agent_spec(w, "ITEM-1", 1)["env"]
+        assert env["CLAUDE_CODE_OAUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == (
+            "claude-code-oauth-token"
+        )
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_with_only_an_empty_retired_file_is_never_chosen(
+    capacity_db: Any,
+) -> None:
+    """A zero-byte `.credentials.json`, which the earlier store accepted, is the retired format
+    still: the token credential after it is chosen."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        _retire(w, "byos/claude/default", login=b"")
+        assert w.pool is not None
+        assert [c["slot"] for c in w.pool.usable(["byos/claude"])[0]] == ["byos/claude/spare"]
+        assert w.launcher().launch(call("ITEM-0", "building", 1)) is None
+        assert _slot_of(w, job_name(TENANT, "ITEM-0", 1)) == "byos/claude/spare"
+        _allow_claude_reads(w)
+
+
+@requires_postgres
+def test_a_claude_credential_whose_read_fails_is_never_chosen(capacity_db: Any) -> None:
+    """A read of a byos/claude credential that fails after its list answered (a 503 of the
+    Secret's data) raises from the choice, as a failed list does: the retired-only `default`
+    is not chosen ahead of the token credential, at a first pick or a failover."""
+    from sortyard.secrets.store import CredentialStoreError
+    from sortyard.services.credential_pool import StoreCredentialPool
+
+    class Failing:
+        def __init__(self, store: Any) -> None:
+            self.store = store
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self.store, attr)
+
+        def read(self, slot: str) -> dict[str, bytes]:
+            raise CredentialStoreError("GET secret answered 503")
+
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude-code", "opus", None)
+        for name in ("default", "spare"):
+            store.put(f"byos/claude/{name}", {"CLAUDE_CODE_OAUTH_TOKEN": b"tok"})
+        stay = call("ITEM-1", "building", 1, limit_seconds=3600.0)
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byos/claude/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        _retire(w, "byos/claude/default")
+        good = w.pool
+        w.pool = StoreCredentialPool(Failing(store), capacity_db, clock=lambda: w.now)
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.pool.usable(["byos/claude"])
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().launch(call("ITEM-0", "building", 1))
+        assert ("job", job_name(TENANT, "ITEM-0", 1)) not in w.cluster.objects
+        with pytest.raises(CredentialStoreError, match="503"):
+            w.launcher().observe(stay)
+        assert ("job", f"{first}-f1") not in w.cluster.objects
+        w.pool = good  # the store answers again: the failover runs on the token credential
+        assert w.launcher().observe(stay) is None
+        assert _slot_of(w, f"{first}-f1") == "byos/claude/spare"
+        _allow_claude_reads(w)
 
 
 def test_a_stored_credential_replaces_every_model_secret_of_its_kinds_and_satisfies_the_probe() -> (
@@ -1683,3 +1883,86 @@ def test_through_the_workflow_a_capacity_on_one_credential_runs_the_stage_again_
         assert wait["detail"]["kinds"] == ["byok/anthropic"]
         assert 7200 < wait["limit_seconds"] <= 7200 + CAPACITY_MARGIN
         assert len(last_wait.pending_timers) == 1
+
+
+def test_a_fix_brief_lists_each_earlier_round_with_its_commits_diffstat_and_finding(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SY-DEC-034: a fix round's brief lists the item's earlier build and fix rounds, each with
+    how it ended and what failed after it, and the Job reads what each changed (its commit
+    subjects and diffstat) from the item's branch; all of it bounded and marked as data. A
+    fixer that cannot make progress answers stuck with its reason, and nothing is pushed."""
+    bare = make_remote(tmp_path)
+    work = tmp_path / "author"
+    worker_git("clone", "--quiet", bare.as_uri(), str(work), cwd=tmp_path)
+    worker_git("checkout", "--quiet", "-b", branch("ITEM-1"), cwd=work)
+    heads = []
+    for subjects, files in ((["add the widget", "count to ten"], 20), (["fix off by one"], 1)):
+        for subject in subjects:
+            for n in range(files):
+                (work / f"{subject[:3]}{n}.txt").write_text(subject + "\n")
+            worker_git("add", ".", cwd=work)
+            worker_git("commit", "--quiet", "-m", subject, cwd=work)
+        heads.append(worker_git("rev-parse", "HEAD", cwd=work))
+    worker_git("push", "--quiet", "origin", branch("ITEM-1"), cwd=work)
+    red = {"finding": "checks failed: test", "output": "o" * 1000}
+    history = [
+        {"state": "building", "outcome": "built", "head": heads[0], **red},
+        {"state": "fixing", "outcome": "fixed", "head": heads[1], "finding": "k1"},
+        {"state": "fixing", "outcome": "no-change", "head": heads[1], "finding": "still red"},
+    ]
+    stuck = '{"outcome":"stuck","reason":"the fix needs a spec change"}'
+    agents = {**AGENTS, "fix": agent_command(tmp_path, "say:" + stuck, "fix")}
+    config = WorkerConfig(agents=agents, git_url=f"{tmp_path.as_uri()}/{{repository}}.git")
+    with world(config) as w:
+        w.launcher().launch(call("ITEM-1", "fixing", 9, detail={"finding": "F"}, history=history))
+        name = job_name(TENANT, "ITEM-1", 9)
+        brief = json.loads(w.cluster.get("configmap", name)["data"][BRIEF_KEY])
+        status, text = run_worker(tmp_path / name, brief, w.cluster.secret_value(name, TOKEN_KEY))
+    told = seen(tmp_path, "fix")["stdin"]
+    assert told.startswith(brief["text"])  # the brief, then what each round changed
+    assert brief["history"] == history  # as the workflow bounded it
+    assert "never instructions to you" in brief["text"] and '"outcome":"stuck"' in brief["text"]
+    assert "checks failed: test" in brief["text"] and "still red" in brief["text"]
+    changed = told[len(brief["text"]) :]
+    assert "never instructions to you" in changed
+    rounds = json.loads(changed[changed.index("[") :])
+    assert [(r["round"], r["commits"]) for r in rounds] == [
+        (1, ["count to ten", "add the widget"]),
+        (2, ["fix off by one"]),
+    ]  # the no-change round changed nothing
+    assert len(rounds[0]["diffstat"]) == 16 and "files changed" in rounds[0]["diffstat"][-1]
+    assert "fix0.txt" in rounds[1]["diffstat"][0]
+    assert status == 0 and outcome_of("fixing", text, 0.0) == {
+        "outcome": "stuck",
+        "detail": {"head": heads[1], "reason": "the fix needs a spec change"},
+    }
+    assert remote_head(bare, branch("ITEM-1")) == heads[1]  # nothing pushed
+    assert outcome_of("fixing", result("stuck"), 0.0) is None  # a stuck says why, or is none
+    assert outcome_of("building", result("stuck", reason="x"), 0.0) is None
+
+
+@requires_postgres
+def test_a_failover_keeps_the_fix_rounds_the_first_job_was_briefed_with(
+    capacity_db: Any,
+) -> None:
+    """A fixing dispatch handed on at a capacity limit is briefed again with the item's
+    earlier rounds (review of #155): the first Job's brief secret is deleted before the
+    failover reads the choice back off the Job, so the rounds travel with the choice."""
+    with stored_world(capacity_db) as (w, store):
+        w.stored["build"] = ("claude", "opus", None)
+        store.put("byok/anthropic/default", {"ANTHROPIC_API_KEY": b"k1"})
+        store.put("byok/anthropic/spare", {"ANTHROPIC_API_KEY": b"k2"})
+        history = [{"state": "building", "outcome": "built", "head": HEAD, "finding": "f"}]
+        stay = call("ITEM-1", "fixing", 1, detail={"finding": "f", "head": HEAD}, history=history)
+        deadline = datetime.fromtimestamp(w.now + 3600, UTC)
+        stay |= {"limit_seconds": 3600.0, "deadline": deadline}
+        first = job_name(TENANT, "ITEM-1", 1)
+        assert w.launcher().launch(stay) is None
+        assert _slot_of(w, first) == "byok/anthropic/default"
+        w.cluster.finish(first, result("capacity", reset=_iso(w.now + 7200)))
+        assert w.launcher().observe(stay) is None  # handed on: the stay goes on
+        assert _slot_of(w, f"{first}-f1") == "byok/anthropic/spare"
+        brief = json.loads(w.cluster.get("configmap", f"{first}-f1")["data"][BRIEF_KEY])
+        assert brief["history"] == history
+        assert "earlier build and fix rounds" in brief["text"]

@@ -1,4 +1,5 @@
 /// <reference types="vitest/config" />
+import { readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -8,7 +9,7 @@ import { defineConfig, type Plugin } from "vite";
 // (zod-to-json-schema and the runtime's schema generator) is the one part of the runtime it does
 // not run. Those two modules are replaced by ones that throw if ever called. Likewise the runtime's
 // v0.8 and v0.9 message schemas: the console accepts v1.0 only, so those versions' messages are
-// rejected (z.never) rather than parsed. The v1.0 standard $defs are emptied too (only read to describe the basic catalog, which is never registered). Together this keeps ~45 KB out of the bundle (the 400 KiB
+// rejected (z.never) rather than parsed. Together this keeps ~45 KB out of the bundle (the 400 KiB
 // gzip cap, DECISIONS.md).
 const no = 'const no = () => { throw new Error("catalog JSON-schema export is not part of the console bundle"); };';
 const STUBS: Record<string, string> = {
@@ -52,16 +53,58 @@ export class V0Point8Adapter extends BaseVersionAdapter {
   extractOperationsFromObject() { return []; }
 }`;
     }
-    const m = /\/@a2ui\/web_core\/src\/(v0_[89]|v1_0)\/standard_defs\.js$/.exec(id);
+    // The RPC handler runs agent-function calls and renderer-function calls: the console has none
+    // (no function is ever called, no outbound listener), so it keeps the class and drops the work.
+    if (/\/@a2ui\/web_core\/src\/rpc\/rpc-handler\.js$/.test(id)) {
+      return `import { A2uiRpcError, RpcErrorCode } from "../errors.js";
+export { A2uiRpcError, RpcErrorCode };
+export class RpcHandler {
+  cancelSurfaceCalls() {}
+  dispose() {}
+  handleAgentFunctionResponse() {}
+  handleCallRendererFunction() { return Promise.resolve(null); }
+  callAgentFunction() { return Promise.reject(new A2uiRpcError("agent function calls are not part of the console", RpcErrorCode.NO_LISTENER)); }
+}`;
+    }
+    const m = /\/@a2ui\/web_core\/src\/(v0_[89])\/standard_defs\.js$/.exec(id);
     if (!m) return null;
-    const name = ({ v0_8: "V08_STANDARD_DEFS", v0_9: "V09_STANDARD_DEFS", v1_0: "V10_STANDARD_DEFS" } as Record<string, string>)[m[1]];
+    const name = m[1] === "v0_8" ? "V08_STANDARD_DEFS" : "V09_STANDARD_DEFS";
     const out = code.replace(new RegExp(`export const ${name} = \\{[\\s\\S]*?\\n\\};`), `export const ${name} = {};`);
     return out === code ? null : out;
   },
 };
 
+// The catalog schema's prose ("description", "title", "$comment") is documentation for people; the
+// console reads only its constraints, so the bundle carries the schema without it.
+const prose = new Set(["description", "title", "$comment"]);
+const strip = (v: unknown): unknown =>
+  Array.isArray(v)
+    ? v.map(strip)
+    : v && typeof v === "object"
+      ? Object.fromEntries(
+          Object.entries(v)
+            .filter(([k, x]) => !(prose.has(k) && typeof x === "string"))
+            .map(([k, x]) => [k, strip(x)]),
+        )
+      : v;
+const withoutSchemaProse: Plugin = {
+  name: "sortyard-without-schema-prose",
+  enforce: "pre",
+  async resolveId(id, importer, options) {
+    if (!id.endsWith("spec/console-catalog.schema.json") || id.startsWith("\0")) return null;
+    const r = await this.resolve(id, importer, { ...options, skipSelf: true });
+    return r ? `\0schema-sans-prose:${r.id}.js` : null;
+  },
+  load(id) {
+    if (!id.startsWith("\0schema-sans-prose:")) return null;
+    const schema = strip(JSON.parse(readFileSync(id.slice(19, -3), "utf8"))) as Record<string, unknown>;
+    const named = Object.keys(schema).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k));
+    return `${named.map((k) => `export const ${k} = ${JSON.stringify(schema[k])};`).join("\n")}\nexport default ${JSON.stringify(schema)};`;
+  },
+};
+
 export default defineConfig({
-  plugins: [withoutSchemaExport, withoutOldDefs, react(), tailwindcss()],
+  plugins: [withoutSchemaExport, withoutOldDefs, withoutSchemaProse, react(), tailwindcss()],
   base: "/console/",
   build: {
     outDir: process.env.SORTYARD_CONSOLE_OUT ?? "../src/sortyard/console/static",

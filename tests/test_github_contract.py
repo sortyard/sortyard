@@ -295,8 +295,8 @@ def test_the_http_client_sends_the_documented_method_path_and_body_for_each_port
         assert scheme == "Bearer"
         if seen.operation.startswith("apps/"):
             assert credential.count(".") == 2 and credential != token.value
-        else:
-            assert credential == token.value or "logs" in seen.operation  # the Actions token
+        else:  # the Actions token reads the job and its log
+            assert credential == token.value or seen.operation.startswith("actions/")
 
 
 def test_the_checks_of_a_commit_are_read_across_pages() -> None:

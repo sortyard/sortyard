@@ -28,6 +28,11 @@ class CredentialStoreError(Exception):
     """A store failed or was misconfigured. Its text never carries a credential value."""
 
 
+class RetiredCredential(CredentialStoreError):
+    """A read of a credential that holds only files of its kind's earlier format
+    (`slots.RETIRED`) and none of the current ones: it must be signed in again."""
+
+
 class CredentialStore(Protocol):
     def put(
         self, slot: str, files: dict[str, bytes], revision: str | None = None

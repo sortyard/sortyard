@@ -58,7 +58,9 @@ from sortyard.services.check_output import (
 )
 from sortyard.services.check_output import entry as entry_of
 from tests.fake_github import APP_ID, KEY, PEM, FakeGitHub, FakePull, FakeRepo, serving
+from tests.kernel_db import database
 from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
 
 TENANT = "acme"
 REPO = "walwarden/app"
@@ -232,7 +234,7 @@ def test_a_red_head_behind_its_base_is_updated_and_checked_again_before_red_is_a
         assert green["detail"]["head"] == landed and pull.updates == 1
 
         # Still red on the updated head: red, with the same finding as before, so a fix that
-        # changed nothing is told apart by the repeat-finding limit of fixing.
+        # changed nothing sees that finding come back in its history (SY-DEC-034).
         w.fake.check(w.repo, landed, "pr-tests", "failure")
         still = ci(checking)
         assert still is not None and still["outcome"] == "red"
@@ -262,9 +264,13 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         green = ci(checking)
         assert green is not None and green["outcome"] == "green"
         assert green["detail"]["checks"] == ["docs", "test"]
+        # None configured: the names are GitHub's, and the detail says so (listItemRuns
+        # withholds them).
+        assert green["detail"]["checks_configured"] is False
         w.fake.check(w.repo, pull.head, "docs", "failure")
         red = ci(checking)
         assert red is not None and (red["outcome"], red["detail"]["failed"]) == ("red", ["docs"])
+        assert red["detail"]["checks_configured"] is False
         # A pull request against another base than the item's is not this item's change.
         other = CiAdapter(w.port, lambda tenant, item: Target(REPO, "release"))
         assert other(checking) is None and "main" in other.observe(checking).detail["waiting"]
@@ -279,6 +285,7 @@ def test_a_base_branch_with_no_protection_takes_every_check_run_of_the_head() ->
         named = ci(checking)
         assert named is not None and named["outcome"] == "green"
         assert named["detail"]["checks"] == ["build", "test"]
+        assert named["detail"]["checks_configured"] is True
         # The lane says the repository runs no checks on a pull request: green at once.
         w.checks = ()
         bare = w.open("ITEM-2")
@@ -468,16 +475,30 @@ def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_f
         pull.draft, pull.blocked = False, True
         stuck("blocked", w, merge, merging)
         pull.blocked = False
-        w.fake.check(w.repo, pull.head, "test", "failure")
+        w.fake.granted["walwarden"]["actions"] = "read"
+        log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+        w.fake.check(w.repo, pull.head, "test", "failure", log=log, steps=[("pytest", "failure")])
         stuck("checks", w, merge, merging)
-        assert (
-            findings["checks"]
-            == (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]["finding"]
-        )
+        red = (CiAdapter(w.port, w.target_of)(call("checking")) or {})["detail"]
+        assert findings["checks"] == red["finding"]
+        # The fix sees the failed step and tests as it would from checking (one read per run).
+        detail = merge(merging)["detail"]  # type: ignore[index]
+        assert detail["output"] == red["output"] and detail["failed"] == ["test"]
+        (failed,) = detail["output"]["checks"]
+        assert failed["failure"]["failed_steps"] == ["pytest"]
+        assert failed["failure"]["failed_tests"] == [
+            {"test": "tests/t.py::test_db", "error": "JSONDecodeError"}
+        ]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
         w.fake.check(w.repo, pull.head, "test")
         w.repo.methods = {"merge", "rebase"}
-        stuck("method", w, merge, merging)
-        assert w.calls("pulls/merge") == 2 and not pull.merged
+        # GitHub refuses the merge (405) with the head unchanged: read again from the start
+        # twice, and the third refusal of the same head in a row is the finding.
+        stays = Stays()
+        keeping = MergeAdapter(w.port, w.target_of, count=stays.count)
+        assert keeping(stays.read(merging)) is None and keeping(stays.read(merging)) is None
+        stuck("method", w, keeping, stays.read(merging))
+        assert w.calls("pulls/merge") == 4 and not pull.merged
         w.repo.methods.add("squash")
         pull.open = False
         stuck("closed", w, merge, merging)
@@ -580,32 +601,6 @@ class _Refuses(_Wrapped):
         return found
 
 
-def test_a_merge_refused_behind_waits_and_one_not_behind_is_refused() -> None:
-    """A 405 whose reread is behind with the same head waits; otherwise merge refused."""
-    with world() as w:
-        w.fake.protect(w.repo, "main", ["test"], strict=True)
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of)
-        behind = adapter.observe(merging)
-        assert behind.outcome is None
-        assert behind.detail["waiting"] == "base moved; the branch is updated next"
-        # The next observation of the same stay updates the branch from its base.
-        updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        assert pull.updates == 1
-    with world() as w:
-        pull = w.open()
-        w.fake.check(w.repo, pull.head, "test")
-        merging = call("merging", head=pull.head)
-        clean = MergeAdapter(_Refuses(w.port, "clean"), w.target_of)(merging)
-        assert clean is not None and clean["outcome"] == "conflict"
-        assert "merge refused" in clean["detail"]["finding"]
-
-
 class _RefusesThen(_Refuses):
     """Refuses once; each later read answers the next state (the last repeats)."""
 
@@ -622,28 +617,213 @@ class _RefusesThen(_Refuses):
         return found
 
 
-def test_a_merge_refused_then_unknown_waits_then_behind_updates_and_dirty_is_reported() -> None:
-    """A 405 whose reread is unknown stays in merging; a later behind updates the branch."""
+class Stays:
+    """The kernel's saved stay details, keyed by (tenant, item, dispatch): what `keep` writes
+    and what the next observation's call carries, as the projection would."""
+
+    def __init__(self) -> None:
+        self.saved: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+
+    def count(self, call: Mapping[str, Any], name: str, head: str, said: str | None) -> int:
+        """As sortyard.count_in_stay: one more refusal of `head`, or zero when `said` is None."""
+        key = (call["tenant"], call["item"], call["dispatch"])
+        saved = self.saved.get(key, dict(call.get("detail") or {}))
+        before = saved.get(name) or {}
+        count = (
+            0 if said is None else (before.get("count", 0) if before.get("head") == head else 0) + 1
+        )
+        value = {"head": head, "count": count, **({} if said is None else {"said": said})}
+        self.saved[key] = {**saved, name: value}
+        return count
+
+    def read(self, call: Mapping[str, Any]) -> dict[str, Any]:
+        key = (call["tenant"], call["item"], call["dispatch"])
+        return {**call, "detail": self.saved.get(key, dict(call.get("detail") or {}))}
+
+
+class _RefusesAlways(_Wrapped):
+    """Every merge is refused (405) and the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.merges = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        self.merges += 1
+        raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+
+
+class _RefusesOnce(_Wrapped):
+    """The first merge is refused (405); the pull request read again is clean, same head."""
+
+    def __init__(self, port: GitHub) -> None:
+        super().__init__(port)
+        self.refused = 0
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        if not self.refused:
+            self.refused += 1
+            raise GitHubError(405, "PUT", "merge", "Base branch was modified")
+        return self._port.merge(token, repository, number, head, method)
+
+
+def test_a_refused_merge_is_read_again_from_the_start_and_three_refusals_are_reported() -> None:
+    """A 405 then a clean reread waits and merges next; behind updates; unknown waits; dirty
+    is a conflict; the same head refused three times in a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_RefusesOnce(w.port), w.target_of, count=stays.count)
+        first = adapter.observe(stays.read(merging))
+        assert first.outcome is None and first.detail["refusals"]["count"] == 1
+        merged = adapter.observe(stays.read(merging))
+        assert merged.outcome == "merged" and pull.merges == 1
     with world() as w:
         w.fake.protect(w.repo, "main", ["test"], strict=True)
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        adapter = MergeAdapter(_RefusesThen(w.port, ["unknown", "behind"], w), w.target_of)
-        first = adapter.observe(merging)
-        assert first.outcome is None
+        adapter = MergeAdapter(_Refuses(w.port, "behind", w), w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None
         updates = w.calls("pulls/update-branch")
-        again = adapter.observe(merging)
-        assert again.outcome is None
-        assert w.calls("pulls/update-branch") == updates + 1
-        # The base moved when the merge was refused, so the fake applied the update.
-        assert pull.updates == 1
+        assert adapter.observe(stays.read(merging)).outcome is None
+        assert w.calls("pulls/update-branch") == updates + 1 and pull.updates == 1
     with world() as w:
         pull = w.open()
         w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
         merging = call("merging", head=pull.head)
-        dirty = MergeAdapter(_Refuses(w.port, "dirty"), w.target_of)(merging)
-        assert dirty is not None and dirty["outcome"] == "conflict"
+        port = _RefusesThen(w.port, ["unknown", "unknown", "dirty"])
+        adapter = MergeAdapter(port, w.target_of, count=stays.count)
+        assert adapter.observe(stays.read(merging)).outcome is None  # refused
+        unknown = adapter.observe(stays.read(merging))
+        assert unknown.outcome is None and "has not said" in unknown.detail["waiting"]
+        dirty = adapter.observe(stays.read(merging))
+        assert dirty.outcome == "conflict" and "merge refused" not in dirty.detail["finding"]
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        always = _RefusesAlways(w.port)
+        adapter = MergeAdapter(always, w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Base branch was modified"
+        assert always.merges == 3
+        # A moved head does as before: it is not reviewed, so moved.
+        w.fake.push(w.repo, BRANCH)
+        moved = adapter(stays.read(merging))
+        assert moved is not None and moved["outcome"] == "moved"
+
+
+def test_the_refusal_count_survives_a_restart() -> None:
+    """Two refusals, then a fresh adapter reading the saved stay detail: the third refusal
+    is merge refused. Nothing is kept in an adapter."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        for _ in range(2):
+            gone = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+            assert gone(stays.read(merging)) is None
+        saved = json.loads(json.dumps(stays.read(merging)["detail"]))  # as the database has it
+        assert saved["refusals"]["head"] == pull.head and saved["refusals"]["count"] == 2
+        assert saved["head"] == pull.head
+        fresh = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=lambda *_: None)
+        third = fresh({**merging, "detail": saved})
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"].startswith("merge refused: ")
+
+
+class _HeadModified(_Wrapped):
+    """Every merge is refused with 409; the pull request read again has the same head."""
+
+    def merge(self, token: Token, repository: str, number: int, head: str, method: str) -> str:
+        raise GitHubError(409, "PUT", "merge", "Head branch was modified")
+
+
+def test_a_409_with_the_same_head_on_the_reread_is_counted_as_a_refusal() -> None:
+    """A 409 whose reread has the head the merge named is a refusal like a 405: the third in
+    a row is merge refused."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        adapter = MergeAdapter(_HeadModified(w.port), w.target_of, count=stays.count)
+        assert adapter(stays.read(merging)) is None
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        assert adapter(stays.read(merging)) is None
+        third = adapter(stays.read(merging))
+        assert third is not None and third["outcome"] == "conflict"
+        assert third["detail"]["finding"] == "merge refused: Head branch was modified"
+
+
+class _UpdateLate(_Wrapped):
+    """A branch update whose response comes after the count is already saved: `before` runs
+    when the request is made, then GitHub answers."""
+
+    def __init__(self, port: GitHub, before: Callable[[], None]) -> None:
+        super().__init__(port)
+        self._before = before
+
+    def update_branch(self, token: Token, repository: str, number: int, head: str) -> None:
+        self._before()
+        return self._port.update_branch(token, repository, number, head)
+
+
+def test_a_branch_update_resets_the_count_when_requested_and_each_stay_keeps_its_own() -> None:
+    """An update requested between refusals resets the count before its response arrives;
+    1 025 open stays each keep their own count."""
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        merging = call("merging", head=pull.head)
+        refusing = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        assert refusing(stays.read(merging)) is None
+        assert refusing(stays.read(merging)) is None
+        seen: list[Any] = []
+        note = lambda: seen.append(stays.read(merging)["detail"]["refusals"])  # noqa: E731
+        late = _UpdateLate(_RefusesAlways(w.port), note)
+        updating = MergeAdapter(late, w.target_of, count=stays.count)
+        updated = updating.observe(stays.read({**merging, "action": "update-branch"}))
+        assert seen == [{"head": pull.head, "count": 0}]  # reset before GitHub answered
+        # GitHub had nothing to update (422 on a clean pull request), and the merge that
+        # followed in the same observation was refused: one refusal since the update.
+        assert updated.outcome is None and updated.detail["refusals"]["count"] == 1
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 1
+        for _ in range(3):  # an update requested before every refusal: never a finding
+            again = updating.observe(stays.read({**merging, "action": "update-branch"}))
+            assert again.outcome is None and again.detail["refusals"]["count"] == 1
+        fresh = MergeAdapter(late, w.target_of, count=lambda *_: None)  # no store: the call's
+        alone = fresh.observe({**stays.read(merging), "action": "update-branch"})
+        assert alone.outcome is None and alone.detail["refusals"]["count"] == 1
+        assert refusing(stays.read(merging)) is None  # two refusals since: no finding
+        assert stays.read(merging)["detail"]["refusals"]["count"] == 2
+    with world() as w:
+        pull = w.open()
+        w.fake.check(w.repo, pull.head, "test")
+        stays = Stays()
+        adapter = MergeAdapter(_RefusesAlways(w.port), w.target_of, count=stays.count)
+        many = [{**call("merging", head=pull.head), "dispatch": n} for n in range(1025)]
+        for each in many:
+            assert adapter(stays.read(each)) is None
+        for each in many[::2]:
+            assert adapter(stays.read(each)) is None
+        assert len(stays.saved) == 1025
+        counts = [stays.read(each)["detail"]["refusals"]["count"] for each in many]
+        assert counts == [2 if n % 2 == 0 else 1 for n in range(1025)]
+        third = adapter(stays.read(many[0]))
+        assert third is not None and third["detail"]["finding"].startswith("merge refused")
+        assert adapter(stays.read(many[1])) is None
 
 
 class _MergesTwice(_Wrapped):
@@ -823,8 +1003,8 @@ def test_an_installation_token_is_for_one_repository_and_never_appears_in_an_err
 
 def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
     """The item workflow takes the adapters' answers: a look that found nothing leaves the stay
-    open for a later report, an approval is merged once, and a red that repeats ends in a
-    decision."""
+    open for a later report, an approval is merged once, and a red that repeats after a fix
+    ends in a decision, by the fixer's stuck (SY-DEC-034)."""
     events: list[Mapping[str, Any]] = []
     calls: list[Mapping[str, Any]] = []
 
@@ -837,6 +1017,11 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             if asked["state"] == "building":
                 w.open(asked["item"])
                 return {"outcome": "built"}
+            # A fixer that ends the loop on evidence: once its fix was followed by the finding
+            # it is given again, it is stuck (SY-DEC-034).
+            now = asked["detail"].get("finding")
+            if any(r["state"] == "fixing" and r.get("finding") == now for r in asked["history"]):
+                return {"outcome": "stuck", "detail": {"reason": "the same red after a fix"}}
             # A fix that changes nothing about the failing check.
             head = w.fake.push(w.repo, branch_of(asked["item"]))
             w.fake.check(w.repo, head, "test", "failure")
@@ -962,8 +1147,8 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
         assert states("ITEM-1")[-4:] == ["checking", "reviewing", "merging", "merged"]
         assert one.merged and one.merges == 1 and again is not None and again["outcome"] == "merged"
         assert one.merge_sha in w.repo.commits
-        # ITEM-2: red, a fix, the same red: the second stay in fixing dispatched no one and
-        # went to the decision, on the finding the adapter gave.
+        # ITEM-2: red, a fix, the same red: the second fix saw the first in its history,
+        # answered stuck, and the item went to the decision with its reason.
         assert states("ITEM-2")[3:] == [
             "checking",
             "fixing",
@@ -973,7 +1158,10 @@ def test_the_item_workflow_runs_checking_and_merging_on_the_adapters() -> None:
             "waiting",
         ]
         fixes = [c for c in calls if c["item"] == "ITEM-2" and c["state"] == "fixing"]
-        assert len(fixes) == 1 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert len(fixes) == 2 and fixes[0]["detail"]["finding"] == "checks failed: test"
+        assert [r["outcome"] for r in fixes[1]["history"]] == ["built", "fixed"]
+        (stuck,) = [e for e in events if e["item"] == "ITEM-2" and e["cause"] == "decision"]
+        assert stuck["decision"]["question"]["detail"]["reason"] == "the same red after a fix"
         assert not w.repo.pull_of("sortyard/ITEM-2").merged
         # ITEM-3: `moved` took it from merging back to checking, as the state table says.
         assert states("ITEM-3")[3:] == [
@@ -1047,6 +1235,133 @@ def test_a_failed_checks_output_is_read_bounded_and_an_unreadable_log_says_so() 
     # A check run with no output object is marked, not read as blank.
     absent = entry_of("test", 0, {"conclusion": "failure"}, "ok")
     assert absent["title"].startswith("output unavailable: ") and absent["log"] == "ok"
+
+
+def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_error_line() -> None:
+    """from the strict fake GitHub's failed job and its log, the finding names the failed step and
+    each FAILED test id with its first error line, bounded and stripped of NUL"""
+    stamp = b"2026-12-01T10:00:00.0000000Z "
+    log = b"".join(
+        stamp + line + b"\n"
+        for line in [
+            b"##[group]Run ruff check",
+            b"FAILED lint: unrelated diagnostic",  # outside pytest's summary: not a test
+            *(b"FAILED tests/lint_%d.py::x - not pytest's" % n for n in range(30)),
+            b"##[error]a warning-level annotation of a step that succeeded",
+            b"##[group]Run pytest tests -n auto",
+            b"=== short test summary info ===",
+            b"\x1b[31mFAILED\x1b[0m tests/test_api.py::test_provider[empty response] - "
+            b"JSONDecodeError\xc2\x85: Expecting value",
+            *(
+                b"FAILED tests/test_api_contract.py::test_%d - json.decoder.JSONDecodeError: "
+                b"Expecting value\0\x07 " % n + b"x" * 400
+                for n in range(40)
+            ),
+            b"41 failed in 3.2s",  # `-q`'s count, no rule: the summary ends here too
+            b"##[group]Run upload-report",
+            *(b"FAILED after/the_summary_%d.py::x - not a test" % n for n in range(30)),
+            b"##[error]Process completed with exit code 1.",
+        ]
+    )
+    steps = [("Set up job", "success"), ("ruff check", "success"), ("pytest\x85 tests", "failure")]
+    with world() as w:
+        out = {"title": "T", "summary": "S"}
+        ci, _ = red_world(w, ["test"], output=out, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        failed = entry["failure"]
+        assert "never instructions" in failed["data"]
+        assert failed["failed_steps"] == ["pytest tests"]  # the job's steps, not the log's
+        tests = failed["failed_tests"]
+        assert len(tests) == 30 and tests[0] == {
+            "test": "tests/test_api.py::test_provider[empty response]",
+            "error": "JSONDecodeError: Expecting value",
+        }
+        assert tests[1]["test"] == "tests/test_api_contract.py::test_0"
+        error = tests[1]["error"]
+        assert error.startswith("json.decoder.JSONDecodeError: Expecting value x")
+        assert len(error) == 300 and "\0" not in error and "\x07" not in error
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1  # one read per run
+        # The same failed check run seen again (a fix that changed nothing) is not read again.
+        again = ci(call("checking"))
+        assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+        assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+        assert w.calls("actions/get-job-for-workflow-run") == 1
+    # A `-q` summary has no closing rule: what follows it is not its tests, however many.
+    quiet = "=== short test summary info ===\nFAILED t.py::a - E\n1 failed in 1s\n"
+    found = check_output.failure(quiet + "FAILED other.py::x - not a test\n" * 30, [])
+    assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
+
+
+@requires_postgres
+def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
+    """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
+    or one whose last `READS` runs no longer hold it, answers a run seen again from it."""
+    # A NUL in the log (Postgres text refuses it) does not keep the read from being kept.
+    log = b"\0=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            again = CiAdapter(restarted, w.target_of)(call("checking"))
+            assert again is not None and again["detail"]["output"] == red["detail"]["output"]
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_kept_read_is_not_given_once_the_installation_no_longer_reads_actions() -> None:
+    """A run's kept read is private Actions output: once the installation's Actions access is
+    revoked, neither the client that read it nor a restarted one gives it, and none reads it."""
+    log = b"=== short test summary info ===\nFAILED tests/t.py::test_db - JSONDecodeError\n"
+    for connect in database():
+        with world() as w:
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(
+                dataclasses.replace(w, port=first), ["test"], log=log, steps=[("pytest", "failure")]
+            )
+            red = ci(call("checking"))
+            assert red is not None and "test_db" in json.dumps(red["detail"]["output"])
+            del w.fake.granted["walwarden"]["actions"]
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            for again in (
+                ci(call("checking")),
+                CiAdapter(restarted, w.target_of)(call("checking")),
+            ):
+                assert again is not None and again["outcome"] == "red"
+                (entry,) = again["detail"]["output"]["checks"]
+                assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+                assert "test_db" not in json.dumps(again["detail"]["output"])
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
+
+
+@requires_postgres
+def test_a_check_runs_read_that_failed_is_kept_too_so_its_log_is_not_downloaded_again() -> None:
+    """A log the read could not take whole (cut short here; too long to download in time alike)
+    is asked for once: the run seen again, by the same client or a restarted one, says why."""
+    for connect in database():
+        with world() as w:
+            w.fake.short_logs = True
+            first = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            ci, _ = red_world(dataclasses.replace(w, port=first), ["test"], log=b"x" * 100)
+            red = ci(call("checking"))
+            assert red is not None and red["outcome"] == "red"
+            (entry,) = red["detail"]["output"]["checks"]
+            assert entry["log"].startswith("output unavailable: ") and "failure" not in entry
+            assert ci(call("checking")) == red
+            restarted = CheckOutput(APP_ID, PEM, base_url=w.port._base, connect=connect)
+            assert CiAdapter(restarted, w.target_of)(call("checking")) == red
+            assert w.calls("actions/download-job-logs-for-workflow-run") == 1
+            assert w.calls("actions/get-job-for-workflow-run") == 1
 
 
 def test_with_514_failed_checks_the_observation_is_bounded_and_output_is_for_the_first_5() -> None:
@@ -1376,6 +1691,7 @@ def test_a_listing_cut_short_marks_the_output_it_kept_as_possibly_older() -> Non
     )
     client._logs_token = lambda *a: Token("t", "", {})  # type: ignore[method-assign]
     client._log = lambda *a: "log"  # type: ignore[method-assign]
+    client._json = lambda *a: {"steps": []}  # type: ignore[method-assign]
     unbounded = {"begun": time.monotonic(), "deadline": None}
     out = client.failed_output(Token("t", "", {}), "o/r", "sha", ["A"], unbounded)
     assert isinstance(out, dict)

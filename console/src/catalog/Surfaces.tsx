@@ -3,8 +3,9 @@
 // every message shape the MessageProcessor accepts is held to the same rules.
 import { A2uiSurface } from "@a2ui/react";
 import { MessageProcessor } from "@a2ui/web_core";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { $defs } from "../../../spec/console-catalog.schema.json";
+import { FailedBindings, type FailedBinding } from "./components";
 import { catalog } from "./registry";
 
 // The processor walks every property of every component for function calls and reserved keys and
@@ -35,11 +36,11 @@ const fresh = (o: object, k: string) => {
   while (Object.prototype.hasOwnProperty.call(o, n)) n = `x-${n}`;
   return n;
 };
-function defang(v: unknown, depth: number): unknown {
+function defang(v: unknown, depth: number, inComponent = false): unknown {
   // No depth limit here: the processor accepts nested batches of any depth, so a Link in one must be
   // found too (a stack overflow on absurd nesting is caught in process() like any malformed set).
   if (typeof v !== "object" || v === null) return v;
-  if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1));
+  if (Array.isArray(v)) return v.map((x) => defang(x, depth + 1, inComponent));
   const o = v as Record<string, unknown>;
   // Any object with an id is a component, whether or not an update to an existing one repeats its
   // `component`, so its params are held to the Link rule.
@@ -47,10 +48,18 @@ function defang(v: unknown, depth: number): unknown {
   const out: Record<string, unknown> = {};
   // A binding the data model refuses (it throws resolving it) is replaced by an empty string.
   if (Object.keys(o).length === 1 && typeof o["@path"] === "string" && !allowed(o["@path"])) return "";
+  // Everything inside a component is component props (a Timeline field's `value` is a Text prop, not
+  // a data-model payload), so only a message-level `value`/`dataModel` is passed on untouched.
+  const within = inComponent || isLink;
+  if (within && isBinding(o)) return o;
   for (const [k, x] of Object.entries(o)) {
     if (isLink && k === "params") own(out, k, params(x));
-    else if (isLink && k === "items" && (o.component === "Board" || o.component === undefined) && Array.isArray(x)) own(out, k, defang(x.map(boardItem), depth + 1));
-    else own(out, k, DATA_KEYS.has(k) && !isLink ? x : defang(x, depth + 1));
+    else if (isLink && k === "items" && (o.component === "Board" || o.component === undefined) && Array.isArray(x)) own(out, k, defang(x.map(boardItem), depth + 1, true));
+    // Inside a component's props only a data binding may use a reserved key; any other reserved key
+    // would make the processor discard the whole surface, so it is renamed and the prop is simply
+    // malformed. The component's own keys are left as sent: `@catalogId` routes it to a catalog, and
+    // a component asking for an unregistered catalog must still be rejected, not rendered by ours.
+    else own(out, inComponent && risky(k) ? fresh(out, rename(k)) : k, DATA_KEYS.has(k) && !within ? x : defang(x, depth + 1, within));
   }
   return out;
 }
@@ -92,7 +101,23 @@ function process(messages: unknown[]): MessageProcessor<never> | null {
   }
 }
 
-export function Surfaces({ messages }: { messages: unknown[] }) {
+/**
+ * `messages` build the surfaces; `updates` (updateDataModel messages, the view runtime's binding
+ * answers) are applied to that same processor as they change, so the surfaces keep their state.
+ */
+export function Surfaces({
+  messages,
+  updates,
+  notices,
+  failed = NO_FAILURES,
+}: {
+  messages: unknown[];
+  updates?: unknown[];
+  /** Shown inside a surface, above its components, by surface id (a failed binding no component binds). */
+  notices?: Record<string, ReactNode>;
+  /** Failed bindings: each component bound to one shows its error in place of its data. */
+  failed?: readonly FailedBinding[];
+}) {
   const processor = useMemo(() => process(messages), [messages]);
   const [surfaces, setSurfaces] = useState(() => [...(processor?.model.surfacesMap.values() ?? [])]);
   useEffect(() => {
@@ -106,11 +131,27 @@ export function Surfaces({ messages }: { messages: unknown[] }) {
       b.unsubscribe();
     };
   }, [processor]);
+  useEffect(() => {
+    if (!processor || !updates?.length) return;
+    for (const u of updates) {
+      try {
+        processor.processMessages(defang([u], 0) as never);
+      } catch {
+        // One update the processor refuses leaves the surface and the other updates as they are.
+      }
+    }
+  }, [processor, updates]);
   return (
+    <FailedBindings.Provider value={failed}>
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
-        <A2uiSurface key={s.id} surface={s as never} />
+        <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
+          {notices && Object.hasOwn(notices, s.id) ? notices[s.id] : null}
+          <A2uiSurface surface={s as never} />
+        </div>
       ))}
     </div>
+    </FailedBindings.Provider>
   );
 }
+const NO_FAILURES: readonly FailedBinding[] = [];
