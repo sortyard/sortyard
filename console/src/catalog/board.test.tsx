@@ -211,6 +211,16 @@ describe("Board extra item fields", () => {
     expect(c.textContent).toContain("Blocked by: constructor (withdrawn), toString (abandoned)");
   });
 
+  test("a legacy ended_blockers value that is not a string names no state", () => {
+    const c = board({
+      items: [{ id: "sy-q", title: "Q", state: "queued", blocked_by: ["sy-x", "sy-y"], ended_blockers: { "sy-x": 5, "sy-y": true } }],
+      group_by: "state",
+    });
+    expect(c.textContent).toContain("Blocked by: sy-x, sy-y");
+    expect(c.textContent).not.toContain("(5)");
+    expect(c.textContent).not.toContain("(true)");
+  });
+
   test("an ended_blockers array (an older saved Board's) is valid and not read; a map is valid", () => {
     const raw = {
       id: "b",

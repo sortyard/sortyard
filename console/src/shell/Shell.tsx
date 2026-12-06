@@ -224,12 +224,24 @@ export function Shell({
       }
       return;
     }
+    // Until listViews settles, whether the workspace's views take the board is unknown: the board
+    // opens once they are known (the effect below), not as if none were saved.
+    if (!viewsSettled) {
+      pendingBoardRef.current = id;
+      return;
+    }
+    openBoard(id);
+  }
+
+  function openBoard(id: string) {
     const board = boardPath(id);
     if (board === null) return;
     clearRoute(board);
     setRoute(routeFromHash());
     contentRef.current?.focus();
   }
+  // The project picked before listViews settled, whose board opens once it has.
+  const pendingBoardRef = useRef<string | null>(null);
 
   // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
   // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
@@ -273,6 +285,12 @@ export function Shell({
   useEffect(() => {
     if (!viewsSettled || homeOpened.current) return;
     homeOpened.current = true;
+    const waiting = pendingBoardRef.current;
+    pendingBoardRef.current = null;
+    if (waiting !== null) {
+      if (waiting === sessionStorage.getItem(PROJECT_KEY)) openBoard(waiting);
+      return;
+    }
     const r = routeFromHash();
     const kept = sessionStorage.getItem(PROJECT_KEY);
     const board = kept ? boardPath(kept) : null;

@@ -784,10 +784,13 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   const reason = literal(item.reason);
   const blockers = strings(item.blocked_by);
   // A blocker that ended without merging (getProjectQueue's ended_blockers) is named with its state.
+  // Only a string is a state: a legacy saved Board's other value (`{"sy-x": 5}`) is ignored.
   const ended = (b: string): string => {
     const e = item.ended_blockers;
-    if (e instanceof Map) return e.has(b) ? literal(e.get(b)) : "";
-    return typeof e === "object" && e !== null && !Array.isArray(e) && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
+    let v: unknown;
+    if (e instanceof Map) v = e.get(b);
+    else if (typeof e === "object" && e !== null && !Array.isArray(e) && Object.hasOwn(e, b)) v = (e as Resolved)[b];
+    return typeof v === "string" ? v : "";
   };
   const body = (
     <Card className="flex flex-col gap-1 p-3">
