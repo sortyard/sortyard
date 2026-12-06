@@ -237,8 +237,9 @@ def _named(event: dict[str, Any]) -> bool:
 class CodexParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
         events = list(objects(stdout))
-        # Codex's events name no model: one a JSON object names (a log line's, say) is no
-        # session's, and the launcher's choice the worker gives is the stay's.
+        # Codex's exec events name no model: one a JSON object names (a log line's, say) is no
+        # session's, and the launcher's choice the worker gives is the stay's (an earlier-shape
+        # `session_configured` event names its session's, below).
         model = None
         completed = [e for e in events if e.get("type") == "turn.completed"]
         turns = [e for e in completed if "usage" in e]
@@ -297,6 +298,22 @@ class CodexParser:
             raise UsageUnreadable(
                 "the task never completed: its last token count is not the stay's total"
             )
+        configured = [i for i, msg in enumerate(msgs) if msg.get("type") == "session_configured"]
+        opened = next(
+            (i for i, m in enumerate(msgs) if m.get("type") in ("task_started", "task_complete")),
+            len(msgs),
+        )
+        if len(configured) > 1 or any(i > opened for i in configured):
+            # A second session (or one configured after a task began): its running total is
+            # its own, not the first's continued, and their sum is not placed turn by turn.
+            raise UsageUnreadable(
+                "more than one Codex session: each session's running total is its own"
+            )
+        if configured:
+            # The session's own configured model is the one its tokens are; one that names no
+            # model (missing, empty, not a string) leaves the launcher's choice the stay's.
+            named = msgs[configured[0]].get("model")
+            model = named if isinstance(named, str) and named.strip() else None
         # Codex's prelude (its `session_configured`, a token count with no data before any
         # turn) holds no tokens: the first task event or measured count opens the stream.
         first = next(

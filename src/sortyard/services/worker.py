@@ -1151,6 +1151,26 @@ def _claude_result(event: object) -> bool:
     )
 
 
+def _own_session(lines: Sequence[str]) -> bool:
+    """Whether the Claude result ending `lines` is the result of every Claude session event
+    since the result before it (or the start): each names the result's own `session_id`. A
+    session that began (its init, its messages) and gave no result of its own, interleaved
+    before this result (init s1, init s2, result s1), may hold the answer that never came: the
+    result seen is then not proven the final one, and gives no verdict. A result naming no
+    session after session events ties to none of them either."""
+    ended = json.loads(lines[-1]).get("session_id")
+    for line in reversed(lines[:-1]):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if _claude_result(event):
+            break  # an earlier session's result: the events before it are that session's
+        if _claude_session_event(event) and event.get("session_id") != ended:
+            return False
+    return True
+
+
 def _own_completion(lines: Sequence[str]) -> bool:
     """Whether the earlier-shape Codex `task_complete` ending `lines` completes the task last
     started: its submission id is that `task_started`'s, and both name one (a non-empty
@@ -1266,6 +1286,8 @@ def _answered(answer: str, verdict: bool = True) -> str:
             # even with `is_error` false) is no completed review: whatever its `result` says
             # is no verdict, so none is read.
             return ""
+        if verdict and not _own_session(lines):
+            return ""  # another session began and gave no result: this one is no verdict
         said = last.get("result")
         return said if isinstance(said, str) else answer
     msg = _legacy_msg(last)

@@ -2829,6 +2829,39 @@ def test_an_earlier_shape_prelude_before_the_first_task_is_read() -> None:
         {"id": "", "msg": {"type": "session_configured", "model": "gpt-5"}},
         {"id": "", "msg": {"type": "token_count", "info": None}},
     ):
-        assert CodexParser().parse("codex", _legacy([prelude, *stream]), 0) == want
+        got = CodexParser().parse("codex", _legacy([prelude, *stream]), 0)
+        assert got is not None and dataclasses.replace(got, model=None) == want
     with pytest.raises(UsageUnreadable):  # a measured count before the first start: cut
         CodexParser().parse("codex", _legacy([_legacy_total(1, "0"), *stream]), 0)
+
+
+def test_a_claude_result_of_an_earlier_session_interleaved_with_a_later_one_is_no_verdict() -> None:
+    """Init s1, init s2, then s1's result: s2 began and gave no result, so s1's approval is no
+    verdict, and the usage (s2's tokens in no result) is unreadable."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    inits = [{"type": "system", "subtype": "init", "session_id": s, "model": "m"} for s in "12"]
+    result = {**RESULT, "session_id": "1", "result": approve,
+              "usage": {"input_tokens": 5, "output_tokens": 7}}  # fmt: skip
+    output = "\n".join(json.dumps(event) for event in [*inits, result])
+    assert worker._answered(output) == ""
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", output, 0)
+    own = "\n".join(json.dumps(event) for event in [inits[0], result])
+    assert worker._answered(own) == approve
+    assert ClaudeCodeParser().parse("claude", own, 0) is not None
+
+
+def test_earlier_shape_codex_sessions_are_each_their_own_and_name_their_model() -> None:
+    """A second `session_configured` starts a running total of its own: the stay is
+    unreadable. The one session's configured model names the stay."""
+    configured = {"id": "", "msg": {"type": "session_configured", "model": "gpt-5-codex"}}
+    task = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1, "0"),
+            {"id": "0", "msg": {"type": "task_complete"}}]  # fmt: skip
+    parsed = CodexParser().parse("codex", _legacy([configured, *task]), 0)
+    assert parsed is not None and parsed.model == "gpt-5-codex"
+    unnamed = {"id": "", "msg": {"type": "session_configured"}}
+    parsed = CodexParser().parse("codex", _legacy([unnamed, *task]), 0)
+    assert parsed is not None and parsed.model is None
+    for twice in ([configured, *task, configured, *task], [configured, configured, *task]):
+        with pytest.raises(UsageUnreadable):
+            CodexParser().parse("codex", _legacy(twice), 0)

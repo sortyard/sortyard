@@ -474,6 +474,17 @@ class ClaudeCodeParser:
                 "a session started after the result and gave none: its tokens are not there"
             )
         result = read[last]
+        if any(
+            found.get("type") in ("system", "assistant", "user", "stream_event")
+            and "session_id" in found
+            and found.get("session_id") != result.get("session_id")
+            for found in read[:last]
+        ):
+            # Another session's events before the result (a session started, interleaved,
+            # that never gave its own): its tokens are in no result, the one there short.
+            raise UsageUnreadable(
+                "another session's events precede the result: its tokens are not there"
+            )
         usage = result.get("usage")
         cost = result.get("total_cost_usd")
         named = _by_model(result)
