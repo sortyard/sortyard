@@ -459,6 +459,9 @@ def start_claude_sign_in(req: Request) -> Reply:
         )
         row = cursor.execute(_FLOW + " AND flow_id = %s", (req.workspace_id, flow_id)).fetchone()
     assert row is not None
+    # The Job writes the store directly, later: the slot is the workspace's from now on, so no
+    # other workspace takes it before the Job's write lands (SY-DEC-028 (3)).
+    credential_precedence.reserve_shared(req.conn, req.workspace_id, f"byos/claude/{name}")
     try:
         # The channel is taken only while no Job serves it: a cancelled flow's Job holds it
         # until the kernel service has stopped that Job.

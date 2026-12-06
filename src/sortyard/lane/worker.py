@@ -93,6 +93,9 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The seal of the stored credential's write the Job was chosen on, and the seal the Secret holds
+# when the pod starts (sortyard.secrets.kubernetes.SEALED): the agent runs only when they match.
+SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -425,6 +428,16 @@ def manifest(
     ref = {"name": credential.get("secret"), "key": credential.get("key")}
     as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
     stored = [{"name": credential["file"], "valueFrom": {"secretKeyRef": ref}}] if as_env else []
+    # The write it was chosen on, and the seal the Secret holds when the pod starts, read after
+    # the credential (a volume is set up before the variables, which resolve in order): a value
+    # written at that name since (rotated, or removed and written by another credential) carries
+    # another seal, and the agent does not run (sortyard.services.worker).
+    if credential.get("seal"):
+        sealed = {"name": ref["name"], "key": credential["seal_key"], "optional": True}
+        stored += [
+            {"name": SEAL_ENV, "value": str(credential["seal"])},
+            {"name": SEALED_ENV, "valueFrom": {"secretKeyRef": sealed}},
+        ]
     mounted = (
         [{"name": "credential", "mountPath": credential["path"], "subPath": credential["file"]}]
         if credential and not as_env
@@ -629,7 +642,10 @@ class Launcher:
         if not held or self._credentials is None:
             return made
         usable, _ = self._credentials.usable(made["kinds"], tenant)
-        if any(found["slot"] == held["slot"] for found in usable):
+        if any(
+            (found["slot"], found.get("seal")) == (held["slot"], held.get("seal"))
+            for found in usable
+        ):
             return made
         if credential := self._credential(str(made.get("provider", "")), made["kinds"], tenant):
             return {**made, "credential": credential}

@@ -142,6 +142,9 @@ BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
 TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE"
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
+# The seal of the stored credential's write the launcher chose, and the one its Secret held when
+# this pod started (sortyard.lane.worker.manifest): the agent runs only on the write chosen.
+SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
@@ -211,7 +214,21 @@ def scrub(text: str, token: str) -> str:
 
 
 def _without_token() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, TOKEN_FILE_ENV)}
+    hidden = (TOKEN_ENV, TOKEN_FILE_ENV, SEAL_ENV, SEALED_ENV)
+    return {k: v for k, v in os.environ.items() if k not in hidden}
+
+
+def _check_seal() -> None:
+    """A Job on a stored credential runs only on the write it was chosen on: the Secret is
+    resolved by name when the pod starts, and a value written at that name since (rotated, or
+    removed and written by another credential: a personal one, or another workspace's) is not
+    the one chosen."""
+    expected = os.environ.get(SEAL_ENV)
+    if expected is not None and os.environ.get(SEALED_ENV) != expected:
+        raise WorkerError(
+            "the stored credential this Job was chosen on was written again or removed before"
+            " it started: it does not run on another write"
+        )
 
 
 def _agent_seconds(brief: Mapping[str, Any]) -> int | None:
@@ -792,6 +809,7 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
     unsafe = _privileged(pathlib.Path(PROC_STATUS).read_text())
     if unsafe:
         raise WorkerError(f"the agent container holds {unsafe}: the answer could not be sealed")
+    _check_seal()
     key = (work / KEY).read_text()
     (work / KEY).unlink()
     limit, grace = _budget(brief, work)

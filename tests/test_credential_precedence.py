@@ -324,20 +324,18 @@ class _Registry:
 def test_the_unbound_pool_never_runs_a_job_on_a_personal_credential() -> None:
     mine = personal_name(WS, ALICE, "mine")
     # A shared credential stored under a name of the reserved shape before the reservation
-    # (the registry does not say it is personal) is not in the pool either: a Job refers to
-    # its credential by Secret name and key, resolved when its pod starts, and once that
-    # shared one is removed a personal credential may be stored under the same name.
+    # (the registry does not say it is personal) stays in the pool: a Job on it runs only on the
+    # write it was chosen on (its seal), so a personal value stored under that name after the
+    # shared one is removed is never run on (test_a_job_never_runs_on_a_write_made_after_it).
     legacy = "p-0123abcd-team"
     pool = StoreCredentialPool(
         _Listing([mine, legacy, "team"]),  # type: ignore[arg-type]
         lambda: _Registry([f"byok/anthropic/{mine}"]),  # type: ignore[arg-type,return-value]
     )
-    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == ["byok/anthropic/team"]
-    only_legacy = StoreCredentialPool(
-        _Listing([legacy]),  # type: ignore[arg-type]
-        lambda: _Registry([]),  # type: ignore[arg-type,return-value]
-    )
-    assert only_legacy.usable(["byok/anthropic"]) == ([], None)  # as if none is stored
+    assert [u["slot"] for u in pool.usable(["byok/anthropic"])[0]] == [
+        f"byok/anthropic/{legacy}",
+        "byok/anthropic/team",
+    ]
 
 
 def test_the_preflight_asks_the_pool_for_the_items_own_workspace() -> None:
@@ -1319,3 +1317,102 @@ def test_a_credential_write_and_a_registry_read_never_interleave(
     assert made.id in secrets.values and cp.get_credential(conn, made.id) is not None
     cp.remove_credential(conn, alice, None, made.id, secrets=secrets)  # type: ignore[arg-type]
     assert made.id not in secrets.values
+
+
+# --- the fixes of the sixth review of this entry ------------------------------------------
+
+
+@requires_postgres
+def test_a_claude_sign_in_reserves_its_slot_for_its_workspace(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A Claude sign-in's Job writes the store directly, after the flow started: the slot is
+    reserved for the workspace when the flow starts, so no other workspace (a backing store
+    reused after the credential workspace changed) takes it in between; the reservation is not
+    usable, is kept while the flow is on record, and becomes the credential on completion."""
+    owner = join(conn, "owen", "owner")
+    slot = "byos/claude/signed"
+    cp.reserve_shared(conn, WS, slot)
+    held = cp.get_credential(conn, slot)
+    assert held is not None and (held.workspace_id, held.scope, held.pending) == (
+        WS,
+        "workspace",
+        True,
+    )
+    cp.reserve_shared(conn, WS, slot)  # again: kept as it is
+    # Another workspace neither registers, reserves nor writes it, nor syncs it in.
+    for check in (
+        lambda: cp.register_shared(conn, OTHER_WS, slot),
+        lambda: cp.reserve_shared(conn, OTHER_WS, slot),
+        lambda: cp.check_shared_slot(conn, OTHER_WS, slot, stored=False),
+    ):
+        with refused("credential_slot"):
+            check()
+    secrets = FakeSecrets()
+    secrets.put(slot, {"CLAUDE_CODE_OAUTH_TOKEN": b"theirs"})
+    assert cp.sync_shared(conn, OTHER_WS, secrets) == []  # type: ignore[arg-type]
+    # Not usable while pending: neither unpinned nor pinned.
+    found = cp.credentials(conn, WS)
+    bound = Binding(WS, owner.principal_id)
+    got = resolve(
+        stage="build",
+        provider="claude",
+        binding=bound,
+        member=owner,
+        identity=None,
+        credentials=found,
+    )
+    assert got.reason == "no_credential"
+    pinned = resolve(
+        stage="build",
+        provider="claude",
+        binding=bound,
+        member=owner,
+        identity=None,
+        credentials=found,
+        stage_setting=pin(slot),
+    )
+    assert pinned.reason == "pin_missing"
+    # Kept by this workspace's sync while its flow is on record, dropped after.
+    conn.execute(
+        "INSERT INTO sortyard.sign_in_flow (workspace_id, flow_id, provider, name, state,"
+        " expires_at, created_by) VALUES (%s, 'claude-f', 'claude', 'signed', 'pending',"
+        " now() + interval '15 minutes', %s)",
+        [WS, Jsonb(SYSTEM)],
+    )
+    assert cp.sync_shared(conn, WS, FakeSecrets()) == []  # type: ignore[arg-type]
+    assert cp.get_credential(conn, slot) is not None
+    conn.execute("DELETE FROM sortyard.sign_in_flow")
+    cp.sync_shared(conn, WS, FakeSecrets())  # type: ignore[arg-type]
+    assert cp.get_credential(conn, slot) is None
+    # Completed: registered, usable.
+    cp.reserve_shared(conn, WS, slot)
+    assert cp.register_shared(conn, WS, slot).pending is False
+
+
+@requires_postgres
+def test_a_refused_slot_never_tells_whose_it_is_or_whether_a_value_is_stored(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """The workspace's credential API and sign-ins refuse a personal credential's slot, another
+    workspace's, and a new name of the personal shape with one answer, so a refusal tells
+    neither whose a slot is nor whether a personal value is stored there."""
+    alice = join(conn, "alice", "member")
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    secrets = FakeSecrets()
+    mine, _ = put(
+        conn, alice, scope="personal", provider="claude", kind="key", name="mine", secrets=secrets
+    )
+    theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="team")
+    empty = f"byok/anthropic/{personal_name(WS, alice.principal_id, 'other')}"
+    answers = set()
+    for slot, stored in ((mine.id, True), (mine.id, False), (theirs.id, True), (empty, False)):
+        try:
+            cp.check_shared_slot(conn, WS, slot, stored=stored)
+        except ApiError as error:
+            answers.add((error.reason_code, error.detail.replace(repr(slot), "<slot>")))
+        else:
+            raise AssertionError(f"{slot} was not refused")
+    assert len(answers) == 1, answers
+    assert cp.foreign_slot(conn, WS, mine.id) == cp.NOT_SHARED.format(slot=mine.id)
+    assert cp.foreign_slot(conn, WS, theirs.id) == cp.NOT_SHARED.format(slot=theirs.id)

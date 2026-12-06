@@ -537,9 +537,13 @@ def test_personal_credentials_are_not_the_workspaces_and_shared_ones_are_registe
     _store_raw(api, "byos/codex", mine, b"{}")
     assert mine not in names(api, "byos/claude")
     token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
-    for method in ("PUT", "DELETE"):
-        r = api.ws(method, f"/credentials/byos/claude/{mine}", "admin", token)
-        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    r = api.ws("PUT", f"/credentials/byos/claude/{mine}", "admin", token)
+    assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    # Removal answers as for an empty slot: whether a personal value is stored is not told.
+    stored = api.ws("DELETE", f"/credentials/byos/claude/{mine}", "admin")
+    empty = api.ws("DELETE", "/credentials/byos/claude/p-0123abcd-none", "admin")
+    assert stored.status == empty.status == 404, stored.body
+    assert stored.body["reason_code"] == empty.body["reason_code"]
     # Neither sign-in writes it, and the subscription list does not show it.
     for provider in ("codex", "claude"):
         r = api.ws("POST", f"/credentials/byos/{provider}/sign-in", "admin", {"name": mine})
@@ -600,9 +604,11 @@ def test_a_shared_credential_registered_to_another_workspace_is_not_removed_here
         )
     _store_raw(api, "byos/claude", "theirs", b"theirs")
     token = {"files": {"CLAUDE_CODE_OAUTH_TOKEN": "x"}}
-    for method in ("PUT", "DELETE"):
-        r = api.ws(method, f"/credentials/{slot}", "admin", token)
-        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    r = api.ws("PUT", f"/credentials/{slot}", "admin", token)
+    assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    # Removal answers as for an empty slot.
+    r = api.ws("DELETE", f"/credentials/{slot}", "admin")
+    assert (r.status, r.body["reason_code"]) == (404, "not_found"), r.body
     assert _registered(api, slot) == [(slot, OTHER_WS, "workspace", "claude", "subscription")]
     # Nor does either listing show it, nor a sign-in reach it.
     assert "theirs" not in names(api, "byos/claude")

@@ -26,7 +26,8 @@ from typing import Any
 from sortyard.credential_precedence import foreign_slots, lock_for_read
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
-from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, is_reserved, keys_of, secret_name
+from sortyard.secrets.kubernetes import SEAL_FILE
+from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
 from sortyard.secrets.store import RetiredCredential
 
 
@@ -34,14 +35,17 @@ class StoreCredentialPool:
     """``workspace`` is the workspace the store's credentials belong to
     (SORTYARD_CREDENTIAL_WORKSPACE): a Job of another workspace never runs on any of them,
     and a Job never runs on a credential the registry holds as personal or as another
-    workspace's (with none configured: on no registered one), nor on one stored under a name of
-    a personal credential's shape (`slots.is_reserved`), whoever's the registry says it is: a
-    Job holds its credential by Secret name and key, which its pod resolves when it starts, and
-    a personal credential may take such a name once the shared one stored there is removed, so
-    a Job only ever refers to a name no personal value can come to be stored at. The store is
-    read and the registry filtered under the registry's lock
-    (`credential_precedence.lock_for_read`), so no write changes whose a listed value is in
-    between."""
+    workspace's (with none configured: on no registered one). The store is read and the
+    registry filtered under the registry's lock (`credential_precedence.lock_for_read`), so no
+    write changes whose a listed value is in between.
+
+    A Job holds its credential by Secret name and key, which its pod resolves when it starts,
+    after the shared credential it was chosen on may have been removed and another (a personal
+    one, or another workspace's on a reassigned store) written at that name. So each credential
+    offered carries its write's `seal` (`secrets.kubernetes.SEALED`; a write made before writes
+    were sealed is sealed first, `seal`), and the Job runs only on that write
+    (sortyard.services.worker). One that cannot be sealed is not offered. A store with no seals
+    at all (no `seal`) offers its credentials as they are listed."""
 
     def __init__(
         self,
@@ -76,9 +80,9 @@ class StoreCredentialPool:
             # Job this pool launches is bound to no principal, so it never runs on one; nor on
             # another workspace's.
             found = {n: e for n, e in found.items() if f"{kind}/{n}" not in foreign}
-            # Nor on one under a personal name's shape (a legacy shared one): the Job's Secret
-            # reference would reach whatever personal value is stored there after its removal.
-            found = {n: e for n, e in found.items() if not is_reserved(n)}
+            # Each on its write's seal: a Job runs on the write it was chosen on, or not at all.
+            sealed = {n: self._sealed(f"{kind}/{n}", e) for n, e in found.items()}
+            found = {n: e for n, e in sealed.items() if e is not None}
             if kind in RETIRED:  # one with only the earlier format's file must sign in again
                 found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):
@@ -98,6 +102,11 @@ class StoreCredentialPool:
                     "key": data_key(name, file),
                     "file": file,
                     "marker": marker_of(listed[slot]),
+                    **(
+                        {"seal": str(listed[slot]["seal"]), "seal_key": data_key(name, SEAL_FILE)}
+                        if listed[slot].get("seal")
+                        else {}
+                    ),
                 }
             )
         again = min(out.values()).isoformat() if out and not usable else None
@@ -108,6 +117,18 @@ class StoreCredentialPool:
             kind: {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
             for kind in dict.fromkeys(kinds)
         }
+
+    def _sealed(self, slot: str, entry: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        """``entry`` with its write's seal; a write made before writes were sealed is sealed
+        first. None when it cannot be (removed, or written again in between: the next look
+        tries again). A store with no seals answers ``entry`` as it is."""
+        seal = getattr(self._store, "seal", None)
+        if entry.get("seal") or seal is None:
+            return entry
+        # The listed write alone: a write since (another credential's, maybe) is not sealed
+        # here for this entry.
+        made = seal(slot, entry.get("generation") or None)
+        return None if made is None else {**entry, "generation": made, "seal": made}
 
     def _retired(self, slot: str) -> bool:
         """Whether the store says `slot` holds only files of its kind's earlier format. The

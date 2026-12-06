@@ -243,9 +243,12 @@ def remove_credential(req: Request) -> Reply:
     credentials = open_store(access)
     credential_precedence.lock_for_write(req.conn)
     _serialize(req, slot)
+    # A personal credential's slot, or another workspace's, is not found here, whether a value
+    # is stored there or not: the answer is the one an empty slot gets.
+    if credential_precedence.foreign_slot(req.conn, req.workspace_id, slot) is not None:
+        raise store.not_found("credential", slot)
     if not _call(lambda: credentials.describe(slot))["set"]:
         raise store.not_found("credential", slot)
-    credential_precedence.check_shared_slot(req.conn, req.workspace_id, slot, stored=True)
     store.record(
         req.conn,
         req.workspace_id,

@@ -102,6 +102,15 @@ def until(check: Callable[[], Any], seconds: float = 30) -> Any:
     raise AssertionError("timed out")
 
 
+def _registered(api: Api, slot: str) -> list[tuple[Any, ...]]:
+    """The credential registry's scope and pending flag of `slot` (credential_precedence)."""
+    with api.db() as conn:
+        rows = conn.execute(
+            "SELECT scope, pending FROM sortyard.model_credential WHERE id = %s", [slot]
+        ).fetchall()
+    return [tuple(r) for r in rows]
+
+
 def poll(api: Api, flow: str, role: str = "admin") -> Any:
     r = api.ws("GET", f"{START}/{flow}", role)
     assert r.status == 200, r.body
@@ -217,6 +226,9 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
     started = api.ws("POST", START, "operator", {"name": "op-claude"})
     assert started.status == 201, started.body
     flow = started.body["flow_id"]
+    # The slot is the workspace's from the start (the Job writes the store, later): reserved,
+    # not usable, until the sign-in completes.
+    assert _registered(api, "byos/claude/op-claude") == [("workspace", True)]
     for method, body in (("GET", None), ("POST", {"code": "good-code"}), ("DELETE", None)):
         assert api.ws(method, f"{START}/{flow}", "viewer", body).status == 403
     listed = api.ws("GET", "/subscriptions", "operator").body
@@ -232,6 +244,7 @@ def test_an_operator_signs_claude_in_cancels_and_removes_it_and_a_viewer_cannot(
     assert ended == [0]
     assert poll(api, flow, "operator")["state"] == "complete"
     assert cluster.secret_value(CLAUDE_SECRET, f"op-claude.{KEY}") == fake_claude_cli.TOKEN
+    assert _registered(api, "byos/claude/op-claude") == [("workspace", False)]
     launcher(cluster).pass_once()
     # A viewer cannot remove it; the operator can.
     path = "/credentials/byos/claude/op-claude"
