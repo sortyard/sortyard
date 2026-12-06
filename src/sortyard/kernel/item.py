@@ -295,6 +295,10 @@ CHECKING, REVIEWING = "checking", "reviewing"
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
 REQUESTED = "@request"
+# The outcome of an owner whose outside work failed and says so (a worker Job whose agent
+# command exited with an error, SY-DEC-029 (3)): no state has it; the stay ends as an owner
+# that failed, and the usage it carries is kept on the stay's run as it closes.
+FAILED = "failed"
 NEED = "a-different-answer"  # the need a repeated or escalated decision waits on
 # The rounds a fix's call remembers (SY-DEC-034): the outcomes of building and fixing that end a
 # round, how many rounds are kept, and the characters kept of the finding and output after one.
@@ -368,7 +372,7 @@ class _Inputs:
                 and received.get("dispatch") in (None, dispatch)
             ):
                 outcome = _outcome(received)
-                if outcome is not None and outcome[0] in state.next:
+                if outcome is not None and (outcome[0] in state.next or outcome[0] == FAILED):
                     return outcome
             request = self._new_request(received)
             if request is not None:
@@ -455,7 +459,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             return {**who, "state": state.name, "transitions": sequence}
         declared_limit, default = state.limit, state.default
         assert declared_limit is not None and default is not None
-        here = {"from_state": state.name, "from_kind": state.kind}
+        here: dict[str, Any] = {"from_state": state.name, "from_kind": state.kind}
 
         if state.decision:
             question = {
@@ -581,7 +585,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 cause = "owner-failed" if isinstance(error, StepFailed) else cause
             else:
                 outcome = _outcome(reply)
-                if outcome is not None and outcome[0] not in state.next:
+                if outcome is not None and outcome[0] not in (*state.next, FAILED):
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
@@ -609,6 +613,12 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                             outcome = None
                 if outcome is None:
                     outcome = await inputs.next(state, dispatch, deadline)
+        if outcome is not None and outcome[0] == FAILED and FAILED not in state.next:
+            # The owner's work failed: the stay ends now, as an owner that failed would, and
+            # the usage the failed work gave is kept on this run as it closes (SY-DEC-029 (3)).
+            if isinstance(usage := outcome[1].get("usage"), Mapping):
+                here["left_detail"] = {**(here.get("left_detail") or {}), "usage": dict(usage)}
+            cause, outcome = "owner-failed", None
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)
@@ -637,6 +647,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     outcome, here["left_detail"] = _verified(recorded, outcome[1])
                 if outcome[1].get("dropped"):  # findings it could not carry: the record is not
                     recorded = None  # whole, so the item's next review is a full one again
+            if isinstance(usage := outcome[1].get("usage"), Mapping):  # SY-DEC-029 (3): the
+                # stay's usage goes on its own run's detail as it closes, not on to the next
+                here["left_detail"] = {**(here.get("left_detail") or {}), "usage": dict(usage)}
+                outcome = (outcome[0], {k: v for k, v in outcome[1].items() if k != "usage"})
             move = {**here, "cause": "outcome", "outcome": outcome[0]}
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None

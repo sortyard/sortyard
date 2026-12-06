@@ -57,7 +57,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
-from sortyard.kernel.item import VERDICTS, Owner, Payload
+from sortyard.kernel.item import FAILED, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -89,6 +89,8 @@ BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
+# The most bytes of a result's usage record that are taken into the stay's detail (SY-DEC-029).
+USAGE_LIMIT = 1500
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
 # The seconds of a Job's deadline the agent is not given (SY-DEC-037): what the clone before it,
 # the commit of what it left when it is stopped, and the push after it have, so that a build
@@ -485,6 +487,44 @@ def manifest(
     }
 
 
+def _plain(usage: Mapping[str, Any]) -> str:
+    """`usage` as JSON PostgreSQL takes, or a text over any limit when it is not that (a number
+    that is not finite, a string holding NUL or a lone surrogate, which jsonb refuses even
+    escaped): usage that cannot be written is left out, never blocking the stay."""
+    try:
+        text = json.dumps(usage, allow_nan=False, ensure_ascii=False)
+        text.encode()  # UnicodeEncodeError (a ValueError) on a lone surrogate
+    except ValueError:
+        return " " * (USAGE_LIMIT + 1)
+    # NUL is the one escape left in the text (others are kept as they are): past escaped
+    # backslashes, a `\u0000` is a NUL in a string.
+    return " " * (USAGE_LIMIT + 1) if "\\u0000" in text.replace("\\\\", "") else text
+
+
+def _usage_of(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The stay's usage record in the worker's result (SY-DEC-029), when it is one the stay's
+    detail can take; else None."""
+    usage = result.get("usage")
+    if isinstance(usage, Mapping) and len(_plain(usage)) <= USAGE_LIMIT:
+        return dict(usage)
+    return None
+
+
+def failed_usage(message: str) -> Payload | None:
+    """The reply for a Job that failed: the worker's failed result (its agent command exited
+    with an error) with the usage its answer gave (SY-DEC-029 (3)): the outcome `failed`,
+    which no state has, so the stay ends as an owner that failed, its usage kept on its run.
+    None when the message is not such a result: the state's limit and default apply."""
+    try:
+        result = json.loads(message)
+    except ValueError:
+        return None
+    if not isinstance(result, Mapping) or result.get("outcome") != FAILED:
+        return None
+    usage = _usage_of(result)
+    return None if usage is None else {"outcome": FAILED, "detail": {"usage": usage}}
+
+
 def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
@@ -509,17 +549,35 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
-        detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        fields = ("fixed", "new", "dropped", "noticed_dropped")
+        detail.update({k: _writable(result.get(k)) for k in fields})
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail.update(
+            finding=_writable(key), findings=_writable(findings), dropped=result.get("dropped", 0)
+        )
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
-        detail["reason"] = reason[:600]  # as the worker cuts it
+        # as the worker cuts it; NUL and a lone surrogate, which jsonb refuses, are U+FFFD
+        detail["reason"] = _writable(reason[:600])
+    if (usage := _usage_of(result)) is not None:  # the stay's usage (SY-DEC-029), for its run
+        detail["usage"] = usage
     return {"outcome": result["outcome"], "detail": detail}
+
+
+def _writable(value: Any) -> Any:
+    """`value` with each NUL and lone surrogate in its text U+FFFD: a JSON escape decodes to
+    them, but no jsonb holds them, and a result carrying one would never be written."""
+    if isinstance(value, str):
+        return re.sub(r"[\x00\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_writable(each) for each in value]
+    if isinstance(value, Mapping):
+        return {_writable(k): _writable(v) for k, v in value.items()}
+    return value
 
 
 class Launcher:
@@ -666,7 +724,11 @@ class Launcher:
 
         # The brief carries the argv of the Job that is there, whichever call made it.
         def text(held: Mapping[str, Any]) -> str:
-            return json.dumps({**made, "agent": _kept(held).get("agent") or made["agent"]})
+            kept = _kept(held) or chosen
+            # The provider names the usage parser, the model is the one when the output names
+            # none (SY-DEC-029): the choice of the Job that is there, like its argv.
+            named = {key: kept[key] for key in ("provider", "model") if kept.get(key)}
+            return json.dumps({**made, **named, "agent": kept.get("agent") or made["agent"]})
 
         self._jobs.launch(job, brief=text, token=mint, stamp=str(int(self._clock())))
 
@@ -675,9 +737,11 @@ class Launcher:
 
         While the Job runs there is no outcome; its token is replaced when it is older than
         the configured age, so a long Job pushes with a live one. When the Job has ended or
-        is gone its per-job secret is deleted, every time this is called, and a Job that
-        failed, vanished or reported something the state cannot use gives nothing: the
-        state's limit and default apply.
+        is gone its per-job secret is deleted, every time this is called. A Job that failed
+        with the worker's failed result and the usage its agent's answer gave is the outcome
+        `failed` with that usage (the stay ends as an owner that failed, its usage kept: see
+        `failed_usage`); one that failed otherwise, vanished or reported something the state
+        cannot use gives nothing: the state's limit and default apply.
         """
         tenant, item, state = str(stay["tenant"]), str(stay["item"]), str(stay["state"])
         status = self._jobs.status(name := job_name(tenant, item, int(stay["dispatch"])))
@@ -692,7 +756,9 @@ class Launcher:
                 self._jobs.refresh_secret(name, self._mint(tenant, item, state)[1](), str(now))
             return None
         self._jobs.delete_secret(name)
-        if status is None or status.phase != SUCCEEDED:
+        if status is not None and status.phase != SUCCEEDED:  # failed: its usage, if any
+            return failed_usage(status.message)
+        if status is None:
             return None
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
         if reply is not None and reply["outcome"] == CAPACITY:

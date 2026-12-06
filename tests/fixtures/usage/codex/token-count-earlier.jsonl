@@ -1,0 +1,5 @@
+{"id":"0","msg":{"type":"task_started","model_context_window":272000}}
+{"id":"0","msg":{"type":"token_count","info":null}}
+{"id":"0","msg":{"type":"agent_message","message":"Working on it."}}
+{"id":"0","msg":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30200,"cached_input_tokens":21000,"output_tokens":1900,"reasoning_output_tokens":640,"total_tokens":32100},"last_token_usage":{"input_tokens":12000,"cached_input_tokens":9000,"output_tokens":700,"reasoning_output_tokens":200,"total_tokens":12700},"model_context_window":272000}}}
+{"id":"0","msg":{"type":"task_complete","last_agent_message":"Done."}}

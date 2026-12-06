@@ -27,8 +27,10 @@ GitHub token:
   stop, as a command that stops itself at its limit does: 124 says its work is committed and
   whatever it checks of it has passed (estate-agent's credential check, say). Any other exit,
   or SIGKILL, is that status with " (stopped at its limit)", and nothing is pushed for it.
-  The command's answer is what its own process wrote to its standard
-  output, read from a socket and held in memory: a review's verdict, or the capacity line.
+  A stopped command's answer is what it wrote before and during its stop: its usage is read
+  from it, never a verdict or a stuck line. The command's answer is what its own process wrote
+  to its standard output, read from a socket and held in memory: a review's verdict, or the
+  capacity line.
   When the command has exited, every process it left is killed, and only then is the sentinel
   written: the exit status and the answer, with a keyed digest of both. The container exits 0.
 - `sortyard-worker push` (holds the token): waits for the sentinel, checks its digest with the
@@ -90,6 +92,17 @@ out (reads, deletes) before the command starts and gives them after the brief te
 answer ends with one line `{"outcome":"stuck","reason":"<why>"}` pushes nothing and reports
 `stuck` with that reason: the fixer ends the loop.
 
+A result other than a capacity wait carries `usage`, the stay's usage record (SY-DEC-029,
+`sortyard.usage`), when the agent's answer gives one, a command that exited with an error
+included: `push` reads it from the sealed answer and exit status (the attested input, under the
+digest) with the usage parser of the brief's `provider`, prices it from `prices.toml`, and
+leaves it out when the answer has no usage, cannot be read, or would not fit. Its wall time,
+when the answer gives none, is the worker's own measure. It never fails a result. A review's
+verdict, and a fix's stuck line, are read from the CLI's final message when the command printed
+its CLI's JSON events (`_answered`), and from the output as it is otherwise. A review run as
+`codex exec --json` has no verdict: Codex can drop an agent message from that stream without
+saying so, so its last visible message is not known to be the answer.
+
 Every result carries the head commit. A failed result (`{"outcome":"failed","reason":...}`,
 exit status 1) is no outcome: the launcher's observer gives no reply for it.
 
@@ -119,6 +132,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import pathlib
 import re
@@ -136,7 +150,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 BRIEF_ENV, RESULT_ENV = "SORTYARD_BRIEF", "SORTYARD_RESULT"
 WORK_ENV, STATE_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE"
@@ -144,6 +158,9 @@ TOKEN_ENV, TOKEN_FILE_ENV = "SORTYARD_GITHUB_TOKEN", "SORTYARD_GITHUB_TOKEN_FILE
 LIMIT_ENV = "SORTYARD_LIMIT_SECONDS"
 TERMINATION_LOG = "/dev/termination-log"
 TEXT_LIMIT, RESULT_BUDGET = 600, 3500
+# The most bytes of a result with the stay's usage (SY-DEC-029): under the termination
+# message's 4096. A result that would outgrow it is reported without usage.
+USAGE_FITS = 4000
 # A verify round's result (`_verified`): the most recorded findings it answers, the bytes of a
 # new finding's slot (an 80-byte key, a text of up to 180 bytes as JSON, a kind, the syntax),
 # and the bytes of the rest (outcome, a head of up to 64 hex digits, the syntax). The kinds of
@@ -253,7 +270,7 @@ def git(*args: str, cwd: pathlib.Path, url: str = "") -> str:
 def _verdict(answer: str, head: str, recorded: Sequence[str] | None = None) -> dict[str, Any]:
     """The review result in the agent's answer, or `WorkerError` when it holds none. With the
     keys of the recorded findings (a verify round's brief names them) it is a verify result."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         verdict = json.loads(lines[-1]) if lines else None
     except ValueError:
@@ -305,7 +322,8 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": text.strip()[:limit]}
+    # NUL and a lone surrogate decode from a JSON escape but no jsonb holds them: U+FFFD
+    kept = {"key": slug, "text": _UNWRITABLE.sub("\ufffd", text.strip()[:limit])}
     if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
         kept["kind"] = finding["kind"]
     return kept
@@ -369,10 +387,10 @@ def _verified(verdict: Mapping[str, Any], head: str, recorded: Sequence[str]) ->
 def _capacity(answer: str, head: str) -> dict[str, Any]:
     """The capacity result in the answer of an agent that exited `CAPACITY_STATUS`, or
     `WorkerError` when its last line is not the capacity line."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nested too deep to decode: not the capacity line
         said = None
     capacity = said.get("capacity") if isinstance(said, Mapping) else None
     if not isinstance(capacity, Mapping):
@@ -543,8 +561,10 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str) -> str:
-    sealed = json.dumps([status, answer]).encode()
+def _digest(key: str, status: str, answer: str, seconds: str, clipped: bool = False) -> str:
+    """The keyed digest of a sealed answer; `clipped` (the answer is the end of a longer one)
+    is sealed with it, so the mark cannot be dropped."""
+    sealed = json.dumps([status, answer, seconds, *(["clipped"] if clipped else [])]).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -656,6 +676,13 @@ class AttestedOutput:
         self._ours, self._theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self._ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._echo, self._limit = echo, limit
+        self.exited: float | None = None  # when `collect` first saw the child's exit (monotonic)
+        self.clipped = False  # whether the child wrote more than `limit` bytes: its start lost
+
+    @property
+    def limit(self) -> int:
+        """The most bytes of the child's answer kept: its last ones."""
+        return self._limit
 
     @property
     def child_fd(self) -> int:
@@ -667,6 +694,8 @@ class AttestedOutput:
         self._theirs.close()
 
     def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self.flush()  # what was copied is ours to pass on, however the run ended
         self._theirs.close()
         self._ours.close()
 
@@ -686,6 +715,8 @@ class AttestedOutput:
         answer, left = b"", -1  # left: the bytes still to read once the child has ended
         while left:
             if left < 0 and os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                if self.exited is None:  # the exit's time, before the queued bytes are read
+                    self.exited = time.monotonic()
                 queued = fcntl.ioctl(self._ours.fileno(), termios.FIONREAD, b"\0" * 4)
                 left = struct.unpack("i", queued)[0]
                 continue
@@ -701,7 +732,7 @@ class AttestedOutput:
                     break  # what was queued is gone: not ours to wait for
                 continue
             if not data:
-                break  # every holder closed it: nothing more can come
+                break  # every holder closed it: nothing more can come (its exit: `_exited`)
             writer = [
                 struct.unpack("i", body[:4])[0]
                 for level, kind, body in extra
@@ -710,11 +741,17 @@ class AttestedOutput:
             if self._echo is not None:
                 self._echo.write(data)
             if writer == [child.pid]:
-                answer = (answer + data)[-self._limit :]
+                answer += data
+                if len(answer) > self._limit:
+                    self.clipped, answer = True, answer[-self._limit :]
             left -= len(data) if left > 0 else 0
+        return answer
+
+    def flush(self) -> None:
+        """Flush our copy of the command's output: after its exit's time is taken (`_exited`),
+        so a slow reader of ours never counts in the command's own run."""
         if self._echo is not None:
             self._echo.flush()
-        return answer
 
 
 def _left(until: float | None) -> float | None:
@@ -729,43 +766,73 @@ def _run(
     env: dict[str, str],
     limit: float | None = None,
     grace: float = STOP_GRACE,
+    exits: list[float] | None = None,
+    clipped: list[bool] | None = None,
 ) -> tuple[str, str]:
     """Run the agent command to its exit: its exit status and the end of what the command's own
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
     to our output; only the command's own pieces are its answer. A command still running after
     `limit` seconds (whether or not its output is still open) is stopped: SIGTERM, then after
-    `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
-    exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
+    `grace` seconds SIGKILL. Its answer is then what it wrote before and during the stop (the
+    stay's usage is read from it; no verdict or stuck line is, `_report`), and its status is
+    `LIMIT_STATUS` only when it exited 124 itself (its work kept, its checks passed); else its
+    own, marked as stopped. The monotonic time it exited (when its exit was seen, before its
+    queued output was read and ours flushed; else when it was reaped, a command that closed its
+    output before it exited waited for first) is appended to `exits`; ours is flushed after.
+    Whether the answer is only the end of what it wrote (`AttestedOutput.limit`) is appended to
+    `clipped`."""
     until = None if limit is None else time.monotonic() + limit
+    answer = b""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             print("the agent command ran past its limit: stopped", file=sys.stderr)
-            code = _stop(child, output, grace)
-            return (
-                LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
-            ), ""
+            if isinstance(error.output, bytes):  # collected before the limit (not after exit)
+                answer = error.output
+            code, more = _stop(child, output, grace)
+            _exited(output, exits)
+            output.flush()
+            output.clipped = output.clipped or len(answer + more) > output.limit
+            answer = (answer + more)[-output.limit :]
+            if clipped is not None:
+                clipped.append(output.clipped)
+            status = LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
+            return status, answer.decode(errors="replace")
+        _exited(output, exits)
+        output.flush()
+        if clipped is not None:
+            clipped.append(output.clipped)
     return str(child.returncode), answer.decode(errors="replace")
 
 
-def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> int:
+def _exited(output: AttestedOutput, exits: list[float] | None) -> None:
+    """Append to `exits` when the child exited: when `output` saw it, else now (just reaped)."""
+    if exits is not None:
+        exits.append(output.exited if output.exited is not None else time.monotonic())
+
+
+def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> tuple[int, bytes]:
     """Stop the command at its limit: SIGTERM, read what it writes while it commits for up to
     `grace` seconds, then SIGKILL. The signals go to its pid, which nothing has reaped (not
     through `Popen`, which would reap a command that ended meanwhile, losing its exit to
-    `collect`); it is reaped here, at the end, and its exit status returned."""
+    `collect`); it is reaped here, at the end, and its exit status returned with what its own
+    process wrote meanwhile (its stream's last events, say, which carry its usage)."""
     until = time.monotonic() + grace
+    more = b""
     with contextlib.suppress(ProcessLookupError):
         os.kill(child.pid, signal.SIGTERM)
     try:
-        output.collect(child, timeout=grace)
+        more = output.collect(child, timeout=grace)
         child.wait(timeout=_left(until))
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if isinstance(error.output, bytes):
+            more = error.output
         with contextlib.suppress(ProcessLookupError):
             os.kill(child.pid, signal.SIGKILL)
-    return child.wait()
+    return child.wait(), more
 
 
 def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None, float]:
@@ -807,23 +874,44 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
         if libc.prctl(option, 0 if option == PR_SET_DUMPABLE else 1, 0, 0, 0):
             raise WorkerError(f"prctl failed: {os.strerror(ctypes.get_errno())}")
     status, answer = "127", ""
+    clipped: list[bool] = []  # whether the answer lost its start to the limit on its size
+    # The stay's wall time (SY-DEC-029 (6).2): the command's own run, from its start to its
+    # exit (or its stop), not this container's startup or the cleanup of what it left.
+    began = ended = time.monotonic()
     try:
         argv = [str(part) for part in brief["agent"]]
         text = str(brief.get("text") or "") + changes
-        status, answer = _run(argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace)
+        exits: list[float] = []  # its exit's time, not that of reading its last output
+        began = time.monotonic()
+        try:
+            status, answer = _run(
+                argv, text, work / CLONE_DIR, _agent_env(brief), limit, grace, exits, clipped
+            )
+        finally:
+            ended = exits[0] if exits else time.monotonic()
     except OSError as error:
         print(f"the agent command could not be run: {error}", file=sys.stderr)
     finally:
         if not _kill_descendants():
             status = "with processes that could not be killed"
-        sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
+        seconds = repr(max(ended - began, 0.0))
+        sealed: dict[str, object] = {
+            "status": status,
+            "answer": answer,
+            "seconds": seconds,
+            "digest": _digest(key, status, answer, seconds, any(clipped)),
+        }
+        if any(clipped):
+            sealed["clipped"] = True
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
 
-def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
+def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, float, bool]:
     """Wait for the sentinel; the exit status and the answer in it, when the entry point of
-    the agent container sealed them. Anything else at that path is `WorkerError`."""
+    the agent container sealed them, the seconds the agent command ran, sealed with them, and
+    whether the answer is only the end of what the command wrote (its start clipped).
+    Anything else at that path is `WorkerError`."""
     path = work / SENTINEL
     while not os.path.lexists(path):
         time.sleep(POLL_SECONDS)  # the Job's deadline bounds this wait
@@ -834,36 +922,682 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str]:
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        if not all(isinstance(part, str) for part in (status, answer, digest)):
+        seconds, clipped = sealed["seconds"], sealed.get("clipped", False)
+        if not all(isinstance(part, str) for part in (status, answer, digest, seconds)):
             raise ValueError("not text")
-        if not hmac.compare_digest(digest.encode(), _digest(key, status, answer).encode()):
+        if not isinstance(clipped, bool):
+            raise ValueError("no clipped mark")
+        made = _digest(key, status, answer, seconds, clipped)
+        if not hmac.compare_digest(digest.encode(), made.encode()):
             raise ValueError("another digest")
+        measured = float(seconds)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer
+    measured = measured if math.isfinite(measured) and measured >= 0 else 0.0
+    return status, answer, measured, clipped
 
 
 def _stuck(answer: str) -> str:
     """The reason of a fix whose answer ends with `{"outcome":"stuck","reason":"..."}`, else
     "" (SY-DEC-034)."""
-    lines = [line for line in answer.splitlines() if line.strip()]
+    lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nested too deep to decode: not a stuck line
         return ""
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
     )
-    return reason.strip()[:TEXT_LIMIT] if isinstance(reason, str) else ""
+    if not isinstance(reason, str):
+        return ""
+    # NUL and a lone surrogate decode from a JSON escape but no jsonb holds them: each is
+    # U+FFFD, so the reason is still one (a stuck answer is never pushed past) and is written.
+    return _UNWRITABLE.sub("\ufffd", reason.strip()[:TEXT_LIMIT])
+
+
+_UNWRITABLE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> dict[str, Any]:
-    """Wait for the agent to end, then report: push its commits, or read its review."""
-    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
+    """Wait for the agent to end, then report: push its commits, or read its review; with the
+    stay's usage (SY-DEC-029), read from the sealed answer, when it gives one. A command that
+    exited with an error is a failed result, with the usage its answer gives."""
     record = json.loads((state / RECORD).read_text())
-    status, answer = _sealed(work, str(record["key"]))
+    # The stay's wall time, the worker's own measure (SY-DEC-029 (6).2): the agent command's
+    # run, sealed with its answer by `agent` (not the containers' startup, nor the cleanup of
+    # what it left, nor the wait for the report here).
+    status, answer, seconds, clipped = _sealed(work, str(record["key"]))
+    if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
+        try:
+            return _capacity(answer, str(record["before"]))
+        except WorkerError as error:  # no capacity line: a failed result, with its usage
+            return _with_usage(
+                {"outcome": FAILED, "reason": _reason(error)},
+                brief,
+                status,
+                answer,
+                seconds,
+                clipped,
+            )
+    # Stopped at its limit: a build's or a fix's commits are pushed all the same (SY-DEC-037).
+    stopped = status == LIMIT_STATUS and brief.get("mode") in ("build", "fix")
+    if status != "0" and not stopped:
+        failed = {
+            "outcome": FAILED,
+            "reason": f"WorkerError: the agent command exited {status[:40]}",
+        }
+        return _with_usage(failed, brief, status, answer, seconds, clipped)
+    # Only a review's verdict and a fix's stuck line are read from the CLI's final message: a
+    # build reads nothing from its answer, so nothing in it can keep its commits from a push.
+    mode = brief.get("mode")
+    try:  # an answer it cannot read (JSON that is no object, say) fails the result, usage kept
+        said = answer
+        if mode in ("review", "fix"):
+            said = _answered(answer, verdict=mode == "review", clipped=clipped)
+        codex_fix = (
+            mode == "fix"
+            and "history" in brief
+            and (_codex_stream(answer) or _legacy_unfinished(answer, clipped))
+        )
+        if codex_fix and not stopped and not _stuck(said):
+            # Codex can drop its final agent message from this stream without a warning: the
+            # dropped one may be the stuck answer, and a push would publish commits it held.
+            # An earlier-shape stream not ending with the started task's own completion hides
+            # that task's answer the same way: it may have been the stuck one.
+            raise WorkerError(
+                "Codex's output may not hold the fix's final answer (exec --json can drop it "
+                "unannounced; an earlier-shape stream must end with its task's own completion): "
+                "a fix whose stuck "
+                "answer may be the one missing is not pushed"
+            )
+        if mode == "fix" and not stopped and not _stuck(said) and _claude_unfinished(answer):
+            # A Claude session began after the last result and gave none of its own: its
+            # answer, a stuck one maybe, is not there, so the fix's commits are not pushed.
+            raise WorkerError(
+                "a Claude session began after the last result and gave no result of its own: "
+                "a fix whose stuck answer may be the one missing is not pushed"
+            )
+        if mode == "fix" and not stopped and not _stuck(said) and _claude_unproven(answer, clipped):
+            # The Claude result ending the output is an error one (a failed session: a stuck
+            # answer seen before it is not overridden by it), or is not proven the invocation's
+            # final answer (another session began before it and gave no result, a replay, an
+            # output clipped to its end): the missing answer may be a stuck one, not pushed.
+            raise WorkerError(
+                "the Claude result ending the output is an error one or is not proven the "
+                "final answer: a fix whose stuck answer may be the one missing is not pushed"
+            )
+        result = _report(brief, work, state, record, status, said)
+    except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
+        result = {"outcome": FAILED, "reason": _reason(error)}
+    return _with_usage(result, brief, status, answer, seconds, clipped)
+
+
+def _reason(error: BaseException) -> str:
+    """The reason of a failed result: the error, with the token scrubbed out of it."""
+    try:
+        token = _token()
+    except OSError:
+        token = ""
+    return scrub(f"{type(error).__name__}: {error}", token)[:500]
+
+
+_CODEX_NOTICES = ("error", "warning", "stream_error")  # Codex's notice events
+# Claude Code's stream-json events naming their session other than its result: a tool's
+# progress, a rate-limit notice, a prompt suggestion, an auth or autocompact status names its
+# session as a message does.
+CLAUDE_SESSION_EVENTS = (
+    "system",
+    "assistant",
+    "user",
+    "stream_event",
+    "tool_progress",
+    "rate_limit_event",
+    "prompt_suggestion",
+    "auth_status",
+    "autocompact_state",
+    "tool_use_summary",
+)
+# Earlier-shape events carrying no answer: a notice, a token count, the shutdown that ends
+# the session after its last task completed.
+_LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count", "shutdown_complete")
+
+
+# Codex's `exec --json` event types (its `ThreadEvent`): a notice (`error`) aside, the events
+# a stream of its own is made of.
+_EXEC_TYPES = frozenset(
+    {
+        "thread.started",
+        "turn.started",
+        "turn.completed",
+        "turn.failed",
+        "item.started",
+        "item.updated",
+        "item.completed",
+    }
+)
+
+
+def _exec_event(event: object) -> bool:
+    """Whether `event` is a Codex `exec --json` event: one of its types (`_EXEC_TYPES`), an
+    `item.` one holding the item it reports (an object with a string `type`). A log line
+    whose own type merely begins `item.`, `turn.` or `thread.` (`{"type":"item.saved"}`) is
+    no event of Codex's."""
+    if not isinstance(event, Mapping):
+        return False
+    kind = event.get("type")
+    if not isinstance(kind, str) or kind not in _EXEC_TYPES:  # a list or object there: no type
+        return False
+    if kind.startswith("item."):
+        item = event.get("item")
+        return isinstance(item, Mapping) and isinstance(item.get("type"), str)
+    return True
+
+
+def _codex_event(event: object) -> bool:
+    """Whether `event` is one of Codex's events: an `exec --json` one (`_exec_event`) or an
+    earlier-shape one (`_legacy_msg`)."""
+    return _exec_event(event) or _legacy_msg(event) is not None
+
+
+# The `msg` types of Codex's earlier-shape events (its protocol's `EventMsg`).
+_LEGACY_TYPES = frozenset(
+    {
+        "session_configured", "task_started", "task_complete", "token_count", "agent_message",
+        "agent_message_delta", "agent_reasoning", "agent_reasoning_delta",
+        "agent_reasoning_raw_content", "agent_reasoning_raw_content_delta",
+        "agent_reasoning_section_break", "user_message", "exec_command_begin",
+        "exec_command_output_delta", "exec_command_end", "exec_approval_request",
+        "apply_patch_approval_request", "patch_apply_begin", "patch_apply_end",
+        "mcp_tool_call_begin", "mcp_tool_call_end", "mcp_list_tools_response",
+        "web_search_begin", "web_search_end", "background_event", "turn_diff", "turn_aborted",
+        "plan_update", "get_history_entry_response", "list_custom_prompts_response",
+        "conversation_path", "entered_review_mode", "exited_review_mode", "model_reroute",
+        "shutdown_complete", *_CODEX_NOTICES,
+    }
+)  # fmt: skip
+
+
+def _legacy_msg(event: object) -> Mapping[str, Any] | None:
+    """The `msg` of an earlier-shape Codex event: an object holding only its submission `id` and
+    a `msg` object whose `type` is one of Codex's (`_LEGACY_TYPES`). A JSON log line with an
+    object-valued `msg` and fields of its own (a level, a time), or whose `msg` has a type of
+    its own (`{"msg":{"type":"done"}}`), is no Codex event: None."""
+    if not isinstance(event, Mapping) or not set(event) <= {"id", "msg"}:
+        return None
+    msg = event.get("msg")
+    kind = msg.get("type") if isinstance(msg, Mapping) else None
+    if not isinstance(kind, str) or kind not in _LEGACY_TYPES:
+        return None
+    return msg
+
+
+def _trailer(event: object) -> bool:
+    """Whether `event` carries no answer when it ends Codex's stream: a notice (a warning that
+    the stream lagged, an `item.` event (started, updated or completed) whose item is an
+    error), or, in the earlier shape,
+    a notice or a token count in its `msg` (Codex can repeat a count after `task_complete`)."""
+    if not isinstance(event, Mapping):
+        return False
+    item, msg = event.get("item"), _legacy_msg(event)
+    return (
+        event.get("type") in _CODEX_NOTICES
+        or (
+            event.get("type") in ("item.started", "item.updated", "item.completed")
+            and isinstance(item, Mapping)
+            and item.get("type") == "error"
+        )
+        or (isinstance(msg, Mapping) and msg.get("type") in _LEGACY_TRAILERS)
+    )
+
+
+def _events(answer: str, verdict: bool, sessions: bool | None = None) -> list[str]:
+    """The non-blank lines of what the command printed, without the Codex events that end it
+    and carry no answer (`_trailer`): a warning that its stream lagged written after its final
+    `turn.completed`, an earlier-shape token count repeated after its `task_complete` - and
+    without the lines after them that are no Codex event or Claude result (a plain log line,
+    JSON null, a string, an array, a JSON-formatted log object): such a line is no event of
+    the CLI's, so neither a verdict nor a stuck line, and carries no answer either. The last
+    line is then the stream's last event, whose answer a trailing one must not hide; so too
+    after Claude Code's result object (`_claude_result`). A fix's own stuck line printed
+    standalone (`_stuck_object`) ends the lines the same way: a cleanup log after it carries
+    no answer, so the stuck line is still the last one read (a stuck answer is never pushed
+    past). A review's own verdict (`_verdict_object`) is never found past a line after it: the
+    lines are then as they are, that line last (an approval must be the answer's last line).
+    Only the answer of the round's own shape is one (`verdict`: a review's verdict, else a
+    fix's stuck line): an object of the other shape is a log line, trimmed, and ends no scan.
+    The lines as they are when no Codex event, Claude result or answer of the agent's own is
+    left. A Claude session's own event ends the scan for a review (`sessions`, by default
+    `verdict`); a fix's scan for an unfinished session (`_claude_unfinished`) ends there too,
+    its answer still of the fix's shape (an object with a `verdict` key is a log line there)."""
+    if sessions is None:
+        sessions = verdict
+    lines = [line for line in answer.split("\n") if line.strip()]
+    for end in range(len(lines), 0, -1):
+        try:
+            event = json.loads(lines[end - 1])
+        except (ValueError, RecursionError):
+            continue  # no JSON: a plain line, no event
+        if not verdict and _stuck_object(event):
+            return lines[:end]  # the fix's own stuck line, standalone: the last line read
+        if verdict and _verdict_object(event):
+            return lines  # the review's own verdict: last only when nothing follows it
+        if sessions and _claude_telemetry(event, lines[: end - 1]):
+            continue  # the result's own session's telemetry after it: no answer, no boundary
+        if sessions and _claude_session_event(event):
+            # A Claude session's own event (a later session's init, its messages) after an
+            # earlier result: that session never gave its result, so the earlier one is not
+            # the review's answer. The scan ends here, on no result (`_answered`: no verdict).
+            return lines[:end]
+        if not _trailer(event) and (_codex_event(event) or _claude_result(event)):
+            return lines[:end]
+        # A trailer, or a line that is neither a Codex event nor Claude's result (a JSON
+        # formatted log line, say): no answer, and no end of the CLI's stream either.
+    return lines
+
+
+def _stuck_object(event: object) -> bool:
+    """Whether `event` is a fix's stuck line of the agent's own, printed standalone:
+    `{"outcome":"stuck","reason":"..."}` with a reason that says something (`_stuck`). An object
+    with another outcome (a JSON cleanup log's `{"outcome":"ok"}`, say) is no answer: it is a
+    log line, trimmed, and hides no stuck answer before it."""
+    if not isinstance(event, Mapping) or event.get("outcome") != "stuck":
+        return False
+    reason = event.get("reason")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
+def _verdict_object(event: object) -> bool:
+    """Whether `event` is a review's verdict of the agent's own, printed standalone: its
+    `verdict` one a review gives (`approve`, `findings`, or a verify round's `verify`). Any
+    other object with a `verdict` key is a log line, no answer."""
+    return isinstance(event, Mapping) and event.get("verdict") in ("approve", "findings", "verify")
+
+
+def _claude_session_event(event: object) -> bool:
+    """Whether `event` is one of Claude Code's stream-json session events other than its
+    result: a `system` (its `init`), `assistant`, `user`, `stream_event`, `tool_progress` or
+    `rate_limit_event` object naming its
+    session (`session_id`, a non-empty string). One after a result begins or continues a
+    session whose result is not there."""
+    return (
+        isinstance(event, Mapping)
+        and event.get("type") in CLAUDE_SESSION_EVENTS
+        and isinstance(event.get("session_id"), str)
+        and bool(event["session_id"])
+    )
+
+
+# Claude Code's telemetry events: a rate-limit notice, a prompt suggestion, an auth or
+# autocompact status. One naming the session of the result before it carries no answer and
+# continues no turn of that session: the result is still its final answer.
+CLAUDE_TELEMETRY = ("rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state")
+
+
+def _claude_telemetry(event: object, before: Sequence[str]) -> bool:
+    """Whether `event` is Claude Code telemetry (`CLAUDE_TELEMETRY`) naming the session of the
+    last Claude result in `before`: a trailer of that session, which hides no result."""
+    if (
+        not isinstance(event, Mapping)
+        or not _claude_session_event(event)
+        or event.get("type") not in CLAUDE_TELEMETRY
+    ):
+        return False
+    for line in reversed(before):
+        try:
+            found = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if _claude_result(found):
+            return bool(found.get("session_id") == event.get("session_id"))
+    return False
+
+
+def _claude_result(event: object) -> bool:
+    """Whether `event` is Claude Code's result object (`--output-format json` or the last
+    event of `stream-json`): a plain log line after it carries no answer either, so its
+    `result` (a fix's stuck line, say) is still the answer. Claude Code's result always says
+    whether it is an error (`is_error`, a boolean) and its `subtype` (`success`, or `error_`
+    and what failed), and a successful one always carries its `result` text; an object tagged
+    `type: result` without them (a JSON cleanup log, a cleanup status `success` with no result
+    payload) is no result: a log line, trimmed, and it hides no answer before it."""
+    if not isinstance(event, Mapping) or event.get("type") != "result":
+        return False
+    subtype = event.get("subtype")
+    return (
+        isinstance(event.get("is_error"), bool)
+        and isinstance(subtype, str)
+        and (
+            (subtype == "success" and isinstance(event.get("result"), str))
+            or subtype.startswith("error")
+        )
+    )
+
+
+def _own_session(lines: Sequence[str]) -> bool:
+    """Whether the Claude result ending `lines` is the final answer of its own invocation: the
+    session events since the result before it (any session's) are all its own, and there are
+    some when the stream has any (its own init, its messages: the invocation that gave it).
+    Sessions that each start and give their result in order (init s1, result s1, init s2, result
+    s2) end with the last one's. A session that began and gave no result of its own, interleaved
+    before this result (init s1, init s2, result s1), may hold the answer that never came; a
+    result with no events of its own after another result (init s2, result s2, result s1; or
+    results alone, nothing telling an order from a replay), or one repeating an earlier result
+    (its `uuid`, an invocation's result being its own: a resumed session's result replayed) is
+    no final answer either. With an earlier result of its own session (a resumed invocation), it
+    must name a `uuid` of its own (a non-blank string), else nothing tells it from a replay.
+    The result seen is then not proven the final one, and gives no verdict. Telemetry of an
+    earlier result's own session after it (`_claude_telemetry`) is still that invocation's, no
+    event of this one."""
+    ended = json.loads(lines[-1])
+    session, uuid = ended.get("session_id"), ended.get("uuid")
+    events: list[tuple[int, Mapping[str, Any]]] = []
+    for index, line in enumerate(lines[:-1]):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if _claude_result(event) or _claude_session_event(event):
+            events.append((index, event))
+    results = [event for _, event in events if _claude_result(event)]
+    if not isinstance(uuid, str) or not uuid.strip():
+        uuid = None  # an empty or blank `uuid` names no result: nothing to tell it by
+    if uuid is not None and any(event.get("uuid") == uuid for event in results):
+        return False  # an earlier result repeated: a replay, no answer of its own
+    if uuid is None and any(event.get("session_id") == session for event in results):
+        return False  # a resumed session's result naming nothing to tell it from a replay
+    last = max((i for i, event in events if _claude_result(event)), default=-1)
+    own = [event for i, event in events if i > last and not _claude_telemetry(event, lines[:i])]
+    if any(event.get("session_id") != session for event in own):
+        return False  # another session's events in this invocation: interleaved
+    return not (results and not own)  # after another result, none of its own: unproven
+
+
+def _own_completion(lines: Sequence[str]) -> bool:
+    """Whether the earlier-shape Codex `task_complete` ending `lines` completes the task last
+    started: its submission id is that `task_started`'s, and both name one (a non-empty
+    string: an empty or non-string id names no submission). Another
+    submission's completion (or one with no task started, or one where neither event names
+    its submission, so nothing ties them) carries another answer than the started task's,
+    which never completed: its `last_agent_message` is neither a verdict nor a fix's stuck
+    line. A `session_configured` between them (another session, its ids numbered afresh), or
+    a `shutdown_complete` (the session ended before the completion came), ties them neither."""
+    ended = json.loads(lines[-1]).get("id")
+    if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
+        return False
+    for line in reversed(lines[:-1]):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        msg = _legacy_msg(event)
+        if msg is not None and msg.get("type") in ("session_configured", "shutdown_complete"):
+            # A session began, or the session ended, after the task last started: Codex
+            # numbers each session's submissions afresh, so that task's id ties nothing to
+            # this completion (one after the shutdown is no answer of that session's).
+            return False
+        if msg is not None and msg.get("type") in ("task_started", "task_complete"):
+            return msg.get("type") == "task_started" and event.get("id") == ended
+    return False
+
+
+def _legacy_unfinished(answer: str, clipped: bool = False) -> bool:
+    """Whether the command's output ends with an earlier-shape Codex event (after the events
+    that carry no answer, `_events`) that is not a `task_complete` completing the task last
+    started (`_own_completion`) with its message (`last_agent_message` a string): the
+    started task's answer is not in it."""
+    lines = _events(answer, verdict=False)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    msg = _legacy_msg(last)
+    if msg is None:
+        return False
+    return (
+        clipped  # its start lost: a notice that events were dropped may be in what was lost
+        or _lagged(answer)  # dropped events: the task's own final answer may be among them
+        or msg.get("type") != "task_complete"
+        or not _own_completion(lines)
+        or not _said(msg.get("last_agent_message"))
+    )
+
+
+def _lagged(answer: str) -> bool:
+    """Whether the command's output holds Codex's warning that it dropped events (a notice,
+    top-level, in an earlier-shape `msg` or an `item.` event's error item (started, updated or
+    completed), saying its event
+    stream lagged), wherever it is: a trimmed trailer (`_events`) still says the stream before
+    it is not whole."""
+    for line in answer.split("\n"):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        msg = _legacy_msg(event)
+        kind = event.get("type")
+        # An `item.` event of Codex's holds its item; a log typed `item.saved` holds none.
+        item = event.get("item") if _exec_event(event) and str(kind).startswith("item.") else None
+        for notice in (event, msg, item):  # an `item.` event's error item is a notice too
+            if not isinstance(notice, Mapping) or notice.get("type") not in _CODEX_NOTICES:
+                continue
+            error = notice.get("error")  # a notice may say it in its nested `error.message`
+            nested = error.get("message") if isinstance(error, Mapping) else None
+            said = (notice.get("message"), nested)
+            if any(isinstance(text, str) and "lagged" in text for text in said):
+                return True
+    return False
+
+
+def _said(message: object) -> TypeGuard[str]:
+    """Whether an earlier-shape completion's `last_agent_message` is a message: a string that
+    is not blank (an empty or whitespace-only one says nothing, so no earlier message in the
+    stream is proven final or superseded by it)."""
+    return isinstance(message, str) and bool(message.strip())
+
+
+def _codex_stream(answer: str) -> bool:
+    """Whether the command printed Codex's `exec --json` events (its last line one of them,
+    after any notices that end it)."""
+    lines = _events(answer, verdict=False)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    return _exec_event(last)
+
+
+def _claude_unfinished(answer: str) -> bool:
+    """Whether the command's output ends (after the lines that carry no answer, read as a
+    fix's are but ending at a Claude session's own event: `_events`) with a Claude session's
+    own event after its last result, or with no result at all: that session gave no result,
+    so its answer is not in the output. A review-shaped object (a cleanup log with a `verdict`
+    key) is a log line, ending no scan."""
+    lines = _events(answer, verdict=False, sessions=True)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    return _claude_session_event(last)
+
+
+def _claude_unproven(answer: str, clipped: bool) -> bool:
+    """Whether the command's output ends (as a fix's is read: `_events`) with a Claude result
+    that is an error one (`is_error` not false, or a subtype other than `success`), or one not
+    proven its invocation's final answer (`_own_session`; or the output was `clipped`, an
+    earlier copy of it or another session's events maybe lost): a fix's answer, a stuck one
+    maybe, is then not proven to be its `result`."""
+    lines = _events(answer, verdict=False)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(last, Mapping) or not _claude_result(last):
+        return False
+    return (
+        last.get("is_error") is not False
+        or last.get("subtype") != "success"
+        or clipped
+        or not _own_session(lines)
+    )
+
+
+def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
+    """The agent's own answer in what its command printed: the text of the CLI's final message
+    when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
+    is the answer; Codex's events, whose last agent message is), else the output as it is. The
+    usage is read from the whole output; the verdict or stuck line from the answer. JSON lines
+    end at a newline only: a JSON string may hold U+2028 or another line separator as it is.
+    A line nested too deep to decode is not JSON (`RecursionError`), as a line that fails to is.
+    Codex's `exec --json` events give no verdict (`verdict`: the answer is a review's): Codex
+    0.172.0 can drop an agent message from that stream, with or without a warning that it
+    lagged, so the last visible message may not be the answer, and nothing in the stream
+    proves it is. A fix's stuck line is still read from the last visible message, since a
+    stuck answer seen is not one to push past (stuck commits nothing); a fix of that stream
+    with no stuck line seen is not pushed (`push`): the dropped message may have been one.
+    Codex notices ending the stream (`_events`) are not its last event."""
+    lines = _events(answer, verdict)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return answer
+    if not isinstance(last, Mapping):
+        return answer
+    if _claude_result(last):  # Claude Code: --output-format json or stream-json
+        if verdict and (last.get("is_error") is not False or last.get("subtype") != "success"):
+            # An error result (`is_error` true, or an `error_` subtype such as the turn limit
+            # even with `is_error` false) is no completed review: whatever its `result` says
+            # is no verdict, so none is read.
+            return ""
+        if verdict and clipped:
+            # The output lost its start to the limit on its size: an earlier copy of this
+            # result, or another session's events, may be in what was lost, so nothing proves
+            # this result the review's own final answer (`_own_session` cannot see them).
+            return ""
+        if verdict and not _own_session(lines):
+            return ""  # another session began and gave no result: this one is no verdict
+        said = last.get("result")
+        return said if isinstance(said, str) else answer
+    msg = _legacy_msg(last)
+    if msg is not None and msg.get("type") == "task_complete":  # Codex, earlier shape
+        if not _own_completion(lines):
+            return ""  # another submission's completion: the started task's answer is not it
+        if verdict and (clipped or _lagged(answer)):
+            # Codex dropped events: the started task's own final completion (or a later task)
+            # may be among them, so the completion visible is not proven the review's answer. An
+            # output clipped to its end may have lost the notice saying so: no verdict either.
+            return ""
+        said = msg.get("last_agent_message")
+        # A completion with no message of its own (null, missing, empty, blank) gave no answer:
+        # an earlier message in the stream is not proven final, so it is neither a verdict nor
+        # the fix's answer, and a fix is not pushed past it (`_legacy_unfinished`).
+        return said if _said(said) else ""
+    if verdict and _claude_session_event(last):
+        return ""  # a Claude session that gave no result: it gave no verdict either
+    if _stuck_object(last):
+        return "\n".join(lines)  # the fix's own stuck line, the lines after it trimmed
+    if not _exec_event(last):
+        return answer
+    # Codex exec --json: the last agent message of its final turn. An earlier turn's message
+    # is never the answer: a final turn with none has answered nothing ("").
+    if verdict:
+        return ""  # a dropped agent message may be the answer: no verdict is read from these
+    for index in range(len(lines) - 1, -1, -1):
+        try:
+            event = json.loads(lines[index])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, Mapping):
+            continue
+        kind = event.get("type")
+        if kind in ("turn.started", "thread.started") or (
+            kind in ("turn.completed", "turn.failed") and index < len(lines) - 1
+        ):
+            return ""  # the final turn's start, or an earlier turn's end: no answer in it
+        item = event.get("item")
+        if (
+            event.get("type") == "item.completed"
+            and isinstance(item, Mapping)
+            and item.get("type") == "agent_message"
+            and isinstance(item.get("text"), str)
+        ):
+            return str(item["text"])
+    return ""
+
+
+def _exit_code(status: str) -> int:
+    """The exit code a sealed status gives the usage parser: its number, also when the status
+    marks the command stopped at its limit ("-9 (stopped at its limit)" is -9, the SIGKILL it
+    exited by); -1 only for a status with no number ("with processes that could not be
+    killed")."""
+    found = re.match(r"-?[0-9]{1,10}(?= \(stopped at its limit\)$|$)", status)
+    return int(found.group()) if found else -1
+
+
+def _with_usage(
+    result: dict[str, Any],
+    brief: Mapping[str, Any],
+    status: str,
+    answer: str,
+    seconds: float | None = None,
+    clipped: bool = False,
+) -> dict[str, Any]:
+    """`result` with `usage`, the stay's usage record, when the agent's sealed answer gives one
+    and the result still fits the termination message with it; else `result` as it is. Usage is
+    evidence, not the outcome: nothing here fails the result. An answer `clipped` to its end
+    (`_sealed`) gives none: what was lost (an earlier session's result, its tokens) is in no
+    usage read from it."""
+    from sortyard.usage.capture import capture
+    from sortyard.usage.discovery import model_named_by, named_by
+
+    if clipped:
+        print("usage: not recorded: the agent's output was clipped to its end", file=sys.stderr)
+        return result
+
+    # A brief with no provider (a lane's `agents` command made before its choice named one):
+    # the CLI it runs, when a parser reads it. Looking that up reads the installed entry
+    # points, which can be malformed: that is no usage, never a lost result.
+    provider, agents = brief.get("provider"), brief.get("agent")
+    if not provider and isinstance(agents, list):
+        try:
+            provider = named_by([str(part) for part in agents])
+        except Exception as error:
+            print(f"usage: not recorded: {type(error).__name__}: {error}"[:500], file=sys.stderr)
+            return result
+    model = brief.get("model")
+    if not isinstance(model, str) and not brief.get("provider") and isinstance(agents, list):
+        # A lane's `agents` command records no model: the one it selects itself, when it does.
+        model = model_named_by([str(part) for part in agents])
+    usage = capture(
+        str(provider or ""),
+        answer,
+        _exit_code(status),
+        model=str(model) if isinstance(model, str) else None,
+        wall_seconds=seconds,
+    )
+    if usage is None:
+        return result
+    made = {**result, "usage": usage}
+    if len(json.dumps(made, separators=(",", ":")).encode()) > USAGE_FITS:
+        print("usage: not recorded: the result would not fit with it", file=sys.stderr)
+        return result
+    return made
+
+
+def _report(
+    brief: Mapping[str, Any],
+    work: pathlib.Path,
+    state: pathlib.Path,
+    record: Mapping[str, Any],
+    status: str,
+    answer: str,
+) -> dict[str, Any]:
+    """The result of the agent's sealed exit status and answer: its commits pushed, or its
+    review read."""
+    mode, branch, url = str(brief["mode"]), str(brief["branch"]), str(brief["clone_url"])
     before, seen, origin = str(record["before"]), str(record["seen"]), state / ORIGIN
     if status == CAPACITY_STATUS:
         return _capacity(answer, before)
@@ -932,11 +1666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             run = clone if step == ["clone"] else push
             result = run(brief, work, pathlib.Path(os.environ[STATE_ENV]))
     except Exception as error:
-        try:
-            token = _token()
-        except OSError:
-            token = ""
-        reason = scrub(f"{type(error).__name__}: {error}", token)[:500]
+        reason = _reason(error)
         if step == ["agent"] and WORK_ENV in os.environ:
             # The agent never ran: leave an unsealed sentinel, so that `push` does not wait
             # for it and reports a failed result.
