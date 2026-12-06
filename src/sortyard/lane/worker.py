@@ -549,20 +549,35 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if result["outcome"] == CAPACITY:
         detail.update(capacity_wait(result.get("reset"), now))
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
-        detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
+        fields = ("fixed", "new", "dropped", "noticed_dropped")
+        detail.update({k: _writable(result.get(k)) for k in fields})
     elif result["outcome"] == "findings":
         key, findings = result.get("finding"), result.get("findings")
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
-        detail.update(finding=key, findings=findings, dropped=result.get("dropped", 0))
+        detail.update(
+            finding=_writable(key), findings=_writable(findings), dropped=result.get("dropped", 0)
+        )
     elif result["outcome"] == "stuck":  # the fixer ends the loop, and says why (SY-DEC-034)
         if not (reason := str(result.get("reason") or "").strip()):
             return None  # a stuck says why, or it is no outcome
         # as the worker cuts it; NUL and a lone surrogate, which jsonb refuses, are U+FFFD
-        detail["reason"] = re.sub(r"[\x00\ud800-\udfff]", "\ufffd", reason[:600])
+        detail["reason"] = _writable(reason[:600])
     if (usage := _usage_of(result)) is not None:  # the stay's usage (SY-DEC-029), for its run
         detail["usage"] = usage
     return {"outcome": result["outcome"], "detail": detail}
+
+
+def _writable(value: Any) -> Any:
+    """`value` with each NUL and lone surrogate in its text U+FFFD: a JSON escape decodes to
+    them, but no jsonb holds them, and a result carrying one would never be written."""
+    if isinstance(value, str):
+        return re.sub(r"[\x00\ud800-\udfff]", "\ufffd", value)
+    if isinstance(value, list):
+        return [_writable(each) for each in value]
+    if isinstance(value, Mapping):
+        return {_writable(k): _writable(v) for k, v in value.items()}
+    return value
 
 
 class Launcher:

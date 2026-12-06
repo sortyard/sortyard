@@ -321,7 +321,8 @@ def _finding(finding: Any, limit: int) -> dict[str, str]:
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
-    kept = {"key": slug, "text": text.strip()[:limit]}
+    # NUL and a lone surrogate decode from a JSON escape but no jsonb holds them: U+FFFD
+    kept = {"key": slug, "text": _UNWRITABLE.sub("\ufffd", text.strip()[:limit])}
     if isinstance(finding, Mapping) and finding.get("kind") in BLOCKING:
         kept["kind"] = finding["kind"]
     return kept

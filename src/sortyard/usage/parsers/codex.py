@@ -22,7 +22,10 @@ Two shapes are read:
   unreadable, not the stay's total, as it is when the last task completed without a token count
   of its own (a `task_started` after the last count): that count is an earlier task's, not the
   whole stay's. Every task must give a count of its own: a middle task without one has its turns
-  merged into the next count's difference, their cache writes placed on the sum.
+  merged into the next count's difference, their cache writes placed on the sum. A task's own
+  count is a measured one (not Codex's all-zero default) between its `task_started` and its
+  `task_complete` (a count after it completed is none), and each task completes before the
+  next starts.
 
 OpenAI counts cached input inside `input_tokens`: the record's input tokens are the uncached
 part, and the cached part is `cache_read_tokens`. `cache_write_input_tokens` (0.172.0 writes it
@@ -219,39 +222,6 @@ class CodexParser:
         counts = [msg for msg in msgs if msg.get("type") == "token_count"]
         if not counts:
             return None
-        tasks = [
-            msg["type"] for msg in msgs if msg.get("type") in ("task_started", "task_complete")
-        ]
-        if not tasks or tasks[-1] != "task_complete":
-            if counts[-1].get("info") is None:
-                return None  # a token count before any turn: nothing used yet
-            raise UsageUnreadable(
-                "the task never completed: its last token count is not the stay's total"
-            )
-        info = counts[-1].get("info")
-        if info is None:
-            return None  # a token count before any turn: nothing used yet
-        first = next(e for e in events if isinstance(e.get("msg"), dict))
-        if msgs[0].get("type") != "task_started" or first.get("id") != "0":
-            # The worker keeps only the end of a long output: a stream not opening with its
-            # first task's start (the first submission's, id "0") was cut, its first count
-            # holding turns that are not there (a later task's running total among them).
-            raise UsageUnreadable("the output was cut before its first task started")
-        counted = True  # whether the task open gave a token count of its own
-        for msg in msgs:
-            if msg.get("type") == "task_started":
-                if not counted:
-                    break
-                counted = False
-            elif msg.get("type") == "token_count" and msg.get("info") is not None:
-                counted = True
-        if not counted:
-            # A task that completed without a token count leaves its turns merged into the
-            # next count's difference (their cache writes placed on the sum), or, the last
-            # task's, an earlier task's total standing for the whole stay's.
-            raise UsageUnreadable(
-                "a task gave no token count of its own: its turns cannot be placed turn by turn"
-            )
         running = []
         for each in counts:  # each count's running total, its turn's counts the difference
             found = each.get("info")
@@ -261,7 +231,48 @@ class CodexParser:
             if not isinstance(total, dict):
                 raise UsageUnreadable("the token count has no total usage")
             running.append(_counts(total))
-        if not any(running[-1]):
-            return None
+        if not any(any(total) for total in running):
+            return None  # no count measured anything (a count before any turn): nothing used
+        tasks = [
+            msg["type"] for msg in msgs if msg.get("type") in ("task_started", "task_complete")
+        ]
+        if not tasks or tasks[-1] != "task_complete":
+            raise UsageUnreadable(
+                "the task never completed: its last token count is not the stay's total"
+            )
+        first = next(e for e in events if isinstance(e.get("msg"), dict))
+        if msgs[0].get("type") != "task_started" or first.get("id") != "0":
+            # The worker keeps only the end of a long output: a stream not opening with its
+            # first task's start (the first submission's, id "0") was cut, its first count
+            # holding turns that are not there (a later task's running total among them).
+            raise UsageUnreadable("the output was cut before its first task started")
+        open_task = False  # whether a task started and has not completed
+        own = False  # whether the open task gave a measured token count of its own
+        for msg in msgs:
+            kind = msg.get("type")
+            if kind == "task_started":
+                if open_task:
+                    # A task that never completed before the next started: its tokens may
+                    # be short in its counts, and a later total does not place them.
+                    raise UsageUnreadable(
+                        "a task never completed before the next started: its counts are not "
+                        "its turns'"
+                    )
+                open_task, own = True, False
+            elif kind == "task_complete":
+                if not open_task or not own:
+                    # A task that completed without a measured count of its own (a count
+                    # after its completion, or Codex's all-zero default, is none) leaves its
+                    # turns merged into the next count's difference, their cache writes
+                    # placed on the sum, or an earlier task's total standing for the stay's.
+                    raise UsageUnreadable(
+                        "a task gave no token count of its own: its turns cannot be placed "
+                        "turn by turn"
+                    )
+                open_task = False
+            elif kind == "token_count" and open_task:
+                found = msg.get("info")
+                if isinstance(found, dict) and any(_counts(found["total_token_usage"])):
+                    own = True
         running = [total for total in running if any(total)]  # Codex's default: no data
         return _parsed(_whole(running, events), model)

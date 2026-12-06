@@ -1738,3 +1738,57 @@ def test_a_stuck_reason_holding_nul_or_a_lone_surrogate_is_still_stuck_and_writa
     result = {"outcome": "stuck", "head": HEAD, "reason": "a\u0000b" + chr(0xD800)}
     reply = outcome_of("fixing", json.dumps(result), 0.0)
     assert reply is not None and reply["detail"]["reason"] == "a�b�"
+
+
+def _legacy(events: list[dict[str, Any]]) -> str:
+    return "\n".join(json.dumps(e) for e in events)
+
+
+def _legacy_total(n: int) -> dict[str, Any]:
+    return {"id": "0", "msg": {"type": "token_count", "info": {"total_token_usage": {
+        "input_tokens": 100 * n, "cached_input_tokens": 0,
+        "cache_write_input_tokens": 60 * n, "output_tokens": n}}}}  # fmt: skip
+
+
+def test_codex_earlier_shape_task_boundaries_are_each_tasks_own() -> None:
+    """An unfinished task before a later completed one, or a count only after a task
+    completed, gives no task its own count: the stay is unreadable, not merged."""
+    start = [{"id": str(n), "msg": {"type": "task_started"}} for n in range(3)]
+    done = [{"id": str(n), "msg": {"type": "task_complete"}} for n in range(3)]
+    unfinished = [start[0], _legacy_total(1), start[1], _legacy_total(2), done[1]]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(unfinished), 0)
+    late = [start[0], _legacy_total(1), done[0], start[1], done[1], _legacy_total(2)]
+    late += [start[2], _legacy_total(3), done[2]]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(late), 0)
+    killed = [start[0], _legacy_total(1), done[0], start[1], {"id": "1", "msg": {
+        "type": "token_count", "info": None}}]  # fmt: skip
+    with pytest.raises(UsageUnreadable):  # the first task used tokens: not "no usage"
+        CodexParser().parse("codex", _legacy(killed), 0)
+
+
+def test_codex_earlier_shape_all_zero_placeholder_is_no_tasks_count() -> None:
+    """A task whose only count is Codex's all-zero default measured nothing of its own."""
+    zero = {"id": "1", "msg": {"type": "token_count", "info": {"total_token_usage": {
+        "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}}}  # fmt: skip
+    start = [{"id": str(n), "msg": {"type": "task_started"}} for n in range(3)]
+    done = [{"id": str(n), "msg": {"type": "task_complete"}} for n in range(3)]
+    stream = [start[0], _legacy_total(1), done[0], start[1], zero, done[1]]
+    stream += [start[2], _legacy_total(3), done[2]]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(stream), 0)
+    only_zero = [start[0], {**zero, "id": "0"}, done[0]]
+    assert CodexParser().parse("codex", _legacy(only_zero), 0) is None
+
+
+def test_a_finding_holding_nul_or_a_lone_surrogate_is_writable() -> None:
+    """jsonb holds no NUL nor lone surrogate: each is U+FFFD in a finding's text."""
+    kept = worker._finding({"key": "k", "text": "a\u0000b" + chr(0xDC00)}, 100)
+    assert kept["text"] == "a�b�"
+    result = {"outcome": "findings", "head": HEAD, "finding": "k\u0000",
+              "findings": [{"key": "k", "text": "a\u0000b" + chr(0xD800)}]}  # fmt: skip
+    reply = outcome_of("reviewing", json.dumps(result), 0.0)
+    assert reply is not None
+    assert reply["detail"]["findings"][0]["text"] == "a�b�"
+    assert reply["detail"]["finding"] == "k�"
