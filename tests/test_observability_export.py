@@ -1017,15 +1017,20 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     jobs = Refusing()
     for name in (first, second, third):
         jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     with pytest.raises(JobsError):
-        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    # The unread third went all the same; the first, whose Secret could not be deleted, stays
-    # (as the refused second does), so the retry lists it and deletes its Secret then.
-    assert sorted(jobs.jobs) == [first, second]
+        counted.delete_earlier(label, 4)
+    # The unread third went all the same; the first, whose Secret could not be deleted, goes
+    # too (no Secret request holds a Job's delete, nor is tried again before it): its Secret,
+    # still there once the Jobs are gone, is owed, and the refused second stays for the retry.
+    assert sorted(jobs.jobs) == [second]
+    assert jobs.secrets == {first}
     assert sorted(jobs.secrets_deleted) == [second, third]  # the third's not again: it stayed gone
     with pytest.raises(JobsError):
-        telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    assert first in jobs.earlier(label, 4)
+        counted.delete_earlier(label, 4)
+    assert second in jobs.earlier(label, 4)
+    assert first in counted._owed  # type: ignore[attr-defined]  # still owed: this item's retry tries it every time
 
 
 def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster_removes_it() -> (
@@ -1690,8 +1695,8 @@ def test_a_stalled_owed_secret_delete_holds_no_other_items_job(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Secret owed by one item's cleanup is deleted beside the next cleanup's work: when its
-    delete stalls, another item's Secret and Job go at once, and that cleanup then fails within
-    `READ_SECONDS` so the owed one is tried again."""
+    delete stalls, another item's Secret and Job go at once, and that cleanup neither waits on
+    it nor fails for it; the owed one stays owed, and its own item's retry deletes it."""
     from sortyard.services import kernel_telemetry
 
     monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 0.3)
@@ -1731,15 +1736,16 @@ def test_a_stalled_owed_secret_delete_holds_no_other_items_job(
     jobs.secrets.add(other)
     start = time.monotonic()
     try:
-        with pytest.raises(TimeoutError):
-            counted.delete_earlier(other_label, 5)
-        assert time.monotonic() - start < 2
+        counted.delete_earlier(other_label, 5)  # no error of another item's fails it
+        assert time.monotonic() - start < kernel_telemetry.READ_SECONDS
         assert gone[other] - start < 0.2  # not held by the stalled owed delete
         assert other not in jobs.secrets and other not in jobs.jobs
+        counted.delete_earlier(other_label, 5)  # a stalled orphan is not started twice
+        assert counted._deleting == {owed}  # type: ignore[attr-defined]
     finally:
         release.set()
     jobs.stall = jobs.refuse = False
-    counted.delete_earlier(other_label, 5)  # the retry: the owed Secret goes
+    counted.delete_earlier(item_label("ws-a", "ITEM-9"), 5)  # its own retry: the owed one goes
     assert not jobs.secrets
 
 
