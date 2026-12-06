@@ -43,15 +43,16 @@ Route and RowRoute allow only `/overview` and `/settings`. Unmerged branch
 Table rows are objects, so the list needs either a Table/Link list over scalar items or the API
 returning `{id}` objects.
 
-### CV-03 — PR, checks and review verdict are not on listItemRuns
+### CV-03 — (withdrawn) listItemRuns does carry the PR, checks and verdict
 
-**Against:** the API (by design).
-`listItemRuns` withholds a stay's review verdict and reviewer-written evidence (commit bb12bfa).
-`getItem` and `getItemTimeline` return them "as the chain view shows them". So the chain
-Timeline's PR (Url), checks, verdict and findings fields must come from `getItemTimeline`'s
-events (or getItem's detail), not from the stays list. The template in CV-01 has to join a stay
-to its events, or the API has to give a per-stay projection a viewer may read. Cost stays a
-literal "not recorded" field: the kernel records no cost.
+An earlier draft of this note said `listItemRuns` withholds a stay's review verdict, citing a
+commit that is not on main. That was wrong. On main, a viewer's `listItemRuns` returns each
+stay's recorded `detail`: the pull request number, the configured checks, the review `verdict` and
+the blocking finding kinds where present (asserted in `tests/test_tracker_view.py`, the
+`built`/`reviewed` details read back as a viewer). It withholds only what a check printed
+(`output`) and worker prose. So the chain Timeline's PR, checks, verdict and findings fields can
+come straight from each stay's `detail` once CV-01 lets a Timeline bind to `/runs/items`. Cost
+stays a literal "not recorded" field: the kernel records no cost.
 
 ## Next
 
