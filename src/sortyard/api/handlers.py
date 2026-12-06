@@ -1248,6 +1248,7 @@ _ITEM_PROJECTS = (
     "SELECT project_id, COALESCE(state_kind, 'queue') AS kind, count(*) AS n"
     " FROM sortyard.item WHERE workspace_id = %s"
     "  AND (%s::text IS NULL OR project_id = %s::text)"
+    "  AND (%s::text IS NULL OR project_id = %s::text)"
     " GROUP BY project_id, COALESCE(state_kind, 'queue') ORDER BY project_id"
 )
 
@@ -1256,15 +1257,25 @@ _ITEM_PROJECTS = (
 def list_item_projects(req: Request) -> Reply:
     """The projects that have items, each with its items counted by state kind (an item not
     yet started counts as queued): what a console offers as a project picker. A
-    project-confined token sees only its own project."""
+    project-confined token sees only its own project; `project_id` keeps only that project (a
+    console page about one project reads its counts so), listed with zero counts when it has no
+    items."""
     only = req.principal.project_id
+    asked = req.query.get("project_id")
     with req.conn.cursor(row_factory=dict_row) as cursor:
-        rows = cursor.execute(_ITEM_PROJECTS, (req.workspace_id, only, only)).fetchall()
+        rows = cursor.execute(
+            _ITEM_PROJECTS, (req.workspace_id, only, only, asked, asked)
+        ).fetchall()
     projects: dict[str, dict[str, int]] = {}
     for row in rows:
         counts = projects.setdefault(row["project_id"], dict.fromkeys(STATE_KINDS, 0))
         if row["kind"] in counts:
             counts[row["kind"]] += row["n"]
+    # The asked project is listed even with no items (all counts 0), as its queue is empty rather
+    # than missing: a page about one project then shows zeros. Outside a confined token's project
+    # it stays unlisted.
+    if asked is not None and (only is None or only == asked):
+        projects.setdefault(asked, dict.fromkeys(STATE_KINDS, 0))
     return Reply(
         200, {"items": [{"project_id": p, "counts": c} for p, c in sorted(projects.items())]}
     )

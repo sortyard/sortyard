@@ -194,4 +194,20 @@ describe("Board extra item fields", () => {
     for (const s of ["Alpha", "Beta", "sibling", "Reason: needs a credential"]) expect(text).toContain(s);
     expect(text).not.toContain("@note");
   });
+  test("an id the catalog has always linked (legacy~7, _imported) still links", () => {
+    const c = board({ items: [{ id: "legacy~7", title: "L", state: "x" }, { id: "_imported", title: "I", state: "x" }, { id: "lane:job", title: "J", state: "x" }], group_by: "state" });
+    expect(Array.from(c.querySelectorAll("a")).map((a) => a.getAttribute("href"))).toEqual([
+      "#/items/legacy~7",
+      "#/items/_imported",
+      "#/items/lane%3Ajob",
+    ]);
+  });
+
+  test("a literal ended_blockers keyed constructor or toString names the terminal state", () => {
+    const c = board({
+      items: [{ id: "sy-q", title: "Q", state: "queued", blocked_by: ["constructor", "toString"], ended_blockers: { constructor: "withdrawn", toString: "abandoned" } }],
+      group_by: "state",
+    });
+    expect(c.textContent).toContain("Blocked by: constructor (withdrawn), toString (abandoned)");
+  });
 });

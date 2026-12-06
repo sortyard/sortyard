@@ -16215,7 +16215,18 @@
         "tags": [
           "Work"
         ],
-        "description": "A read of the projection the tracker view reads (HARNESS-V3 section 3.2), for a console's project picker: each project of this workspace that has items, ordered by project_id, with its items counted by state kind (`queue`, `work`, `need`, `decision`, `terminal`). An item not yet started counts under `queue`. A token confined to a project sees only that project.",
+        "description": "A read of the projection the tracker view reads (HARNESS-V3 section 3.2), for a console's project picker: each project of this workspace that has items, ordered by project_id, with its items counted by state kind (`queue`, `work`, `need`, `decision`, `terminal`). An item not yet started counts under `queue`. `project_id` keeps only that project, listed even with no items (every count 0). A token confined to a project sees only that project.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "Count only this project's items: a console page about one project reads its counts with it. A project with no items is listed with every count 0; one outside the token's project lists none.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",

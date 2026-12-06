@@ -22,6 +22,8 @@ function mockApi(sessionStatus = 200, projectsStatus = 200) {
 beforeEach(() => {
   sessionStorage.clear();
   localStorage.clear();
+  // A route left by an earlier test (a board) would pick its project.
+  history.replaceState(null, "", "/console/");
 });
 afterEach(() => {
   cleanup();
@@ -48,6 +50,8 @@ test("a valid token reaches the shell with role and workspace; token only in ses
   await screen.findByText("p1");
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: "p1" } });
   expect(sessionStorage.getItem("sortyard.project")).toBe("p1");
+  // Picking a project opens its board, the console's home once a project is picked.
+  expect(window.location.pathname).toBe("/console/v/board/p1");
   fireEvent.click(screen.getByText("Sign out"));
   expect(sessionStorage.getItem("sortyard.token")).toBeNull();
   await screen.findByText("Sign in to Sortyard");
@@ -91,6 +95,56 @@ test("a remembered project missing from the list is dropped", async () => {
   await screen.findByText("p1");
   await waitFor(() => expect(sessionStorage.getItem("sortyard.project")).toBeNull());
   expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("");
+});
+
+test("a board URL for an unlisted (empty) project stays on its board, the picker naming it", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  history.replaceState(null, "", "/console/v/board/proj-b");
+  mockApi();
+  render(<App />);
+  await screen.findByText("p1");
+  await waitFor(() => expect(sessionStorage.getItem("sortyard.project")).toBe("proj-b"));
+  expect(window.location.pathname).toBe("/console/v/board/proj-b");
+  expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("proj-b");
+});
+
+test("returning to the console root with a project picked opens its board", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  sessionStorage.setItem("sortyard.project", "p1");
+  mockApi();
+  render(<App />);
+  await screen.findByText("p1");
+  await waitFor(() => expect(window.location.pathname).toBe("/console/v/board/p1"));
+  expect((screen.getByLabelText("Project") as HTMLSelectElement).value).toBe("p1");
+});
+
+test("Back between two boards moves the picker; All projects leaves the board", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  const fn = vi.fn(async (url: string) => {
+    if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+    if (url.endsWith("/item-projects"))
+      return new Response(
+        JSON.stringify({ items: [{ project_id: "a", counts: {} }, { project_id: "b", counts: {} }] }),
+        { status: 200 },
+      );
+    return new Response("{}", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fn);
+  render(<App />);
+  await screen.findByText("b");
+  const picker = () => screen.getByLabelText("Project") as HTMLSelectElement;
+  fireEvent.change(picker(), { target: { value: "a" } });
+  fireEvent.change(picker(), { target: { value: "b" } });
+  expect(window.location.pathname).toBe("/console/v/board/b");
+  history.replaceState(null, "", "/console/v/board/a");
+  act(() => {
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await waitFor(() => expect(picker().value).toBe("a"));
+  expect(sessionStorage.getItem("sortyard.project")).toBe("a");
+  fireEvent.change(picker(), { target: { value: "" } });
+  expect(window.location.pathname).toBe("/console/");
+  expect(sessionStorage.getItem("sortyard.project")).toBeNull();
 });
 
 test("a late 401 from a previous session does not sign out a new one with the same token", async () => {

@@ -180,7 +180,9 @@
    "cursor",
    "limit"
   ],
-  "listItemProjects": [],
+  "listItemProjects": [
+   "project_id"
+  ],
   "listItemRuns": [],
   "listItems": [
    "cursor",
@@ -1067,7 +1069,7 @@
     },
     "Board": {
      "additionalProperties": false,
-     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline, and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
+     "description": "Read-only columns of item cards (DESIGN §6 view 1): items grouped by `group_by` (state or state_kind) into columns, in the order of `columns` (a value not listed gets a column after them, in order of first appearance). A card shows id, title, owner, age, and its reason and blocked_by inline (a blocker in ended_blockers with its terminal state), and links to `route` (default `/items/{id}`, the Shell's item destination; `id_param`, default the template's one placeholder, is set to the item's id, which may contain `/`). No drag: a Board never writes.",
      "properties": {
       "columns": {
        "description": "Column order. Each value is matched against the group field; title, when given, is shown instead of it.",
@@ -1154,6 +1156,29 @@
           "$ref": "#/$defs/TextValue"
          },
          "type": "array"
+        },
+        {
+         "$ref": "#/$defs/PathBinding"
+        },
+        {
+         "type": "null"
+        }
+       ]
+      },
+      "ended_blockers": {
+       "description": "The blockers that ended without merging, each with its terminal state (withdrawn): the card names that state beside the blocker.",
+       "oneOf": [
+        {
+         "additionalProperties": {
+          "$ref": "#/$defs/TextValue"
+         },
+         "description": "A map of blocker id to its terminal state. Never keyed `@path`: an object with that key is the PathBinding branch, so exactly one branch matches.",
+         "propertyNames": {
+          "not": {
+           "const": "@path"
+          }
+         },
+         "type": "object"
         },
         {
          "$ref": "#/$defs/PathBinding"

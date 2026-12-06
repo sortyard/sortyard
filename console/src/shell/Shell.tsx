@@ -3,7 +3,7 @@ import { Badge } from "../components/ui/badge";
 import { InertText } from "../catalog/text";
 import { Settings } from "../settings/Settings";
 import { listViews, type ConsoleView } from "../views/api";
-import { consoleSegments, routeParamNames, viewTarget } from "../views/runtime";
+import { consoleSegments, paramsFromPositional, routeParamNames, viewTarget } from "../views/runtime";
 import { ViewPage } from "../views/ViewPage";
 import { NAV_ITEMS } from "./nav-items";
 import {
@@ -25,6 +25,7 @@ export function initialTheme(): "light" | "dark" {
 // what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
 // Table row link there keeps showing the Overview.
 const ITEM_ROUTE = "items";
+const BOARD_ROUTE = "/board/{project_id}";
 interface Route {
   segments: string[];
   path: string;
@@ -139,8 +140,16 @@ export function Shell({
       (p) => {
         if (!live) return;
         setProjects(p);
-        // A remembered project that is no longer listed (no items, or out of scope) is dropped.
-        if (project && !p.some((x) => x.project_id === project)) pick("");
+        // A remembered project that is no longer listed (no items, or out of scope) is dropped,
+        // and a board opened for it by the home restored below is left for the Overview. A board
+        // URL opened directly names its project: an empty project is not listed (the list holds
+        // only projects with items), and its empty board is shown, the picker naming it.
+        const kept = sessionStorage.getItem(PROJECT_KEY);
+        const fromUrl = kept !== null && routeProjectRef.current === kept && homeRestoredRef.current !== kept;
+        if (kept && !fromUrl && !p.some((x) => x.project_id === kept)) {
+          pick("");
+          if (routeProjectRef.current === kept) leaveProjectRoute();
+        }
       },
       (e) => {
         if (!live) return;
@@ -157,6 +166,37 @@ export function Shell({
     setProject(id);
     if (id) sessionStorage.setItem(PROJECT_KEY, id);
     else sessionStorage.removeItem(PROJECT_KEY);
+  }
+
+  // The board of a project: the saved view routed `/board/{project_id}`, else the built-in `board`.
+  const boardPath = (id: string) => {
+    const board = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id ?? "board";
+    return ["/console/v", board, id].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
+  };
+
+  // Leaving a view that reads one project (its board) for the Overview, as the navigation does.
+  function leaveProjectRoute() {
+    const overview = NAV_ITEMS[0].id;
+    setActive(overview);
+    setRoute({ segments: [""], path: "", bad: false, screen: overview });
+    clearRoute(undefined, overview);
+  }
+
+  // Picking a project opens its board (DESIGN §6 view 1), the console's home once a project is
+  // picked. "All projects" leaves a view that reads one project (its board stops reading it) for
+  // the Overview; any other screen stays as it is.
+  function choose(id: string) {
+    pick(id);
+    if (!id) {
+      if (routeProject !== undefined) {
+        leaveProjectRoute();
+        contentRef.current?.focus();
+      }
+      return;
+    }
+    clearRoute(boardPath(id));
+    setRoute(routeFromHash());
+    contentRef.current?.focus();
   }
 
   // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
@@ -177,6 +217,38 @@ export function Shell({
     if (!names.every((n) => Object.hasOwn(known, n))) return null;
     return ["/console/v", v.id, ...names.map((n) => known[n])].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/");
   };
+  // The project the open view reads (its route's project_id), else undefined. The picker follows
+  // it, so Back and Forward between two boards never leave the picker naming the other project.
+  const targetRoute = target
+    ? views.find((v) => v.id === target.viewId)?.spec?.route ?? (target.viewId === "board" ? BOARD_ROUTE : undefined)
+    : undefined;
+  const targetParams = target
+    ? target.params ?? (typeof targetRoute === "string" ? paramsFromPositional(targetRoute, target.positional ?? []) : {})
+    : {};
+  const routeProject = Object.hasOwn(targetParams, "project_id") && targetParams.project_id !== "" ? targetParams.project_id : undefined;
+  const routeProjectRef = useRef(routeProject);
+  // The project whose board the console root was sent to (the remembered pick), not a URL's.
+  const homeRestoredRef = useRef<string | null>(null);
+  routeProjectRef.current = routeProject;
+  useEffect(() => {
+    if (routeProject !== undefined && routeProject !== sessionStorage.getItem(PROJECT_KEY)) pick(routeProject);
+  }, [routeProject]);
+
+  // Returning to the console root with a project still picked (this session) opens its board,
+  // the console's home once a project is picked. Once, when the views are known; the root entry
+  // is replaced, so Back does not return to it.
+  const homeOpened = useRef(false);
+  useEffect(() => {
+    if (!viewsSettled || homeOpened.current) return;
+    homeOpened.current = true;
+    const r = routeFromHash();
+    const kept = sessionStorage.getItem(PROJECT_KEY);
+    if (!kept || r.bad || r.path !== "" || r.screen !== undefined) return;
+    homeRestoredRef.current = kept;
+    history.replaceState(null, "", boardPath(kept) + window.location.search);
+    setRoute(routeFromHash());
+  }, [viewsSettled]);
+
   // `items/<id>` is the item destination a Board card links to, unless a saved view's route takes it.
   const itemId = noView || target || chosen ? undefined : route.item;
 
@@ -246,7 +318,7 @@ export function Shell({
           <select
             id="project-picker"
             value={project}
-            onChange={(e) => pick(e.target.value)}
+            onChange={(e) => choose(e.target.value)}
             className="min-w-0 max-w-full rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           >
             <option value="">All projects</option>
@@ -255,6 +327,11 @@ export function Shell({
                 {p.project_id}
               </option>
             ))}
+            {project && !projects.some((p) => p.project_id === project) ? (
+              <option key={`unlisted:${project}`} value={project}>
+                {project}
+              </option>
+            ) : null}
           </select>
           {projectsFailed && (
             <span role="alert" className="text-sm text-red-600 dark:text-red-400">
