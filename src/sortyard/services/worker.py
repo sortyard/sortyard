@@ -1105,6 +1105,8 @@ def _events(answer: str, verdict: bool) -> list[str]:
             return lines[:end]  # the fix's own stuck line, standalone: the last line read
         if verdict and _verdict_object(event):
             return lines  # the review's own verdict: last only when nothing follows it
+        if verdict and _claude_telemetry(event, lines[: end - 1]):
+            continue  # the result's own session's telemetry after it: no answer, no boundary
         if verdict and _claude_session_event(event):
             # A Claude session's own event (a later session's init, its messages) after an
             # earlier result: that session never gave its result, so the earlier one is not
@@ -1149,6 +1151,31 @@ def _claude_session_event(event: object) -> bool:
     )
 
 
+# Claude Code's telemetry events: a rate-limit notice, a prompt suggestion, an auth or
+# autocompact status. One naming the session of the result before it carries no answer and
+# continues no turn of that session: the result is still its final answer.
+CLAUDE_TELEMETRY = ("rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state")
+
+
+def _claude_telemetry(event: object, before: Sequence[str]) -> bool:
+    """Whether `event` is Claude Code telemetry (`CLAUDE_TELEMETRY`) naming the session of the
+    last Claude result in `before`: a trailer of that session, which hides no result."""
+    if (
+        not isinstance(event, Mapping)
+        or not _claude_session_event(event)
+        or event.get("type") not in CLAUDE_TELEMETRY
+    ):
+        return False
+    for line in reversed(before):
+        try:
+            found = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if _claude_result(found):
+            return bool(found.get("session_id") == event.get("session_id"))
+    return False
+
+
 def _claude_result(event: object) -> bool:
     """Whether `event` is Claude Code's result object (`--output-format json` or the last
     event of `stream-json`): a plain log line after it carries no answer either, so its
@@ -1167,21 +1194,22 @@ def _claude_result(event: object) -> bool:
 
 
 def _own_session(lines: Sequence[str]) -> bool:
-    """Whether the Claude result ending `lines` is the result of every Claude session event
-    since the result before it (or the start): each names the result's own `session_id`. A
-    session that began (its init, its messages) and gave no result of its own, interleaved
-    before this result (init s1, init s2, result s1), may hold the answer that never came: the
-    result seen is then not proven the final one, and gives no verdict. A result naming no
-    session after session events ties to none of them either."""
+    """Whether the Claude result ending `lines` is the result of every Claude session event and
+    result before it: each names the result's own `session_id`. A session that began (its
+    init, its messages) and gave no result of its own, interleaved before this result (init
+    s1, init s2, result s1), may hold the answer that never came; an older session's result
+    repeated after a later session's (init s2, result s2, result s1) is no final answer of the
+    stay either. The result seen is then not proven the final one, and gives no verdict. A
+    result naming no session after session events ties to none of them either."""
     ended = json.loads(lines[-1]).get("session_id")
-    for line in reversed(lines[:-1]):
+    for line in lines[:-1]:
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if _claude_result(event):
-            break  # an earlier session's result: the events before it are that session's
-        if _claude_session_event(event) and event.get("session_id") != ended:
+        if (_claude_result(event) or _claude_session_event(event)) and event.get(
+            "session_id"
+        ) != ended:
             return False
     return True
 

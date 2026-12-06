@@ -2956,3 +2956,72 @@ def test_a_structured_log_whose_error_item_says_lagged_is_no_dropped_codex_event
     assert want is not None
     log = {"level": "warn", "item": {"type": "error", "message": "read replica lagged by 3s"}}
     assert CodexParser().parse("codex", _legacy([log, *stream]), 0) == want
+
+
+def test_an_older_claude_session_result_repeated_after_a_later_one_is_no_verdict() -> None:
+    """Init s2, s2's result, then s1's result repeated: the older session's approval is no
+    final answer of the stay, so no verdict is read from it."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    init = {"type": "system", "subtype": "init", "session_id": "s2", "model": "m"}
+    later = {**RESULT, "session_id": "s2", "result": '{"verdict":"findings"}'}
+    replayed = {**RESULT, "session_id": "s1", "result": approve}
+    for events in ([init, later, replayed], [later, replayed]):
+        output = "\n".join(json.dumps(event) for event in events)
+        assert worker._answered(output) == ""
+    own = {**replayed, "session_id": "s2"}
+    output = "\n".join(json.dumps(event) for event in [init, own])
+    assert worker._answered(output) == approve
+
+
+@pytest.mark.parametrize(
+    "kind", ["rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state"]
+)
+def test_the_result_sessions_own_telemetry_after_it_hides_no_verdict(kind: str) -> None:
+    """A rate-limit notice (or other telemetry) of the result's own session after it carries
+    no answer: the result is still the review's verdict and the usage is read."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    result = {**RESULT, "session_id": "s1", "result": approve,
+              "usage": {"input_tokens": 5, "output_tokens": 7}}  # fmt: skip
+    own = {"type": kind, "session_id": "s1"}
+    output = "\n".join(json.dumps(event) for event in [result, own])
+    assert worker._answered(output) == approve
+    assert ClaudeCodeParser().parse("claude", output, 0) is not None
+    said = {"type": "assistant", "session_id": "s1", "message": {"content": []}}
+    output = "\n".join(json.dumps(event) for event in [result, said])
+    assert worker._answered(output) == ""  # the session went on: its result is not final
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        {"id": "0", "msg": {"type": "error", "error": {"message": "event stream lagged"}}},
+        {"type": "item.completed",
+         "item": {"type": "error", "error": {"message": "event stream lagged"}}},
+    ],
+)  # fmt: skip
+def test_a_codex_notice_whose_nested_error_says_lagged_makes_the_usage_unreadable(
+    notice: dict[str, Any],
+) -> None:
+    """A legacy notice or an error item saying its stream lagged in its nested `error.message`
+    is a lag notice as one saying it in its `message`: the usage is unreadable."""
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}}
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1, "0"), done]
+    assert CodexParser().parse("codex", _legacy(stream), 0) is not None
+    with pytest.raises(UsageUnreadable, match="dropped"):
+        CodexParser().parse("codex", _legacy([stream[0], notice, *stream[1:]]), 0)
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        {"level": "info", "item": {"type": "job_reroute", "queue": "backup"}},
+        {"type": "job_reroute", "queue": "backup"},
+    ],
+)
+def test_a_log_with_a_reroute_type_is_no_codex_reroute(log: dict[str, Any]) -> None:
+    """A structured log whose own `type`, or its nested item's, names a reroute is not Codex
+    moving the session to another model: the stay's usage is still read."""
+    lines = fixture("codex/token-count-earlier.jsonl").rstrip("\n").split("\n")
+    plain = CodexParser().parse("codex", "\n".join(lines), 0)
+    output = "\n".join([json.dumps(log), *lines])
+    assert CodexParser().parse("codex", output, 0) == plain is not None

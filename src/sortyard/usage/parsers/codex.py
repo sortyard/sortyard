@@ -114,61 +114,65 @@ def _msg(event: dict[str, Any]) -> dict[str, Any] | None:
     return msg if isinstance(msg.get("type"), str) else None
 
 
+def _notices(event: dict[str, Any]) -> list[dict[str, Any]]:
+    """Codex's notices in `event`: the event itself when it is one (an `error`, `warning` or
+    `stream_error` event, or a failed turn), an `item.` event's error item, an earlier-shape
+    `msg` envelope's notice. A structured log's own `item` or `error` is no notice of Codex's."""
+    kind = event.get("type")
+    item, msg = event.get("item"), _msg(event)
+    found: list[dict[str, Any]] = []
+    if kind in (*NOTICES, "turn.failed"):
+        found.append(event)
+    if (
+        isinstance(kind, str)
+        and kind.startswith("item.")
+        and isinstance(item, dict)
+        and item.get("type") == "error"
+    ):
+        found.append(item)
+    if isinstance(msg, dict) and msg.get("type") in NOTICES:
+        found.append(msg)
+    return found
+
+
+def _said(notice: dict[str, Any]) -> list[str]:
+    """What a notice says: its `message`, and its nested `error.message`."""
+    error = notice.get("error")
+    said = [notice.get("message"), error.get("message") if isinstance(error, dict) else None]
+    return [text for text in said if isinstance(text, str)]
+
+
 def _lagged(events: list[dict[str, Any]]) -> bool:
-    """Whether Codex warned that it dropped events (an `error` event or `error` item whose
-    message says its event stream lagged, or such a notice in the earlier shape's `msg`
-    envelope): a turn's events may be missing."""
-    for event in events:
-        item, error, msg = event.get("item"), event.get("error"), _msg(event)
-        said = [  # notices, never an agent's own message (which may say "lagged" itself)
-            event.get("message") if event.get("type") in NOTICES else None,
-            # An error item is Codex's only in its `item.` events: a structured log's own
-            # `item` (of type error, saying a replica lagged) is no dropped event of Codex's.
-            item.get("message")
-            if str(event.get("type") or "").startswith("item.")
-            and isinstance(item, dict)
-            and item.get("type") == "error"
-            else None,
-            # A nested `error` is Codex's only on its notices and failed turns: a structured
-            # log's own `error.message` (replica lag, say) is no dropped event of Codex's.
-            error.get("message")
-            if event.get("type") in (*NOTICES, "turn.failed") and isinstance(error, dict)
-            else None,
-            msg.get("message") if isinstance(msg, dict) and msg.get("type") in NOTICES else None,
-        ]
-        if any(isinstance(text, str) and "lagged" in text for text in said):
-            return True
-    return False
+    """Whether Codex warned that it dropped events (a notice, `_notices`, whose message or
+    nested `error.message` says its event stream lagged): a turn's events may be missing.
+    Never an agent's own message, nor a log line's (which may say "lagged" itself)."""
+    return any(
+        "lagged" in text for event in events for notice in _notices(event) for text in _said(notice)
+    )
 
 
 def _rerouted(events: list[dict[str, Any]]) -> bool:
-    """Whether Codex said it moved the session to another model (its `model_reroute` event,
-    or a notice that the request "was routed to" or "rerouted" to a fallback model): some
-    tokens are then another model's than the one named, priced at neither alone."""
+    """Whether Codex said it moved the session to another model (its `model_reroute` event, an
+    `item.` event's reroute item, or a notice, `_notices`, that the request "was routed to" or
+    "rerouted" to a fallback model): some tokens are then another model's than the one named,
+    priced at neither alone. A log line's own `type` or `item` (a job's reroute, say) is none."""
     for event in events:
-        item, error, msg = event.get("item"), event.get("error"), _msg(event)
+        kind, item, msg = event.get("type"), event.get("item"), _msg(event)
         kinds = [
-            event.get("type"),
-            item.get("type") if isinstance(item, dict) else None,
-            msg.get("type") if isinstance(msg, dict) else None,
-        ]
-        if any(isinstance(kind, str) and "reroute" in kind for kind in kinds):
-            return True
-        # Codex's notices only, never an agent's own message nor a log line's (a log saying
-        # a job was "routed to" a worker is no reroute of the session's model).
-        kind = event.get("type")
-        notice = kind in (*NOTICES, "turn.failed")
-        error_item = isinstance(kind, str) and kind.startswith("item.")
-        said = [
-            event.get("message") if kind in NOTICES else None,
-            item.get("message")
-            if error_item and isinstance(item, dict) and item.get("type") == "error"
+            kind if kind == "model_reroute" else None,
+            item.get("type")
+            if isinstance(kind, str) and kind.startswith("item.") and isinstance(item, dict)
             else None,
-            error.get("message") if notice and isinstance(error, dict) else None,
-            msg.get("message") if isinstance(msg, dict) and msg.get("type") in NOTICES else None,
+            msg.get("type")
+            if isinstance(msg, dict) and msg.get("type") == "model_reroute"
+            else None,
         ]
+        if any(isinstance(found, str) and "reroute" in found for found in kinds):
+            return True
         if any(
-            isinstance(text, str) and ("rerouted" in text or "routed to" in text) for text in said
+            "rerouted" in text or "routed to" in text
+            for notice in _notices(event)
+            for text in _said(notice)
         ):
             return True
     return False
