@@ -1364,7 +1364,8 @@ provenance; where they conflict, the amendment wins.
      delivered out of band, and has no rights or session until that human signs in through the
      configured adapter with an asserted second factor and redeems the code against the
      declared issuer and a verified email or an expected subject (`sortyard auth whoami` prints
-     the values redemption compares). Operator-token actions are flagged `break_glass`. Open
+     the values redemption compares). (Amended 2026-12-06, I111: the matching sign-in itself
+     redeems the claim; the code is optional. See the amendment below.) Operator-token actions are flagged `break_glass`. Open
      points (build entry 6): the exact redemption rules per issuer (an issuer with no
      `email_verified`, the Entra subject versus object id), attempt limits and expiry.
   4. The ledger Event copies both fields.
@@ -1522,6 +1523,23 @@ as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator
   WorkOS refusal and Entra's Temporary Access Pass shape are never waived; an invite's
   redemption still needs a second factor. The capability check (`require_capable`) has no
   waiver.
+
+- **Amendment (2026-12-06, owner intent I111: first-owner sign-in is one click).** (4).3 and
+  the 2026-12-05 application had the declared owner present the claim code at sign-in. The
+  owner was declared for `ws-estate`, pressed "Sign in with Google" without the code, signed in,
+  and was told the account was not a member. The owner on that experience: "this is kindof a
+  trash experience"; fetching a code from a secret store and pasting it is the problem. Now a
+  verified sign-in that matches the workspace's pending declaration redeems it by itself
+  (`principals.claim_owner_on_sign_in`): same match as the code path (the declared issuer, plus
+  the declared subject, or the declared email asserted verified), second factor or I114
+  waiver, the claim unredeemed, unexpired and not spent, and the workspace still without an
+  owner. The grant is audited as a code redemption is (`owner.claimed`, with `via: sign_in`
+  or `via: code`). The code stays an optional path and works as before. A sign-in that does
+  not match counts no attempt, so other people signing in cannot spend the claim, and grants
+  nothing. While the declaration is open, that sign-in is told the workspace is waiting for its
+  owner to sign in with a different account (`owner_pending`), never which account. An expired
+  declaration is refused (`claim_expired`), and a workspace with an owner gets no automatic
+  claim.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
