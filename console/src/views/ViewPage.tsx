@@ -4,7 +4,7 @@
 // while the page is visible. A binding that fails shows its error in place of its data; the others
 // still render. Only GET reads a binding names are made, through apiGet: nothing is ever written.
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { boundPaths, overlaps, type FailedBinding } from "../catalog/components";
+import { boundPaths, failedAt, type FailedBinding } from "../catalog/components";
 import { Surfaces } from "../catalog/Surfaces";
 import { ApiError, Unauthorized, apiGet } from "../shell/session";
 import { getView, type Binding, type ConsoleView } from "./api";
@@ -184,7 +184,8 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
       bindings.flatMap((b, i) => {
         const a = answers[i];
         if (!a || a.ok) return [];
-        return [{ path: b.path, error: <BindingAlert key={b.path} binding={b} error={a.error} /> }];
+        const answeredBelow = bindings.filter((o, j) => answers[j]?.ok && o.path.startsWith(b.path + "/")).map((o) => o.path);
+        return [{ path: b.path, answeredBelow, error: <BindingAlert key={b.path} binding={b} error={a.error} /> }];
       }),
     [answers, bindings],
   );
@@ -192,7 +193,7 @@ function ViewSurface({ view, workspaceId, params }: { view: ConsoleView; workspa
     const out: Record<string, ReactNode> = {};
     const first = [...surfaces.keys()][0];
     if (first === undefined) return out;
-    const unbound = failed.filter((f) => ![...surfaces.values()].some((paths) => [...paths].some((p) => overlaps(p, f.path))));
+    const unbound = failed.filter((f) => ![...surfaces.values()].some((paths) => [...paths].some((p) => failedAt(f, p))));
     if (unbound.length) out[first] = <>{unbound.map((f) => f.error)}</>;
     return out;
   }, [failed, surfaces]);

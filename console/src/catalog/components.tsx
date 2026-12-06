@@ -165,6 +165,8 @@ function define(
 export interface FailedBinding {
   path: string;
   error: ReactNode;
+  /** Paths below this one that another binding answered: data read there is not this failure's. */
+  answeredBelow?: readonly string[];
 }
 export const FailedBindings = createContext<readonly FailedBinding[]>([]);
 
@@ -180,16 +182,22 @@ export function boundPaths(v: unknown, out = new Set<string>()): Set<string> {
 }
 /** Whether two data-model paths overlap: one is the other or lies below it. */
 export const overlaps = (a: string, b: string) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+/**
+ * Whether a failed binding takes away the data at path `p`: the paths overlap and `p` does not lie
+ * at or below a deeper binding that was answered (its data was fetched despite the outer failure).
+ */
+export const failedAt = (f: FailedBinding, p: string) =>
+  overlaps(p, f.path) && !(f.answeredBelow ?? []).some((a) => p === a || p.startsWith(a + "/"));
 
 function Guarded({ raw, children }: { raw: Resolved; children: ReactNode }) {
   const failed = useContext(FailedBindings);
   if (!failed.length) return children;
   const paths = [...boundPaths(raw)].filter((p) => p.startsWith("/"));
-  const hit = failed.filter((f) => paths.some((p) => overlaps(p, f.path)));
+  const hit = failed.filter((f) => paths.some((p) => failedAt(f, p)));
   if (!hit.length) return children;
   // The errors stand where the failed data would be; a component that also binds data a binding
   // answered still shows that data (a Stat keeps its label when only its value failed).
-  const intact = paths.some((p) => !failed.some((f) => overlaps(p, f.path)));
+  const intact = paths.some((p) => !failed.some((f) => failedAt(f, p)));
   return (
     <>
       {hit.map((f) => f.error)}

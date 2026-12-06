@@ -221,6 +221,41 @@ describe("a view's bindings", () => {
     expect(document.getElementById("view-home")).toBeNull();
   });
 
+  test("/console/v/<view_id> opens its view while the navigation's list is still loading", async () => {
+    const fn = mockApi(VIEW, (u) => (u === "/v1/workspaces/ws-1/views" ? (new Promise<Response>(() => {}) as never) : undefined));
+    history.replaceState(null, "", "/console/v/project/p%201");
+    render(<App />);
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+  });
+
+  test("Back and Forward restore a fixed screen chosen while a saved view is at /", async () => {
+    const at = (id: string, route: string) => ({ id, title: id, spec: { route, a2ui: [create, components()], bindings: [] } });
+    const saved = [at("board", "/board"), at("home", "/")];
+    const fn = mockApi(VIEW, (u) => {
+      if (u === "/v1/workspaces/ws-1/views") return Response.json({ items: saved });
+      const hit = saved.find((v) => u === `/v1/workspaces/ws-1/views/${v.id}`);
+      return hit ? Response.json(hit) : undefined;
+    });
+    history.replaceState(null, "", "/console/board");
+    render(<App />);
+    await waitFor(() => expect(urls(fn)).toContain("/v1/workspaces/ws-1/views/board"));
+    const nav = await screen.findByRole("navigation", { name: "Main" });
+    await act(async () => void (within(nav).getByText("Settings") as HTMLButtonElement).click());
+    expect(within(nav).getByText("Settings").getAttribute("aria-current")).toBe("page");
+    await act(async () => {
+      history.back();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(window.location.pathname).toBe("/console/board"));
+    await act(async () => {
+      history.forward();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(window.location.pathname).toBe("/console/"));
+    await waitFor(() => expect(within(nav).getByText("Settings").getAttribute("aria-current")).toBe("page"));
+    expect(urls(fn)).not.toContain("/v1/workspaces/ws-1/views/home");
+  });
+
   test("switching views never shows the previous view under the new route", async () => {
     const other = { id: "other", title: "Other", spec: { route: "/other", a2ui: [create, components()], bindings: [] } };
     let release: (() => void) | undefined;
@@ -337,6 +372,45 @@ describe("binding answers", () => {
     expect(container.textContent).toContain("answer 1");
   });
 
+  test("a deeper binding that was answered still shows when a binding above it fails", async () => {
+    const base = components();
+    const table = { id: "open", component: "Table", rows: { "@path": "/project/items/items" }, columns: [{ key: "title", header: "Title", kind: "text" }] };
+    const view = {
+      ...VIEW,
+      spec: {
+        ...VIEW.spec,
+        a2ui: [create, { ...base, updateComponents: { ...base.updateComponents, components: [
+          { id: "root", component: "Column", children: ["open", "whole"] },
+          table,
+          { id: "whole", component: "Stat", label: "Whole", value: { "@path": "/project/total" } },
+        ] } }],
+        bindings: [
+          { path: "/project", operation: "listItemProjects" },
+          { path: "/project/items", operation: "listItems", params: { project_id: "{project_id}" } },
+        ],
+      },
+    };
+    mockApi(view, (u) => (u.endsWith("/item-projects") ? Response.json({ detail: "down" }, { status: 503 }) : undefined));
+    const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    expect(await screen.findByText("answer 1")).toBeTruthy();
+    // The outer failure still stands where its own data would be.
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.map((a) => a.getAttribute("data-binding"))).toEqual(["/project"]);
+    expect(container.textContent).not.toContain("Whole");
+  });
+
+  test("a surface named __proto__ renders, with no notice of its own", async () => {
+    const proto = { version: "1.0", createSurface: { surfaceId: "__proto__", catalogId: CATALOG_ID } };
+    const protoComponents = {
+      version: "1.0",
+      updateComponents: { surfaceId: "__proto__", components: [{ id: "root", component: "Stat", label: "Proto", value: { "@path": "/projects/total" } }] },
+    };
+    const view = { ...VIEW, spec: { ...VIEW.spec, a2ui: [proto, protoComponents] } };
+    mockApi(view);
+    const { container } = render(<ViewPage workspaceId="ws-1" target={{ viewId: "project", params: { project_id: "p 1" } }} />);
+    await waitFor(() => expect(container.querySelector('[data-surface="__proto__"]')?.textContent).toContain("3"));
+  });
+
   test("a failed binding only an unreachable component names still shows its error", async () => {
     const orphan = { id: "orphan", component: "Stat", label: "Hidden", value: { "@path": "/projects/total" } };
     const base = components();
@@ -402,6 +476,11 @@ describe("the runtime's rules", () => {
     expect(viewTarget(["projects", "p1"], views)).toEqual({ viewId: "project", params: { project_id: "p1" } });
     expect(viewTarget(["projects", ""], views)).toBeNull();
     expect(viewTarget(["nothing"], views)).toBeNull();
+    // A literal route beats a parameter in the same place, whichever is listed first.
+    const summary = { id: "summary", spec: { route: "/projects/summary", a2ui: [] } };
+    expect(viewTarget(["projects", "summary"], [...views, summary])).toEqual({ viewId: "summary", params: {} });
+    expect(viewTarget(["projects", "summary"], [summary, ...views])).toEqual({ viewId: "summary", params: {} });
+    expect(viewTarget(["projects", "p1"], [...views, summary])).toEqual({ viewId: "project", params: { project_id: "p1" } });
   });
 
   test("binding URLs, the workspace never a parameter, and the refresh minimum", () => {

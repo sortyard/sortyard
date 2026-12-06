@@ -97,19 +97,26 @@ export function viewTarget(segments: string[], views: readonly Pick<ConsoleView,
   if (segments[0] === "v" && segments.length >= 2 && segments[1] !== "") {
     return { viewId: segments[1], positional: segments.slice(2) };
   }
+  // The most specific route wins: segment by segment, a literal beats a parameter, so a saved
+  // /projects/summary is not taken by a built-in /projects/{project_id}. Equal routes keep list order.
+  let best: { target: ViewTarget; literals: boolean[] } | null = null;
   for (const v of views) {
     const parts = typeof v.spec?.route === "string" ? v.spec.route.split("/").slice(1) : [];
     if (parts.length === 0 || parts.length !== segments.length) continue;
     const params: Record<string, string> = {};
+    const literals: boolean[] = [];
     const ok = parts.every((p, i) => {
       const name = PLACEHOLDER.exec(p)?.[1];
+      literals.push(!name);
       if (!name) return p === segments[i];
       params[name] = segments[i];
       return segments[i] !== "";
     });
-    if (ok) return { viewId: v.id, params };
+    if (!ok) continue;
+    const i = best ? literals.findIndex((l, k) => l !== best!.literals[k]) : 0;
+    if (!best || (i >= 0 && literals[i])) best = { target: { viewId: v.id, params }, literals };
   }
-  return null;
+  return best?.target ?? null;
 }
 
 export class BindingError extends Error {}

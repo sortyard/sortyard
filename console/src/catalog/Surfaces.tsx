@@ -137,7 +137,7 @@ export function Surfaces({
     <div className="flex flex-col gap-4">
       {surfaces.map((s) => (
         <div key={s.id} data-surface={s.id} className="flex flex-col gap-2">
-          {notices?.[s.id]}
+          {notices && Object.hasOwn(notices, s.id) ? notices[s.id] : null}
           <A2uiSurface surface={s as never} />
         </div>
       ))}

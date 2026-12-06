@@ -38,12 +38,17 @@ export function routeFromHash(): Route {
     return { segments: raw.split("/"), path: raw, bad: true };
   }
   const s = segments.length ? segments : [""];
-  return { segments: s, path: s.join("/"), bad: false };
+  const path = s.join("/");
+  // A history entry made by choosing a fixed screen remembers it, so Back and Forward restore it.
+  const saved: unknown = (history.state as { screen?: unknown } | null)?.screen;
+  const screen = path === "" && typeof saved === "string" && NAV_ITEMS.some((n) => n.id === saved) ? saved : undefined;
+  return screen === undefined ? { segments: s, path, bad: false } : { segments: s, path, bad: false, screen };
 }
 // Leaving a route: the fragment is dropped and a view's path goes back to the console's root.
-function clearRoute(path?: string) {
+// A fixed screen chosen in the navigation is kept in the entry's state.
+function clearRoute(path?: string, screen?: string) {
   const root = window.location.pathname.startsWith("/console/") ? "/console/" : window.location.pathname;
-  history.pushState(null, "", (path ?? root) + window.location.search);
+  history.pushState(screen === undefined ? null : { screen }, "", (path ?? root) + window.location.search);
 }
 const viewOf = (r: Route) => (r.bad ? undefined : NAV_ITEMS.find((n) => n.id === r.segments[0]));
 
@@ -96,8 +101,8 @@ export function Shell({
       // An event that names no route (a late hashchange after the fragment was dropped) keeps
       // the fixed screen chosen in the navigation instead of reopening the console root.
       setRoute((prev) => (prev.screen !== undefined && !r.bad && r.path === "" ? prev : r));
-      const view = viewOf(r);
-      if (view) setActive(view.id);
+      const view = r.screen ?? viewOf(r)?.id;
+      if (view) setActive(view);
     };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("popstate", onHash);
@@ -145,7 +150,9 @@ export function Shell({
   // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
   // path, and a fixed screen's own path opens it only when no saved route takes it.
   const chosen = route.screen === undefined ? undefined : NAV_ITEMS.find((n) => n.id === route.screen);
-  const pending = !chosen && !route.bad && !viewsSettled;
+  // `/v/<view_id>` names its view outright, so it never waits for the navigation's list.
+  const canonical = route.segments[0] === "v" && route.segments.length >= 2 && route.segments[1] !== "";
+  const pending = !chosen && !route.bad && !viewsSettled && !canonical;
   const target = route.bad || chosen || pending ? null : viewTarget(route.segments, views);
   const fixed = chosen ?? (target || pending ? undefined : viewOf(route));
   const noView = !pending && route.path !== "" && !fixed && !target;
@@ -170,7 +177,8 @@ export function Shell({
                 setActive(n.id);
                 // Choosing a view leaves a stale fragment or view path (and its no-view state) behind.
                 setRoute({ segments: [""], path: "", bad: false, screen: n.id });
-                if (window.location.hash || window.location.pathname.startsWith("/console/") && window.location.pathname !== "/console/") clearRoute();
+                if (window.location.hash || window.location.pathname.startsWith("/console/") && window.location.pathname !== "/console/") clearRoute(undefined, n.id);
+                else history.replaceState({ screen: n.id }, "", window.location.href);
                 contentRef.current?.focus();
               }}
               aria-current={active === n.id && !noView && !target ? "page" : undefined}
