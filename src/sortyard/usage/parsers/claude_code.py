@@ -465,11 +465,17 @@ class ClaudeCodeParser:
                 "more than one session's result: the last one is not the stay's whole usage"
             )
         if any(
-            found.get("type") == "system" and found.get("subtype") == "init"
+            (found.get("type") == "system" and found.get("subtype") == "init")
+            or (
+                found.get("type") in ("system", "assistant", "user", "stream_event")
+                and "session_id" in found
+                and found.get("session_id") != read[last].get("session_id")
+            )
             for found in read[last + 1 :]
         ):
-            # A session started after the result and never gave its own: its tokens are in
-            # no result, and the one there is short of the stay's.
+            # A session started (its init) or went on (an event naming another session)
+            # after the result and never gave its own: its tokens are in no result, and the
+            # one there is short of the stay's.
             raise UsageUnreadable(
                 "a session started after the result and gave none: its tokens are not there"
             )

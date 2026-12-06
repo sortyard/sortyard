@@ -1178,7 +1178,8 @@ def _own_completion(lines: Sequence[str]) -> bool:
     submission's completion (or one with no task started, or one where neither event names
     its submission, so nothing ties them) carries another answer than the started task's,
     which never completed: its `last_agent_message` is neither a verdict nor a fix's stuck
-    line."""
+    line. A `session_configured` between them (another session, its ids numbered afresh)
+    ties them neither."""
     ended = json.loads(lines[-1]).get("id")
     if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
         return False
@@ -1188,6 +1189,10 @@ def _own_completion(lines: Sequence[str]) -> bool:
         except (ValueError, RecursionError):
             continue
         msg = _legacy_msg(event)
+        if msg is not None and msg.get("type") == "session_configured":
+            # A session began after the task last started: Codex numbers each session's
+            # submissions afresh, so that task's id ties nothing to this completion.
+            return False
         if msg is not None and msg.get("type") in ("task_started", "task_complete"):
             return msg.get("type") == "task_started" and event.get("id") == ended
     return False

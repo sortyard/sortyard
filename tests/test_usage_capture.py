@@ -2865,3 +2865,29 @@ def test_earlier_shape_codex_sessions_are_each_their_own_and_name_their_model() 
     for twice in ([configured, *task, configured, *task], [configured, configured, *task]):
         with pytest.raises(UsageUnreadable):
             CodexParser().parse("codex", _legacy(twice), 0)
+
+
+def test_an_earlier_shape_completion_across_a_new_session_is_no_verdict() -> None:
+    """Submission 0 started, then a `session_configured` began another session (its ids
+    numbered afresh), then a completion for id 0: it ties to no task of its session, so its
+    approval is no verdict and its stuck line is no fix's answer."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    configured = {"id": "", "msg": {"type": "session_configured", "model": "gpt-5"}}
+    started = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    crossed = _legacy([configured, started, configured, done])
+    assert worker._answered(crossed) == ""
+    assert worker._legacy_unfinished(crossed)
+    assert worker._answered(_legacy([configured, started, done])) == approve
+
+
+def test_a_later_claude_session_event_after_the_result_is_unreadable() -> None:
+    """An assistant (or other) event naming another session after the result: that session
+    went on and gave no result, so its tokens are in none and the usage is unreadable."""
+    result = {**RESULT, "session_id": "s1", "usage": {"input_tokens": 5, "output_tokens": 7}}
+    assert ClaudeCodeParser().parse("claude", json.dumps(result), 0) is not None
+    said = {"type": "assistant", "session_id": "s2", "message": {"content": []}}
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(said), 0)
+    own = {**said, "session_id": "s1"}
+    assert ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(own), 0)
