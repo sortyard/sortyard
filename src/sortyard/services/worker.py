@@ -999,7 +999,7 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         codex_fix = (
             mode == "fix"
             and "history" in brief
-            and (_codex_stream(answer) or _legacy_unfinished(answer))
+            and (_codex_stream(answer) or _legacy_unfinished(answer, clipped))
         )
         if codex_fix and not stopped and not _stuck(said):
             # Codex can drop its final agent message from this stream without a warning: the
@@ -1018,6 +1018,15 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
             raise WorkerError(
                 "a Claude session began after the last result and gave no result of its own: "
                 "a fix whose stuck answer may be the one missing is not pushed"
+            )
+        if mode == "fix" and not stopped and not _stuck(said) and _claude_unproven(answer, clipped):
+            # The Claude result ending the output is an error one (a failed session: a stuck
+            # answer seen before it is not overridden by it), or is not proven the invocation's
+            # final answer (another session began before it and gave no result, a replay, an
+            # output clipped to its end): the missing answer may be a stuck one, not pushed.
+            raise WorkerError(
+                "the Claude result ending the output is an error one or is not proven the "
+                "final answer: a fix whose stuck answer may be the one missing is not pushed"
             )
         result = _report(brief, work, state, record, status, said)
     except Exception as error:  # a verdict it could not read, a push that failed: its usage kept
@@ -1096,7 +1105,8 @@ def _legacy_msg(event: object) -> Mapping[str, Any] | None:
 
 def _trailer(event: object) -> bool:
     """Whether `event` carries no answer when it ends Codex's stream: a notice (a warning that
-    the stream lagged, an `item.completed` whose item is an error), or, in the earlier shape,
+    the stream lagged, an `item.` event (started, updated or completed) whose item is an
+    error), or, in the earlier shape,
     a notice or a token count in its `msg` (Codex can repeat a count after `task_complete`)."""
     if not isinstance(event, Mapping):
         return False
@@ -1104,7 +1114,7 @@ def _trailer(event: object) -> bool:
     return (
         event.get("type") in _CODEX_NOTICES
         or (
-            event.get("type") == "item.completed"
+            event.get("type") in ("item.started", "item.updated", "item.completed")
             and isinstance(item, Mapping)
             and item.get("type") == "error"
         )
@@ -1294,7 +1304,7 @@ def _own_completion(lines: Sequence[str]) -> bool:
     return False
 
 
-def _legacy_unfinished(answer: str) -> bool:
+def _legacy_unfinished(answer: str, clipped: bool = False) -> bool:
     """Whether the command's output ends with an earlier-shape Codex event (after the events
     that carry no answer, `_events`) that is not a `task_complete` completing the task last
     started (`_own_completion`) with its message (`last_agent_message` a string): the
@@ -1308,7 +1318,8 @@ def _legacy_unfinished(answer: str) -> bool:
     if msg is None:
         return False
     return (
-        _lagged(answer)  # dropped events: the task's own final answer may be among them
+        clipped  # its start lost: a notice that events were dropped may be in what was lost
+        or _lagged(answer)  # dropped events: the task's own final answer may be among them
         or msg.get("type") != "task_complete"
         or not _own_completion(lines)
         or not _said(msg.get("last_agent_message"))
@@ -1374,6 +1385,27 @@ def _claude_unfinished(answer: str) -> bool:
     return _claude_session_event(last)
 
 
+def _claude_unproven(answer: str, clipped: bool) -> bool:
+    """Whether the command's output ends (as a fix's is read: `_events`) with a Claude result
+    that is an error one (`is_error` not false, or a subtype other than `success`), or one not
+    proven its invocation's final answer (`_own_session`; or the output was `clipped`, an
+    earlier copy of it or another session's events maybe lost): a fix's answer, a stuck one
+    maybe, is then not proven to be its `result`."""
+    lines = _events(answer, verdict=False)
+    try:
+        last = json.loads(lines[-1]) if lines else None
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(last, Mapping) or not _claude_result(last):
+        return False
+    return (
+        last.get("is_error") is not False
+        or last.get("subtype") != "success"
+        or clipped
+        or not _own_session(lines)
+    )
+
+
 def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
     """The agent's own answer in what its command printed: the text of the CLI's final message
     when the command printed its CLI's JSON events (Claude Code's result object, whose `result`
@@ -1414,9 +1446,10 @@ def _answered(answer: str, verdict: bool = True, clipped: bool = False) -> str:
     if msg is not None and msg.get("type") == "task_complete":  # Codex, earlier shape
         if not _own_completion(lines):
             return ""  # another submission's completion: the started task's answer is not it
-        if verdict and _lagged(answer):
+        if verdict and (clipped or _lagged(answer)):
             # Codex dropped events: the started task's own final completion (or a later task)
-            # may be among them, so the completion visible is not proven the review's answer.
+            # may be among them, so the completion visible is not proven the review's answer. An
+            # output clipped to its end may have lost the notice saying so: no verdict either.
             return ""
         said = msg.get("last_agent_message")
         # A completion with no message of its own (null, missing, empty, blank) gave no answer:

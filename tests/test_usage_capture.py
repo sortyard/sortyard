@@ -3161,3 +3161,77 @@ def test_claudes_startup_error_placeholder_records_no_usage() -> None:
     assert ClaudeCodeParser().parse("claude", json.dumps(failed), 1) is None
     measured = {**failed, "usage": {**zeros, "input_tokens": 3}}
     assert ClaudeCodeParser().parse("claude", json.dumps(measured), 1) is not None
+
+
+def test_a_clipped_earlier_shape_codex_answer_gives_no_verdict_and_pushes_no_fix() -> None:
+    """An earlier-shape Codex output clipped to its end may have lost the notice that its stream
+    lagged: its visible completion gives no verdict, and a fix with no stuck line seen in it is
+    not pushed."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    started = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    output = _legacy([started, done])
+    assert worker._answered(output) == approve
+    assert worker._answered(output, clipped=True) == ""
+    assert not worker._legacy_unfinished(output)
+    assert worker._legacy_unfinished(output, clipped=True)
+
+
+def _fix_push(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, output: str) -> str:
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise worker.WorkerError("git reached")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", output)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    return str(worker.push(brief, work, state)["reason"])
+
+
+def test_a_fix_ending_in_an_interleaved_claude_result_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Init s1, init s2, then s1's result: s2 gave no result, its answer a stuck one maybe, so
+    the fix never reaches git; s1's own result alone does."""
+    inits = [{"type": "system", "subtype": "init", "session_id": s, "model": "m"} for s in "12"]
+    result = {**RESULT, "session_id": "1", "result": "done"}
+    output = "\n".join(json.dumps(event) for event in [*inits, result])
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    reason = _fix_push(tmp_path / "a", monkeypatch, output)
+    assert reason.startswith("WorkerError:") and "git reached" not in reason
+    own = "\n".join(json.dumps(event) for event in [inits[0], result])
+    assert _fix_push(tmp_path / "b", monkeypatch, own) == "WorkerError: git reached"
+
+
+def test_a_fix_ending_in_a_claude_error_result_is_not_pushed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero-exit fix whose Claude result is an error one (`is_error`, or an `error_` subtype)
+    never reaches git: a stuck answer seen before it is not overridden by it."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    for index, failed in enumerate(
+        [
+            {**RESULT, "is_error": True, "result": "done"},
+            {"type": "result", "subtype": "error_max_turns", "is_error": False},
+        ]
+    ):
+        (tmp_path / str(index)).mkdir()
+        reason = _fix_push(tmp_path / str(index), monkeypatch, stuck + "\n" + json.dumps(failed))
+        assert reason.startswith("WorkerError:") and "git reached" not in reason
+
+
+def test_a_codex_error_item_started_or_updated_hides_no_stuck_answer() -> None:
+    """An error item on `item.started` or `item.updated` after the final turn completed carries
+    no answer: the turn's stuck line is still the fix's."""
+    stuck = '{"outcome":"stuck","reason":"needs a person"}'
+    turn = [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": stuck}},
+        {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+    ]
+    for kind in ("item.started", "item.updated"):
+        error = {"type": kind, "item": {"type": "error", "message": "stream lagged"}}
+        output = "\n".join(json.dumps(event) for event in [*turn, error])
+        assert worker._stuck(worker._answered(output, verdict=False)) == "needs a person"
