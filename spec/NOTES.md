@@ -176,6 +176,10 @@ in `openapi.json` and explained here (held by `spec/test_openapi.py`).
   they are the tracker's own record of work before admission, not the Phase 1 Task. `lane`,
   `repository`, `base` and `risk_tier` may be null until they are known; `blocked_by` names
   entries or items, and becomes the item's links when it is admitted.
+- `spec`, `scope`, `blocked_by`, `priority`, `reason` (`amendItem`): a queued item's inputs,
+  each given replacing that input whole, and why. Each amendment is a new input version in
+  `sortyard.item_input` (migration 0022) beside the write-once `item_spec`; `scope` is the
+  item's scope (SY-DEC-040 P10) and `priority` an integer recorded with its inputs.
 - `source` (`createBacklogEntry`): where an entry came from, as free text: `native` (the
   default) or an importer's reference such as `plane:WALWARDEN-12`. Fixed at creation. No
   importer lives in this repository.
