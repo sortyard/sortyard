@@ -30,6 +30,7 @@ from sortyard.kernel.capabilities import KINDS, CapabilityError, Image, Need
 from sortyard.kernel.item import register, send_outcome, start_item, workflow_id
 from sortyard.kernel.preflight import CAPACITY_MARGIN, Preflight, ProbeResult, TaskNeeds
 from sortyard.kernel.states import shipped
+from sortyard.lane import worker
 from sortyard.lane.github import branch_of as branch
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -652,9 +653,9 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     ):
         observed = outcome_of("reviewing", legacy, 0.0)
         assert observed is not None and "verdict" not in observed["detail"]
-    # An unmarked full review's findings (a lane pinned to an older image) are kept as it
-    # reported them, as before verdicts were kept: its fixer is briefed with them and its record
-    # stays whole, so a kernel-only upgrade leaves its review/fix cycle working. No verdict.
+    # An unmarked full review's findings (a lane pinned to an older image) are never kept as it
+    # said them: their outline and a count, the blocking ones apart by kind, all counted dropped
+    # so the next review is a full one (the person decision of 2026-12-06). No verdict.
     leaky = [
         {"key": "sqli", "kind": "security", "text": "raw SQL in query()"},
         {"key": "nit", "text": "a typo"},
@@ -662,8 +663,19 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     older = outcome_of("reviewing", result("findings", finding="sqli", findings=leaky), 0.0)
     assert older is not None and older["outcome"] == "findings"
     kept = older["detail"]
-    assert kept["finding"] == "sqli" and kept["dropped"] == 0 and "verdict" not in kept
-    assert kept["findings"] == [{**f, "redacted": False} for f in leaky]
+    assert kept["finding"] == "withheld-blocking" and kept["dropped"] == 2
+    assert (
+        "verdict" not in kept and "sqli" not in json.dumps(kept) and "SQL" not in json.dumps(kept)
+    )
+    assert kept["findings"] == [
+        {
+            "key": "withheld-blocking",
+            "text": worker.OUTLINE_TEXT.format(n=1),
+            "kind": "security",
+            "redacted": False,
+        },
+        {"key": "withheld", "text": worker.OUTLINE_TEXT.format(n=1), "redacted": False},
+    ]
     # A verify round's report carries no verdict of its own: its findings are judged there.
     report = result("approved", fixed="1", new=[], noticed_dropped=0)
     verifying = {"head": HEAD, "recorded": [{"key": "k1"}]}
@@ -701,11 +713,17 @@ def test_an_approves_checked_and_evidence_and_a_findings_verdicts_findings_reach
     assert [f["redacted"] for f in found] == [False]
     told = result("findings", fixed="", new=forged, evidence=["ran"])
     fresh = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]["new"]  # type: ignore[index]
-    assert [(f["key"], f["kind"], f["redacted"]) for f in fresh] == [("k", "security", False)]
-    # An older verify worker's new findings are kept as it reported them, its dropped count too.
+    assert [(f["key"], f["kind"], f["redacted"]) for f in fresh] == [
+        ("withheld-blocking", "security", False)
+    ]
+    # An older verify worker's new findings are kept as their outline, its dropped count as said.
     told = result("findings", fixed="", new=leaky, dropped=20, evidence=["ran"])
     seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": []})["detail"]  # type: ignore[index]
-    assert seen["dropped"] == 20 and [f["key"] for f in seen["new"]] == ["sqli", "nit"]
+    assert seen["dropped"] == 20 and [f["key"] for f in seen["new"]] == [
+        "withheld-blocking",
+        "withheld",
+    ]
+    assert "sqli" not in json.dumps(seen) and "typo" not in json.dumps(seen)
     # An older verify worker that found nothing new reports nothing withheld: no notice is made.
     told = result("approved", fixed="1", new=[], dropped=0, noticed_dropped=0)
     seen = outcome_of("reviewing", told, 0.0, {"head": HEAD, "recorded": [{"key": "k1"}]})
@@ -1338,7 +1356,9 @@ def test_a_verify_report_reaches_the_workflow_only_for_the_stay_it_answers() -> 
         "detail": {
             "head": HEAD,
             "fixed": "10",
-            "new": [{"key": "edge", "text": "an edge", "redacted": False}],  # as it said them
+            "new": [
+                {"key": "withheld", "text": worker.OUTLINE_TEXT.format(n=1), "redacted": False}
+            ],
             "dropped": None,
             "noticed_dropped": 1,
         },

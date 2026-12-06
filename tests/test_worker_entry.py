@@ -1165,7 +1165,8 @@ def test_a_credentials_file_the_agent_command_rewrites_is_still_redacted_as_it_w
     assert (status, result["outcome"], result["head"]) == (0, "approved", head), text
     assert "SECRET" not in text and "***" in result["evidence"][0], text
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
-    assert "SECRET" not in sealed["answer"] and sealed["redacted"] is True
+    assert "SECRET" not in sealed["answer"] and set(sealed) == {"status", "answer", "digest"}
+    assert (tmp_path / "job" / "work" / entry.MARK).exists()
 
 
 def test_inventories_taken_before_and_after_the_command_are_joined() -> None:
@@ -1729,7 +1730,8 @@ def test_a_verdict_is_not_marked_redacted_when_the_launcher_named_no_secrets(
     assert (result["outcome"], result["head"]) == ("approved", head)
     assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
-    assert sealed["redacted"] is False
+    assert set(sealed) == {"status", "answer", "digest"}  # main's sealed format
+    assert not (tmp_path / "job" / "work" / entry.MARK).exists()
     # The shared sentinel holds the verdict's form alone, none of what the answer said.
     said = json.loads(sealed["answer"])
     assert said["verdict"] == "approve"
@@ -1827,7 +1829,8 @@ def test_a_verdict_is_not_marked_redacted_when_a_named_secret_file_cannot_be_rea
     assert (result["outcome"], result["head"]) == ("approved", head)
     assert result == {"outcome": "approved", "head": head}  # nothing the answer said
     sealed = json.loads((tmp_path / "job" / "work" / "agent-done").read_text())
-    assert sealed["redacted"] is False
+    assert set(sealed) == {"status", "answer", "digest"}  # main's sealed format
+    assert not (tmp_path / "job" / "work" / entry.MARK).exists()
     assert entry.WITHHELD in sealed["answer"] and "readable-secret" not in sealed["answer"]
 
 
@@ -2014,9 +2017,24 @@ def test_skeleton_keeps_a_blank_findings_value_a_value(blank: str) -> None:
         entry._verdict(kept, "abc", redacted=False)
 
 
-def test_a_sealed_redaction_mark_cannot_be_changed_without_the_key() -> None:
-    """The mark is sealed with the answer: flipped, the digest no longer matches."""
-    assert entry._digest("k", "0", "a", True) != entry._digest("k", "0", "a", False)
+def test_the_sentinel_keeps_its_format_and_digest_and_the_mark_is_sealed_apart(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The sentinel is main's: its digest is over the status and the answer alone, so one an
+    entry point from before redaction sealed is read (not redacted). The mark beside it is
+    sealed for that answer with the key: one for another answer, or forged, is no mark."""
+    digest = entry._digest("k", "0", "a")
+    assert digest == hmac.new(b"k", json.dumps(["0", "a"]).encode(), hashlib.sha256).hexdigest()
+    (tmp_path / "agent-done").write_text(
+        json.dumps({"status": "0", "answer": "a", "digest": digest})
+    )
+    assert entry._sealed(tmp_path, "k") == ("0", "a", False)
+    (tmp_path / entry.MARK).write_text(json.dumps({"digest": entry._mark_digest("k", "0", "b")}))
+    assert entry._sealed(tmp_path, "k") == ("0", "a", False)
+    (tmp_path / entry.MARK).write_text(json.dumps({"digest": digest}))
+    assert entry._sealed(tmp_path, "k") == ("0", "a", False)
+    (tmp_path / entry.MARK).write_text(json.dumps({"digest": entry._mark_digest("k", "0", "a")}))
+    assert entry._sealed(tmp_path, "k") == ("0", "a", True)
 
 
 def test_redact_removes_every_piece_of_a_secret_and_leaves_short_ones() -> None:

@@ -60,6 +60,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
+from sortyard.kernel.item import BLOCKING as BLOCKING_KINDS
 from sortyard.kernel.item import VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
@@ -554,9 +555,9 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     if "fixed" in result:  # a verify report (shaped by the worker), which the workflow judges
         detail.update({k: result.get(k) for k in ("fixed", "new", "dropped", "noticed_dropped")})
         if isinstance(detail["new"], list):  # each marked as its result was (`_named`)
-            # An older image's (unmarked) new findings are kept as it reported them, as before
-            # this change: a blocking one joins the record its fixer and verify round work from.
-            # No API shows their key or text, and no verdict is kept from such a result.
+            # An older image's (unmarked) new findings are never kept as it said them: the
+            # stay keeps their outline, how many there were and the blocking ones apart by
+            # kind (`_outlined`), so a blocking one still blocks. No verdict is kept from it.
             detail["new"] = _marked(detail["new"], result)
         if result.get(REDACTED) is True and "evidence" in result:
             found = pin.get("recorded")
@@ -568,10 +569,17 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         if not isinstance(key, str) or not key.strip() or not isinstance(findings, list):
             return None
         dropped = result.get("dropped", 0)
-        # An older image's (unmarked) findings are kept as it reported them, so its fixer is
-        # briefed with them and the record a verify round answers stays whole; no verdict is
-        # kept from such a result, and no API shows a finding's key or text from the detail.
+        if result.get(REDACTED) is not True:
+            # An older image's (unmarked) findings hold the agent's unredacted text: the stay
+            # keeps their outline and a count, never a key or text it said (DECISIONS.md,
+            # SY-REVIEW-VERDICT-RECORDED), and counts them dropped, so the item keeps no record
+            # of them and its next review is a full one. No verdict is kept from such a result.
+            count = dropped if isinstance(dropped, int) and not isinstance(dropped, bool) else 0
+            dropped = max(count, len(findings))
         findings = _marked(findings, result)
+        key = findings[0]["key"] if findings and isinstance(findings[0], Mapping) else key
+        if not isinstance(key, str) or not key.strip():
+            return None
         detail.update(finding=key, findings=findings, dropped=dropped)
         if result.get(REDACTED) is True:
             detail["verdict"] = review_verdict(result)
@@ -594,8 +602,42 @@ def _marked(findings: list[Any], result: Mapping[str, Any]) -> list[Any]:
     """`findings` as a stay keeps them, each finding marked `REDACTED` just when the result that
     gave it was (whatever the agent wrote under that name in it), so a later verify verdict,
     which names the recorded findings, names only those a redacting worker gave."""
-    said = result.get(REDACTED) is True
-    return [{**f, REDACTED: said} if isinstance(f, Mapping) else f for f in findings]
+    if result.get(REDACTED) is not True:
+        return _outlined(findings)
+    return [{**f, REDACTED: True} if isinstance(f, Mapping) else f for f in findings]
+
+
+# The outline an unmarked result's findings are kept as (`_outlined`): the agent's own words in
+# them could show a secret its worker did not redact, so none is kept.
+OUTLINE_KEY, OUTLINE_BLOCKING_KEY = "withheld", "withheld-blocking"
+OUTLINE_TEXT = (
+    "{n} finding(s) withheld: the worker that reported them redacted nothing from its answer "
+    "(an image from before redaction), so what they said is not kept"
+)
+
+
+def _outlined(findings: list[Any]) -> list[Any]:
+    """An unmarked result's findings as a stay keeps them: how many there were, the blocking
+    ones (with the first one's kind) apart from the others, never a key or text the agent wrote
+    (`_marked`). Each entry is marked not redacted, so no verdict names it (`_named`)."""
+    found = [f for f in findings if isinstance(f, Mapping)]
+    blocking = [f for f in found if f.get("kind") in BLOCKING_KINDS]
+    ordinary = len(found) - len(blocking)
+    outline: list[Any] = []
+    if blocking:
+        outline.append(
+            {
+                "key": OUTLINE_BLOCKING_KEY,
+                "text": OUTLINE_TEXT.format(n=len(blocking)),
+                "kind": blocking[0]["kind"],
+                REDACTED: False,
+            }
+        )
+    if ordinary:
+        outline.append(
+            {"key": OUTLINE_KEY, "text": OUTLINE_TEXT.format(n=ordinary), REDACTED: False}
+        )
+    return outline
 
 
 def _briefed(recorded: Any) -> list[Any]:

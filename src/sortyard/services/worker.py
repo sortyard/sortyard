@@ -187,6 +187,9 @@ APPROVAL_EVIDENCE = ("checked", "evidence")
 # In the workspace: the agent's clone, the sentinel the entry point seals once the agent ended
 # (exit status, a review's answer, their keyed digest), and the key until `agent` takes it.
 CLONE_DIR, SENTINEL, KEY = "clone", "agent-done", "agent-key"
+# Beside the sentinel, the entry point's seal that the answer had the agent's secrets redacted
+# from it; the sentinel itself keeps the format and digest of an entry point from before.
+MARK = "agent-redacted"
 # In the workspace too, for a fix: what each earlier round changed, until `agent` takes it; the
 # most commit subjects and diffstat lines shown of one round, and the characters of a subject.
 CHANGES, CHANGED_COMMITS, CHANGED_FILES, SUBJECT = "agent-changes", 10, 15, 200
@@ -1786,8 +1789,15 @@ def _put(path: pathlib.Path, text: str) -> None:
         os.replace(partial, path)
 
 
-def _digest(key: str, status: str, answer: str, redacted: bool = False) -> str:
-    sealed = json.dumps([status, answer, redacted]).encode()
+def _digest(key: str, status: str, answer: str) -> str:
+    sealed = json.dumps([status, answer]).encode()
+    return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
+
+
+def _mark_digest(key: str, status: str, answer: str) -> str:
+    """The digest of the redaction mark (`MARK`): over the sealed status and answer and the word
+    `redacted`, so it is never the sentinel's own digest and holds for that answer alone."""
+    sealed = json.dumps([status, answer, REDACTED]).encode()
     return hmac.new(key.encode(), sealed, hashlib.sha256).hexdigest()
 
 
@@ -2554,12 +2564,11 @@ def agent(brief: Mapping[str, Any], work: pathlib.Path) -> dict[str, Any]:
             answer = _skeleton(answer, brief.get("recorded"))
             if stuck:
                 answer = json.dumps({"outcome": "stuck", "reason": STUCK_WITHHELD})
-        sealed = {
-            "status": status,
-            "answer": answer,
-            "redacted": redacted,
-            "digest": _digest(key, status, answer, redacted),
-        }
+        if redacted:
+            # The mark goes beside the sentinel, before it: the sealed result keeps its format
+            # and digest, so an entry point and a reader of different images still agree.
+            _put(work / MARK, json.dumps({"digest": _mark_digest(key, status, answer)}))
+        sealed = {"status": status, "answer": answer, "digest": _digest(key, status, answer)}
         _put(work / SENTINEL, json.dumps(sealed))
     return {"outcome": "agent-ended", "status": status}
 
@@ -2578,19 +2587,33 @@ def _sealed(work: pathlib.Path, key: str) -> tuple[str, str, bool]:
                 raise ValueError("not a file")
             sealed = json.loads(file.read(SENTINEL_LIMIT))
         status, answer, digest = sealed["status"], sealed["answer"], sealed["digest"]
-        redacted = sealed.get("redacted", False)
         if not all(isinstance(part, str) for part in (status, answer, digest)):
             raise ValueError("not text")
-        if not isinstance(redacted, bool):
-            raise ValueError("not a mark")
-        expected = _digest(key, status, answer, redacted)
+        expected = _digest(key, status, answer)
         if not hmac.compare_digest(digest.encode(), expected.encode()):
             raise ValueError("another digest")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise WorkerError(
             "the agent-ended sentinel was not written by the worker's entry point"
         ) from error
-    return status, answer, redacted
+    return status, answer, _marked_redacted(work, key, status, answer)
+
+
+def _marked_redacted(work: pathlib.Path, key: str, status: str, answer: str) -> bool:
+    """Whether the entry point marked the sealed answer redacted (`MARK`): a mark that is not
+    there (an entry point from before redaction), cannot be read, or is not sealed for this
+    status and answer with the key is no mark (fail closed)."""
+    try:
+        with os.fdopen(
+            os.open(work / MARK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return False
+            digest = json.loads(file.read(SENTINEL_LIMIT)).get("digest")
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
+    expected = _mark_digest(key, status, answer)
+    return isinstance(digest, str) and hmac.compare_digest(digest.encode(), expected.encode())
 
 
 # The reason a fix's stuck answer not marked redacted gives in its result.
