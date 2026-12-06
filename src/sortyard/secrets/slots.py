@@ -13,6 +13,7 @@ Reads that want one credential of a kind take `default_name`: the only one, else
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable
 from types import MappingProxyType
@@ -117,3 +118,32 @@ def default_name(names: Iterable[str]) -> str | None:
     if len(ordered) <= 1 or DEFAULT not in ordered:
         return ordered[0] if ordered else None
     return DEFAULT
+
+
+#: A personal credential's store name (SY-DEC-028 (3); sortyard.credential_precedence):
+#: `p-<the first 8 hex of the SHA-256 of its workspace and owner>-<name>`. A new shared
+#: credential never takes a name of this shape. The shape alone never makes a stored credential
+#: personal: a shared credential stored under such a name before the reservation keeps being
+#: the workspace's. What is personal is what the registry (`sortyard.model_credential`) says.
+PERSONAL = re.compile(r"p-[0-9a-f]{8}-.+")
+
+
+def personal_name(workspace_id: str, owner_id: str, name: str) -> str:
+    """The store name of `owner_id`'s personal credential `name` in `workspace_id`; a
+    ValueError when the two do not fit a store name (a personal name is at most 29
+    characters). Two owners, or one owner in two workspaces, take different names, but for an
+    8-hex collision, which the registry refuses rather than share a slot."""
+    owner = hashlib.sha256(f"{workspace_id}\0{owner_id}".encode()).hexdigest()[:8]
+    stored = f"p-{owner}-{name}"
+    if not NAME.fullmatch(name) or not NAME.fullmatch(stored):
+        raise ValueError(
+            f"a personal credential name {name!r} must be 1-29 lower-case letters, digits or"
+            " inner dashes"
+        )
+    return stored
+
+
+def is_reserved(name: str) -> bool:
+    """Whether a store name has a personal credential's shape: a new shared credential may
+    not take it."""
+    return PERSONAL.fullmatch(name) is not None

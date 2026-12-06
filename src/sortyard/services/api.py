@@ -496,6 +496,26 @@ class Handler(BaseHTTPRequestHandler):
         log.info("%s %s", self.address_string(), line)
 
 
+def sync_credentials(server: Server) -> bool:
+    """Register the credential workspace's shared credentials the store holds in the resolver's
+    registry (`credential_precedence.sync_shared`): those stored before it, or by a sign-in
+    whose records were not finished. Each credential listing does it again; a store or a
+    database that does not answer now is logged and left to the next."""
+    workspace = server.config.credential_workspace
+    if workspace is None:
+        return False
+    from sortyard import credential_precedence
+
+    try:
+        store_ = server.credential_store()
+        with server.connect() as conn:
+            credential_precedence.sync_shared(conn, workspace, store_)
+    except Exception as error:
+        log.warning("the credential registry was not synced at start: %s", error)
+        return False
+    return True
+
+
 def make_server(
     config: Config,
     connect: Connect | None = None,
@@ -697,6 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"sortyard-api: {error}", file=sys.stderr)
         return 2
     server = make_server(Config.from_env(), claude=claude_channel(), sign_in=sign_in)
+    sync_credentials(server)
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
         log.info("received signal %d, stopping", signum)

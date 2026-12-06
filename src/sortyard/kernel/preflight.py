@@ -91,6 +91,18 @@ Probe = Callable[[Need, Lane], ProbeResult]
 
 
 @dataclass(frozen=True)
+class ForTenant:
+    """A probe whose answer depends on the item's workspace: the preflight calls ``probe`` with
+    the item's tenant as a third argument (a stored credential stands in for a secret only in
+    the workspace it belongs to). Called as a plain `Probe`, the tenant is None: unknown."""
+
+    probe: Callable[[Need, Lane, str | None], ProbeResult]
+
+    def __call__(self, need: Need, lane: Lane, tenant: str | None = None) -> ProbeResult:
+        return self.probe(need, lane, tenant)
+
+
+@dataclass(frozen=True)
 class ProbeRecord:
     """One probe result for one dispatch of one item's preflight."""
 
@@ -230,14 +242,18 @@ class Preflight:
             tenant=tenant, lane=lane, need=need, resolver=resolver, output=output, item=item
         )
 
-    def _probe(self, text: str, lane: Lane) -> ProbeResult:
-        """Exercise the need `text` names; anything short of a passing result is a failure."""
+    def _probe(self, text: str, lane: Lane, tenant: str) -> ProbeResult:
+        """Exercise the need `text` names for an item of `tenant`; anything short of a passing
+        result is a failure."""
         try:
             need = lane.check(text)
         except CapabilityError as error:
             return ProbeResult(False, str(error))
         try:
-            result = self._probes[need.kind](need, lane)
+            probe = self._probes[need.kind]
+            result = (
+                probe(need, lane, tenant) if isinstance(probe, ForTenant) else probe(need, lane)
+            )
         except Exception as error:
             return ProbeResult(False, f"the probe raised {type(error).__name__}: {error}")
         if not isinstance(result, ProbeResult) or not isinstance(result.passed, bool):
@@ -267,7 +283,7 @@ class Preflight:
             texts = dict.fromkeys([need.text for need in lane.defaults])
             for listed in task.needs:
                 texts.setdefault(listed if isinstance(listed, str) else repr(listed))
-            results = {text: self._probe(text, lane) for text in texts}
+            results = {text: self._probe(text, lane, tenant) for text in texts}
         records = [
             ProbeRecord(tenant, item, lane_name, dispatch, need, found.passed, found.output)
             for need, found in results.items()

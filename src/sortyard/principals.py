@@ -512,7 +512,8 @@ def remove_member(
     conn: Conn, actor: Member, identity: ActingIdentity | None, target_id: str
 ) -> Removal:
     """Remove a member: its membership goes, and its sessions and acting identities in this
-    workspace are revoked in the same transaction. (Its personal credentials are entry 4's.)"""
+    workspace are revoked in the same transaction, and so are its personal credentials there
+    (sortyard.credential_precedence)."""
     actor, target, last_owner = _target(conn, actor, target_id)
     identity = _stored_identity(conn, actor, identity)
     can(
@@ -538,6 +539,9 @@ def remove_member(
         " WHERE workspace_id = %s AND principal_id = %s AND revoked_at IS NULL",
         [ws, target_id],
     ).rowcount
+    from sortyard.credential_precedence import revoke_personal
+
+    credentials = revoke_personal(conn, ws, target_id)
     store.record(
         conn,
         ws,
@@ -548,7 +552,11 @@ def remove_member(
         transition="member.removed",
         before=_member_doc(target),
         after=None,
-        facts={"sessions_revoked": sessions, "identities_revoked": identities},
+        facts={
+            "sessions_revoked": sessions,
+            "identities_revoked": identities,
+            "credentials_revoked": credentials,
+        },
     )
     return Removal(target_id, sessions, identities)
 

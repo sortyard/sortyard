@@ -58,7 +58,13 @@ from typing import Any, Protocol
 
 from sortyard.kernel.capabilities import REPOSITORY, SECRET, SERVICE, WORKER_IMAGE, Lane, Need
 from sortyard.kernel.item import VERDICTS, Owner, Payload
-from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
+from sortyard.kernel.preflight import (
+    CAPACITY_NEED,
+    ForTenant,
+    Probe,
+    ProbeResult,
+    capacity_wait,
+)
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
     BRIEF_KEY,
@@ -87,6 +93,9 @@ BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
+# The seal of the stored credential's write the Job was chosen on, and the seal the Secret holds
+# when the pod starts (sortyard.secrets.kubernetes.SEALED): the agent runs only when they match.
+SEAL_ENV, SEALED_ENV = "SORTYARD_CREDENTIAL_SEAL", "SORTYARD_CREDENTIAL_SEALED"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
 CLONE, AGENT, TERMINATION_LOG, RESULT_LIMIT = "clone", "agent", "/dev/termination-log", 4096
 CHOSEN = "sortyard.io/chosen"  # the Job's annotation: its argv and secrets as made
@@ -190,10 +199,14 @@ class CredentialPool(Protocol):
     file the template mounts) and `marker` (what changes when it is written again). Never a
     value."""
 
-    def usable(self, kinds: Sequence[str]) -> tuple[list[Mapping[str, str]], str | None]:
+    def usable(
+        self, kinds: Sequence[str], workspace: str | None = None
+    ) -> tuple[list[Mapping[str, str]], str | None]:
         """The credentials of `kinds` not out of capacity, in preference order (the kinds'
         order, then `default`, then by name); and, when there are credentials of them but none
-        is usable, the earliest time (ISO 8601) one is again."""
+        is usable, the earliest time (ISO 8601) one is again. `workspace` is the workspace of
+        the Job they are for: none of another workspace's credentials is usable for it (None:
+        a look for no Job, a preflight probe's)."""
 
     def exhaust(self, slot: str, marker: str, until: str) -> None:
         """Mark the credential out of capacity until `until` (ISO 8601), for this write of it
@@ -415,6 +428,16 @@ def manifest(
     ref = {"name": credential.get("secret"), "key": credential.get("key")}
     as_env = bool(credential) and bool(_ENV_NAME.fullmatch(credential.get("file", "")))
     stored = [{"name": credential["file"], "valueFrom": {"secretKeyRef": ref}}] if as_env else []
+    # The write it was chosen on, and the seal the Secret holds when the pod starts, read after
+    # the credential (a volume is set up before the variables, which resolve in order): a value
+    # written at that name since (rotated, or removed and written by another credential) carries
+    # another seal, and the agent does not run (sortyard.services.worker).
+    if credential.get("seal"):
+        sealed = {"name": ref["name"], "key": credential["seal_key"], "optional": True}
+        stored += [
+            {"name": SEAL_ENV, "value": str(credential["seal"])},
+            {"name": SEALED_ENV, "valueFrom": {"secretKeyRef": sealed}},
+        ]
     mounted = (
         [{"name": "credential", "mountPath": credential["path"], "subPath": credential["file"]}]
         if credential and not as_env
@@ -567,7 +590,7 @@ class Launcher:
         if (old := self._jobs.get(name)) and (kept := _kept(old)):
             return kept
         if name in self._pinned:  # its credential as of now: one marked since is not run on
-            self._pinned[name] = self._recheck(self._pinned[name])
+            self._pinned[name] = self._recheck(self._pinned[name], tenant)
             return self._pinned[name]
         mode = MODES[state]
         provider, model, effort = self._choose(tenant, mode)
@@ -578,7 +601,7 @@ class Launcher:
             made = dict(provider=provider, model=model, agent=argv, secrets=list(secrets))
             if template.credentials and self._credentials is not None:
                 made["kinds"] = list(template.credentials)
-                if credential := self._credential(provider, made["kinds"]):
+                if credential := self._credential(provider, made["kinds"], tenant):
                     made["credential"] = credential
         elif agents := self._config.agents.get(mode):
             made = {"agent": list(agents), "secrets": []}
@@ -589,12 +612,15 @@ class Launcher:
         self._pinned[name] = made
         return made
 
-    def _credential(self, provider: str, kinds: Sequence[str]) -> dict[str, str] | None:
-        """The first usable stored credential of `kinds` for a Job of `provider`, with where
-        its file goes: its slot is recorded, never its value. None when none of them is stored;
-        `Exhausted` when every stored one is out of capacity."""
+    def _credential(
+        self, provider: str, kinds: Sequence[str], tenant: str
+    ) -> dict[str, str] | None:
+        """The first usable stored credential of `kinds` for a Job of `provider` in the
+        workspace `tenant`, with where its file goes: its slot is recorded, never its value.
+        None when none of them is stored; `Exhausted` when every stored one is out of
+        capacity."""
         assert self._credentials is not None
-        usable, again = self._credentials.usable(kinds)
+        usable, again = self._credentials.usable(kinds, tenant)
         if not usable:
             if again is not None:  # every one is out of capacity: wait for the first back
                 raise Exhausted(again, kinds)
@@ -609,16 +635,19 @@ class Launcher:
             )
         return {**found, "path": path}
 
-    def _recheck(self, made: dict[str, Any]) -> dict[str, Any]:
+    def _recheck(self, made: dict[str, Any], tenant: str) -> dict[str, Any]:
         """A pinned choice with its stored credential chosen again when it was marked out of
         capacity (or rotated, or removed) since it was pinned; the provider and model stay."""
         held = made.get("credential")
         if not held or self._credentials is None:
             return made
-        usable, _ = self._credentials.usable(made["kinds"])
-        if any(found["slot"] == held["slot"] for found in usable):
+        usable, _ = self._credentials.usable(made["kinds"], tenant)
+        if any(
+            (found["slot"], found.get("seal")) == (held["slot"], held.get("seal"))
+            for found in usable
+        ):
             return made
-        if credential := self._credential(str(made.get("provider", "")), made["kinds"]):
+        if credential := self._credential(str(made.get("provider", "")), made["kinds"], tenant):
             return {**made, "credential": credential}
         return {key: value for key, value in made.items() if key != "credential"}
 
@@ -727,7 +756,7 @@ class Launcher:
         handed = 0 if name == first else int(name.rpartition("-f")[2])
         left = _left(stay.get("deadline"), self._clock())
         try:
-            nxt = self._credential(str(kept.get("provider", "")), kinds)
+            nxt = self._credential(str(kept.get("provider", "")), kinds, tenant)
         except Exhausted as every:
             return {"outcome": CAPACITY, "detail": {**wait, **stored_wait(every.until, kinds)}}
         except LookupError:
@@ -763,11 +792,16 @@ def stored_wait(until: str, kinds: Sequence[str]) -> dict[str, Any]:
     }
 
 
-def capacity_back(credentials: CredentialPool, wait: Mapping[str, Any]) -> bool:
-    """Whether a wait on model capacity for stored credentials (`stored_wait`) can end now:
-    one of its kinds is usable again (back, written again, or newly stored)."""
+def capacity_back(
+    credentials: CredentialPool, wait: Mapping[str, Any], workspace: str | None = None
+) -> bool:
+    """Whether a wait on model capacity for stored credentials (`stored_wait`) of a stay in
+    `workspace` can end now: one of its kinds is usable again for it (back, written again, or
+    newly stored)."""
     kinds = list(wait.get("kinds") or [])
-    return wait.get("need") == CAPACITY_NEED and bool(kinds) and bool(credentials.usable(kinds)[0])
+    if wait.get("need") != CAPACITY_NEED or not kinds:
+        return False
+    return bool(credentials.usable(kinds, workspace)[0])
 
 
 def _left(deadline: Any, now: float) -> float | None:
@@ -805,14 +839,18 @@ def probes(
     `get` answers the HTTP status of a GET of a URL within a timeout, or raises. No probe
     output holds a secret's value: the secret probe reads metadata only. A model credential
     variable (`MODEL_CREDENTIALS`) is there too when a credential of a kind that stands in for
-    it is stored in `credentials`: a Job runs on that one instead (SY-DEC-031).
+    it is stored in `credentials` for the item's workspace: a Job of that workspace runs on that
+    one instead (SY-DEC-031). The pool is asked for the item's workspace alone (the probe is
+    `ForTenant`), so neither a pass nor the output ever rests on, or names, a credential a Job
+    of the item could not run on; with no workspace known no stored credential stands in.
     """
 
-    def secret(need: Need, lane: Lane) -> ProbeResult:
+    def secret(need: Need, lane: Lane, tenant: str | None) -> ProbeResult:
         name, _ = config.secret_ref(need.name)
         found = jobs.secret_minted(name) is not None
-        if not found and credentials is not None and (kinds := sorted(standing_in(need.name))):
-            usable, again = credentials.usable(kinds)
+        kinds = sorted(standing_in(need.name))
+        if not found and credentials is not None and tenant is not None and kinds:
+            usable, again = credentials.usable(kinds, tenant)
             if usable or again is not None:
                 stored = usable[0]["slot"] if usable else f"one of {kinds}"
                 return ProbeResult(
@@ -836,4 +874,4 @@ def probes(
             return ProbeResult(False, f"a worker would run {sorted(runs)}, not the lane's digest")
         return ProbeResult(True, f"a worker runs {min(runs)}")
 
-    return {SECRET: secret, SERVICE: service, WORKER_IMAGE: worker_image}
+    return {SECRET: ForTenant(secret), SERVICE: service, WORKER_IMAGE: worker_image}
