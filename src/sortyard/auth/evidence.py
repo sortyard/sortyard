@@ -39,8 +39,11 @@ I114: Google sends `amr` only once the app's brand is verified) for accepting a 
 token evidences no second factor. Off unless set; the default stays strict. With it, a token the
 rule (or the provider's refusals) would refuse as `second_factor_missing` or
 `second_factor_insufficient` answers `SecondFactor(asserted=False, waived=<reason>)` instead,
-never a second factor; a token that does evidence one is still recorded as asserted. Every
-other check (signature, issuer, audience, nonce, membership) is unchanged.
+never a second factor; a token that does evidence one is still recorded as asserted. The
+waiver covers evidence that is absent or short, not a token a provider refusal names as
+untrustworthy: the WorkOS refusal and Entra's Temporary Access Pass shape still refuse, as does
+a malformed `amr`. Every other check (signature, issuer, audience, nonce, membership) is
+unchanged.
 
 A generic rule never overrides a provider-specific refusal. The label is not the deployer's
 choice for these issuers: the OIDC adapter refuses an Entra, Google or WorkOS issuer whose rule
@@ -233,7 +236,16 @@ class EvidenceRule:
                 INSUFFICIENT,
                 f"amr {_methods(amr)} does not contain mfa, which {self.provider} requires",
             )
-        if self.provider == "entra" and not ENTRA_FIRST_FACTOR & set(amr):
+        self._pass_refusal(amr)
+
+    def _pass_refusal(self, amr: list[str] | None) -> None:
+        """Entra: `mfa` with no first-factor method of its own (the Temporary Access Pass)."""
+        if (
+            self.provider == "entra"
+            and amr is not None
+            and "mfa" in amr
+            and not ENTRA_FIRST_FACTOR & set(amr)
+        ):
             raise AuthRefused(
                 INSUFFICIENT,
                 f"amr {_methods(amr)} has mfa with no first-factor method of its own "
@@ -243,7 +255,10 @@ class EvidenceRule:
     def evaluate(self, claims: Mapping[str, Any]) -> SecondFactor:
         """The second factor this sign-in's verified claims assert, or `AuthRefused`; with
         the deployer's waiver, no second factor (`asserted=False`, `waived`) instead of a
-        missing or insufficient refusal."""
+        missing or insufficient refusal. The refusals of a token that is not to be trusted
+        (WorkOS, the Temporary Access Pass shape, a malformed `amr`) are never waived."""
+        self._workos_refusal(claims)
+        self._pass_refusal(_amr(claims))
         try:
             return self._evaluate(claims)
         except AuthRefused as refused:

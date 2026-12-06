@@ -501,14 +501,34 @@ def test_the_deployer_waiver_accepts_google_without_amr_as_no_second_factor(
     assert factor.asserted and factor.waived is None and factor.method == "pwd+mfa"
     assert refused(waived, issuer, {"nonce": "another"}).code == "nonce_mismatch"
     assert refused(waived, issuer, {"aud": "another-client"}).code == "audience_mismatch"
-    # Core accepts no second factor only with a waiver's reason on it.
-    bare = an_assertion(False)
-    blank = SecondFactor(False, None, None, "claim", waived="  ")
-    for unexplained in (bare, dataclasses.replace(bare, second_factor=blank)):
-        with pytest.raises(AuthRefused):
-            accept(unexplained)
+    # The waiver covers absent evidence, not a token a provider refusal distrusts.
+    entra = adapter(issuer, {**MFA, "provider": "entra", "accept_without_second_factor": WAIVER})
+    assert refused(entra, issuer, {"amr": ["otp", "mfa"]}).code == "second_factor_insufficient"
+    assert not flow(entra, issuer, {}).second_factor.asserted
+    workos = {"sub": "user_01HZ3Q8V9K2M4N6P8R0T2V4X6Y"}
+    assert refused(waived, issuer, workos).code == "second_factor_missing"
+    assert refused(waived, issuer, {"amr": "mfa"}).code == "second_factor_insufficient"
+
+
+def test_core_takes_no_second_factor_only_with_the_configured_waiver() -> None:
+    """An adapter cannot waive the factor itself: core accepts an assertion of no second
+    factor only when the caller passes the deployer's waiver and the reasons match."""
     reasoned = SecondFactor(False, None, None, "claim", waived=WAIVER)
-    assert accept(dataclasses.replace(bare, second_factor=reasoned)).second_factor == reasoned
+    bare = an_assertion(False)
+    waived = dataclasses.replace(bare, second_factor=reasoned)
+    blank = dataclasses.replace(bare, second_factor=dataclasses.replace(reasoned, waived=" "))
+    for assertion, waiver in (
+        (waived, None),
+        (waived, "another reason"),
+        (bare, WAIVER),
+        (blank, " "),
+    ):
+        with pytest.raises(AuthRefused) as caught:
+            accept(assertion, waiver=waiver)
+        assert caught.value.code == "second_factor_missing"
+    assert accept(waived, waiver=WAIVER).second_factor == reasoned
+    with pytest.raises(AuthRefused):  # a lax adapter's say-so is not the deployer's waiver
+        sign_in(LaxAdapter(waived), "token")
 
 
 @pytest.mark.parametrize("waiver", ["", "  ", True, 1])

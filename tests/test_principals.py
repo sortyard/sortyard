@@ -249,6 +249,12 @@ def test_an_invite_is_single_use_role_carrying_and_needs_a_second_factor(
     invite = p.create_invite(conn, owner, None, "member")
     with refused("second_factor_missing"):
         p.accept_invite(conn, WS, invite.code, assertion("mia", factor=False))
+    waived = dataclasses.replace(
+        assertion("mia", factor=False),
+        second_factor=SecondFactor(False, None, None, "claim", waived="I114"),
+    )
+    with refused("second_factor_missing"):  # the I114 waiver never redeems an invite
+        p.accept_invite(conn, WS, invite.code, waived)
     joined = p.accept_invite(conn, WS, invite.code, assertion("mia"))
     assert joined.role == "member"
     assert p.member(conn, WS, joined.principal_id) == joined
@@ -395,8 +401,10 @@ def test_a_session_needs_a_second_factor_and_reads_the_role_now(
         assertion("mia", factor=False),
         second_factor=SecondFactor(False, None, None, "claim", waived="I114"),
     )
+    with refused("second_factor_missing"):
+        p.start_session(conn, WS, waived)  # the waiver is the caller's to pass, not the adapter's
     plain = p.start_session(conn, WS, assertion("mia"))
-    bare = p.start_session(conn, WS, waived)
+    bare = p.start_session(conn, WS, waived, waiver="I114")
     rows = dict(
         (row[0], row[1:])
         for row in conn.execute(
