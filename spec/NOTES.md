@@ -38,9 +38,9 @@ definitions (ids, references, timestamps, content hashes, the tenancy base shape
 | Chain / Run | chain.schema.json |
 | StageRun | stage-run.schema.json |
 | Escalation | escalation.schema.json |
-| Sequence (recorded as SequenceChange) | sequence-change.schema.json; the `sequence` property on Task/Milestone, stage order in Workflow |
+| Sequence (recorded as SequenceChange) | sequence-change.schema.json; the `sequence` property on Task/Milestone |
 | SequencingPolicy | sequencing-policy.schema.json |
-| Workflow (and its stages) | workflow.schema.json |
+| Workflow (a state table or decision policy version in the definition registry, SY-DEC-040) | workflow.schema.json |
 | Role / Persona | role.schema.json |
 | Lane | lane.schema.json |
 | Conductor configuration | conductor-config.schema.json |
@@ -94,7 +94,8 @@ Extension Registry (a location, carried as `registry` on Extension), and Observa
 5. **Sequence as an object.** §3.3 lists "Sequence / Sequencing" but says it is "not a
    container object; a property of Tasks, Milestones, Workflows and Chains". The recorded
    object is the auditable **SequenceChange** (§3.3a); `sequence` is an integer property on
-   Task and Milestone; workflow stage order is array order. Chains are not given a separate
+   Task and Milestone. (Workflow's stage list is gone: a Workflow is now a state table or a
+   decision policy, SY-DEC-040.) Chains are not given a separate
    sequence field (their order is the pinned workflow's).
 6. **Lane `scope` values.** §3.4 requires an explicit scope distinguishing conductor slots from
    dispatcher lanes but names no values; the enum is `conductor | dispatcher`.

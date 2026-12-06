@@ -54,6 +54,11 @@ def load(text: str) -> Policy:
     return Policy(tuple(dict(rule) for rule in rules))
 
 
+def shipped_text() -> str:
+    """The text of the decision policy this package ships."""
+    return resources.files("sortyard.kernel").joinpath("decision_policy.toml").read_text()
+
+
 def shipped() -> Policy:
     """The policy this package ships."""
-    return load(resources.files("sortyard.kernel").joinpath("decision_policy.toml").read_text())
+    return load(shipped_text())
