@@ -2828,6 +2828,36 @@
    "type": "object",
    "x-kubernetes-map-type": "atomic"
   },
+  "io.k8s.api.core.v1.SecretList": {
+   "properties": {
+    "apiVersion": {
+     "type": "string"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/io.k8s.api.core.v1.Secret"
+     },
+     "type": "array"
+    },
+    "kind": {
+     "type": "string"
+    },
+    "metadata": {
+     "$ref": "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta"
+    }
+   },
+   "required": [
+    "items"
+   ],
+   "type": "object",
+   "x-kubernetes-group-version-kind": [
+    {
+     "group": "",
+     "kind": "SecretList",
+     "version": "v1"
+    }
+   ]
+  },
   "io.k8s.api.core.v1.SecretProjection": {
    "properties": {
     "items": {
@@ -4164,6 +4194,70 @@
    }
   },
   "/api/v1/namespaces/{namespace}/secrets": {
+   "get": {
+    "consumes": [
+     "*/*"
+    ],
+    "operationId": "listCoreV1NamespacedSecret",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "namespace",
+      "required": true
+     },
+     {
+      "in": "query",
+      "name": "pretty"
+     },
+     {
+      "in": "query",
+      "name": "allowWatchBookmarks"
+     },
+     {
+      "in": "query",
+      "name": "continue"
+     },
+     {
+      "in": "query",
+      "name": "fieldSelector"
+     },
+     {
+      "in": "query",
+      "name": "labelSelector"
+     },
+     {
+      "in": "query",
+      "name": "limit"
+     },
+     {
+      "in": "query",
+      "name": "resourceVersion"
+     },
+     {
+      "in": "query",
+      "name": "resourceVersionMatch"
+     },
+     {
+      "in": "query",
+      "name": "sendInitialEvents"
+     },
+     {
+      "in": "query",
+      "name": "timeoutSeconds"
+     },
+     {
+      "in": "query",
+      "name": "watch"
+     }
+    ],
+    "responses": {
+     "200": {
+      "schema": {
+       "$ref": "#/definitions/io.k8s.api.core.v1.SecretList"
+      }
+     }
+    }
+   },
    "post": {
     "consumes": [
      "*/*"

@@ -6,9 +6,9 @@
 
 - Source: <https://raw.githubusercontent.com/kubernetes/kubernetes/v1.31.4/api/openapi-spec/swagger.json>
 - Version: Kubernetes v1.31.4 (the version the local replica is tested with).
-- Contents: the eleven operations the port uses (create, read, list and delete a batch/v1
-  Job; create and delete a core/v1 ConfigMap; create, read, patch and delete a core/v1 Secret;
-  list core/v1 Pods) with their parameters and the media types they consume, and every
+- Contents: the twelve operations the port uses (create, read, list and delete a batch/v1
+  Job; create and delete a core/v1 ConfigMap; create, read, list, patch and delete a core/v1
+  Secret; list core/v1 Pods) with their parameters and the media types they consume, and every
   definition those operations reach.
 - Changes: `description` texts are dropped. Nothing else is edited.
 
@@ -26,7 +26,10 @@ Two things the port relies on are not in that document, so the fake states them 
   port reads Secrets this way so that it never receives their data. The type is
   `PartialObjectMetadata` in
   <https://github.com/kubernetes/apimachinery/blob/v0.31.4/pkg/apis/meta/v1/types.go>; its
-  schema here is composed from the fragment's `ObjectMeta`.
+  schema here is composed from the fragment's `ObjectMeta`. A list with
+  `Accept: application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1` answers a
+  `PartialObjectMetadataList` (its `ListMeta` and an item of that form per object), which is
+  how the port lists Secrets.
 
 The fake holds bodies more strictly than the published schemas do: a field a schema does not
 name is refused, so a misspelt field in a manifest fails a test.

@@ -13,7 +13,8 @@ Kubernetes HTTP API, on the standard library alone. The port does this:
 - read a Job's **status**: its phase and the termination message of its result container,
   which is how a worker reports (no log scraping, no side channel).
 - **delete** the per-job secret alone, a Job with everything it created, or every earlier
-  dispatch's Job of an item (found by label).
+  dispatch's Job of an item with its per-job secret (both found by label, the secrets by
+  their metadata only, so one left behind by a Job deleted earlier is found too).
 - read when a Secret's token was minted, from its metadata only (never its data), and
   **refresh** the token of a per-job secret that exists.
 
@@ -50,6 +51,7 @@ RESULT_CONTAINER = "push"
 BRIEF_KEY, TOKEN_KEY = "brief.json", "token"
 # Asks the API server for an object's metadata and nothing else.
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
 MERGE_PATCH = "application/merge-patch+json"
 IN_CLUSTER = pathlib.Path("/var/run/secrets/kubernetes.io/serviceaccount")
 
@@ -96,10 +98,12 @@ class Jobs(Protocol):
         """Delete the Job with its pods and brief, not its per-job secret (deleted already)."""
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
-        """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
+        """Delete every Job labelled with the item whose dispatch is below `dispatch`, and every
+        per-job Secret so labelled (one whose Job is gone already too)."""
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
-        """The names of the Jobs `delete_earlier` deletes."""
+        """The names of the Jobs `delete_earlier` deletes, and of the per-job Secrets labelled
+        so whose Job is gone already."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
@@ -193,10 +197,11 @@ class KubeJobs:
             raise JobsError(f"{what} answered something that is not an object")
         return answer
 
-    def _labelled(self, path: str, label: str, value: str) -> Any:
+    def _labelled(self, path: str, label: str, value: str, accept: str = "application/json") -> Any:
         """The objects listed at `path` that carry the label with that value."""
         selector = urllib.parse.quote(f"{label}={value}")
-        return (self._call("GET", f"{path}?labelSelector={selector}") or {}).get("items") or ()
+        listed = self._call("GET", f"{path}?labelSelector={selector}", accept=accept)
+        return (listed or {}).get("items") or ()
 
     def launch(
         self, job: Mapping[str, Any], *, brief: Any, token: Callable[[], str], stamp: str
@@ -262,12 +267,17 @@ class KubeJobs:
             self.delete(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
-        names = []
-        for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):
-            number = str((job["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
+        # The per-job Secrets are listed too (their metadata only; they carry their Job's
+        # labels), so a Secret whose delete failed once its Job was gone is found again by the
+        # cleanup's retry, in this process or the next.
+        names: dict[str, None] = {}
+        jobs = self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item)
+        secrets = self._labelled(f"{self._core}/secrets", ITEM_LABEL, item, accept=METADATA_LIST)
+        for found in [*jobs, *secrets]:
+            number = str((found["metadata"].get("labels") or {}).get(DISPATCH_LABEL, ""))
             if number.isdigit() and int(number) < dispatch:
-                names.append(str(job["metadata"]["name"]))
-        return names
+                names[str(found["metadata"]["name"])] = None
+        return list(names)
 
     def secret_minted(self, name: str) -> str | None:
         found = self._call("GET", f"{self._core}/secrets/{name}", absent=404, accept=METADATA_ONLY)

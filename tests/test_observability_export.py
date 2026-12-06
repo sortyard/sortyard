@@ -472,7 +472,9 @@ class FakeJobs:
         return self.jobs.get(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
-        mine = [n for n in self.jobs if n.startswith(f"sy-{item}-")]
+        # The Jobs and the per-job Secrets so labelled, as `KubeJobs.earlier` lists them.
+        mine = [n for n in dict.fromkeys([*self.jobs, *sorted(self.secrets)])]
+        mine = [n for n in mine if n.startswith(f"sy-{item}-")]
         return [n for n in mine if int(n.split("-")[2]) < dispatch]
 
     def delete(self, name: str) -> None:
@@ -902,12 +904,15 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     jobs = Refusing()
     for name in (first, second, third):
         jobs.jobs[name] = JobStatus(SUCCEEDED)
+        jobs.secrets.add(name)
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    # The unread third went all the same; the first, whose Secret could not be deleted, stays
-    # (as the refused second does), so the retry lists it and deletes its Secret then.
-    assert sorted(jobs.jobs) == [first, second]
+    # The unread third went all the same, and so did the first, whose Secret could not be
+    # deleted: no Secret holds a Job's delete. Its Secret is listed by its label, so the retry
+    # deletes it then.
+    assert sorted(jobs.jobs) == [second]
     assert jobs.secrets_deleted == [second, third]  # the third's not again: it stayed gone
+    assert jobs.secrets == {first}
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert first in jobs.earlier(label, 4)
@@ -1398,7 +1403,8 @@ def test_a_stalled_secret_read_after_the_jobs_go_holds_no_other_secrets_delete(
 
 def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> None:
     """A Secret put back while its Job stood whose delete then fails has no Job to list it by:
-    the cleanup fails, and its retry deletes the Secret first."""
+    the cleanup fails, and its retry, in a kernel started afresh, finds it by its label and
+    deletes it (nothing is kept in the memory of the process that failed)."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     name = f"sy-{label}-3"
@@ -1407,8 +1413,9 @@ def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> N
         refuse = False
 
         def delete_job(self, name: str) -> None:
-            self.secrets.add(name)  # a launch's retry, right before the Job goes
-            self.refuse = True
+            if name in self.jobs:
+                self.secrets.add(name)  # a launch's retry, right before the Job goes
+                self.refuse = True
             super().delete_job(name)
 
         def delete_secret(self, name: str) -> None:
@@ -1424,5 +1431,6 @@ def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> N
         counted.delete_earlier(label, 5)
     assert not jobs.jobs and jobs.secrets == {name}
     jobs.refuse = False
-    counted.delete_earlier(label, 5)
+    restarted = KernelTelemetry().jobs(jobs)  # type: ignore[arg-type]
+    restarted.delete_earlier(label, 5)
     assert not jobs.secrets
