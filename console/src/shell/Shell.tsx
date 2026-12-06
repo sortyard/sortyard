@@ -195,8 +195,10 @@ export function Shell({
   // token can pick a project but not open a view), nor when no listed view is routed
   // `/board/{project_id}` and the workspace's view `board` has replaced the built-in with another
   // route (opening it would read the project id as that route's parameter): the screen stays.
+  // Nor is there one when listViews failed: whether the workspace's view `board` is the built-in is
+  // then unknown, and a replaced one would read the project id as its own parameter.
   const boardPath = (id: string): string | null => {
-    if (!VIEW_ROLES.includes(session.role)) return null;
+    if (!VIEW_ROLES.includes(session.role) || viewsFailed) return null;
     const routed = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id;
     if (routed !== undefined) return viewUrl(routed, [id]);
     const own = views.find((v) => v.id === "board");
@@ -265,7 +267,7 @@ export function Shell({
   // The project the open view reads (its route's project_id), else undefined. The picker follows
   // it, so Back and Forward between two boards never leave the picker naming the other project.
   const targetRoute = target
-    ? views.find((v) => v.id === target.viewId)?.spec?.route ?? (target.viewId === "board" && viewsSettled ? BOARD_ROUTE : undefined)
+    ? views.find((v) => v.id === target.viewId)?.spec?.route ?? (target.viewId === "board" && viewsSettled && !viewsFailed ? BOARD_ROUTE : undefined)
     : undefined;
   const targetParams = target
     ? target.params ?? (typeof targetRoute === "string" ? paramsFromPositional(targetRoute, target.positional ?? []) : {})
@@ -273,7 +275,8 @@ export function Shell({
   const routeProject = Object.hasOwn(targetParams, "project_id") && targetParams.project_id !== "" ? targetParams.project_id : undefined;
   const routeProjectRef = useRef(routeProject);
   // Until listViews settles, `/v/board/<x>` may be a saved view `board` with another route, whose
-  // parameter is not a project: the built-in's route is assumed only once no saved view replaces it.
+  // parameter is not a project: the built-in's route is assumed only once no saved view replaces it,
+  // never when the list failed (a replaced `board` would save its own parameter as the project).
   // The project whose board the console root was sent to (the remembered pick), not a URL's.
   const homeRestoredRef = useRef<string | null>(null);
   routeProjectRef.current = routeProject;

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 
 const SESSION = { workspace_id: "ws-1", role: "operator", project_id: null, expires_at: "x" };
+const BUILTIN_BOARD = { id: "board", title: "Board", builtin: true, spec: { route: "/board/{project_id}", messages: [], bindings: [] } };
+const VIEWS = () => new Response(JSON.stringify({ items: [BUILTIN_BOARD] }), { status: 200 });
 
 function mockApi(sessionStatus = 200, projectsStatus = 200) {
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
@@ -13,6 +15,7 @@ function mockApi(sessionStatus = 200, projectsStatus = 200) {
       return new Response(JSON.stringify({ items: [{ project_id: "p1", counts: {} }] }), {
         status: projectsStatus,
       });
+    if (url.endsWith("/views")) return VIEWS();
     return new Response("{}", { status: 404 });
   });
   vi.stubGlobal("fetch", fn);
@@ -114,6 +117,7 @@ test("a project id the API refuses in a path opens its board as the fragment rou
     if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
     if (url.endsWith("/item-projects"))
       return new Response(JSON.stringify({ items: [{ project_id: "team/../project", counts: {} }] }), { status: 200 });
+    if (url.endsWith("/views")) return VIEWS();
     return new Response("{}", { status: 404 });
   });
   vi.stubGlobal("fetch", fn);
@@ -182,6 +186,7 @@ test("Back between two boards moves the picker; All projects leaves the board", 
         JSON.stringify({ items: [{ project_id: "a", counts: {} }, { project_id: "b", counts: {} }] }),
         { status: 200 },
       );
+    if (url.endsWith("/views")) return VIEWS();
     return new Response("{}", { status: 404 });
   });
   vi.stubGlobal("fetch", fn);
@@ -627,4 +632,48 @@ test("a role getView refuses keeps its screen when it picks a project, and on re
     cleanup();
     sessionStorage.removeItem("sortyard.project");
   }
+});
+
+test("a failed view list opens no board: a workspace's own board may read another parameter", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  const replaced = { id: "board", title: "Board", builtin: false, spec: { route: "/items/{item_id}", messages: [], bindings: [] } };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+      if (url.endsWith("/item-projects"))
+        return new Response(JSON.stringify({ items: [{ project_id: "proj-a", counts: {} }] }), { status: 200 });
+      if (url.endsWith("/views")) return new Response("{}", { status: 503 });
+      if (url.endsWith("/views/board")) return new Response(JSON.stringify(replaced), { status: 200 });
+      return new Response("{}", { status: 404 });
+    }),
+  );
+  render(<App />);
+  await screen.findByText("Views could not be listed.");
+  await screen.findByText("proj-a");
+  fireEvent.change(screen.getByLabelText("Project"), { target: { value: "proj-a" } });
+  expect(sessionStorage.getItem("sortyard.project")).toBe("proj-a");
+  expect(window.location.pathname).toBe("/console/");
+  expect(window.location.hash).toBe("");
+});
+
+test("a failed view list does not read the item a workspace's own board opens as the picked project", async () => {
+  sessionStorage.setItem("sortyard.token", "sy_secret");
+  history.replaceState(null, "", "/console/v/board/sy-1");
+  const replaced = { id: "board", title: "Board", builtin: false, spec: { route: "/items/{item_id}", messages: [], bindings: [] } };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      if (url === "/v1/session") return new Response(JSON.stringify(SESSION), { status: 200 });
+      if (url.endsWith("/item-projects"))
+        return new Response(JSON.stringify({ items: [{ project_id: "proj-a", counts: {} }] }), { status: 200 });
+      if (url.endsWith("/views")) return new Response("{}", { status: 503 });
+      if (url.endsWith("/views/board")) return new Response(JSON.stringify(replaced), { status: 200 });
+      return new Response("{}", { status: 404 });
+    }),
+  );
+  render(<App />);
+  await screen.findByText("Views could not be listed.");
+  await screen.findByText("proj-a");
+  expect(sessionStorage.getItem("sortyard.project")).toBeNull();
 });
