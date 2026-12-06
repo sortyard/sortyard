@@ -217,6 +217,42 @@ def failure(log: str, steps: Sequence[str]) -> dict[str, Any]:
     return {"data": DATA, "failed_steps": named, "failed_tests": tests}
 
 
+class Summaries:
+    """pytest's short test summaries in a log read as a stream, chunk by chunk: the lines of
+    each (its head and its `FAILED` entries, the first `TESTS` of them), so `failure` sees them
+    wherever they are in the log, not only in the tail `_log` keeps. A job's post-run steps (a
+    service container's log printed at cleanup, say) can push the summary out of that tail."""
+
+    def __init__(self) -> None:
+        self._rest, self._in, self._tests = b"", False, 0
+        self._lines: list[str] = []
+
+    def feed(self, chunk: bytes) -> None:
+        *whole, self._rest = (self._rest + chunk).split(b"\n")
+        self._rest = self._rest[-KEEP:]  # one line with no end in sight: its tail is enough
+        for raw in whole:
+            self._line(raw.decode(errors="replace"))
+
+    def text(self) -> str:
+        """The summaries' lines, each summary ended by a blank line; the unended last line too."""
+        if self._rest:
+            self._line(self._rest.decode(errors="replace"))
+            self._rest = b""
+        return "\n".join(self._lines)
+
+    def _line(self, raw: str) -> None:
+        line = clean(STAMP.sub("", clean(raw)))
+        head = bool(SUMMARY_HEAD.match(line))
+        was, self._in = self._in, head or (self._in and bool(SUMMARY_ENTRY.match(line)))
+        if (was and not self._in) or (head and was):
+            self._lines.append("")  # the summary ended: what follows is not its tests
+        if head:
+            self._lines.append(line)
+        elif self._in and FAILED_TEST.match(line) and self._tests < TESTS:
+            self._tests += 1
+            self._lines.append(line[: LINE * 4])
+
+
 def fitted(made: dict[str, Any], room: int) -> dict[str, Any]:
     """`made` (a `failure`) with its last tests, then steps, dropped until it fits `room` bytes."""
     made = {**made, "failed_tests": list(made["failed_tests"])}
@@ -343,8 +379,8 @@ class CheckOutput(HttpGitHub):
                 said = self._json(f"/repos/{repository}/actions/jobs/{job}", logs, deadline)
                 steps = [s for s in said.get("steps") or () if isinstance(s, dict)]
                 named = [str(s.get("name")) for s in steps if s.get("conclusion") in STEP_FAILED]
-                whole = self._log(logs, repository, job, deadline)
-                done = (self._tail(whole), failure(whole, named))
+                whole, summaries = self._log(logs, repository, job, deadline)
+                done = (self._tail(whole), failure(summaries, named))
             except FAILED as error:
                 done = (why(error), None)
             self._keep(repository, job, done)
@@ -459,11 +495,13 @@ class CheckOutput(HttpGitHub):
         keep: bool = False,
         body: Any = None,
         redirect: bool = False,
+        each: Callable[[bytes], None] | None = None,
     ) -> tuple[bytes, int]:
         """One request (a POST of `body`, else a GET), read within `deadline` (headers and
         chunks alike): the reply, or its last `limit` bytes when `keep` (else a longer one is an
         error), and its length; for a redirect when `redirect`, the Location as bytes. A reply
-        shorter than its Content-Length is an error. `token`: no value, no credential."""
+        shorter than its Content-Length is an error. `token`: no value, no credential. `each` is
+        given every chunk as it is received, before any is dropped."""
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "sortyard"}
         headers["X-GitHub-Api-Version"] = API_VERSION
         if token.value:
@@ -480,6 +518,8 @@ class CheckOutput(HttpGitHub):
                     raise GitHubError(reply.status, "GET", "", "the reply is not whole")
                 while chunk := reply.read1(REPLY):  # one receive: the deadline is checked after
                     total, chunks = total + len(chunk), chunks + chunk
+                    if each is not None:
+                        each(chunk)
                     chunks = chunks[-limit:] if keep else chunks
                     if total > limit and not keep:
                         raise GitHubError(0, "GET", "", "the reply is too large")
@@ -508,12 +548,17 @@ class CheckOutput(HttpGitHub):
         cut = cut or len(lines) > LINES
         return ((CUT if cut else "") + "\n".join(lines[-LINES:])).replace("\0", "")  # text: no NUL
 
-    def _log(self, token: Token, repository: str, job: int, deadline: float) -> str:
-        """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut): the
-        API redirects to the download URL, which gets no credential."""
+    def _log(self, token: Token, repository: str, job: int, deadline: float) -> tuple[str, str]:
+        """A job's log, as a stream keeping its last `KEEP` bytes (led by `CUT` when cut), and
+        pytest's summaries read from the whole stream (`Summaries`): the API redirects to the
+        download URL, which gets no credential."""
         path = f"/repos/{repository}/actions/jobs/{job}/logs"
         where, redirected = self._get(path, token, deadline, REPLY, redirect=True)
         if redirected != -1:
             raise GitHubError(0, "GET", path, "the API gave no download URL")
-        tail, total = self._get(where.decode(), NONE, deadline, KEEP, keep=True)
-        return (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
+        summaries = Summaries()
+        tail, total = self._get(
+            where.decode(), NONE, deadline, KEEP, keep=True, each=summaries.feed
+        )
+        kept = (CUT if total > KEEP else "") + tail.decode(errors="replace").removesuffix("\n")
+        return kept, summaries.text()

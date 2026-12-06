@@ -1295,6 +1295,53 @@ def test_the_finding_names_the_failed_step_and_each_failed_test_with_its_first_e
     assert found["failed_tests"] == [{"test": "t.py::a", "error": "E"}]
 
 
+def test_the_failed_tests_are_named_when_cleanup_output_pushes_the_summary_out_of_the_tail() -> (
+    None
+):
+    """a job whose post-run cleanup prints more than the kept log tail (a service container's
+    log, 12-06 sy-console-view-board) still has its failed tests named: the summary is read from
+    the whole log stream, not from the tail"""
+    stamp = b"2026-12-06T14:22:08.0000000Z "
+    lines = [
+        b"##[group]Run pytest tests -n auto",
+        b"=========================== short test summary info ============================",
+        b"SKIPPED [4] tests/test_engine_server.py:173: not set",
+        b"FAILED tests/test_lane_runtime.py::test_capacity - AssertionError: timed out",
+        b"============ 1 failed, 1389 passed, 6 skipped in 384.34s (0:06:24) =============",
+        b"##[error]Process completed with exit code 1.",
+        b"Post job cleanup.",
+        *(b" 2026-12-06 14:14:38.500 UTC [41] LOG:  service line %d" % n for n in range(3000)),
+        b"FAILED not/a_test.py::x - after the summary",
+    ]
+    log = b"".join(stamp + line + b"\n" for line in lines)
+    assert len(log) > 2 * check_output.KEEP  # the summary is far outside the kept tail
+    steps = [("Set up job", "success"), ("Test", "failure")]
+    with world() as w:
+        ci, _ = red_world(w, ["test"], output={"title": "T", "summary": "S"}, log=log, steps=steps)
+        red = ci(call("checking"))
+        assert red is not None and red["outcome"] == "red"
+        (entry,) = red["detail"]["output"]["checks"]
+        assert "service line 2999" in entry["log"] and "short test summary" not in entry["log"]
+        assert entry["failure"]["failed_steps"] == ["Test"]
+        assert entry["failure"]["failed_tests"] == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+    # Chunk boundaries anywhere, a line cut across them included, read the same.
+    for size in (1, 7, 4096):
+        summaries = check_output.Summaries()
+        for at in range(0, len(log), size):
+            summaries.feed(log[at : at + size])
+        assert check_output.failure(summaries.text(), [])["failed_tests"] == [
+            {
+                "test": "tests/test_lane_runtime.py::test_capacity",
+                "error": "AssertionError: timed out",
+            }
+        ]
+
+
 @requires_postgres
 def test_a_failed_check_runs_read_is_kept_so_a_restarted_kernel_does_not_read_it_again() -> None:
     """A run's read is kept in the database (migration 0016): a fresh client, a restarted kernel
