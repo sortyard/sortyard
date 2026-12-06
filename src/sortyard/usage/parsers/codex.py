@@ -177,6 +177,11 @@ def _parsed(split: list[int], model: str | None) -> ParsedUsage:
     )
 
 
+def _named(event: dict[str, Any]) -> bool:
+    """Whether the earlier-shape event names its submission: a non-empty string id."""
+    return isinstance(event.get("id"), str) and bool(event["id"])
+
+
 class CodexParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
         events = list(objects(stdout))
@@ -255,6 +260,13 @@ class CodexParser:
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("type")
+            if kind in ("task_started", "task_complete", "token_count") and not _named(event):
+                # An empty, missing or non-string submission id names no submission: nothing
+                # ties this start, count or completion to a task (two such ids would compare
+                # equal and pass another submission's tokens off as the open task's).
+                raise UsageUnreadable(
+                    f"a {kind} names no submission: it cannot be placed in a task"
+                )
             if kind == "task_complete" and open_task and event.get("id") != task:
                 # Another submission's completion: the open task's own never came, so its
                 # tokens may be short in its counts, and this one completes no task seen.

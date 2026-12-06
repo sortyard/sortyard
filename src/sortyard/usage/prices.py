@@ -18,6 +18,10 @@ from sortyard.usage.ports import SMALLEST_EXPONENT, exponent
 
 PRICES = pathlib.Path(__file__).with_name("prices.toml")
 RATES = ("input", "output", "cache_read", "cache_write")
+# The most characters a version or an entry's `as_of` holds: a priced record keeps each whole
+# (`price_version`, `price_as_of`), so a longer one is refused here rather than cut there, where
+# two tables differing past the cut would name one version with different charges.
+LABEL_LIMIT = 80
 # The digits a charge is computed to: more than any count JSON gives (4300 digits) times a rate
 # this loader accepts (at most 1e308, digits to `SMALLEST_EXPONENT`) holds, so it is exact.
 CHARGE_DIGITS = 40_000
@@ -107,6 +111,8 @@ def parse_table(text: str) -> PriceTable:
         raise PriceTableError("the price file has no version")
     if not _plain(version):
         raise PriceTableError("the price file's version holds NUL or a lone surrogate")
+    if len(version) > LABEL_LIMIT:
+        raise PriceTableError(f"the price file's version is longer than {LABEL_LIMIT} characters")
     prices: list[Price] = []
     for entry in data.get("price", []):
         for name in ("provider", "model", "currency", "as_of", "source"):
@@ -117,6 +123,10 @@ def parse_table(text: str) -> PriceTable:
                 raise PriceTableError(
                     f"price entry {entry.get('model')!r}: {name} holds NUL or a lone surrogate"
                 )
+        if len(entry["as_of"]) > LABEL_LIMIT:
+            raise PriceTableError(
+                f"price entry {entry.get('model')!r}: as_of is longer than {LABEL_LIMIT} characters"
+            )
         prices.append(
             Price(
                 provider=entry["provider"],

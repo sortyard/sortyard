@@ -156,8 +156,8 @@ def record(
     if reported is not None and basis not in ("reported", "unclassified"):
         made["reported_cost"] = _given(reported)
     if price is not None:
-        made["price_version"] = table.version[:NAME_LIMIT]
-        made["price_as_of"] = price.as_of[:NAME_LIMIT]
+        made["price_version"] = table.version  # whole: the loader refuses a longer one
+        made["price_as_of"] = price.as_of
     return made
 
 

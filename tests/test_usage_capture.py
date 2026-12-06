@@ -38,8 +38,7 @@ from tests.usage_parser_fake import StrictUsageParser
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "usage"
 HEAD = "a" * 40
-TABLE = parse_table(
-    """
+TABLE_TEXT = """
 version = "test-1"
 
 [[price]]
@@ -53,7 +52,7 @@ currency = "USD"
 as_of = "2026-12-01"
 source = "https://example.test/prices"
 """
-)
+TABLE = parse_table(TABLE_TEXT)
 # 1M input, 100k output, 2M cache read, 0 written: 3 + 1.5 + 0.6 = 5.1 at list price.
 LIST = 5.1
 
@@ -2170,3 +2169,31 @@ def test_an_earlier_shape_submission_id_that_is_no_non_empty_string_gives_no_ver
     output = "\n".join(json.dumps(line) for line in lines)
     assert worker._answered(output) == ""
     assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("bad", ['""', "null", "1"])
+def test_a_later_legacy_codex_task_naming_no_submission_is_unreadable(bad: str) -> None:
+    """A second task whose start, count and completion all carry one empty, missing or
+    non-string submission id: they compare equal, but nothing ties them to one submission, so
+    the count is not placed as that task's own."""
+    first = fixture("codex/token-count-earlier.jsonl")
+    second = first.replace('"id":"0"', '"id":"1"').replace(
+        '"input_tokens":30200', '"input_tokens":40200'
+    )
+    named = CodexParser().parse("codex", first + second, 0)
+    assert named is not None and named.input_tokens == 40200 - 21000
+    unnamed = second.replace('"id":"1",', "" if bad == "null" else f'"id":{bad},')
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", first + unnamed, 0)
+
+
+def test_a_price_table_version_or_date_past_the_label_limit_is_no_table() -> None:
+    """Kept whole in a priced record: two versions differing past a cut never share a name."""
+    text = TABLE_TEXT
+    with pytest.raises(PriceTableError):
+        parse_table(text.replace('"test-1"', '"' + "v" * 81 + '"'))
+    with pytest.raises(PriceTableError):
+        parse_table(text.replace('"2026-12-01"', '"' + "2" * 81 + '"'))
+    version = "v" * 80
+    table = parse_table(text.replace('"test-1"', f'"{version}"'))
+    assert table.version == version
