@@ -621,10 +621,11 @@ def create_invite(
     return invite
 
 
-def _accepted(assertion: Assertion, now: dt.datetime | None) -> None:
-    """Core's own check of a sign-in (second factor asserted, not expired), as a problem."""
+def _accepted(assertion: Assertion, now: dt.datetime | None, waiver: str | None = None) -> None:
+    """Core's own check of a sign-in (second factor asserted, or waived by the deployer's
+    `waiver`; not expired), as a problem."""
     try:
-        auth_session.accept(assertion, now)
+        auth_session.accept(assertion, now, waiver)
     except AuthRefused as refused:
         raise ApiError(401, "Unauthorized", refused.reason, refused.code) from None
 
@@ -841,6 +842,7 @@ def redeem_owner_claim_by_hash(
     code_sha256: str,
     assertion: Assertion,
     now: dt.datetime | None = None,
+    waiver: str | None = None,
 ) -> Member | str:
     """Make the signed-in human of ``assertion`` (second factor asserted, or refused by core)
     the first owner of ``workspace_id``, if they hold its claim code (given by its SHA-256: the
@@ -849,8 +851,9 @@ def redeem_owner_claim_by_hash(
     here), ``claim_used``, ``claim_expired``, ``claim_spent`` (too many mismatched
     presentations), ``claim_mismatch`` (another account or issuer; counted as an attempt) or
     ``owner_exists``. A refusal grants nothing; a mismatch's attempt is written in the caller's
-    transaction, which it is expected to commit (so the reason is answered, not raised)."""
-    _accepted(assertion, now)
+    transaction, which it is expected to commit (so the reason is answered, not raised).
+    ``waiver`` is the configured adapter's waiver of the second factor (I114), if any."""
+    _accepted(assertion, now, waiver)
     # The workspace's first-owner lock before the claim's row, in the order a declaration
     # takes them (`_owners`, then the earlier claims it deletes): no deadlock between the two.
     _first_owner_lock(conn, workspace_id)
@@ -1055,10 +1058,13 @@ def start_session(
     assertion: Assertion,
     ttl: dt.timedelta = SESSION_TTL,
     now: dt.datetime | None = None,
+    waiver: str | None = None,
 ) -> Session:
     """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
-    core accepts (second factor asserted), only for a member, and never past the assertion."""
-    _accepted(assertion, now)
+    core accepts (second factor asserted, or waived by the deployer's evidence rule, which the
+    session records; ``waiver`` is the configured adapter's, I114), only for a member, and
+    never past the assertion."""
+    _accepted(assertion, now, waiver)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
     # Rewritten and locked until the session is written: a removal waits for it (and then
@@ -1068,11 +1074,21 @@ def start_session(
     expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"session-{uuid.uuid4().hex}"
+    factor = assertion.second_factor
     conn.execute(
         "INSERT INTO sortyard.principal_session"
-        " (id, workspace_id, principal_id, token_sha256, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s)",
-        [session_id, workspace_id, principal_id, _sha256(token), expires],
+        " (id, workspace_id, principal_id, token_sha256, expires_at,"
+        " second_factor_asserted, second_factor_waiver)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        [
+            session_id,
+            workspace_id,
+            principal_id,
+            _sha256(token),
+            expires,
+            factor.asserted is True,
+            None if factor.asserted is True else factor.waived,
+        ],
     )
     return Session(session_id, found, expires, token)
 

@@ -184,7 +184,8 @@ kernel:
   # generic OIDC adapter's settings are under `oidc`: the issuer, the client id (or the
   # `client-id` key of existingSecret), the client secret (the `client-secret` key of
   # existingSecret, a Secret the operator makes), the second-factor evidence rule (JSON; there is
-  # no default, and none that accepts a sign-in without a second factor), and the `claims`
+  # no default; only an explicit "accept_without_second_factor": "<reason>" in it accepts a
+  # sign-in without a second factor, recorded as such on the session), and the `claims`
   # request (JSON; Google: request `amr`). The Secret's keys are optional: while it is missing the
   # API starts with browser sign-in off. Operator tokens stay for machines and break-glass.
   auth:

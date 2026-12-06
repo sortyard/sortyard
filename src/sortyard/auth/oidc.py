@@ -25,7 +25,9 @@ Configuration (`from_environ`):
   (`{"rule": "amr_mfa", "provider": "entra", "source": "<issuer documentation URL>"}`). An
   Entra, Google or WorkOS issuer (`issuer_profile`, by its host, and `document_profiles`, by
   the endpoints and members of its discovery document) is accepted only with a rule naming
-  that provider; a WorkOS rule refuses every token (WorkOS asserts no second factor).
+  that provider; a WorkOS rule refuses every token (WorkOS asserts no second factor). The rule's
+  optional `accept_without_second_factor` (a reason) accepts a token with no second-factor
+  evidence as no second factor (`sortyard.auth.evidence`; owner intent I114).
 - `SORTYARD_AUTH_OIDC_SCOPES` (default `openid email profile`),
   `SORTYARD_AUTH_OIDC_ALGORITHMS` (default `RS256`), and `SORTYARD_AUTH_OIDC_CLAIMS`: a JSON
   `claims` request parameter (Google: request `amr` this way).

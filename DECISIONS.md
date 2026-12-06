@@ -1182,7 +1182,7 @@ provenance; where they conflict, the amendment wins.
   3. **A second factor is required whatever the adapter.** Core refuses a session whose
      `second_factor.asserted` is not true, and refuses to start with an adapter that declares
      it cannot assert one (`capabilities.second_factor = false`). There is no deployer switch
-     to waive it. A provider that can only say "MFA is enabled for the user" without saying it
+     to waive it (amended 2026-12-06, I114: one explicit waiver in the evidence rule, below). A provider that can only say "MFA is enabled for the user" without saying it
      was used for this sign-in does not count; the assertion must be about this sign-in.
   4. Built-in adapters: **generic OIDC** (the default; discovery document, authorization-code
      flow with PKCE, ID-token validation against the issuer's JWKS) and a **token-verifying
@@ -1507,6 +1507,21 @@ most 7 days. From entry 8 it settles, for now, how a session acts on the §7 mat
 admin as `admin`, `role=member` as `operator`, viewer as `viewer`, the member's project scope
 as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator tokens, the
 `break_glass` flag and `sortyard auth whoami` (6); refusing ordinary human operator tokens (8).
+
+- **Amendment (2026-12-06, owner intent I114: relax the auth requirements for now).** (1).3's
+  "no deployer switch" is lifted for one explicit, deployer-chosen setting: the evidence rule's
+  `accept_without_second_factor` (a stated reason; off unless set, so the default stays
+  strict). Google sends `amr` with `mfa` only once the app's brand is verified; until then a
+  rule carrying the waiver accepts a sign-in whose token evidences no second factor as
+  `SecondFactor(asserted=False, waived=<reason>)`, never as a second factor, and the session
+  records it (`principal_session.second_factor_asserted` false and `second_factor_waiver`,
+  migration 0019) so those sessions can be found and ended when the waiver comes off. A token
+  that does evidence one is still recorded as asserted. Every other check holds: the adapter's
+  token checks, PKCE, nonce and state, membership, and the first-owner claim's matching. Core
+  takes the waiver from the configured adapter's rule, never from the assertion alone; the
+  WorkOS refusal and Entra's Temporary Access Pass shape are never waived; an invite's
+  redemption still needs a second factor. The capability check (`require_capable`) has no
+  waiver.
 
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
