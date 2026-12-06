@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard import definitions as d
 from sortyard.api import store as api_store
-from sortyard.kernel import item, policy, states
+from sortyard.kernel import policy, states
 from tests.api_harness import INSTALLATION, project
 from tests.pg import migrated_database, requires_postgres
 
@@ -45,19 +45,18 @@ def test_the_image_files_pass_every_check() -> None:
     assert d.check(d.DECISION_POLICY, POLICY)[0] == []
 
 
-def test_at_level_9_the_rules_are_the_tables_to_change() -> None:
-    """The rules level 8 kept in code are keys a level 9 table sets or leaves out: a project
-    may drop the no-progress stop on reviewing, block on other finding kinds, keep fewer
-    rounds, or let the table answer a stuck fixer itself."""
+def test_at_level_9_the_rule_keys_are_kept_as_shipped_for_now() -> None:
+    """The rules level 8 kept in code are keys of a level 9 table; until no release that reads
+    them as version 8 can be rolled back to, a stored table keeps them as shipped (an item on
+    other rules would not replay there). Its states, limits and transitions stay the
+    project's."""
     text = edited(TABLE, "progress = {}\n", "")
-    text = edited(text, 'blocking = ["security", "data-loss"]', 'blocking = ["security"]')
     text = edited(text, "keep = 20", "keep = 5")
-    text = edited(text, 'outcomes = ["stuck"], ', "")
     errors, record = d.check(d.STATE_TABLE, text)
-    assert errors == [] and record is not None
-    rules = item.rules_of(states.from_record(record))
-    assert rules.progress == {"fixing"} and rules.review == {"reviewing": ("security",)}
-    assert rules.keep == 5 and rules.never_outcomes == frozenset()
+    assert record is None and any(
+        e.startswith("rules:") and "progress" in e and "keep" in e for e in errors
+    ), errors
+    assert d.check(d.STATE_TABLE, edited(TABLE, 'limit = "30m"', 'limit = "45m"'))[0] == []
 
 
 def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:

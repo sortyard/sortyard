@@ -27,7 +27,7 @@ import os
 import pathlib
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,7 +36,7 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import policy, states
+from sortyard.kernel import item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
@@ -206,6 +206,21 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
                     f"state {name!r}: the running workflow reports {verdict!r} from a "
                     "verify round; next must handle it"
                 )
+    # The rule keys of level 9 take values of their own only once no release that reads them as
+    # version 8 can be rolled back to: an item started on a table whose rules differ would not
+    # replay there (the follower's rollback check). Until then a level 9 table keeps the image
+    # table's rules; its states, limits, defaults and transitions are the project's.
+    if record is not None and level == states.RULES_IN_TABLE:
+        mine, shipped = item.rules_of(states.from_record(record)), item.rules_of(image)
+        if mine != shipped:
+            differ = [
+                f.name for f in fields(mine) if getattr(mine, f.name) != getattr(shipped, f.name)
+            ]
+            errors.append(
+                f"rules: {', '.join(differ)} differ from the image table's; a level 9 table keeps "
+                "its rule keys as shipped until no release that reads them as version 8 can be "
+                "rolled back to"
+            )
     return errors, (record if not errors else None)
 
 

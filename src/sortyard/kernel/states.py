@@ -389,6 +389,15 @@ def load(text: str) -> StateTable:
         history = _history(raw["history"])
     if any(state.history for state in states.values()) and history is None:
         raise StateTableError("a state carries history = true, and the table has no [history]")
+    deciding = [state.name for state in states.values() if state.decision]
+    for state in states.values():
+        # A round of no progress goes to the decision: there must be one to go to.
+        if state.progress and not deciding:
+            raise _fail(state.name, "progress sends a round to the decision; the table has none")
+        # A stay that gave its slot back holds none: it may only lead to a decision, which
+        # sends work after it through the queue (the scheduler grants a slot again).
+        if state.release and not all(states[t].decision for t in _targets(state) if t in states):
+            raise _fail(state.name, 'a slot = "release" state leads only to a decision')
 
     initial = [state.name for state in states.values() if state.initial]
     if len(initial) != 1:

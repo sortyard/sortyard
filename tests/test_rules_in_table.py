@@ -53,9 +53,8 @@ def test_the_shipped_table_is_level_9_and_version_8_with_its_rules_as_keys() -> 
     }
     # The round budget's cause comes only from a repeat-finding limit, which no table from
     # version 7 declares: it cannot arise on either.
-    assert differ == {
-        "never_causes": (frozenset({"rounds", NO_PROGRESS}), frozenset({NO_PROGRESS}))
-    }
+    budget = {"decision": frozenset({"rounds", NO_PROGRESS})}
+    assert differ == {"never_causes": (budget, {"decision": frozenset({NO_PROGRESS})})}
     # Every state, limit, default and transition is version 8's.
     for name, state in V8.states.items():
         mine = V9.states[name]
@@ -181,3 +180,15 @@ def test_a_review_that_blocks_on_no_kind_passes_a_new_security_finding() -> None
     fakes = blocking_verify()
     assert stopped_or_merged(fakes, lenient) == "merged"
     assert len(fakes.calls_for("reviewing")) == 2  # the full review, then one verify round
+
+
+def test_a_level_9_table_cannot_strand_an_item() -> None:
+    """A stay that gives its slot back leads only to a decision (which sends work through the
+    queue for a slot), and a progress guard needs a decision to send a round to."""
+    from sortyard.kernel.states import StateTableError
+
+    released_wait = shipped_text().replace(
+        '[states.waiting]\nowner = "need"', '[states.waiting]\nowner = "need"\nslot = "release"', 1
+    )
+    with pytest.raises(StateTableError, match="leads only to a decision"):
+        load(released_wait)

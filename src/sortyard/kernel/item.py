@@ -338,15 +338,18 @@ class Rules:
     keep: int  # rounds kept
     said: int  # characters kept of what a round said
     progress: frozenset[str]  # states a round of no progress stops
-    spent: frozenset[str]  # outcomes whose head is left unchanged
-    unchanged_blocks: frozenset[str]  # states an unchanged head may not come back to
-    never_causes: frozenset[str]  # causes the table never answers itself
-    never_outcomes: frozenset[str]  # outcomes the table never answers itself
-    always_person: frozenset[str]  # causes a person answers, whatever else does
+    # By the state a head may not come back to: the outcomes that leave the head unchanged.
+    unchanged_by: Mapping[str, frozenset[str]]
+    # By decision state: the causes and outcomes its table answer is never given to, and the
+    # causes a person answers whatever answers first.
+    never_causes: Mapping[str, frozenset[str]]
+    never_outcomes: Mapping[str, frozenset[str]]
+    always_person: Mapping[str, frozenset[str]]
 
 
 def rules_of(table: StateTable) -> Rules:
     states, v = table.states.values(), table.version
+    deciders = [s.name for s in states if s.decision]
     if v < RULES_IN_TABLE:
         return Rules(
             bounded=v > 1,
@@ -359,11 +362,10 @@ def rules_of(table: StateTable) -> Rules:
             keep=KEPT,
             said=SAID,
             progress=frozenset(PROGRESS) if v > 7 else frozenset(),
-            spent=frozenset({"no-change"}) if v > 7 else frozenset(),
-            unchanged_blocks=frozenset({"fixing"}) if v > 7 else frozenset(),
-            never_causes=frozenset({"rounds", NO_PROGRESS}),
-            never_outcomes=frozenset({"stuck"}),
-            always_person=frozenset({NO_PROGRESS}),
+            unchanged_by={"fixing": frozenset({"no-change"})} if v > 7 else {},
+            never_causes={d: frozenset({"rounds", NO_PROGRESS}) for d in deciders},
+            never_outcomes={d: frozenset({"stuck"}) for d in deciders},
+            always_person={d: frozenset({NO_PROGRESS}) for d in deciders},
         )
     history = table.history or {}
     deciding = [s for s in states if s.decision]
@@ -378,11 +380,10 @@ def rules_of(table: StateTable) -> Rules:
         keep=int(history.get("keep", 1)),
         said=int(history.get("said", 1)),
         progress=frozenset(s.name for s in states if s.progress),
-        spent=frozenset(o for s in states for o in s.unchanged_by),
-        unchanged_blocks=frozenset(s.name for s in states if s.unchanged_by),
-        never_causes=frozenset(c for s in deciding for c in s.not_by_table.get("causes", ())),
-        never_outcomes=frozenset(o for s in deciding for o in s.not_by_table.get("outcomes", ())),
-        always_person=frozenset(c for s in deciding for c in s.always_person),
+        unchanged_by={s.name: frozenset(s.unchanged_by) for s in states if s.unchanged_by},
+        never_causes={s.name: frozenset(s.not_by_table.get("causes", ())) for s in deciding},
+        never_outcomes={s.name: frozenset(s.not_by_table.get("outcomes", ())) for s in deciding},
+        always_person={s.name: frozenset(s.always_person) for s in deciding},
     )
 
 
@@ -471,7 +472,7 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
     # Since the last decision (version 8): the work an outcome sent the item to, as (state,
     # head, finding), and the heads a fix left unchanged (no-change).
     worked: set[tuple[str, str, str | None]] = set()
-    unchanged: set[str] = set()
+    unchanged: set[tuple[str, str]] = set()  # (the state it may not come back to, the head)
     table_answered: list[list[Any]] = []  # the questions the table has answered
     attempt: dict[str, int] = {}
     # The last decision: what was asked and what was answered. Cleared when an owner's
@@ -564,10 +565,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             asked = [question["state"], question["cause"], question["outcome"], detail]
             bounded = rules.bounded  # a version 1 table keeps its rules, so its history replays
             again = (key := [*asked[:3], question["action"]]) in table_answered
-            again = again or question["cause"] in rules.never_causes
-            again = again or question["outcome"] in rules.never_outcomes
+            again = again or question["cause"] in rules.never_causes[state.name]
+            again = again or question["outcome"] in rules.never_outcomes[state.name]
             escalate = bounded and source == "table" and (again or detail.get("need") == NEED)
-            escalate = escalate or question["cause"] in rules.always_person  # no policy restarts it
+            escalate = escalate or question["cause"] in rules.always_person[state.name]  # no policy
             # A request is a deliberate act, paced by whoever sends it: never a repetition.
             if not requested and (escalate or last_decision == [*asked, answer]):
                 # The same question, straight after the same answer, would go round again; and
@@ -734,13 +735,15 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 said = str(detail.get("output") or detail.get("findings") or "")[: rules.said]
                 history[-1] |= {"finding": str(detail["finding"])[: rules.said], "output": said}
             head, finding = detail.get("head"), detail.get("finding")
-            if outcome[0] in rules.spent and isinstance(head, str):
-                unchanged.add(head)  # a fix (or build) that left this head as it was
+            if isinstance(head, str):  # an outcome that left this head as it was, for a state
+                unchanged |= {
+                    (to, head) for to, by in rules.unchanged_by.items() if outcome[0] in by
+                }
             done = (after, str(head), None if finding is None else str(finding))
             if after in rules.progress and isinstance(head, str):
                 # No progress (version 8): this work was done on this head since the last
                 # decision, or a fix already left this head unchanged. Not dispatched again.
-                if done in worked or (after in rules.unchanged_blocks and head in unchanged):
+                if done in worked or (after, head) in unchanged:
                     said = "" if finding is None else f" with the finding {done[2]}"
                     why = f"no progress: {after} again on head {head}{said}, nothing changed"
                     detail, move = {**detail, "reason": why}, {**move, "cause": NO_PROGRESS}
