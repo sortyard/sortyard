@@ -1031,17 +1031,23 @@ def _events(answer: str) -> list[str]:
     JSON null, a string, an array, a JSON-formatted log object): such a line is no event of
     the CLI's, so neither a verdict nor a stuck line, and carries no answer either. The last
     line is then the stream's last event, whose answer a trailing one must not hide; so too
-    after Claude Code's result object (`_claude_result`). The lines as they are when no Codex
-    event or Claude result is left, or when the agent's own answer (`_answer_object`) follows
-    the CLI's events: the output then ends as it is, that answer last."""
+    after Claude Code's result object (`_claude_result`). A fix's own stuck line printed
+    standalone (`_stuck_object`) ends the lines the same way: a cleanup log after it carries
+    no answer, so the stuck line is still the last one read (a stuck answer is never pushed
+    past). A review's own verdict (`_verdict_object`) is never found past a line after it: the
+    lines are then as they are, that line last (an approval must be the answer's last line).
+    The lines as they are when no Codex event, Claude result or answer of the agent's own is
+    left."""
     lines = [line for line in answer.split("\n") if line.strip()]
     for end in range(len(lines), 0, -1):
         try:
             event = json.loads(lines[end - 1])
         except (ValueError, RecursionError):
             continue  # no JSON: a plain line, no event
-        if _answer_object(event):
-            return lines  # the agent's own final answer, standalone: kept as it is, last
+        if _stuck_object(event):
+            return lines[:end]  # the fix's own stuck line, standalone: the last line read
+        if _verdict_object(event):
+            return lines  # the review's own verdict: last only when nothing follows it
         if not _trailer(event) and (_codex_event(event) or _claude_result(event)):
             return lines[:end]
         # A trailer, or a line that is neither a Codex event nor Claude's result (a JSON
@@ -1049,12 +1055,22 @@ def _events(answer: str) -> list[str]:
     return lines
 
 
-def _answer_object(event: object) -> bool:
-    """Whether `event` is an answer of the agent's own, printed standalone: a fix's stuck line
-    (`{"outcome":...}`) or a review's verdict (`{"verdict":...}`). Printed after the CLI's
-    events, it is the final answer, never a log line to trim: the output ends as it is, so it
-    is still the last line read (`_stuck`, `_verdict`)."""
-    return isinstance(event, Mapping) and ("outcome" in event or "verdict" in event)
+def _stuck_object(event: object) -> bool:
+    """Whether `event` is a fix's stuck line of the agent's own, printed standalone:
+    `{"outcome":"stuck","reason":"..."}` with a reason that says something (`_stuck`). An object
+    with another outcome (a JSON cleanup log's `{"outcome":"ok"}`, say) is no answer: it is a
+    log line, trimmed, and hides no stuck answer before it."""
+    if not isinstance(event, Mapping) or event.get("outcome") != "stuck":
+        return False
+    reason = event.get("reason")
+    return isinstance(reason, str) and bool(reason.strip())
+
+
+def _verdict_object(event: object) -> bool:
+    """Whether `event` is a review's verdict of the agent's own, printed standalone: its
+    `verdict` one a review gives (`approve`, `findings`). Any other object with a `verdict`
+    key is a log line, no answer."""
+    return isinstance(event, Mapping) and event.get("verdict") in ("approve", "findings")
 
 
 def _claude_result(event: object) -> bool:
@@ -1159,6 +1175,8 @@ def _answered(answer: str, verdict: bool = True) -> str:
         # an earlier message in the stream is not proven final, so it is neither a verdict nor
         # the fix's answer, and a fix is not pushed past it (`_legacy_unfinished`).
         return said if _said(said) else ""
+    if _stuck_object(last):
+        return "\n".join(lines)  # the fix's own stuck line, the lines after it trimmed
     if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
         return answer
     # Codex exec --json: the last agent message of its final turn. An earlier turn's message

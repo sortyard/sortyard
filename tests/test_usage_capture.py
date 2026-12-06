@@ -2294,3 +2294,54 @@ def test_a_standalone_stuck_answer_after_claudes_result_is_the_fixs_answer(
     assert worker._answered(output) == output
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize("claude", [False, True])
+@pytest.mark.parametrize(
+    "trailer", ["cleanup: removed the scratch files", '{"level": "info", "msg": "done"}']
+)
+def test_a_line_after_a_standalone_stuck_answer_pushes_no_fix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, claude: bool, trailer: str
+) -> None:
+    """A cleanup log after the fix's own stuck line carries no answer: the stuck line is still
+    the last read, so the fix is stuck and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
+    lines = [json.dumps(result)] if claude else ["working on it"]
+    output = "\n".join([*lines, stuck, trailer])
+    assert worker._events(output) == output.split("\n")[:-1]
+    assert worker._stuck(worker._answered(output, verdict=False)) == "needs a person"
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        {"outcome": "ok", "msg": "cleanup done"},
+        {"outcome": "stuck", "reason": " "},
+        {"verdict": "logged"},
+    ],
+)
+def test_a_json_log_keyed_like_an_answer_hides_no_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, log: dict[str, Any]
+) -> None:
+    """A JSON cleanup log with an `outcome` or `verdict` key that is no answer (its outcome
+    `ok`, a stuck line saying nothing, a verdict no review gives) is a log line: the Claude
+    result's stuck line before it is still the fix's, and git never runs."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": stuck}
+    output = "\n".join([json.dumps(result), json.dumps(log)])
+    assert worker._events(output) == output.split("\n")[:-1]
+    assert worker._answered(output) == stuck
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
+
+
+def test_a_line_after_a_standalone_verdict_leaves_no_verdict() -> None:
+    """A review's verdict is its answer's last line: one with a line after it is not read."""
+    approve = json.dumps({"verdict": "approve"})
+    output = "\n".join([approve, "cleanup: done"])
+    assert worker._events(output) == output.split("\n")
+    with pytest.raises(worker.WorkerError):
+        worker._verdict(worker._answered(output), "abc")
