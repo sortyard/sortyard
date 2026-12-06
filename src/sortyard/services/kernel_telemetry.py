@@ -75,6 +75,9 @@ SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 READ_SECONDS = 2.0  # the longest a Job's delete waits for the read that counts its end
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
+_READERS = 4  # the threads one cleanup reads its Jobs on
+_READERS_ALL = 16  # the threads every cleanup at once reads Jobs on; past it, Jobs go unread
+_READER_SLOTS = threading.BoundedSemaphore(_READERS_ALL)
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is dropped, never waited on
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
@@ -547,64 +550,110 @@ class _CountedJobs:
             log.debug("conditions of %s", name, exc_info=True)
             return "unread", None
 
-    def _delete_read(self, names: list[str]) -> None:
+    def _delete_read(self, names: list[str], *, secrets: bool = True) -> None:
         """Delete the Jobs `names`, each counted when it ended unobserved (its stay timed out
         before its end was seen).
 
         Every per-job secret goes first, before any Job is read or labelled, so no token's
-        revocation waits on telemetry. Then every Job is read at once, each on a thread of its
-        own, and the Jobs are deleted once every read is back or `READ_SECONDS` have passed,
-        whichever comes first: a stalled or failed read never keeps a Job (a cancelled worker)
-        running, nor holds the delete of another. A read back later still counts the Job; one
-        that fails leaves it uncounted, never undeleted. Then the cleanup fails as a delete the
-        cluster refused does, and is retried."""
+        revocation waits on telemetry; a Job whose secret went is then deleted without it (no
+        secret is deleted twice), and one whose secret delete failed tries it once more before
+        its Job goes (the Job goes either way). Then
+        the Jobs are read by at most `_READERS` threads of this cleanup (and `_READERS_ALL` of
+        the process's cleanups at once), and each Job is deleted as soon as its own read is
+        back, or when `READ_SECONDS` from the start have passed, whichever comes first: a
+        stalled or failed read never keeps a Job (a cancelled worker) running, nor holds the
+        delete of another, and no reader that cannot start (none free, or the thread refused)
+        holds any: its Jobs go unread. A read back later still counts the Job; one that fails
+        leaves it uncounted, never undeleted. Then the cleanup fails as a delete the cluster
+        refused does, and is retried."""
+        names = list(dict.fromkeys(names))
         first: Exception | None = None
-        for name in names:
+        revoked: set[str] = set()
+        for name in names if secrets else ():
             try:
                 self._inner.delete_secret(name)
+                revoked.add(name)
             except Exception as error:
                 first = first or error
         stay = _STAY.get()
+        pending = list(reversed(names))  # popped from the end: read in order
         read: dict[str, tuple[str, JobStatus | None]] = {}
         back = threading.Condition()
         cut = False
 
-        def reading(name: str) -> None:
-            got = self._read(name)
-            with back:
-                if not cut:
-                    read[name] = got
-                    back.notify_all()
-                    return
-            if got[1] is not None:  # back after the deletes: counted here, on its own
-                try:
-                    self._telemetry.ended(name, got[1], stay)
-                except Exception:  # telemetry never fails the call it watches
-                    log.exception("telemetry of the Job %s", name)
-
-        for name in names:
-            threading.Thread(target=reading, args=(name,), name="job-read", daemon=True).start()
-        deadline = time.monotonic() + READ_SECONDS
-        with back:
-            back.wait_for(lambda: len(read) == len(names), max(0.0, deadline - time.monotonic()))
-            cut, got = True, dict(read)
-        for name in names:
-            verdict, status = got.get(name, ("unread", None))
-            if status is not None:
-                self._telemetry.seen_ended(name, status)
-            elif verdict == "unread" and name not in got:
-                log.warning("deleting the Job %s before its read came back", name)
-            elif verdict == "unread":
-                log.warning("deleting the Job %s unread: its end goes uncounted", name)
+        def reading() -> None:
             try:
-                self._inner.delete(name)
-            except Exception as error:
-                first = first or error
+                while True:
+                    with back:
+                        if cut or not pending:
+                            return
+                        name = pending.pop()
+                    got = self._read(name)
+                    with back:
+                        if not cut:
+                            read[name] = got
+                            back.notify_all()
+                            continue
+                    if got[1] is not None:  # back after its delete: counted here, on its own
+                        try:
+                            self._telemetry.ended(name, got[1], stay)
+                        except Exception:  # telemetry never fails the call it watches
+                            log.exception("telemetry of the Job %s", name)
+            finally:
+                _READER_SLOTS.release()
+
+        readers = 0
+        for _ in range(min(_READERS, len(names))):
+            if not _READER_SLOTS.acquire(blocking=False):
+                break
+            try:
+                threading.Thread(target=reading, name="job-read", daemon=True).start()
+            except Exception:  # no thread: its Jobs go unread, never undeleted
+                _READER_SLOTS.release()
+                log.warning("no thread to read the Jobs of a cleanup", exc_info=True)
+                break
+            readers += 1
+        deadline = time.monotonic() + READ_SECONDS
+        done: set[str] = set()
+        while len(done) < len(names):
+            with back:
+                ready = [n for n in names if n in read and n not in done]
+                left = deadline - time.monotonic()
+                if not ready and readers and left > 0:
+                    back.wait(left)
+                    continue
+                if not ready:
+                    cut = True
+                    ready = [n for n in names if n not in done]
+                got = {n: read[n] for n in ready if n in read}
+            for name in ready:
+                done.add(name)
+                verdict, status = got.get(name, ("unread", None))
+                if status is not None:
+                    self._telemetry.seen_ended(name, status)
+                elif name not in got:
+                    log.warning("deleting the Job %s before its read came back", name)
+                elif verdict == "unread":
+                    log.warning("deleting the Job %s unread: its end goes uncounted", name)
+                if secrets and name not in revoked:
+                    try:  # its first delete failed: once more, as the Job goes
+                        self._inner.delete_secret(name)
+                    except Exception as error:
+                        first = first or error
+                try:
+                    self._inner.delete_job(name)
+                except Exception as error:
+                    first = first or error
+        with back:
+            cut = True
         if first is not None:
             raise first
 
     def delete(self, name: str) -> None:
         self._delete_read([name])
+
+    def delete_job(self, name: str) -> None:
+        self._delete_read([name], secrets=False)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         # The Jobs deleted are exactly the Jobs read: listed once, each read, then each deleted.

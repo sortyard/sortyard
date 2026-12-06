@@ -19,6 +19,7 @@ import re
 import socket
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
@@ -432,6 +433,10 @@ class FakeJobs:
         return [n for n in mine if int(n.split("-")[2]) < dispatch]
 
     def delete(self, name: str) -> None:
+        self.delete_secret(name)
+        self.delete_job(name)
+
+    def delete_job(self, name: str) -> None:
         self.jobs.pop(name, None)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
@@ -696,6 +701,133 @@ def test_a_stalled_read_holds_no_job_of_a_cleanup_past_its_deadline(
     assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimitExceeded") == 1
 
 
+def test_a_stalled_read_holds_no_other_jobs_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One Job's read stalls: the other Job of the cleanup is deleted as soon as its own read
+    is back, not when the read deadline passes."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 30.0)
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    stalled, other = f"sy-{label}-1", f"sy-{label}-2"
+    release, other_gone = threading.Event(), threading.Event()
+
+    class Stalled(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            status = super().status(name)
+            if name == stalled:
+                release.wait(10)
+            return status
+
+        def delete_job(self, name: str) -> None:
+            super().delete_job(name)
+            if name == other:
+                other_gone.set()
+
+    jobs = Stalled()
+    jobs.jobs[stalled] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.jobs[other] = JobStatus(SUCCEEDED)
+    cleanup = threading.Thread(
+        target=telemetry.jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 4),
+    )
+    cleanup.start()
+    assert other_gone.wait(5)  # while the stalled read still holds
+    assert stalled in jobs.jobs
+    release.set()
+    cleanup.join(5)
+    assert not jobs.jobs
+    assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimitExceeded") == 1
+
+
+def test_a_cleanup_with_no_reader_thread_deletes_its_jobs_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No thread can be started to read the Jobs: they are deleted all the same, at once."""
+    from sortyard.services import kernel_telemetry
+
+    class Refused:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    telemetry = KernelTelemetry()
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 30.0)
+    real = threading
+    monkeypatch.setattr(
+        kernel_telemetry,
+        "threading",
+        types.SimpleNamespace(
+            Thread=Refused, Condition=real.Condition, current_thread=real.current_thread
+        ),
+    )
+    label = item_label("ws-a", "ITEM-9")
+    jobs = FakeJobs()
+    for n in (1, 2, 3):
+        jobs.jobs[f"sy-{label}-{n}"] = JobStatus(SUCCEEDED)
+    began = time.monotonic()
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert time.monotonic() - began < 5
+    assert not jobs.jobs
+    slots = kernel_telemetry._READER_SLOTS
+    assert slots._value == kernel_telemetry._READERS_ALL
+
+
+def test_a_cleanup_with_no_reader_slot_free_deletes_its_jobs_unread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every reader slot of the process is held (stalled reads of other cleanups): this
+    cleanup starts no thread and deletes its Jobs at once."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "READ_SECONDS", 30.0)
+    monkeypatch.setattr(kernel_telemetry, "_READER_SLOTS", threading.BoundedSemaphore(1))
+    kernel_telemetry._READER_SLOTS.acquire()
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    jobs = FakeJobs()
+    jobs.jobs[f"sy-{label}-1"] = JobStatus(SUCCEEDED)
+    began = time.monotonic()
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert time.monotonic() - began < 5
+    assert not jobs.jobs
+
+
+def test_a_cleanup_reads_on_a_bounded_number_of_threads() -> None:
+    from sortyard.services import kernel_telemetry
+
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    readers: set[str] = set()
+
+    class Counted(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            readers.add(threading.current_thread().name + str(threading.get_ident()))
+            return super().status(name)
+
+    jobs = Counted()
+    for n in range(1, 41):
+        jobs.jobs[f"sy-{label}-{n}"] = JobStatus(SUCCEEDED)
+    telemetry.jobs(jobs).delete_earlier(label, 41)  # type: ignore[arg-type]
+    assert not jobs.jobs
+    assert len(readers) <= kernel_telemetry._READERS
+    assert telemetry.job_outcomes.value(outcome="succeeded", reason="unknown") == 40
+
+
+def test_each_secret_of_a_cleanup_is_deleted_once() -> None:
+    telemetry = KernelTelemetry()
+    label = item_label("ws-a", "ITEM-9")
+    jobs = FakeJobs()
+    names = [f"sy-{label}-{n}" for n in (1, 2)]
+    for name in names:
+        jobs.jobs[name] = JobStatus(SUCCEEDED)
+    telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
+    assert not jobs.jobs
+    assert sorted(jobs.secrets_deleted) == names
+
+
 def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
@@ -715,10 +847,10 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
                 raise JobsError("DELETE secrets answered 503")
             super().delete_secret(name)
 
-        def delete(self, name: str) -> None:
+        def delete_job(self, name: str) -> None:
             if name == second:
                 raise JobsError("DELETE jobs answered 503")
-            super().delete(name)
+            super().delete_job(name)
 
     jobs = Refusing()
     for name in (first, second, third):

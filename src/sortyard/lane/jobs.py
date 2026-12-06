@@ -92,6 +92,9 @@ class Jobs(Protocol):
     def delete(self, name: str) -> None:
         """Delete the Job with its pods, brief and per-job secret."""
 
+    def delete_job(self, name: str) -> None:
+        """Delete the Job with its pods and brief, not its per-job secret (deleted already)."""
+
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
 
@@ -248,6 +251,9 @@ class KubeJobs:
         # The secret first and by name: it must not outlive a failed delete of the Job, nor
         # wait for the cluster's garbage collector.
         self.delete_secret(name)
+        self.delete_job(name)
+
+    def delete_job(self, name: str) -> None:
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
 
