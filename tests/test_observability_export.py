@@ -2631,3 +2631,67 @@ def test_a_late_deadline_never_releases_the_thread_on_its_next_job() -> None:
     telemetry._release_reclaimer(held, [False])
     assert held == [False]
     assert telemetry._reclaiming == 0
+
+
+class _OwingGatedClaims(_GatedClaims):
+    """Gated claims, recording the owed rows written (`_JOB_OWE`, seven parameters)."""
+
+    def __init__(self, fail_owe: bool = False) -> None:
+        super().__init__()
+        self.owed: list[tuple[Any, ...]] = []
+        self.fail_owe = fail_owe
+
+    def __call__(self) -> Any:
+        inner, ledger = super().__call__(), self
+
+        class Conn:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 7:
+                    if ledger.fail_owe:
+                        raise RuntimeError("ledger unreachable")
+                    ledger.owed.append(tuple(params))
+                    return None
+                return inner.execute(sql, params)
+
+        return Conn()
+
+
+@pytest.mark.parametrize("fail_owe", [False, True])
+def test_jobs_waiting_on_stalled_reclaim_threads_at_shutdown_are_written_owed(
+    monkeypatch: pytest.MonkeyPatch, fail_owe: bool
+) -> None:
+    """At drain, with every reclaiming thread stalled, a Job still waiting to be claimed again
+    is written owed to the ledger (never counted unclaimed, never left only in memory), so the
+    next kernel's sweep counts it; a write that fails leaves it waiting for its claim."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.2)
+    ledger, telemetry = _OwingGatedClaims(fail_owe), KernelTelemetry()
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": ledger}
+    stalled = ledger.gates["sy-e-1"] = threading.Event()
+    ledger.gates["sy-e-2"] = threading.Event()
+    try:
+        telemetry._owing_ended("sy-e-1", _reclaim_labels("Stalled"), False, stay)
+        telemetry._owing_ended("sy-e-2", _reclaim_labels("Queued"), False, stay)
+        telemetry.drain(1.0)
+        assert telemetry.job_outcomes.value(outcome="failed", reason="Queued") == 0
+        if fail_owe:
+            assert ledger.owed == []
+            assert [entry[0] for entry in telemetry._reclaims] == ["sy-e-2"]
+        else:
+            assert ledger.owed == [
+                ("ws-a", "sy-e-2", "ITEM-1", "fixing", "failed", "Queued", False)
+            ]
+            assert not telemetry._reclaims
+    finally:
+        stalled.set()
+        ledger.gates["sy-e-2"].set()
+    assert telemetry.reclaimed(5)

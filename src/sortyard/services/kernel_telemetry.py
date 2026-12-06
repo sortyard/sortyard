@@ -408,8 +408,12 @@ class KernelTelemetry:
         deadline = time.monotonic() + timeout
         try:
             self.settled(max(0.0, deadline - time.monotonic()))
-            # Jobs being claimed again: their counts are in no queue `settled` waits for.
-            self.reclaimed(max(0.0, deadline - time.monotonic()))
+            # Jobs being claimed again: their counts are in no queue `settled` waits for. Those
+            # still waiting when the time left nears its end (every reclaiming thread stalled)
+            # are written owed to the ledger, so the next kernel's sweep counts them.
+            left = deadline - time.monotonic()
+            if not self.reclaimed(max(0.0, left - min(OWE_SECONDS, left / 2))):
+                self._owe_waiting(max(0.0, deadline - time.monotonic()))
             self.settled(max(0.0, deadline - time.monotonic()))
             self.tracer.close(max(0.0, deadline - time.monotonic()))
         except Exception:  # telemetry never fails what it watches
@@ -1061,6 +1065,62 @@ class KernelTelemetry:
             return self._reclaimed.wait_for(
                 lambda: not self._reclaims and self._reclaiming == 0, timeout
             )
+
+    def _owe_waiting(self, timeout: float) -> bool:
+        """At shutdown: write the Jobs still waiting to be claimed again (every reclaiming
+        thread stalled) owed to the ledger, one transaction per database, waited for `timeout`
+        seconds at most, so a process that stops leaves them to the next kernel's sweep, never
+        lost with its memory. A Job claimed already (by another kernel meanwhile) keeps its
+        claim (`ON CONFLICT DO NOTHING`), so it is not counted again; one a returning thread
+        claims later takes its owed row. True when every one is written; those that are not
+        go back to wait for a reclaiming thread, and are logged."""
+        with self._reclaimed:
+            waiting = list(self._reclaims)
+            self._reclaims.clear()
+            self._reclaimed.notify_all()
+        if not waiting:
+            return True
+        groups: dict[int, tuple[Callable[[], Conn], list[tuple[Any, ...]]]] = {}
+        for name, labels, stay in waiting:
+            row = (
+                str(stay["tenant"]),
+                name,
+                str(stay["item"]),
+                str(stay.get("state") or UNKNOWN),
+                labels.get("outcome") or UNKNOWN,
+                labels.get("reason") or UNKNOWN,
+                False,
+            )
+            groups.setdefault(id(stay["_connect"]), (stay["_connect"], []))[1].append(row)
+        written: set[str] = set()
+        done = threading.Event()
+
+        def write() -> None:
+            try:
+                for connect, rows in groups.values():
+                    try:
+                        with connect() as conn:
+                            conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
+                            for row in rows:
+                                conn.execute(_JOB_OWE, row)
+                        with self._reclaimed:
+                            written.update(str(row[1]) for row in rows)
+                    except Exception:
+                        log.debug("no owed rows for Jobs to claim again", exc_info=True)
+            finally:
+                done.set()
+
+        try:
+            threading.Thread(target=write, name="job-owe-drain", daemon=True).start()
+        except Exception:
+            log.exception("telemetry of an owed Job")
+        done.wait(timeout)
+        with self._reclaimed:
+            left = [entry for entry in waiting if entry[0] not in written]
+            self._reclaims.extendleft(reversed(left))
+        if left:
+            log.warning("telemetry: %d Job outcomes not written owed at shutdown", len(left))
+        return not left
 
     def _reclaim(self, name: str, labels: dict[str, str], stay: Payload, gate: _Owing) -> bool:
         """Claim the Job `name` again, its deferred owed write not committed: claimed already
