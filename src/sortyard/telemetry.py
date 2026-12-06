@@ -430,7 +430,7 @@ class Tracer:
                 headers={"Content-Type": "application/json", **self.headers},
             )
         except Exception as error:
-            log.warning("trace export to %s failed: %s", self.endpoint, error)
+            log.warning("trace export to %s failed: %s", self.endpoint, _kind(error))
             self.dropped.inc(len(batch), service=self.service, why="export_failed")
             return
         # The whole export (connect, headers, body) within EXPORT_SECONDS: past it, its socket
@@ -439,7 +439,7 @@ class Tracer:
             try:
                 reply = _OPENER.open(request, timeout=10)
             except Exception as error:  # refused or unreachable (OSError, HTTPException, ...)
-                log.warning("trace export to %s failed: %s", self.endpoint, error)
+                log.warning("trace export to %s failed: %s", self.endpoint, _kind(error))
                 self.dropped.inc(len(batch), service=self.service, why="export_failed")
                 return
             # Answered 2xx: the collector took the batch, but for the spans its reply's
@@ -452,7 +452,7 @@ class Tracer:
                     body = reply.read(REPLY_BYTES)
                     whole = reply.read(1) == b""
             except Exception as error:
-                log.debug("trace export reply from %s unread: %s", self.endpoint, error)
+                log.debug("trace export reply from %s unread: %s", self.endpoint, _kind(error))
             whole = whole and not deadline.expired
         if not whole:
             log.warning(
@@ -488,6 +488,12 @@ def _partial_success(body: bytes) -> Mapping[str, Any]:
         return {}
     partial = reply.get("partialSuccess") if isinstance(reply, dict) else None
     return partial if isinstance(partial, dict) else {}
+
+
+def _kind(error: BaseException) -> str:
+    """An export error as its type only: its text may quote a header value (an invalid one's
+    message holds it whole), and the exporter's headers may carry a credential."""
+    return type(error).__name__
 
 
 def _rejected(body: bytes) -> int:

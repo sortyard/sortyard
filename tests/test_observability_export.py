@@ -767,6 +767,39 @@ def test_a_failed_job_a_restarted_kernel_sees_again_is_counted_once() -> None:
     assert ledger.jobs_counted == {("ws-a", name)}
 
 
+class _CommitSeen(FakeLedger):
+    """A ledger noting, at each commit, how many failed Jobs the kernel had counted then."""
+
+    def __init__(self, telemetry: KernelTelemetry) -> None:
+        super().__init__()
+        self.telemetry = telemetry
+        self.at_commit: list[tuple[int, float]] = []
+
+    def __exit__(self, *exc: object) -> None:
+        if exc[0] is None:
+            counted = self.telemetry.job_outcomes.value(outcome="failed")
+            self.at_commit.append((len(self.jobs_counted), counted))
+
+
+def test_an_ended_job_is_counted_before_its_claim_commits() -> None:
+    telemetry = KernelTelemetry()
+    ledger = _CommitSeen(telemetry)
+    connect: Any = ledger
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    ledger.stages[3] = "building"
+    jobs = FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    telemetry._owner("worker-observer", lambda s: counted.status(name), connect)(stay)  # type: ignore[arg-type]
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(**WHERE, outcome="failed") == 1
+    # The commit that made the claim durable came after its count, never before it: a kernel
+    # stopped in between leaves the Job unclaimed, to be counted when it is seen again.
+    assert (1, 1) in ledger.at_commit
+    assert all(count == 1 for claims, count in ledger.at_commit if claims)
+
+
 def test_a_failed_job_is_counted_from_its_own_conditions_when_its_full_status_is_unread() -> None:
     telemetry, ledger = KernelTelemetry(), FakeLedger()
     connect: Any = ledger

@@ -684,27 +684,33 @@ class KernelTelemetry:
     def _count_ended(
         self, name: str, status: JobStatus, stay: Payload | None, read: bool = True
     ) -> None:
-        if read and stay is not None and not self._job_claimed(name, stay):
-            return  # counted already, by this kernel or one before it restarted
         where, stage = self._job_labels(name, stay, read)
-        self.job_outcomes.inc(
-            project=where.project,
-            lane=where.lane,
-            stage=stage,
-            outcome=status.phase.lower(),
-            reason=status.reason or UNKNOWN,
-        )
-
-    def _job_claimed(self, name: str, stay: Payload) -> bool:
-        """Claim the ended Job `name` in the database: false when it was counted already. One
-        that cannot be claimed (the database unreachable) is counted: a count is not lost."""
+        labels = {
+            "project": where.project,
+            "lane": where.lane,
+            "stage": stage,
+            "outcome": status.phase.lower(),
+            "reason": status.reason or UNKNOWN,
+        }
+        if not read or stay is None:
+            self.job_outcomes.inc(1.0, **labels)
+            return
+        # Claimed in the database so a restarted kernel seeing the Job again counts it no more,
+        # and counted before the claim commits: a process that stops first leaves it unclaimed
+        # (its count gone with it), so no claim outlives a count never published. A claim that
+        # fails (the database unreachable) still counts it: a count is not lost.
+        counted = False
         try:
             with stay["_connect"]() as conn:
                 row = conn.execute(_JOB_CLAIM, (str(stay["tenant"]), name)).fetchone()
+                if row is None:
+                    return  # counted already, by this kernel or one before it restarted
+                self.job_outcomes.inc(1.0, **labels)
+                counted = True
         except Exception:
             log.debug("no claim of the Job %s", name, exc_info=True)
-            return True
-        return row is not None
+            if not counted:
+                self.job_outcomes.inc(1.0, **labels)
 
 
 class _CountedJobs:
