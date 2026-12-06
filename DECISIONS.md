@@ -3279,7 +3279,9 @@ build lead places them in MILESTONES.md when applying them.
   - **Port signature:**
     `send(address: Address, notification: Notification) -> DeliveryRef`,
     `receive(request: InboundRequest) -> Answer` and
-    `edit(ref: DeliveryRef, update: NotificationUpdate) -> None`, plus a static
+    `edit(ref: DeliveryRef, update: NotificationUpdate | Notification) -> None` (a
+    `Notification` is the `fill` that puts the content into a content-free message, (2).5),
+    plus a static
     `capabilities: ChannelCapabilities(buttons: bool, inbound: bool, edit: bool)`, (1).2;
     `receive` is called only on an adapter with `inbound`, `edit` only with `edit`. The
     `Address` given to `send` carries the binding's delivery `material` (for Web Push the
@@ -3310,8 +3312,9 @@ build lead places them in MILESTONES.md when applying them.
        128-bit value, unique per (notification, address) so that an answer names exactly one
        recipient; `item` (workspace, project, item id, title, state, reason); `question` (the
        escalation's question or the state's reason, plain text, marked as data), with the
-       item's title and reason and the question filled **only for a channel with `inbound`**
-       and empty for email and Web Push ((2).5); `answers[]`,
+       item's title and reason and the question filled **only in the `Notification` given to
+       `edit` as a `fill`**, on a channel with `inbound` and `edit` whose `one_tap` is true,
+       and empty in every `Notification` given to `send` ((2).5); `answers[]`,
        each `(answer, label, mode)` with `mode` `one_tap` or `console` ((4).3); `link`, the
        console URL of the item's decision (with the answer preselected for a `console`
        button); `expires` ((4).4).
@@ -3336,7 +3339,9 @@ build lead places them in MILESTONES.md when applying them.
      - `InboundRequest(headers, body, received_at)`: the raw HTTP request, so the adapter can
        verify a signature over the exact bytes.
   2. `send` delivers or raises `DeliveryFailed(reason, retryable: bool)`; it never blocks on
-     an answer. `edit` applies a `NotificationUpdate` to the message a `DeliveryRef` names,
+     an answer. `edit` applies a `NotificationUpdate`, or a `Notification` (the `fill`,
+     rendered in place as `send` would render it, raising no new device notification), to
+     the message a `DeliveryRef` names,
      or raises `DeliveryFailed` the same way (a message the vendor no longer has is a
      permanent failure, closed and not retried); the dispatcher calls it only on an adapter
      whose `capabilities.edit` is true, with a ref that adapter returned from `send`, (2).4.
@@ -3558,56 +3563,99 @@ build lead places them in MILESTONES.md when applying them.
      authority on access); no edit at all (stale buttons stay pressable-looking on the
      channels that can remove them).
   5. **What a sent message discloses, and the window after a recipient loses access.** A
-     `send` claim hands the dispatcher the item's title, reason and question, and the vendor
-     call follows the claim; access lost between the two cannot be seen by the claim's
-     check, and no vendor message can be unseen once delivered. The record bounds that
-     exposure in three ways and records the residual:
-     - **Content only where it is answered.** The item's title, reason and question are
-       put in a `send` claim only for a channel with `inbound` (Slack, Telegram), where the
-       recipient answers in the channel and must read the question to answer it. Email and
-       Web Push messages, whose every button opens the console anyway ((1).2), carry no
-       item content: the claim gives them the notification id, the workspace name, the
-       answer labels and `link`, and the adapter renders the fixed text "A Sortyard item
-       needs your answer" with them. The console shows the question under the reader's
-       visibility when it is opened (the Web Push service worker may fetch it from the API
-       with the browser's console session to show it in the notification, checked then).
-       So a forwarded email, a mail store, a push service or a member who has lost access
-       holds no item content from these channels at all.
-     - **A hard deadline on the vendor call.** Every `send` claim carries `send_by`, the
+     claim hands the dispatcher what it is to send, and the vendor call follows the claim;
+     access lost between the two cannot be seen by the claim's check, and no vendor message
+     can be unseen once delivered. The record therefore puts item content in a vendor call
+     only where it can always be taken back, and orders the taking back after it:
+     - **The first message carries no item content, on every channel.** An item `send`
+       row's claim gives the dispatcher the notification id, the workspace name, the answer
+       labels and `link`, and no title, reason or question; the adapter renders the fixed
+       text "A Sortyard item needs your answer" with every answer as a `console` button
+       (a link). For email, Web Push and a channel whose `one_tap` is false ((4).6) that
+       content-free message is the whole notification: the console shows the question under
+       the reader's visibility when it is opened (the Web Push service worker may fetch it
+       from the API with the browser's console session to show it in the notification,
+       checked then). So a forwarded email, a mail store, a push service, an ambiguous or
+       duplicated send, or a member who has lost access holds no item content from a `send`.
+     - **Content arrives only as an edit to a message whose `DeliveryRef` is recorded.** On
+       a channel with `inbound` and `edit` (Slack, Telegram) whose current `one_tap` is
+       true, recording a `send` row's `sent` outcome with its `DeliveryRef` writes, in that
+       transaction, a `fill` `edit` row: the dispatcher, on claiming it, calls
+       `edit(ref, notification)` with the full `Notification` (the item's title, reason and
+       question, the answers with their modes, (1).1), and the adapter replaces the
+       content-free message in place. A `fill` row is claimed under every check of an item
+       `send` row ((5).2), the recipient's access, binding, preference, channel and
+       `one_tap` included, and its claim carries `send_by` (below). Because the `DeliveryRef`
+       is on record before any content is given to the dispatcher, **an ambiguous outcome
+       never leaves content unredactable**: a `send` whose outcome is lost carried none (a
+       resend at worst leaves a second content-free message with a console link), and a
+       `fill` whose outcome is lost targets a ref the API already holds, so the redaction
+       below edits it whether or not the fill was reported. An edit raises no new device
+       notification on either vendor (Slack `chat.update`, Telegram `editMessageText`), so
+       the only push-visible text is the fixed content-free one; the strict fake channel
+       refuses a `send` carrying item content ((6).3), and each adapter's build entry
+       confirms the vendor's no-notification-on-edit behaviour (Build entries 6 and 7).
+     - **A hard deadline on the vendor call.** Every `fill` claim carries `send_by`, the
        claim's time plus `notify.send_window` (default 30 seconds, shorter than the lease):
-       the dispatcher does not begin the vendor call for a claimed row at or after
-       `send_by` by its own clock, and reports the attempt abandoned (`retryable`), so the
-       row is claimed again and rechecked. The content of a claim can thus reach the vendor
-       at most `send_window` after the claim's eligibility check, which is what a
-       revocation committed after the claim can at worst let through.
-     - **Redaction on access loss.** Every operation that removes a member, narrows their
-       role or project scope so that they can no longer see an item, or revokes or removes
-       a binding (the operations of (4).2 that cancel authorizations) also, in its own
-       transaction, writes a `redact` `edit` row, carrying the same fixed closed notice as
-       (2).4's `NotificationUpdate`, for every `sent` delivery on a channel with `edit`
-       that went to the binding revoked or removed, or to the principal for an item they
-       may no longer see, and marks each such `send` row that is claimed and not yet
-       reported `redact_on_report`; when
-       such a row's `sent` outcome is recorded with its `DeliveryRef`, the API writes the
-       `redact` row in that transaction. A `redact` row is claimed and retried as any
-       `edit` row ((5).2) but is **not** subject to the recipient's membership or binding
-       (it removes content; it discloses none), and it needs only the stored
-       `DeliveryRef`, which the channel's bot can edit whatever the binding's state.
-     **The residual, recorded:** on Slack and Telegram, a message claimed before a
-     revocation committed may reach the vendor up to `send_window` after the claim and stay
-     readable there until its `redact` edit is applied (one claim cycle, retried with
-     backoff), and a vendor-side preview already shown on a device (a mobile push of the
-     Slack or Telegram app) cannot be recalled by any edit. That is the same exposure as a
-     message sent just before the revocation, which no revocation recalls, and the redact
-     row recalls even those on the channels that can. *Rejected:* content-free messages on
-     Slack and Telegram too (a one-tap answer to a question the presser cannot read is a
-     blind answer; the console link already serves a recipient who wants no content in the
-     channel, through `one_tap = false`, (4).6); a dispatcher-side access re-check before
-     the vendor call (narrows the window without closing it, and the dispatcher is not the
-     authority on access; `send_by` is a bound on time, not an access decision); holding a
-     send until the next revocation sweep (delays every notification for a rare case and
-     still cannot close the window); no redaction (a message claimed in the window, and
-     every earlier message, would stay readable to a removed member for good).
+       the dispatcher does not begin the vendor call at or after `send_by` by its own
+       clock, aborts any vendor call not answered within `notify.call_timeout` (default 15
+       seconds), and reports the attempt abandoned (`retryable`), so the row is claimed again
+       and rechecked. The content of a `fill` claim therefore reaches the vendor, if at all,
+       before `send_by` plus `call_timeout`, which `notify.vendor_settle` (default 60
+       seconds, required greater than `call_timeout`) bounds.
+     - **Claims and access changes serialize on the same guard rows as taps.** The claim of
+       an item `send` or `fill` row locks the binding, the recipient's membership (role and
+       project scope) and the API's recorded channel setting `SELECT … FOR SHARE` and runs
+       its eligibility checks under those locks, as an answer submission does ((4).2);
+       every operation that removes a member, narrows their role or project scope, revokes
+       or removes a binding, or records a channel removed or turned to `one_tap = false`
+       first writes the guard row it changes (an `UPDATE`, which waits for any claim holding
+       its share lock to commit) and only then, in a later statement of the same
+       transaction, runs the sweep below. Under read committed either the change commits
+       first and the claim's locked re-read closes the row `ineligible`, or the claim commits
+       first and the sweep sees it claimed; no claim can read the old access and escape a
+       sweep that should have covered it.
+     - **Redaction on access loss, ordered after the content.** The sweep, for the
+       recipient's deliveries (the binding revoked or removed, or the principal's for items
+       they may no longer see) on a channel with `edit`: closes every `pending` `fill` row
+       `ineligible`; writes a `redact` `edit` row, carrying the fixed closed notice of
+       (2).4's `NotificationUpdate`, for every delivery whose `DeliveryRef` is recorded
+       (filled or not, the fill reported or not); and marks every claimed, unreported `send`
+       row `redact_on_report`, so that recording its `sent` outcome writes a `redact` row and
+       no `fill`. **An edit of a delivery never overtakes its fill:** a `redact`, `strip`
+       (below) or closing edit row of a delivery whose `fill` is claimed and unreported is
+       written twice, one due at once and one due at that fill's `send_by` plus
+       `vendor_settle`, so whichever order the vendor applies the in-flight fill and the
+       first edit, the second lands after both; and a `fill` row is never claimed once any
+       such row exists for its delivery (it is closed `ineligible`). A `redact` row is
+       claimed and retried as any `edit` row ((5).2) but is **not** subject to the
+       recipient's membership or binding (it removes content; it discloses none), and needs
+       only the stored `DeliveryRef`, which the channel's bot can edit whatever the binding's
+       state. **Turning a channel's `one_tap` off strips its content too** ((4).6): the
+       transaction that records it closes the channel's `pending` `fill` rows and writes a
+       `strip` `edit` row (the content-free rendering above, the question still open,
+       answered in the console) for every delivery of an open group with a claimed or
+       applied fill, ordered as above.
+     **The residual, recorded:** on Slack and Telegram, a member who loses access may read a
+     message filled before the change (or filled by a call begun before it) until its
+     `redact` edit is applied, which is one claim cycle for a reported fill and at most
+     `send_by` plus `vendor_settle` for one in flight, retried with backoff; that is the
+     same exposure as a message read just before the revocation, which no revocation
+     recalls. A vendor that applies a request more than `vendor_settle` after the
+     dispatcher abandoned it is outside what any sender can order; the record accepts it.
+     *Rejected:* sending content in the first message and redacting by the recorded ref (a
+     send whose outcome is lost leaves content at the vendor with no ref to edit, and Slack
+     and Telegram offer no idempotency key or bot-side search to find it again); content-free
+     messages on Slack and Telegram for good (a one-tap answer to a question the presser
+     cannot read is a blind answer); a dispatcher-side access re-check before the vendor
+     call (narrows the window without closing it, and the dispatcher is not the authority
+     on access; `send_by` is a bound on time, not an access decision); one redact row
+     claimed at once with no second pass (an in-flight fill landing after it would restore
+     the content); an unordered claim and sweep (a claim reading the old membership while
+     the sweep reads the row as still `pending` would let content through unredacted);
+     holding every send until the next revocation sweep (delays every notification for a
+     rare case and still cannot close the window); no redaction (a message filled in the
+     window, and every earlier one, would stay readable to a removed member for good).
 
   **(3) Who receives it.**
   1. Each principal binds **verified addresses per channel** ((1).3): any number per channel,
@@ -3975,8 +4023,12 @@ build lead places them in MILESTONES.md when applying them.
      the full bound. A console session and a channel tap are thus bounded by the same
      workflow check; only a session with a fresh second factor can end in `withdraw`.
   6. **Per channel, a deployer can narrow further:** `notify.channels.<name>.one_tap = false`
-     makes every button of that channel a console link (for a deployment that does not trust
-     a channel's vendor; email and Web Push are console links always, (1).2). The setting is
+     makes every button of that channel a console link **and keeps item content out of
+     it** (for a deployment that does not trust a channel's vendor; email and Web Push are
+     console links always, (1).2): the channel's messages stay the content-free message of
+     (2).5, no `fill` row is written or claimed for it, and recording the setting closes its
+     `pending` fills and writes a `strip` edit, ordered after any fill in flight, for every
+     open group's message that was already filled ((2).5). The setting is
      configuration the API reads (not a secret: the API still holds no channel secret and
      imports no adapter), and it is **enforced at the answer, on existing notifications
      too**: `submitNotificationAnswer` refuses a tap from a channel whose current `one_tap`
@@ -3984,7 +4036,8 @@ build lead places them in MILESTONES.md when applying them.
      is answered with the console link), whatever modes the notification was prepared or
      sent with; the claim of (5).2 renders a not-yet-sent notification's buttons with the
      current setting. The API records the channel settings it reads (at start and on
-     reload) in the database, and that transaction cancels the `valid` authorizations of a
+     reload) in the database (the guard row that claims and taps lock, (2).5, (4).2), and
+     that transaction cancels the `valid` authorizations of a
      channel removed or turned off, so a tap accepted before the change and not yet applied
      is not applied either ((4).2, `authorization`). Turning it off therefore stops forged
      or genuine taps at once, without waiting for sent messages to expire. There is no setting to widen the one-tap class
@@ -4045,8 +4098,12 @@ build lead places them in MILESTONES.md when applying them.
      and last error are a summary of those records, never the only trace of an attempt.
      **Eligibility is checked again at every claim, not only at prepare:** `claimDeliveries`
      hands out a row only if, at that moment, it would still be prepared, and closes it
-     `ineligible` with the reason otherwise, never returning it to the dispatcher. For an
-     item `send` row: the recipient still a member who may see the item (role and project
+     `ineligible` with the reason otherwise, never returning it to the dispatcher; an item
+     `send` or `fill` claim runs these checks under `FOR SHARE` locks on the binding, the
+     membership and the recorded channel setting, so it serializes with the access changes
+     and their sweep ((2).5). For an item `send` row (and a `fill` row, which also needs the
+     channel's current `one_tap` true and no `redact`, `strip` or closing edit row of its
+     delivery): the recipient still a member who may see the item (role and project
      scope, SY-DEC-021), the binding live (not `pending`, `proven`, `failing` or revoked),
      the principal's preference still choosing that channel for the event kind, the channel
      still enabled, the group not used and its logical stay not ended, and the
@@ -4062,10 +4119,11 @@ build lead places them in MILESTONES.md when applying them.
      item now (role and project scope, SY-DEC-021, the same visibility check as a `send`
      row) and the binding not revoked; the edit carries no outcome ((2).4), so this check
      only stops writing to a removed member's message at all, and a revocation after the
-     claim can at worst let a closed-question notice through. A `redact` row ((2).5) is the
-     exception: it is handed out whatever the recipient's membership and binding, since it
-     only removes content. Every item `send` claim carries `send_by` ((2).5), and the
-     dispatcher never begins a vendor call at or after it. A retry, after a failure
+     claim can at worst let a closed-question notice through. A `redact` or `strip` row
+     ((2).5) is the exception: it is handed out whatever the recipient's membership and
+     binding, since it only removes content (a `fill` row is checked as a `send` row, above). Every `fill` claim carries `send_by` ((2).5), and the
+     dispatcher never begins a vendor call at or after it; an item `send` claim carries no
+     item content, so it needs none. A retry, after a failure
      or a lapsed lease, is a new claim and is checked again, so a row queued before a
      member's removal discloses nothing after it. A crash
      after preparing and before sending leaves the rows `pending` and they are sent on
@@ -4073,12 +4131,16 @@ build lead places them in MILESTONES.md when applying them.
      outcome** (a crash or timeout after `send` began, so the vendor may or may not have the
      message) is resent once the lease lapses, with the same notification id and, where the
      vendor offers it, the same idempotency handle (the same SMTP `Message-ID`, the Web Push
-     `Topic`), so a duplicate is at worst a second copy of the same buttons; it cannot act
-     twice because the group is single-use ((4).4). Attempts per delivery are bounded, and a
+     `Topic`), so a duplicate is at worst a second content-free message with console links
+     ((2).5); it cannot act twice because the group is single-use ((4).4), and it leaves no
+     item content at the vendor without a recorded ref, because content is only ever sent
+     by a `fill` to a recorded ref. An ambiguous `fill` is retried on the same ref while
+     eligible, and redacted on that ref when not ((2).5). Attempts per delivery are bounded, and a
      delivery still unsent at `expires` is closed `expired`. A retryable failure is retried
      with backoff until `expires`; a permanent one marks the binding `failing` per (3).1 and
      never revokes it. `bind` deliveries of (1).3 and the `edit` rows of (2).4 go through the
-     same rows (`claimDeliveries` returns each row's kind, `send` or `edit`).
+     same rows (`claimDeliveries` returns each row's kind, `send` or `edit`, and an `edit`
+     row's purpose: `fill`, `close`, `redact` or `strip`, (2).4, (2).5).
   3. It serves the inbound endpoint `/notify/<channel>/inbound` (the vendors' webhook and
      interactivity URLs, for adapters with `inbound` only; email and Web Push have none,
      (1).2), calls the adapter's `receive`, and passes the `Answer` to
@@ -4193,8 +4255,10 @@ build lead places them in MILESTONES.md when applying them.
      `failing`, revoked or unknown address. It is configured with a `capabilities` value and
      holds to it: it refuses `receive` when `inbound` is false (raising `NotInteractive`)
      and `edit` when `edit` is false, refuses an `edit` whose `DeliveryRef` it did not
-     return from `send` or whose update adds a button, and records each applied update
-     against its message. Every `Answer` it builds carries an `interaction`, and it can
+     return from `send` or whose `NotificationUpdate` adds a button, fails a test whose
+     `send` carries an item's title, reason or question (content arrives only by a `fill`
+     edit, (2).5), and records each applied update against its message in the order
+     applied, so a test can assert that a `redact` landed after a fill. Every `Answer` it builds carries an `interaction`, and it can
      replay one press (same `interaction`) or make a new one, so (4).4's press record is
      tested. It can be told to fail a send or an edit retryably, permanently,
      or ambiguously (raise after recording), so the dispatcher's recovery of (5).2 is
@@ -4296,8 +4360,9 @@ build lead places them in MILESTONES.md when applying them.
     refuses; the set is intersected at acceptance and a principal with neither right gets a
     delivery-only binding.
   - *(4) `one_tap = false` applied only when buttons are rendered:* a notification prepared
-    or sent before the change would still act; the API checks the current setting at the
-    answer.
+    or sent before the change would still act, and its item content would stay in the
+    channel; the API checks the current setting at the answer, writes no `fill` for the
+    channel and strips the content of messages already filled ((2).5).
   - *(4) Checking a tap's authorization only at submission:* the request can wait in the
     outbox and the workflow after the check, so a revoked binding, a removed member, a
     disabled channel or an expired notification would still act; the authorization record
@@ -4481,10 +4546,13 @@ a build entry settles is listed as its open points; this record does not settle 
    changed guard row (binding, identity or membership) before the cancel statement**, and
    settling any cancelled tap whose outbox row was not yet accepted (outbox row `settled`,
    press result refused, group reopened or, if expired, ended), as (4).2 orders it; **the
-   same operations write, in that transaction, a `redact` `edit` row for every `sent`
-   delivery on an edit-capable channel to the binding revoked or removed, or to the
-   principal for an item they may no longer see, and mark such claimed, unreported `send`
-   rows `redact_on_report`** ((2).5); **a Web Push binding is started only for an endpoint
+   same operations, after writing the guard row and in that transaction, run the sweep of
+   (2).5: close the recipient's `pending` `fill` rows, write a `redact` `edit` row for every
+   delivery on an edit-capable channel with a recorded `DeliveryRef` (fill reported or
+   not) to the binding revoked or removed, or to the principal for an item they may no
+   longer see (twice, the second due at the fill's `send_by` plus `notify.vendor_settle`,
+   when a fill of it is claimed and unreported), and mark claimed, unreported `send` rows
+   `redact_on_report`** ((2).5); **a Web Push binding is started only for an endpoint
    that passes the destination check** (`https`, port 443, no userinfo, host in
    `notify.webpush.push_services`; else 422 `push_endpoint_refused`, and no `bind` row
    written, (1).3). Any spec text that binds an
@@ -4508,8 +4576,12 @@ a build entry settles is listed as its open points; this record does not settle 
    host outside the allow-list, on `http`, another port or with userinfo (an internal
    address such as `https://169.254.169.254/` among them) refused with no `bind` row
    written; a member removed, or narrowed out of an item's project, gets a `redact` row
-   for each sent Slack or Telegram message of that item, and a send claimed before the
-   removal and reported `sent` after it gets one when reported; the `notifier` role cannot
+   for each Slack or Telegram message of that item with a recorded ref, a send claimed
+   before the removal and reported `sent` after it gets one (and no `fill`) when reported,
+   a fill claimed before the removal gets a second `redact` due after its `send_by` plus
+   `vendor_settle`, and a fill whose outcome was never reported is still redacted on its
+   ref; a removal that waits on a claim's share lock sweeps the row that claim took, and a
+   claim that waits on a removal closes its row `ineligible`; the `notifier` role cannot
    read preferences or make, revoke or remove bindings; a claimed Web Push `bind` row
    returns the subscription's `material` and an unclaimed row never does; a lapsed lease
    leaves a `lease_lapsed` attempt record beside the next claim's). Open points: binding expiry
@@ -4533,7 +4605,10 @@ a build entry settles is listed as its open points; this record does not settle 
    with the same notification id and vendor idempotency handle, bounds attempts and closes
    unsent rows at `expires` ((5).2); `bind` deliveries and `edit` rows go through the same
    rows ((1).3, (2).4), an `edit` row calling the adapter's `edit(ref, update)` only on an
-   adapter with `capabilities.edit`; a permanent failure is reported, marking the binding
+   adapter with `capabilities.edit`, a `fill` row calling `edit(ref, notification)` with
+   the full `Notification` and every other `edit` row with its `NotificationUpdate`; a
+   `fill` vendor call never begun at or after its `send_by` and aborted after
+   `notify.call_timeout` ((2).5); a permanent failure is reported, marking the binding
    `failing`, never revoking it ((3).1); the inbound endpoint exists only for adapters with
    `inbound`;
    `notifier` machine role per (5).4 and **no interim operator token** (not deployed before
@@ -4547,7 +4622,9 @@ a build entry settles is listed as its open points; this record does not settle 
    `tests/test_notify_dispatcher.py`, against the strict fake API (`tests/fake_kernel_api.py`,
    extended) and the fake channel (one escalation sends once per address on its chosen
    channels; a crash after preparing and before sending sends on restart; a crash after an
-   ambiguous send resends once with the same notification id; two dispatchers prepare one
+   ambiguous send resends once with the same notification id and the fake vendor then
+   holds two content-free messages and no item content; a `fill` is sent only by `edit` on
+   a ref the fake API recorded; two dispatchers prepare one
    group and never hold the same delivery at once; a second escalation of the item sends
    again; leaving the state expires the group and its `edit` rows call `edit` with the
    stored ref, and no edit is asked of an adapter without `edit`; a permanent delivery
@@ -4558,10 +4635,11 @@ a build entry settles is listed as its open points; this record does not settle 
    `ineligible` at claim is never sent; a row held back while its group is in flight is
    sent after the group reopens; an escalation Event read before its transition Event
    prepares the same one group; a Web Push send is given the subscription's keys; a
-   claimed row whose `send_by` has passed (the fake clock moved on) is never sent and is
-   reported for a new claim; a `redact` row is applied by `edit` even after the
+   claimed `fill` row whose `send_by` has passed (the fake clock moved on) is never sent
+   and is reported for a new claim; a `redact` due after an in-flight fill is applied
+   after it, so the fake vendor ends showing the closed notice; a `redact` row is applied by `edit` even after the
    recipient's binding was removed). The dispatcher never begins a vendor call for a
-   claimed row at or after its `send_by` ((2).5). Open
+   claimed `fill` row at or after its `send_by` ((2).5). Open
    points: backoff values, lease
    length and attempt limit, SSE reconnect, the reconcile interval, the `notifier` role's exact operation list in
    `spec/PERMISSIONS.md`.
@@ -4595,12 +4673,20 @@ a build entry settles is listed as its open points; this record does not settle 
    its outcome, a lapsed lease closed `lease_lapsed`, rather than a table of this record's
    own ((5).2, (5).6),
    `claimDeliveries` extended from entry 2's `bind` rows to item `send` and `edit` rows
-   (**rechecking eligibility at every claim**: membership, item scope,
+   (**rechecking eligibility at every claim**, an item `send` or `fill` claim **under `FOR
+   SHARE` locks on the binding, membership and recorded channel setting** ((2).5):
+   membership, item scope,
    live binding, current preference, channel enabled, group not used and stay not ended,
-   notification unexpired, answers and modes recomputed; **each item `send` claim
-   carrying `send_by`** (claim time plus `notify.send_window`, default 30 s, a new
-   setting) **and the item's title, reason and question only for a channel with
-   `inbound`**, email and Web Push claims carrying none ((2).5); a `redact` row handed out
+   notification unexpired, answers and modes recomputed; **an item `send` claim carrying
+   no item content on any channel**, and recording its `sent` outcome on a channel with
+   `inbound` and `edit` whose `one_tap` is true writing a **`fill` `edit` row**, the only
+   claim that carries the item's title, reason and question, claimed only with the
+   channel's current `one_tap` true and no `redact`, `strip` or closing edit of its
+   delivery, and **carrying `send_by`** (claim time plus `notify.send_window`, default 30
+   s, a new setting; `notify.call_timeout`, default 15 s, and `notify.vendor_settle`,
+   default 60 s, also new) ((2).5); a closing, `redact` or `strip` edit of a delivery whose
+   fill is claimed and unreported written twice, the second due at the fill's `send_by`
+   plus `vendor_settle`; a `redact` or `strip` row handed out
    whatever the recipient's membership and binding; **a row of a group in flight
    neither handed out nor closed**, kept `pending` until the group reopens or ends; a `bind` row only while
    `pending` with its starter a member; an `edit` row only for a member who may still see
@@ -4633,7 +4719,8 @@ a build entry settles is listed as its open points; this record does not settle 
    transaction, cancelled in their own transactions by a binding or identity revoked,
    removed or `failing`, a member removed or a role or scope narrowed (entry 2's
    operations), and the API's recording of a channel removed or turned `one_tap = false`
-   (at start and reload), all decided in commit order; and expired, decided not in commit
+   (at start and reload; that transaction also closes the channel's `pending` fills and
+   writes a `strip` edit for each open group's filled message, (2).5), all decided in commit order; and expired, decided not in commit
    order but by a clock reading, when the consume statement's `clock_timestamp()`, in a
    one-statement transaction, is at or after `expires − notify.consume_margin` (default
    60 s, a new setting), the same effective deadline used by the submission check and the
@@ -4761,15 +4848,21 @@ a build entry settles is listed as its open points; this record does not settle 
    ((1).2, (2).4); a `confirm` only proves the address, the principal accepts in a session
    ((1).3); a press is answered with the API's fixed reply text only, never the outcome or
    the answerer ((4).4); a `redact` update is applied by the same `chat.update` ((2).5);
-   the strict fake
+   **`send` posts only the content-free message (fixed text, console-link buttons) and the
+   item's content and one-tap buttons arrive by `edit(ref, notification)` (`chat.update`,
+   the `fill`), so no `chat.postMessage` carries item content and the push notification
+   shows only the fixed text** ((2).5); a `strip` is the same `chat.update` back to the
+   content-free rendering; the strict fake
    under `tests/contracts/slack/` held to Slack's published Web API description. Remove any
    spec text that posts actionable buttons to a shared channel. Acceptance test:
    `tests/test_notify_slack.py` (signed press accepted; stale or bad signature refused; a
    press by a user other than the addressee refused by the API; `edit` sends a contract-valid
-   `chat.update` with no buttons for the stored ref; Slack's retry of one interaction
+   `chat.update` with no buttons for the stored ref; `send` posts no title, reason or
+   question and a `fill` posts them by `chat.update` on the stored ref; Slack's retry of one interaction
    yields the same `interaction`, a second click a new one). The adapter supplies the
    `Answer`'s `interaction` from Slack's identifier of the press ((1).1, (4).4). Open
-   points: Slack app manifest and scopes, Enterprise Grid team ids, rate limits, which
+   points: Slack app manifest and scopes, Enterprise Grid team ids, rate limits, confirming
+   against Slack's documentation that `chat.update` raises no new mobile notification, which
    payload field is the `interaction` (and how retries are recognised, such as
    `X-Slack-Retry-Num`).
 7. **`sy-notify-telegram`**: *Telegram channel adapter.* **Spec amendments:** address = numeric
@@ -4782,20 +4875,25 @@ a build entry settles is listed as its open points; this record does not settle 
    `editMessageText` against the vendored contract and shows the message as edited;
    `answerCallbackQuery` carries the API's fixed reply text only, never the outcome or
    the answerer ((4).4), and a `redact` update is applied by the same `editMessageText`
-   ((2).5); the deep-link `/start` only proves the vendor-reported id, which the
+   ((2).5); **`sendMessage` carries only the content-free message, and the item's content
+   and inline keyboard arrive by `editMessageText` on the stored message (the `fill`), so
+   the device notification shows only the fixed text; a `strip` is the same call back to
+   the content-free rendering** ((2).5); the deep-link `/start` only proves the vendor-reported id, which the
    principal accepts in a session ((1).3); the strict fake under
    `tests/contracts/telegram/`. Remove any spec text that keys on `@username` or uses
    long-polling `getUpdates` in production. Acceptance test: `tests/test_notify_telegram.py`
    (press with the secret accepted, without refused; deep-link binding proven, and live only
    after acceptance; 64-byte limit; `edit` sends a contract-valid `editMessageText` for the
-   stored message, after which the fake shows the update's text and no button; a
-   redelivered update yields the same `interaction`, a second press a new one). The
+   stored message, after which the fake shows the update's text and no button;
+   `sendMessage` carries no title, reason or question and a `fill` carries them by
+   `editMessageText`; a redelivered update yields the same `interaction`, a second press a new one). The
    adapter supplies the `Answer`'s `interaction` from Telegram's identifier of the press
    ((1).1, (4).4). Open points: whether the keyboard is removed by omitting `reply_markup`
    or by an empty `inline_keyboard`, text formatting (`parse_mode`) and the 4096-character
    limit, the `callback_data` encoding, group-chat refusal wording,
    bot blocked detection, whether `callback_query.id` or `update_id` is the
-   `interaction`.
+   `interaction`, confirming that an edited message raises no new notification on
+   Telegram's clients.
 8. **`sy-notify-webpush`**: *Web Push channel adapter.* **Spec amendments:** address = the
    subscription endpoint, its `p256dh` and `auth` stored on the binding as the address's
    delivery `material` and passed to `send` in the claimed row's `Address` ((1).1, (5).2),
