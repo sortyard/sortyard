@@ -119,14 +119,21 @@ work is tracked by. The rule, recorded in [SY-DEC-039](DECISIONS.md#sy-dec-039):
 
 - **Backlog entry** (`sortyard.backlog_entry`, SY-DEC-021) — work not yet admitted. Ranked
   per project; created, edited, ranked and dropped by the backlog writes, and nothing else
-  writes it.
+  writes it. It leaves the ranked backlog in one of two ways: `dropBacklogEntry` (dropped
+  with a reason; no item is created and the entry is never admitted later) or
+  `admitBacklogEntry` (admitted; the work goes on as an item).
 - **Item** (`sortyard.item`, `item_spec`, `item_run`, `item_link`) — admitted work. An item
   exists only by admission: `admitBacklogEntry` writes it under the entry's id (or reuses an
-  item already admitted there with the same content), and `admitItem` writes one with no
-  entry. Creating the item and admitting the entry are separate: `admitItem` under an open
-  entry's id leaves the entry `open` until `admitBacklogEntry` marks it `admitted`. Its
-  workflow-owned state is written only by the item workflow's transitions; from outside it is
-  changed only by a request (`requestItemChange`). Its order is its `blocked_by` links, never
+  item already admitted there with the same content, a merged one included; an item there
+  that ended without merging is refused), and `admitItem` writes one with no entry. A retried
+  `admitBacklogEntry` on an entry already admitted answers the item it recorded. Creating the
+  item and admitting the entry are separate: `admitItem` under an open entry's id leaves the
+  entry `open` until `admitBacklogEntry` marks it `admitted`. Its spec (`item_spec`) is
+  written once, by admission, and never changed. Its state and its runs' opening and closing
+  are written only by the item workflow's transitions; from outside they are changed only by
+  a request (`requestItemChange`). Between transitions, an open run's detail is updated by
+  its stay's adapter (the merge adapter's refusal count, `sortyard.count_in_stay`) — that
+  moves no run and no state. Its order is its `blocked_by` links, never
   a rank; admission writes them, and an admission with `replaces` moves the links that
   waited on the replaced item onto the new one.
 - **Task** — not a stored object. Inside an item's run, the task is the item's spec (outcome
@@ -134,8 +141,10 @@ work is tracked by. The rule, recorded in [SY-DEC-039](DECISIONS.md#sy-dec-039):
   claim or write of its own.
 
 The Task object, Chain/Run, StageRun and DecisionLog described in §3.3 belong to the retired
-conductor model; SY-DEC-039 lists the API operations the rule retires. No operation is
-renamed.
+conductor model; SY-DEC-039 lists the API operations the rule retires (the Task, DecisionLog
+and StageRun operations, `instructIntegrator`, the `build-worker` role, and the design-only
+Pickup Preview, whose place is taken by `getProjectQueue`), and how saved console views bound
+to a retired read are handled. No operation is renamed.
 
 ### 3.3a Sequencing — the order work actually runs in (replaces “temporal buckets”)
 
