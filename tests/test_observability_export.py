@@ -900,10 +900,9 @@ def test_a_job_its_cleanup_lists_as_failed_is_counted_with_its_reason_though_no_
 
 def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> None:
     """Telemetry adds no read to a cleanup's deletes (a stalled one would hold the revocation)
-    and no thread; each Job's Secret goes first and a running Job right after it, before the
-    next Job's Secret (a Secret delete that stalls holds no other Job's cancellation); the
-    ended Job goes last, once its outcome is owed; each Secret is deleted again after its Job,
-    and the failed one is counted all the same."""
+    and leaves no thread behind; each Job's Secret goes first and a running Job right after it;
+    the ended Job goes last, once its outcome is owed; each Secret is deleted again after its
+    Job, and the failed one is counted all the same."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     calls: list[tuple[str, str]] = []
@@ -935,21 +934,66 @@ def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> 
     before = threading.active_count()
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     one, two, three = names
-    assert calls == [
-        ("secret", one),
-        ("secret", two),
-        ("job", two),
-        ("secret", two),
-        ("secret", three),
-        ("job", three),
-        ("secret", three),
-        ("job", one),
-        ("secret", one),
-    ]
+    for running in (two, three):  # each running Job's own deletes in order
+        assert [c for c in calls if c[1] == running] == [
+            ("secret", running),
+            ("job", running),
+            ("secret", running),
+        ]
+    assert [c for c in calls if c[1] == one] == [("secret", one), ("job", one), ("secret", one)]
+    # The ended Job (which runs nothing) goes last, once every running Job's delete is tried.
+    assert calls.index(("job", one)) > max(i for i, c in enumerate(calls) if c[1] != one)
     assert not jobs.jobs and not jobs.secrets
     assert threading.active_count() <= before + 1  # the labeller at most
     assert telemetry.settled(5)
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+@pytest.mark.parametrize("stalled_call", ["job", "secret"])
+def test_a_stalled_delete_of_one_job_holds_no_other_jobs_secret_or_cancellation(
+    stalled_call: str,
+) -> None:
+    """Each Job's deletes run apart from every other Job's: while one Job's delete (its
+    ConfigMap's, say) stalls, the next Job's Secret is revoked and that Job deleted; while one
+    Secret's delete stalls, the next running Job is cancelled all the same."""
+    label = item_label("ws-a", "ITEM-9")
+    one, two = (f"sy-{label}-{n}" for n in (1, 2))
+    release, reached = threading.Event(), threading.Event()
+
+    class Stalling(FakeJobs):
+        def delete_job(self, name: str) -> None:
+            if name == one and stalled_call == "job":
+                reached.set()
+                assert release.wait(5)
+            super().delete_job(name)
+
+        def delete_secret(self, name: str) -> None:
+            if name == one and stalled_call == "secret" and not reached.is_set():
+                reached.set()
+                assert release.wait(5)
+            super().delete_secret(name)
+
+    jobs = Stalling()
+    for name in (one, two):
+        jobs.jobs[name] = JobStatus(RUNNING)
+        jobs.secrets.add(name)
+    cleanup = threading.Thread(
+        target=KernelTelemetry().jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 4),
+    )
+    cleanup.start()
+    try:
+        assert reached.wait(5)
+        deadline = time.monotonic() + 5
+        while (two in jobs.secrets or two in jobs.jobs) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert two not in jobs.secrets, stalled_call  # revoked while the other stalls
+        assert two not in jobs.jobs, stalled_call  # and cancelled
+    finally:
+        release.set()
+        cleanup.join(5)
+    assert not cleanup.is_alive()
+    assert not jobs.jobs and not jobs.secrets
 
 
 def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:

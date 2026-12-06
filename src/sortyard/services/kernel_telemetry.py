@@ -30,8 +30,9 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       cleanup counts each Job its listing shows ended from that listing's own conditions
       (no further read), so one that ended unobserved (its stay timed out first) is counted
       too; telemetry never reads or deletes anything of a cleanup's own: its deletes (each
-      per-job Secret first, then its Job) are the jobs port's, and once every Secret and
-      every running Job is deleted, the ended Jobs' outcomes are written owed
+      per-job Secret first, then its Job, each Job's on a thread of its own so none waits on
+      another's) are the jobs port's, and once every Secret and every running Job's delete
+      is tried, the ended Jobs' outcomes are written owed
       (`sortyard.job_counted`, waited for `OWE_SECONDS` at most) before those Jobs' deletes,
       so a kernel that stops before counting one leaves it to the next kernel's sweep;
       and every Job launched, or read running by a look, and not yet seen to end is read again
@@ -1326,6 +1327,23 @@ class _Owing:
         follow(written)
 
 
+def _each_at_once(calls: list[Callable[[], None]]) -> None:
+    """Run every call, each on a thread of its own (one alone runs here), and return once all
+    have returned: none waits on another's start or end. The calls catch their own errors."""
+    if len(calls) <= 1:
+        for call in calls:
+            call()
+        return
+    threads = [
+        threading.Thread(target=contextvars.copy_context().run, args=(call,), daemon=True)
+        for call in calls
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+
 class _CountedJobs:
     """The jobs port, counting each Job created and each Job seen to end."""
 
@@ -1420,14 +1438,16 @@ class _CountedJobs:
         shows ended (its stay timed out before any look saw it) is counted from the listing's
         own conditions, outcome and reason.
 
-        Each Job is taken in turn: its Secret deleted and, when it runs, the Job deleted at
-        once after it, so a Secret delete that stalls holds no other Job's cancellation behind
-        a queue of Secret deletes. Only then are the ended Jobs' outcomes written owed to the
-        ledger (`owe_ended`, waited for a bounded time), and only then are those Jobs, which
-        run nothing, deleted: a kernel that stops before counting them leaves them to the next
-        sweep, never lost with the deleted Jobs. No ledger write ever holds a running Job's
-        delete. Their labels are read only after the calling step returns, as for every Job
-        seen to end.
+        Each Job is taken on a thread of its own, all at once: its Secret deleted and, when
+        it runs, the Job deleted right after it. So no Job's delete waits on another's: a
+        Secret delete that stalls holds no other Job's cancellation, and a Job delete (or its
+        ConfigMap's) that stalls holds no other Job's Secret revocation. Once all have been
+        tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited
+        for a bounded time), and only then are those Jobs, which run nothing, deleted (again
+        each on its own thread): a kernel that stops before counting them leaves them to the
+        next sweep, never lost with the deleted Jobs. No ledger write ever holds a running
+        Job's delete. Their labels are read only after the calling step returns, as for every
+        Job seen to end.
 
         A launch retry can put back a Job's Secret between that Secret's delete and the Job's
         (while the outcomes are written, say): so once each Job's delete has been tried, its
@@ -1441,13 +1461,15 @@ class _CountedJobs:
         before the retry lists it again."""
         listed = self._inner.earlier_listed(item, dispatch)
         failed: list[Exception] = []
+        lock = threading.Lock()
 
         def attempt(call: Callable[[str], None], name: str) -> bool:
             try:
                 call(name)
                 return True
             except Exception as error:
-                failed.append(error)
+                with lock:
+                    failed.append(error)
                 return False
 
         def delete_revoked(name: str) -> None:
@@ -1456,21 +1478,23 @@ class _CountedJobs:
             attempt(self._inner.delete_secret, name)
 
         revoked: set[str] = set()
-        ended: list[tuple[str, JobStatus]] = []
-        for name, status in listed:
+
+        def first(name: str, status: JobStatus | None) -> None:
             if attempt(self._inner.delete_secret, name):
-                revoked.add(name)
-            if status is not None:
-                ended.append((name, status))
-            elif name in revoked:
-                delete_revoked(name)
+                with lock:
+                    revoked.add(name)
+                if status is None:
+                    delete_revoked(name)
+
+        _each_at_once([functools.partial(first, name, status) for name, status in listed])
+        ended = [(name, status) for name, status in listed if status is not None]
         try:
             self._telemetry.owe_ended(ended)
         except Exception:  # telemetry never fails the cleanup it watches
             log.exception("telemetry of the Jobs of %s", item)
-        for name, _ in ended:
-            if name in revoked:
-                delete_revoked(name)
+        _each_at_once(
+            [functools.partial(delete_revoked, name) for name, _ in ended if name in revoked]
+        )
         if failed:
             raise failed[0]
 
