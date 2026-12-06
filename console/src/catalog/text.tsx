@@ -47,6 +47,7 @@ const SEGMENT = /^[A-Za-z0-9._~-]+$/;
 export function routeHref(
   template: unknown,
   params: readonly { name: unknown; value: unknown }[],
+  // A row template (Table, Board) takes any nonempty value, percent-encoded as one segment.
   rowTemplate = false,
 ): string | null {
   const t = literal(template);
@@ -55,6 +56,9 @@ export function routeHref(
   const byName = new Map<string, string>();
   for (const p of params) {
     if (typeof p?.name !== "string" || !used.has(p.name) || byName.has(p.name)) return null;
+    // A Link param value is a string as resolved: a bound number or boolean is not stringified into
+    // a link, as a literal one is not (the schema types a param value Text). A row field may be any scalar.
+    if (!rowTemplate && typeof p.value !== "string") return null;
     byName.set(p.name, literal(p.value));
   }
   let path = t;
