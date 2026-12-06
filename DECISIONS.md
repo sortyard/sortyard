@@ -3611,14 +3611,25 @@ build lead places them in MILESTONES.md when applying them.
        the only push-visible text is the fixed content-free one; the strict fake channel
        refuses a `send` carrying item content ((6).3), and each adapter's build entry
        confirms the vendor's no-notification-on-edit behaviour (Build entries 6 and 7).
-     - **A hard deadline on the vendor call.** Every `fill` claim carries `send_by`, the
-       claim's time plus `notify.send_window` (default 30 seconds, shorter than the lease):
-       the dispatcher does not begin the vendor call at or after `send_by` by its own
-       clock, aborts any vendor call not answered within `notify.call_timeout` (default 15
-       seconds), and reports the attempt abandoned (`retryable`), so the row is claimed again
-       and rechecked. The content of a `fill` claim therefore reaches the vendor, if at all,
-       before `send_by` plus `call_timeout`, which `notify.vendor_settle` (default 60
-       seconds, required greater than `call_timeout`) bounds.
+     - **A hard deadline on the vendor call, on one clock.** Every `fill` claim carries
+       `send_by`, the claim transaction's database clock reading plus `notify.send_window`
+       (default 30 seconds, shorter than the lease). The database clock is the only wall
+       clock in the bound: `send_by`, `fill_settles_at` and every edit's due time below are
+       all its readings, and the dispatcher never compares a timestamp from the API with its
+       own wall clock (whose offset from the database's nothing bounds). Instead the claim
+       also returns `send_window` as a duration, and the dispatcher measures it on its
+       **monotonic clock from the moment it issued the claim request**, which precedes the
+       claim transaction's clock reading in real time: it does not begin the vendor call once
+       `send_window` has elapsed since that moment, aborts any vendor call not answered
+       within `notify.call_timeout` (default 15 seconds, also monotonic, from the call's
+       start), and reports the attempt abandoned (`retryable`), so the row is claimed again
+       and rechecked. A dispatcher whose wall clock is slow, fast or stepped therefore still
+       stops no later in real time than `send_by` plus `call_timeout`, as the API computes
+       them; a slow request or response only shortens its window. The content of a `fill`
+       claim reaches the vendor, if at all, before `send_by` plus `call_timeout`, which
+       `notify.vendor_settle` (default 60 seconds, required to exceed `call_timeout` by at
+       least `notify.settle_margin`, default 30 seconds, the allowance for a monotonic
+       clock's rate error over the window and for the vendor's own queueing) bounds.
      - **Claims and access changes serialize on the same guard rows as taps.** The claim of
        an item `send` or `fill` row locks the binding, the recipient's membership (role and
        project scope) and the API's recorded channel setting `SELECT … FOR SHARE` and runs
@@ -3677,8 +3688,8 @@ build lead places them in MILESTONES.md when applying them.
        `send`, `fill` or `bind` row for it, and passes any press its inbound endpoint
        verifies to the API, which answers `console_only` ((4).6). The API records the
        channel `draining` when it reads it there (the recording that runs the removal sweep:
-       its `pending` fills closed, a `strip` for every filled message of an open group,
-       ordered as above), and `drained` once no `redact` or `strip` row of it is open. A
+       its `pending` fills closed, a `strip` for every delivery of an open group whose
+       `DeliveryRef` is recorded, filled or not, ordered as above), and `drained` once no `redact` or `strip` row of it is open. A
        channel the API records `draining` with open rows that is named in neither list
        stops the dispatcher at start, naming the channel and the count, as an unknown
        adapter name does (Build entry 1); the only way past it is `notify.abandon_drain`
@@ -3689,8 +3700,19 @@ build lead places them in MILESTONES.md when applying them.
      - **Turning a channel's `one_tap` off strips its content too** ((4).6): the
        transaction that records it closes the channel's `pending` `fill` rows and writes a
        `strip` `edit` row (the content-free rendering above, the question still open,
-       answered in the console) for every delivery of an open group with a claimed or
-       applied fill, ordered as above and kept to the same deadline.
+       answered in the console) for every delivery of an open group whose `DeliveryRef` is
+       recorded, ordered as above and kept to the same deadline. **The selection is the
+       redaction's, not "filled":** a delivery is stripped whether its fill was applied,
+       is claimed, was reported `retryable` after an abandoned call (its row back to
+       `pending` and closed by this very transaction), lapsed, or was never claimed, because
+       any fill attempt begun may still land until `fill_settles_at`, and the row's status
+       cannot say whether one did; a strip of a message that was never filled rewrites the
+       same content-free text and is harmless. A claimed, unreported `send` row of the
+       channel is marked `strip_on_report`, so recording its `sent` outcome writes no
+       `fill` (its content-free message needs no strip). The drain sweep of a channel
+       taken out of service selects the same way. *Rejected:* stripping only deliveries
+       with a claimed or applied fill (a fill reported `retryable` after a timed-out call is
+       neither, yet its vendor call may still be applied after the setting changes).
      **The residual, recorded:** on Slack and Telegram, a member who loses access may read a
      message filled before the change (or filled by a call begun before it) until its
      `redact` edit is applied, which is one claim cycle for a reported fill and at most the
@@ -3707,7 +3729,11 @@ build lead places them in MILESTONES.md when applying them.
      messages on Slack and Telegram for good (a one-tap answer to a question the presser
      cannot read is a blind answer); a dispatcher-side access re-check before the vendor
      call (narrows the window without closing it, and the dispatcher is not the authority
-     on access; `send_by` is a bound on time, not an access decision); one redact row
+     on access; `send_by` is a bound on time, not an access decision); `send_by` compared
+     with the dispatcher's wall clock (a dispatcher clock behind the database's would
+     begin a vendor call after the API's `send_by` and land a fill after the second
+     redaction; NTP alone bounds the offset only by operations' discipline, and a stepped
+     clock breaks it at once); one redact row
      claimed at once with no second pass (an in-flight fill landing after it would restore
      the content); a second pass only for a fill claimed and unreported (an attempt
      reported `retryable` after an abandoned call, then closed by the sweep, may still land
@@ -4102,7 +4128,8 @@ build lead places them in MILESTONES.md when applying them.
      as an email's, no `fill` row is written or claimed for it (the claim of (5).2 locks
      and re-reads the recorded setting), and recording the setting closes its
      `pending` fills and writes a `strip` edit, ordered after any fill in flight, for every
-     open group's message that was already filled ((2).5). The setting is
+     open group's message whose `DeliveryRef` is recorded, whether or not a fill is known
+     to have landed ((2).5). The setting is
      configuration the API reads (not a secret: the API still holds no channel secret and
      imports no adapter), and it is **enforced at the answer, on existing notifications
      too**: `submitNotificationAnswer` refuses a tap from a channel whose current `one_tap`
@@ -4439,7 +4466,7 @@ build lead places them in MILESTONES.md when applying them.
   - *(4) `one_tap = false` applied only when buttons are rendered:* a notification prepared
     or sent before the change would still act, and its item content would stay in the
     channel; the API checks the current setting at the answer, writes no `fill` for the
-    channel and strips the content of messages already filled ((2).5).
+    channel and strips every recorded message of an open group, filled or not ((2).5).
   - *(4) Checking a tap's authorization only at submission:* the request can wait in the
     outbox and the workflow after the check, so a revoked binding, a removed member, a
     disabled channel or an expired notification would still act; the authorization record
@@ -4690,8 +4717,10 @@ a build entry settles is listed as its open points; this record does not settle 
    rows ((1).3, (2).4), an `edit` row calling the adapter's `edit(ref, update)` only on an
    adapter with `capabilities.edit`, a `fill` row calling `edit(ref, notification)` with
    the full `Notification` and every other `edit` row with its `NotificationUpdate`; a
-   `fill` vendor call never begun at or after its `send_by` and aborted after
-   `notify.call_timeout` ((2).5); a permanent failure is reported, marking the binding
+   `fill` vendor call never begun once the claim's `send_window` has elapsed on the
+   dispatcher's monotonic clock from the moment it issued the claim request, and aborted
+   after `notify.call_timeout` on the same clock, never by comparing the API's `send_by`
+   with the dispatcher's wall clock ((2).5); a permanent failure is reported, marking the binding
    `failing`, never revoking it ((3).1); the inbound endpoint exists only for adapters with
    `inbound`;
    `notifier` machine role per (5).4 and **no interim operator token** (not deployed before
@@ -4718,8 +4747,10 @@ a build entry settles is listed as its open points; this record does not settle 
    `ineligible` at claim is never sent; a row held back while its group is in flight is
    sent after the group reopens; an escalation Event read before its transition Event
    prepares the same one group; a Web Push send is given the subscription's keys; a
-   claimed `fill` row whose `send_by` has passed (the fake clock moved on) is never sent
-   and is reported for a new claim; a `redact` due after an in-flight fill is applied
+   claimed `fill` row whose `send_window` has elapsed on the dispatcher's monotonic clock
+   since it issued the claim (the fake monotonic clock moved on) is never sent and is
+   reported for a new claim, and with the dispatcher's wall clock set an hour behind or
+   ahead of the fake API's the same claim is still never sent after its window; a `redact` due after an in-flight fill is applied
    after it, so the fake vendor ends showing the closed notice; a `redact` row is applied by `edit` even after the
    recipient's binding was removed; a `redact` row is applied after the notification's
    `expires` and after the attempt bound a `send` row would have; a channel moved to
@@ -4731,7 +4762,8 @@ a build entry settles is listed as its open points; this record does not settle 
    applied, `gone`, or `notify.redact_deadline` (default 7 days, new) after their due
    time, then closed `redact_failed` and raised to operators; the dispatcher loads
    `notify.draining_channels` for them ((2).5). The dispatcher never begins a vendor call for a
-   claimed `fill` row at or after its `send_by` ((2).5). Open
+   claimed `fill` row after its `send_window`, measured on its monotonic clock from its
+   claim request ((2).5). Open
    points: backoff values, lease
    length and attempt limit, SSE reconnect, the reconcile interval, the `notifier` role's exact operation list in
    `spec/PERMISSIONS.md`, how a `redact_failed` alert reaches owners and admins, the
@@ -4775,9 +4807,12 @@ a build entry settles is listed as its open points; this record does not settle 
    `inbound` and `edit` whose `one_tap` is true writing a **`fill` `edit` row**, the only
    claim that carries the item's title, reason and question, claimed only with the
    channel's current `one_tap` true and no `redact`, `strip` or closing edit of its
-   delivery, and **carrying `send_by`** (claim time plus `notify.send_window`, default 30
-   s, a new setting; `notify.call_timeout`, default 15 s, and `notify.vendor_settle`,
-   default 60 s, also new) ((2).5); **each delivery's `fill_settles_at`**, raised by every
+   delivery, and **carrying `send_by`** (the claim transaction's database clock reading
+   plus `notify.send_window`, default 30 s, a new setting) and `send_window` as a
+   duration (`notify.call_timeout`, default 15 s, `notify.vendor_settle`, default 60 s, and
+   `notify.settle_margin`, default 30 s, also new, `vendor_settle` refused at start unless
+   it is at least `call_timeout` plus `settle_margin`); `send_by`, `fill_settles_at` and
+   every edit's due time read from the database clock only ((2).5); **each delivery's `fill_settles_at`**, raised by every
    `fill` claim to at least its `send_by` plus `vendor_settle` and lowered by no outcome,
    and a closing, `redact` or `strip` edit written while it is in the future written
    twice, the second due at `fill_settles_at`, both under a lock on the delivery row; a
@@ -4822,8 +4857,10 @@ a build entry settles is listed as its open points; this record does not settle 
    transaction, cancelled in their own transactions by a binding or identity revoked,
    removed or `failing`, a member removed or a role or scope narrowed (entry 2's
    operations), and the API's recording of a channel removed or turned `one_tap = false`
-   (at start and reload; that transaction also closes the channel's `pending` fills and
-   writes a `strip` edit for each open group's filled message, (2).5), all decided in commit order; and expired, decided not in commit
+   (at start and reload; that transaction also closes the channel's `pending` fills,
+   marks its claimed unreported `send` rows `strip_on_report`, and writes a `strip` edit
+   for every delivery of an open group whose `DeliveryRef` is recorded, filled or not,
+   (2).5), all decided in commit order; and expired, decided not in commit
    order but by a clock reading, when the consume statement's `clock_timestamp()`, in a
    one-statement transaction, is at or after `expires − notify.consume_margin` (default
    60 s, a new setting), the same effective deadline used by the submission check and the
@@ -4900,7 +4937,11 @@ a build entry settles is listed as its open points; this record does not settle 
    item, and that link opened by another principal's session, or by the principal after
    losing the item's project, shows not-found; a fill attempt reported `retryable`
    before a revocation leaves `fill_settles_at` unchanged and the revocation writes the
-   second `redact` due then; a `redact` row due after `expires` is still claimed and
+   second `redact` due then; a fill attempt reported `retryable` (its row back to
+   `pending`) when the channel's `one_tap` is turned off gets its `fill` row closed and a
+   `strip` pair for its delivery, the second due at its `fill_settles_at`; `send_by`,
+   `fill_settles_at` and the edits' due times follow the database clock with the API
+   host's clock set an hour off; a `redact` row due after `expires` is still claimed and
    applied; a delivery queued before
    the recipient's removal, or retried after it, closed `ineligible` and never sent; an
    open stay whose entering Event became visible below a prepared `seq` returned by
