@@ -25,7 +25,7 @@ from typing import Any
 
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
-from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
+from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, is_personal, keys_of, secret_name
 from sortyard.secrets.store import RetiredCredential
 
 
@@ -40,6 +40,9 @@ class StoreCredentialPool:
         order: list[tuple[str, str]] = []
         for kind in dict.fromkeys(kinds):  # the kinds' order, then `default`, then by name
             found = {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
+            # A personal credential is used only on its owner's behalf (SY-DEC-028 (3).6): a
+            # Job this pool launches is bound to no principal, so it never runs on one.
+            found = {n: e for n, e in found.items() if not is_personal(n)}
             if kind in RETIRED:  # one with only the earlier format's file must sign in again
                 found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):
