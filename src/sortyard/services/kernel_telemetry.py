@@ -30,10 +30,12 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       (no further read), so one that ended unobserved (its stay timed out first) is counted
       too; telemetry never reads or deletes anything of a cleanup's own: its deletes (each
       per-job Secret first, then its Job) are the jobs port's, in its order;
-      and every Job launched and not yet seen to end is read again at most every
-      `SWEEP_SECONDS`, on a thread of its own started after an owner call or a look (which
-      never waits on it), so one the cluster removes itself (`ttlSecondsAfterFinished`) before
-      any delete is counted before it goes.
+      and every Job launched, or read running by a look, and not yet seen to end is read again
+      every `SWEEP_SECONDS`, on a thread of its own that runs whether or not any owner call or
+      look comes (none waits on it), so one the cluster removes itself
+      (`ttlSecondsAfterFinished`) before any delete is counted before it goes: one whose stay
+      timed out while its item then waits where nothing calls, and one a kernel launched
+      before it restarted (the restarted kernel's first look at it reads it running).
 
 An owner call's or a look's counts (its own, its dispatches, the Jobs it saw end) are labelled
 on a thread of their own after it returns: the call never waits on a label's database read.
@@ -157,6 +159,7 @@ class KernelTelemetry:
         self._clock, self._swept_at = clock, clock()
         self._sweeping = threading.Lock()
         self._sweeper: threading.Thread | None = None
+        self._ticker: threading.Thread | None = None
         # Counts waiting for their labels (database reads), labelled on a thread of their own.
         self._backlog: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_BACKLOG)
         self._labeller: threading.Thread | None = None
@@ -375,6 +378,20 @@ class KernelTelemetry:
             self._sweeper = threading.Thread(target=self.sweep, name="job-sweep", daemon=True)
             self._sweeper.start()
 
+    def _tick_beside(self) -> None:
+        """Start, once, the thread that sweeps every SWEEP_SECONDS on its own: a Job whose stay
+        timed out is read again though no owner call or look ever comes after it."""
+        with self._lock:
+            if self._ticker is not None and self._ticker.is_alive():
+                return
+            self._ticker = threading.Thread(target=self._tick, name="job-sweep-timer", daemon=True)
+            self._ticker.start()
+
+    def _tick(self) -> None:
+        while True:
+            time.sleep(SWEEP_SECONDS)
+            self.sweep()
+
     def swept(self, timeout: float | None = None) -> None:
         """Wait for the sweep running beside the calls, if any, to end."""
         with self._lock:
@@ -443,12 +460,26 @@ class KernelTelemetry:
         stage = str(stay.get("state"))
         self._claim(self._stages, name, stage)
         self._claim(self._open, name, {k: v for k, v in stay.items() if k != "_ended"})
+        self._tick_beside()
 
         def count() -> None:
             where, _ = self._job_labels(name, stay)
             self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
 
         self._later(count)  # its labels never hold the call that launched it
+
+    def seen_running(self, name: str) -> None:
+        """The Job `name` was read running by the call that is running: kept to be swept, as
+        of that call's stay, unless it is kept or seen to end already. So a Job launched before
+        the kernel restarted is swept too once a look has read it."""
+        stay = _STAY.get()
+        if stay is None:
+            return
+        with self._lock:
+            if name in self._ended or name in self._open:
+                return
+        self._claim(self._open, name, {k: v for k, v in stay.items() if k != "_ended"})
+        self._tick_beside()
 
     def seen_ended(self, name: str, status: JobStatus) -> None:
         """The Job `name` was seen to end by the call that is running: counted once that call
@@ -517,8 +548,14 @@ class _CountedJobs:
         # Its labels are read after the caller's call returns: the worker deletes an ended Job's
         # per-job Secret right after this read, and no label read comes first.
         status = self._inner.status(name)
-        if status is not None and status.phase != RUNNING:
-            self._telemetry.seen_ended(name, status)
+        if status is not None:
+            try:
+                if status.phase == RUNNING:
+                    self._telemetry.seen_running(name)
+                else:
+                    self._telemetry.seen_ended(name, status)
+            except Exception:  # telemetry never fails the call it watches
+                log.exception("telemetry of the Job %s", name)
         return status
 
     def delete_secret(self, name: str) -> None:

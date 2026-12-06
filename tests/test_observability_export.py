@@ -873,6 +873,65 @@ def test_a_job_that_fails_after_its_stay_timed_out_is_counted_before_the_cluster
     now[0] += 61
     look(elsewhere)
     telemetry.swept(5)
+    assert telemetry.settled(5)  # its labels read on the labelling thread
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_job_whose_stay_timed_out_is_swept_though_no_call_or_look_comes_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "SWEEP_SECONDS", 0.05)
+    telemetry, ledger, jobs = KernelTelemetry(), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+    telemetry._owner("worker-launcher", _launching(counted, {"metadata": {"name": name}}), connect)(
+        stay
+    )
+    # Its stay times out and the item waits where nothing calls: no owner call, no look.
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and telemetry.job_outcomes.value(outcome="failed") == 0:
+        time.sleep(0.02)
+        telemetry.settled(1)
+    del jobs.jobs[name]  # then the cluster's ttlSecondsAfterFinished removes it
+    assert (
+        telemetry.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
+        )
+        == 1
+    )
+
+
+def test_a_job_launched_before_the_kernel_restarted_is_swept_once_a_look_read_it_running() -> None:
+    now = [0.0]
+    # A restarted kernel: this process launched nothing.
+    telemetry, ledger, jobs = KernelTelemetry(clock=lambda: now[0]), FakeLedger(), FakeJobs()
+    connect: Any = ledger
+    ledger.stages[3] = "building"
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-3"
+    jobs.jobs[name] = JobStatus(RUNNING)
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 3}
+
+    def look(s: Any) -> None:
+        counted.status(name)  # the observer's look reads it running
+
+    telemetry._owner("look:worker", look, connect)(stay)
+    # Its stay times out; the Job fails and is read again by the sweep only.
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    now[0] += 61
+    telemetry.sweep()
+    del jobs.jobs[name]
+    assert telemetry.settled(5)
     assert (
         telemetry.job_outcomes.value(
             **WHERE, stage="building", outcome="failed", reason="DeadlineExceeded"
