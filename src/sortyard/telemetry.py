@@ -33,6 +33,7 @@ import os
 import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -309,6 +310,7 @@ class Tracer:
         headers: Mapping[str, str] | None = None,
     ) -> None:
         self.service, self.endpoint = service, endpoint
+        self._shown = _shown(endpoint)  # the endpoint as logged: no credential it may carry
         self.headers = dict(headers or {})
         self.outbox: collections.deque[dict[str, Any]] = collections.deque()
         self.unvetted: collections.deque[dict[str, Any]] = collections.deque()
@@ -430,7 +432,7 @@ class Tracer:
                 headers={"Content-Type": "application/json", **self.headers},
             )
         except Exception as error:
-            log.warning("trace export to %s failed: %s", self.endpoint, _kind(error))
+            log.warning("trace export to %s failed: %s", self._shown, _kind(error))
             self.dropped.inc(len(batch), service=self.service, why="export_failed")
             return
         # The whole export (connect, headers, body) within EXPORT_SECONDS: past it, its socket
@@ -439,7 +441,7 @@ class Tracer:
             try:
                 reply = _OPENER.open(request, timeout=10)
             except Exception as error:  # refused or unreachable (OSError, HTTPException, ...)
-                log.warning("trace export to %s failed: %s", self.endpoint, _kind(error))
+                log.warning("trace export to %s failed: %s", self._shown, _kind(error))
                 self.dropped.inc(len(batch), service=self.service, why="export_failed")
                 return
             # Answered 2xx: the collector took the batch, but for the spans its reply's
@@ -452,11 +454,11 @@ class Tracer:
                     body = reply.read(REPLY_BYTES)
                     whole = reply.read(1) == b""
             except Exception as error:
-                log.debug("trace export reply from %s unread: %s", self.endpoint, _kind(error))
+                log.debug("trace export reply from %s unread: %s", self._shown, _kind(error))
             whole = whole and not deadline.expired
         if not whole:
             log.warning(
-                "trace export to %s: reply unread, %d spans unconfirmed", self.endpoint, len(batch)
+                "trace export to %s: reply unread, %d spans unconfirmed", self._shown, len(batch)
             )
             self.dropped.inc(len(batch), service=self.service, why="unconfirmed")
             return
@@ -464,7 +466,7 @@ class Tracer:
         if rejected:
             log.warning(
                 "trace export to %s: %d spans rejected: %s",
-                self.endpoint,
+                self._shown,
                 rejected,
                 _rejection_message(body),
             )
@@ -484,10 +486,22 @@ class Tracer:
 def _partial_success(body: bytes) -> Mapping[str, Any]:
     try:
         reply = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):  # malformed, or nested past the parser's depth
         return {}
     partial = reply.get("partialSuccess") if isinstance(reply, dict) else None
     return partial if isinstance(partial, dict) else {}
+
+
+def _shown(endpoint: str | None) -> str:
+    """An endpoint as logged: its scheme, host, port and path only. Its user info and its
+    query (where a collector's token may be carried) are never written to a log."""
+    try:
+        parts = urllib.parse.urlsplit(endpoint or "")
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return "<unparsable endpoint>"
+    return f"{parts.scheme}://{host}{port}{parts.path}" if parts.scheme else "<endpoint>"
 
 
 def _kind(error: BaseException) -> str:
@@ -501,7 +515,7 @@ def _rejected(body: bytes) -> int:
     encoding may give as a string); 0 when it reports none or cannot be read."""
     try:
         return max(0, int(_partial_success(body).get("rejectedSpans") or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # 1e999 parses as inf: no count
         return 0
 
 

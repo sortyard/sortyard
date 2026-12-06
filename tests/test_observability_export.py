@@ -924,7 +924,17 @@ def test_a_cleanup_is_the_ports_own_each_secret_once_before_its_job_with_no_read
     jobs.jobs[names[0]] = JobStatus(FAILED, reason="DeadlineExceeded")
     before = threading.active_count()
     telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    assert calls == [(kind, name) for name in names for kind in ("secret", "job")]
+    # Each Secret before its Job; the running Jobs deleted at once, the ended one (which runs
+    # nothing) last, once its outcome is owed.
+    one, two, three = names
+    assert calls == [
+        ("secret", one),
+        ("secret", two),
+        ("job", two),
+        ("secret", three),
+        ("job", three),
+        ("job", one),
+    ]
     assert not jobs.jobs and not jobs.secrets
     assert threading.active_count() <= before + 1  # the labeller at most
     assert telemetry.settled(5)
@@ -1313,7 +1323,8 @@ def test_a_stalled_label_read_holds_no_job_of_a_cleanup_undeleted(step: str) -> 
 
     class Stalled(FakeLedger):
         def execute(self, sql: str, params: Any = ()) -> _Row:
-            if not any(k in sql for k in ("transition_counted", "r.sequence - 1", "counted)")):
+            writes = ("transition_counted", "r.sequence - 1", "counted)", "statement_timeout")
+            if not any(k in sql for k in writes):
                 reading.set()  # a label read
                 release.wait(5)
             return super().execute(sql, params)
@@ -1780,3 +1791,105 @@ def test_a_job_a_cleanup_owes_and_counts_is_not_counted_again_by_the_sweep() -> 
     telemetry.recount_jobs(connect)
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
     assert not ledger.jobs_owed
+
+
+class _SlowLedger(FakeLedger):
+    """A ledger whose owed-row write stalls until released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = threading.Event()
+
+    def execute(self, sql: str, params: Any = ()) -> _Row:
+        if "job_counted" in sql and "counted)" in sql:
+            self.release.wait(10)
+        return super().execute(sql, params)
+
+
+def test_a_stalled_owed_write_holds_no_running_job_and_no_secret_and_ends_in_bounded_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cleanup lists one Job ended and one running; the ledger stalls on the owed write.
+    Every Secret and the running Job are deleted before telemetry writes anything, and the
+    ended Job's delete waits `OWE_SECONDS` at most; it is still counted, once."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.2)
+    ledger = _SlowLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    ended, running = f"sy-{label}-2", f"sy-{label}-3"
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[ended] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    jobs.jobs[running] = JobStatus(RUNNING)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    order: list[str] = []
+    real_delete_job = jobs.delete_job
+
+    def delete_job(name: str) -> None:
+        order.append(name)
+        real_delete_job(name)
+
+    jobs.delete_job = delete_job  # type: ignore[method-assign]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    started = time.monotonic()
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert time.monotonic() - started < 5
+    assert order == [running, ended] and not jobs.jobs
+    assert set(jobs.secrets_deleted) == {ended, running}
+    ledger.release.set()
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimitExceeded") == 1
+
+
+def test_an_old_owed_job_is_not_pruned_by_another_jobs_claim() -> None:
+    from sortyard.services.kernel_telemetry import _JOB_CLAIM
+
+    pruned = _JOB_CLAIM.split(" INSERT ")[0]
+    assert "WHERE counted AND counted_at" in pruned
+
+
+def test_open_jobs_past_the_cache_bound_are_all_kept_for_the_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_REMEMBERED", 3)
+    telemetry = KernelTelemetry()
+    telemetry._tick_beside = lambda: None  # type: ignore[method-assign]
+    telemetry._later = lambda work: None  # type: ignore[method-assign]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "_connect": FakeLedger()}
+    token = kernel_telemetry._STAY.set(stay)
+    try:
+        for n in range(5):
+            telemetry.launched(f"sy-{item_label('ws-a', 'ITEM-9')}-{n}")
+        for n in range(5, 8):
+            telemetry.seen_running(f"sy-{item_label('ws-a', 'ITEM-9')}-{n}")
+    finally:
+        kernel_telemetry._STAY.reset(token)
+    assert len(telemetry._open) == 8
+
+
+def test_a_project_no_record_of_the_workspace_has_is_no_kernel_label() -> None:
+    class Unregistered(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> _Row:
+            if "item_spec" in sql:
+                assert "sortyard.project AS p" in sql
+                return _Row((None, "walwarden"))
+            return super().execute(sql, params)
+
+    where = KernelTelemetry().where(Unregistered(), "ws-a", "ITEM-9")  # type: ignore[arg-type]
+    assert (where.project, where.lane) == ("unknown", "walwarden")
+
+
+@pytest.mark.parametrize("rejected", ["1e999", '"x"', "-3", "[1]"])
+def test_a_malformed_rejection_count_is_none(rejected: str) -> None:
+    body = b'{"partialSuccess": {"rejectedSpans": ' + rejected.encode() + b"}}"
+    assert telemetry._rejected(body) == 0
+    assert telemetry._rejected(b"[" * 100_000) == 0
+
+
+def test_an_endpoint_is_logged_without_its_credentials() -> None:
+    shown = telemetry._shown("https://user:pw@collector.example:4318/v1/traces?token=s3cret")
+    assert shown == "https://collector.example:4318/v1/traces"
+    assert "s3cret" not in shown and "pw" not in shown

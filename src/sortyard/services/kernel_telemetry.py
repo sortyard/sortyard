@@ -30,9 +30,10 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       cleanup counts each Job its listing shows ended from that listing's own conditions
       (no further read), so one that ended unobserved (its stay timed out first) is counted
       too; telemetry never reads or deletes anything of a cleanup's own: its deletes (each
-      per-job Secret first, then its Job) are the jobs port's, in its order, and between
-      the two such a Job's outcome is written owed (`sortyard.job_counted`), so a kernel that
-      stops before counting it leaves it to the next kernel's sweep;
+      per-job Secret first, then its Job) are the jobs port's, and once every Secret and
+      every running Job is deleted, the ended Jobs' outcomes are written owed
+      (`sortyard.job_counted`, waited for `OWE_SECONDS` at most) before those Jobs' deletes,
+      so a kernel that stops before counting one leaves it to the next kernel's sweep;
       and every Job launched, or read running by a look, and not yet seen to end is read again
       every `SWEEP_SECONDS`, on a thread of its own that runs whether or not any owner call or
       look comes (none waits on it), so one the cluster removes itself
@@ -83,6 +84,7 @@ UNKNOWN = "unknown"
 SERVICE = "sortyard-kernel"
 _REMEMBERED = 10_000  # dispatches and job ends counted, kept to count each once
 SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are read again
+OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed rows
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed")  # what a call holds of its own, never kept past it
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
@@ -113,11 +115,13 @@ _UNCOUNTED = (
     " ORDER BY r.workspace_id, r.item_id, r.sequence LIMIT %s"
 )
 _UNCOUNTED_READ = 1_000  # transitions recounted from the ledger per sweep, at most
-# A Job seen to end, claimed for counting once across restarts; old claims pruned on the way.
+# A Job seen to end, claimed for counting once across restarts; old claims pruned on the way
+# (counted ones only: a row still owed is pruned by nothing, however old, until it is counted).
 # A Job owed (written by a cleanup before its delete) is claimed by the same statement.
 _JOB_CLAIM = (
     "WITH pruned AS (DELETE FROM sortyard.job_counted"
-    " WHERE counted_at < now() - interval '30 days' AND (workspace_id, job_name) <> (%s, %s))"
+    " WHERE counted AND counted_at < now() - interval '30 days'"
+    " AND (workspace_id, job_name) <> (%s, %s))"
     " INSERT INTO sortyard.job_counted AS c (workspace_id, job_name) VALUES (%s, %s)"
     " ON CONFLICT (workspace_id, job_name) DO UPDATE SET counted = true WHERE NOT c.counted"
     " RETURNING c.job_name"
@@ -189,7 +193,10 @@ class KernelTelemetry:
         self._ended: OrderedDict[str, None] = OrderedDict()
         self._launched: OrderedDict[str, None] = OrderedDict()
         self._stages: OrderedDict[str, str] = OrderedDict()
-        # The Jobs launched and not yet seen to end, with the stay that launched each.
+        # The Jobs launched (or read running) and not yet seen to end, with the stay that
+        # launched each. Never capped as the caches are: an entry leaves only when its Job is
+        # seen to end or gone, so it is bounded by the Jobs the cluster holds, and no launch
+        # evicts another open Job from the sweep before it is counted.
         self._open: OrderedDict[str, Payload] = OrderedDict()
         self._counted_jobs: _CountedJobs | None = None
         self._clock, self._swept_at = clock, clock()
@@ -217,6 +224,13 @@ class KernelTelemetry:
             while len(seen) > _REMEMBERED:
                 seen.popitem(last=False)
             return True
+
+    def _keep_open(self, name: str, stay: Payload) -> None:
+        """Keep the Job `name` to be swept, as of `stay` (what the call holds of its own
+        left out), unless kept already; nothing else kept is evicted for it."""
+        kept = {k: v for k, v in stay.items() if k not in _CALL_ONLY}
+        with self._lock:
+            self._open.setdefault(name, kept)
 
     # Labels.
 
@@ -247,7 +261,11 @@ class KernelTelemetry:
             return known
         key = (tenant, item)
         row = conn.execute(
-            "SELECT i.project_id, s.lane FROM sortyard.item AS i"
+            # The project only as the workspace's project record of it: a string an item
+            # merely stores (a lane with no project allowlist admits any) is no label.
+            "SELECT p.id, s.lane FROM sortyard.item AS i"
+            " LEFT JOIN sortyard.project AS p"
+            "   ON (p.workspace_id, p.id) = (i.workspace_id, i.project_id)"
             " LEFT JOIN sortyard.item_spec AS s"
             "   ON (s.workspace_id, s.item_id) = (i.workspace_id, i.id)"
             " WHERE i.workspace_id = %s AND i.id = %s",
@@ -255,7 +273,7 @@ class KernelTelemetry:
         ).fetchone()
         if row is None:
             return Where(UNKNOWN, UNKNOWN)
-        found = Where(str(row[0]), str(row[1] or UNKNOWN))
+        found = Where(str(row[0] or UNKNOWN), str(row[1] or UNKNOWN))
         with self._lock:
             self._where[key] = found
             self._where.move_to_end(key)
@@ -641,7 +659,7 @@ class KernelTelemetry:
             return
         stage = str(stay.get("state"))
         self._claim(self._stages, name, stage)
-        self._claim(self._open, name, {k: v for k, v in stay.items() if k not in _CALL_ONLY})
+        self._keep_open(name, stay)
         self._tick_beside()
 
         def count(read: bool = True) -> None:
@@ -660,7 +678,7 @@ class KernelTelemetry:
         with self._lock:
             if name in self._ended or name in self._open:
                 return
-        self._claim(self._open, name, {k: v for k, v in stay.items() if k not in _CALL_ONLY})
+        self._keep_open(name, stay)
         self._tick_beside()
 
     def seen_ended(self, name: str, status: JobStatus) -> None:
@@ -686,33 +704,47 @@ class KernelTelemetry:
             except Exception:  # telemetry never fails the call it watches
                 log.exception("telemetry of the Job %s", name)
 
-    def ended_owed(self, name: str, status: JobStatus) -> None:
-        """The Job `name`, listed ended by a cleanup, is deleted next: its outcome is written
-        owed to the ledger first (one write, no label read), so a kernel that stops before
-        counting it leaves it owed to the next sweep, never lost with the Job; then it is
-        counted as every Job seen to end is (its claim takes the owed row). A write that fails
-        holds nothing: the count is still made in this process."""
+    def owe_ended(self, ended: list[tuple[str, JobStatus]]) -> None:
+        """The Jobs `ended`, listed ended by a cleanup, are deleted next: their outcomes are
+        written owed to the ledger first (one transaction, no label read), so a kernel that
+        stops before counting them leaves them owed to the next sweep, never lost with the
+        Jobs; then each is counted as every Job seen to end is (its claim takes the owed row).
+
+        The write runs on a thread of its own and is waited for `OWE_SECONDS` at most: a slow
+        or unreachable database never holds a cleanup's deletes longer (and only ended Jobs'
+        deletes wait at all: a running Job is deleted before it). A write not done in time,
+        or failed, holds nothing: each count is still made in this process."""
         stay = _STAY.get()
-        if stay is not None and "_connect" in stay:
-            try:
-                with stay["_connect"]() as conn:
-                    conn.execute(
-                        _JOB_OWE,
-                        (
-                            str(stay["tenant"]),
-                            name,
-                            str(stay["item"]),
-                            str(stay.get("state") or UNKNOWN),
-                            status.phase,
-                            status.reason or UNKNOWN,
-                        ),
-                    )
-                owed = stay.get("_owed")
-                if isinstance(owed, set):
-                    owed.add(name)
-            except Exception:
-                log.debug("no owed row for the Job %s", name, exc_info=True)
-        self.seen_ended(name, status)
+        if ended and stay is not None and "_connect" in stay:
+            connect, written = stay["_connect"], threading.Event()
+            rows = [
+                (
+                    str(stay["tenant"]),
+                    name,
+                    str(stay["item"]),
+                    str(stay.get("state") or UNKNOWN),
+                    status.phase,
+                    status.reason or UNKNOWN,
+                )
+                for name, status in ended
+            ]
+
+            def write() -> None:
+                try:
+                    with connect() as conn:
+                        conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
+                        for row in rows:
+                            conn.execute(_JOB_OWE, row)
+                    written.set()
+                except Exception:
+                    log.debug("no owed rows for the Jobs of %s", stay["item"], exc_info=True)
+
+            threading.Thread(target=write, name="job-owe", daemon=True).start()
+            owed = stay.get("_owed")
+            if written.wait(OWE_SECONDS) and isinstance(owed, set):
+                owed.update(name for name, _ in ended)
+        for name, status in ended:
+            self.seen_ended(name, status)
 
     def recount_jobs(self, connect: Callable[[], Conn]) -> None:
         """Count the Jobs the ledger holds owed (a cleanup listed them ended and deleted them,
@@ -855,18 +887,27 @@ class _CountedJobs:
         """The jobs port's own cleanup: one listing, then each listed Job deleted, its per-job
         Secret first, as the port does it. Telemetry adds no read and no delete to it: a Job
         the listing shows ended (its stay timed out before any look saw it) is counted from the
-        listing's own conditions, outcome and reason. Between its Secret's delete and its own,
-        that outcome is written owed to the ledger (no label read), so a kernel that stops
-        before counting it leaves it to the next sweep, never lost with the deleted Job; its
-        labels are read only after the calling step returns, as for every Job seen to end."""
-        jobs = self._inner.earlier_listed(item, dispatch)
-        for name, status in jobs:
+        listing's own conditions, outcome and reason.
+
+        Every Secret is deleted, and every running Job with it, before telemetry writes
+        anything: no ledger write ever holds a running Job's delete or any Secret's. Then the
+        ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited for a bounded
+        time), and only then are those Jobs, which run nothing, deleted: a kernel that stops
+        before counting them leaves them to the next sweep, never lost with the deleted Jobs.
+        Their labels are read only after the calling step returns, as for every Job seen to
+        end."""
+        ended: list[tuple[str, JobStatus]] = []
+        for name, status in self._inner.earlier_listed(item, dispatch):
             self._inner.delete_secret(name)
-            if status is not None:
-                try:
-                    self._telemetry.ended_owed(name, status)
-                except Exception:  # telemetry never fails the cleanup it watches
-                    log.exception("telemetry of the Job %s", name)
+            if status is None:
+                self._inner.delete_job(name)
+            else:
+                ended.append((name, status))
+        try:
+            self._telemetry.owe_ended(ended)
+        except Exception:  # telemetry never fails the cleanup it watches
+            log.exception("telemetry of the Jobs of %s", item)
+        for name, _ in ended:
             self._inner.delete_job(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
