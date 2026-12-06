@@ -1144,15 +1144,18 @@ class KernelTelemetry:
                     try:
                         with connect() as conn:
                             conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
-                            with self._reclaimed:
-                                if abandoned[0]:
-                                    # Its Jobs are back in the queue: no owed row written.
-                                    raise _Abandoned(",".join(sorted(names)))
-                                # From its first insert until its transaction ends (committed
-                                # or rolled back), an owed row may be in it: its Jobs stay
-                                # out of the queue, put back only once it has rolled back.
-                                committing.update(names)
                             for row in rows:
+                                with self._reclaimed:
+                                    if abandoned[0]:
+                                        # The Jobs not yet inserted are back in the queue;
+                                        # those inserted go back once this rolls back.
+                                        raise _Abandoned(",".join(sorted(names)))
+                                    # From its insert until the transaction ends (committed
+                                    # or rolled back), this Job's owed row may be in it: it
+                                    # stays out of the queue, put back only once rolled back.
+                                    # A Job whose insert is not begun is not withheld so: a
+                                    # stall abandoned by the drain puts it back at once.
+                                    committing.add(str(row[1]))
                                 conn.execute(_JOB_OWE, row)
                             with self._reclaimed:
                                 if abandoned[0]:
@@ -1182,10 +1185,11 @@ class KernelTelemetry:
             done.set()
         if not done.wait(timeout):
             # The write stalled (its connection, say): it is abandoned, rolling back if it
-            # resumes, and the Jobs of groups it has not begun inserting go back at once. A
-            # group whose transaction is open (an owed row perhaps inserted, not yet rolled
-            # back) stays with it, put back only once that transaction has ended uncommitted,
-            # so no reclaiming thread claims a Job beside an owed row that may still land.
+            # resumes, and the Jobs whose insert it has not begun go back at once. A Job whose
+            # insert has begun in a transaction still open (its owed row perhaps inserted, not
+            # yet rolled back) stays with it, put back only once that transaction has ended
+            # uncommitted, so no reclaiming thread claims a Job beside an owed row that may
+            # still land.
             with self._reclaimed:
                 abandoned[0] = True
             restore()

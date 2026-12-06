@@ -2892,3 +2892,64 @@ def test_a_shutdown_write_stalled_after_its_insert_puts_its_jobs_back_only_once_
                 break
         time.sleep(0.01)
     assert [entry[0] for entry in telemetry._reclaims] == ["sy-h-1"]
+
+
+def test_a_shutdown_write_stalled_in_its_first_insert_puts_back_the_jobs_not_yet_inserted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At drain, a shutdown write that stalls inserting its first owed row withholds only that
+    Job past the time it is waited for: the Jobs on the same connection whose insert it has not
+    begun go back to wait for a reclaiming thread at once, never hidden until the writer ends.
+    Once it resumes it rolls back, and the stalled Job goes back too, no owed row left."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIMERS", 1)
+    monkeypatch.setattr(kernel_telemetry, "_RECLAIM_THREADS", 1)
+    ledger, telemetry = _OwingGatedClaims(), KernelTelemetry()
+    resume, ended = threading.Event(), threading.Event()
+    inserted: list[str] = []
+
+    def connect() -> Any:
+        rows: list[tuple[Any, ...]] = []
+
+        class Conn:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                if exc[0] is None:
+                    ledger.owed.extend(rows)  # committed
+                ended.set()
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> Any:
+                if params and len(params) == 7:
+                    inserted.append(str(params[1]))
+                    rows.append(tuple(params))
+                    resume.wait(5)  # the first insert stalls
+                return None
+
+        return Conn()
+
+    stay = {"tenant": "ws-a", "item": "ITEM-1", "state": "fixing", "_connect": connect}
+    with telemetry._reclaimed:
+        for name in ("sy-i-1", "sy-i-2", "sy-i-3"):
+            telemetry._reclaims.append((name, _reclaim_labels("Stalled"), stay))
+        telemetry._reclaiming = telemetry._reclaim_threads = 1  # no thread is started
+    try:
+        assert telemetry._owe_waiting(0.2) is False
+        with telemetry._reclaimed:
+            assert sorted(entry[0] for entry in telemetry._reclaims) == ["sy-i-2", "sy-i-3"]
+            assert not telemetry._owing_out
+    finally:
+        resume.set()
+    assert ended.wait(5)
+    assert inserted == ["sy-i-1"]  # abandoned: no further insert
+    assert ledger.owed == []
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with telemetry._reclaimed:
+            if len(telemetry._reclaims) == 3:
+                break
+        time.sleep(0.01)
+    assert sorted(entry[0] for entry in telemetry._reclaims) == ["sy-i-1", "sy-i-2", "sy-i-3"]
