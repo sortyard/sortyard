@@ -2,7 +2,7 @@
   "id": "board",
   "title": "Board",
   "spec": {
-    "route": "/board",
+    "route": "/board/{project_id}",
     "a2ui": [
       {"version": "1.0", "createSurface": {"surfaceId": "board", "catalogId": "https://sortyard.ai/spec/console-catalog.schema.json"}},
       {
@@ -10,19 +10,22 @@
         "updateComponents": {
           "surfaceId": "board",
           "components": [
-            {"id": "root", "component": "Column", "children": ["title", "projects"]},
+            {"id": "root", "component": "Column", "children": ["title", "counts", "queue"]},
             {"id": "title", "component": "Heading", "text": "Board", "level": 1},
-            {
-              "id": "projects",
-              "component": "Table",
-              "rows": {"@path": "/projects/items"},
-              "columns": [{"key": "project_id", "header": "Project", "kind": "text"}],
-              "empty": "No items yet"
-            }
+            {"id": "counts", "component": "Row", "children": ["queued", "working", "needs", "decisions", "ended"]},
+            {"id": "queued", "component": "Stat", "label": "Queued", "value": {"@path": "/counts/items/0/counts/queue"}},
+            {"id": "working", "component": "Stat", "label": "Working", "value": {"@path": "/counts/items/0/counts/work"}},
+            {"id": "needs", "component": "Stat", "label": "Needs", "value": {"@path": "/counts/items/0/counts/need"}},
+            {"id": "decisions", "component": "Stat", "label": "Decisions", "value": {"@path": "/counts/items/0/counts/decision"}},
+            {"id": "ended", "component": "Stat", "label": "Ended", "value": {"@path": "/counts/items/0/counts/terminal"}},
+            {"id": "queue", "component": "Board", "items": {"@path": "/queue/items"}, "group_by": "state", "route": "/items/{id}", "id_param": "id"}
           ]
         }
       }
     ],
-    "bindings": [{"path": "/projects", "operation": "listItemProjects", "refresh_seconds": 30}]
+    "bindings": [
+      {"path": "/counts", "operation": "listItemProjects", "params": {"project_id": "{project_id}"}, "refresh_seconds": 30},
+      {"path": "/queue", "operation": "getProjectQueue", "params": {"project_id": "{project_id}"}, "refresh_seconds": 30}
+    ]
   }
 }
