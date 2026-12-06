@@ -3623,3 +3623,51 @@ def test_a_codex_warning_that_a_replica_lagged_drops_no_usage() -> None:
         "codex", "\n".join([*lines[:-1], json.dumps(warning), lines[-1]]), 0
     )
     assert plain is not None and warned == plain
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        # A task started after the session shut down, with no new session configured.
+        ["start0", "done0", "shutdown", "start1", "done1"],
+        # A start while another task was open: the history ties no completion to its start.
+        ["start0", "start1", "done1"],
+        # A start reusing a submission id the session already used: a replay.
+        ["start0", "done0", "start0", "done0"],
+        # A completion of no open task before the last start.
+        ["done1", "start0", "done0"],
+    ],
+)
+def test_an_earlier_shape_completion_with_an_untied_task_history_is_no_verdict(
+    history: list[str],
+) -> None:
+    """The whole earlier-shape task history is read, not only the nearest start: a completion
+    after a history that ties no completion to its start gives no verdict."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    events = {
+        "start0": {"id": "0", "msg": {"type": "task_started"}},
+        "start1": {"id": "1", "msg": {"type": "task_started"}},
+        "done0": {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}},
+        "done1": {"id": "1", "msg": {"type": "task_complete", "last_agent_message": approve}},
+        "shutdown": {"id": "0", "msg": {"type": "shutdown_complete"}},
+    }
+    untied = _legacy([events[name] for name in history])
+    assert worker._answered(untied) == ""
+    assert worker._legacy_unfinished(untied)
+    tied = _legacy([events[n] for n in ["start0", "done0", "start1", "done1"]])
+    assert worker._answered(tied) == approve
+    configured = {"id": "", "msg": {"type": "session_configured"}}
+    resumed = [events[n] for n in ["start0", "done0", "shutdown"]]
+    renewed = _legacy([*resumed, configured, events["start0"], events["done0"]])
+    assert worker._answered(renewed) == approve
+
+
+def test_a_codex_warning_that_a_replica_lagged_leaves_the_verdict() -> None:
+    """A Codex notice saying a read replica lagged says nothing of Codex's own event stream:
+    the earlier-shape approval before it is still the verdict."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    started = {"id": "0", "msg": {"type": "task_started"}}
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}}
+    warning = {"id": "0", "msg": {"type": "warning", "message": "read replica lagged by 3s"}}
+    assert worker._answered(_legacy([started, done, warning])) == approve
+    assert not worker._legacy_unfinished(_legacy([started, done, warning]))

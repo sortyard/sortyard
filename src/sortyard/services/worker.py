@@ -1328,25 +1328,48 @@ def _own_completion(lines: Sequence[str]) -> bool:
     ended = json.loads(lines[-1]).get("id")
     if not isinstance(ended, str) or not ended:  # an id is a non-empty string: else none
         return False
-    for line in reversed(lines[:-1]):
+    # The whole task history is read, not only the nearest start: a task started after the
+    # session shut down (with no new session configured) belongs to no session; a start while
+    # another task is open, a start reusing a submission id the session already used, or a
+    # completion of no open task leave the history untied, so no completion after them (until
+    # a new session) is proven the started task's own.
+    task: str | None = None  # the submission id of the open task's start
+    used: set[str] = set()  # the submission ids the session's tasks started with
+    shut = False  # whether the session shut down (`shutdown_complete`)
+    broken = False  # whether the session's task history ties no completion to its start
+    for line in lines[:-1]:
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
             continue
         msg = _legacy_msg(event)
-        if msg is not None and msg.get("type") in (
-            "session_configured",
-            "shutdown_complete",
-            "turn_aborted",
-        ):
-            # A session began, or the session ended, after the task last started: Codex
-            # numbers each session's submissions afresh, so that task's id ties nothing to
-            # this completion (one after the shutdown is no answer of that session's). A task
-            # aborted after it started ended there: a later completion is no answer of its.
-            return False
-        if msg is not None and msg.get("type") in ("task_started", "task_complete"):
-            return msg.get("type") == "task_started" and event.get("id") == ended
-    return False
+        kind = msg.get("type") if msg is not None else None
+        if kind == "session_configured":
+            # A session began: Codex numbers its submissions afresh, so no task before it
+            # ties anything to a completion after it.
+            task, used, shut, broken = None, set(), False, False
+        elif kind == "shutdown_complete":
+            task, shut = None, True  # the session ended: a completion after it is no answer
+        elif kind == "turn_aborted":
+            task = None  # the open task was aborted: a later completion is no answer of its
+        elif kind == "task_started":
+            started = event.get("id")
+            if (
+                shut
+                or task is not None
+                or not isinstance(started, str)
+                or not started
+                or started in used
+            ):
+                broken = True
+            else:
+                used.add(started)
+            task = started if isinstance(started, str) and started else None
+        elif kind == "task_complete":
+            if task is None or event.get("id") != task:
+                broken = True  # a completion of no task open: another submission's answer
+            task = None
+    return not broken and not shut and task == ended
 
 
 def _legacy_unfinished(answer: str, clipped: bool = False) -> bool:
@@ -1394,7 +1417,9 @@ def _lagged(answer: str) -> bool:
             error = notice.get("error")  # a notice may say it in its nested `error.message`
             nested = error.get("message") if isinstance(error, Mapping) else None
             said = (notice.get("message"), nested)
-            if any(isinstance(text, str) and "lagged" in text for text in said):
+            # Its event stream lagged ("stream lagged"): a notice that something else lagged
+            # (a read replica) drops no event of Codex's.
+            if any(isinstance(text, str) and "stream lagged" in text for text in said):
                 return True
     return False
 
