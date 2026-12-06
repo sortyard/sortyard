@@ -209,7 +209,10 @@ def _authorized(
     except ApiError as error:
         # A handler's own refusal (a project outside the token's scope) is no admission: the
         # request is labelled by no project, so its series do not say which project it was.
-        return replace(problem(error), authorized=error.status not in (401, 403))
+        # Nor is any error of a project-confined token: it may have been raised (a malformed
+        # body, a failed validation) before the handler checked the token's project scope.
+        admitted = error.status not in (401, 403) and principal.project_id is None
+        return replace(problem(error), authorized=admitted)
     return Answer(reply.status, reply.body, JSON, authorized=True)
 
 

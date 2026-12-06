@@ -402,25 +402,28 @@ class _CountedJobs:
             log.debug("conditions of %s", name, exc_info=True)
             return "unread"
 
-    def _read_before_delete(self, names: list[str]) -> None:
-        """A Job that ended unobserved (its stay timed out first) is counted before it goes.
+    def _delete_read(self, names: list[str]) -> None:
+        """Delete the Jobs `names`, each counted first when it ended unobserved (its stay timed
+        out before its end was seen).
 
-        One whose end cannot be read is not deleted: the cleanup fails as a delete the cluster
-        refused does, and is retried, so no terminal Job goes uncounted."""
+        One whose end cannot be read loses its per-job secret now, so the token never waits on
+        telemetry, but the Job itself is kept: the others are deleted, then the cleanup fails as
+        a delete the cluster refused does, and is retried, so no terminal Job goes uncounted."""
         unread = [name for name in names if self.settle(name) == "unread"]
+        for name in unread:
+            self._inner.delete_secret(name)
+        for name in names:
+            if name not in unread:
+                self._inner.delete(name)
         if unread:
             raise JobsError(f"cannot read {', '.join(unread)} before deleting it")
 
     def delete(self, name: str) -> None:
-        self._read_before_delete([name])
-        self._inner.delete(name)
+        self._delete_read([name])
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         # The Jobs deleted are exactly the Jobs read: listed once, each read, then each deleted.
-        names = self._inner.earlier(item, dispatch)
-        self._read_before_delete(names)
-        for name in names:
-            self._inner.delete(name)
+        self._delete_read(self._inner.earlier(item, dispatch))
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

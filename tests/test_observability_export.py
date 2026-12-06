@@ -26,7 +26,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from sortyard.api import auth
-from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, JobsError, JobStatus
+from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, SUCCEEDED, JobsError, JobStatus
 from sortyard.lane.worker import item_label
 from sortyard.services.kernel_telemetry import KernelTelemetry
 from sortyard.telemetry import Registry, Tracer, serve_metrics
@@ -270,6 +270,21 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
             scoped = auth.issue_operator_token(conn, "rb-confined").token
         out_of_scope = api.call("GET", f"/v1/workspaces/{WS}/items/{ITEM}", token=scoped)
         assert out_of_scope.status == 403
+        # And its request refused before the handler checked its scope (a body it cannot
+        # read) is labelled by no project either: the item's project is not looked up.
+        writer = role_binding("rb-confined-op", "operator", "op-confined-op", "operator")
+        writer["scope"] = {"kind": "project", "ref": "proj-b"}
+        with api.db() as conn:
+            conn.execute("INSERT INTO sortyard.role_binding (doc) VALUES (%s)", [Jsonb(writer)])
+            scoped_writer = auth.issue_operator_token(conn, "rb-confined-op").token
+        unreadable = api.call(
+            "POST",
+            f"/v1/workspaces/{WS}/items/{ITEM}/requests",
+            body={},
+            token=scoped_writer,
+            content_type="text/plain",
+        )
+        assert 400 <= unreadable.status < 500 and unreadable.status not in (401, 403)
         request = urllib.request.Request(
             api.base + f"/v1/workspaces/{WS}/projects/proj-a/queue",
             headers={"Authorization": f"Bearer {api.tokens['viewer']}", "traceparent": caller},
@@ -290,6 +305,8 @@ def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
         assert 'project="proj-b"' not in text
         assert 'operation="getItem",project="",status="403"} 2' in text
         assert 'project="proj-a",status="403"' not in text
+        assert f'operation="requestItemChange",project="",status="{unreadable.status}"}} 1' in text
+        assert 'operation="requestItemChange",project="proj-a"' not in text
         assert f'operation="admitItem",project="proj-a",status="{refused.status}"}} 1' in text
 
         # One span per request; the caller's trace context is carried.
@@ -356,6 +373,7 @@ class FakeJobs:
     def __init__(self) -> None:
         self.jobs: dict[str, JobStatus] = {}
         self.refuse_secret = False
+        self.secrets_deleted: list[str] = []
 
     def launch(self, job: Any, *, brief: Any, token: Any, stamp: str) -> bool:
         name = job["metadata"]["name"]
@@ -378,6 +396,9 @@ class FakeJobs:
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for name in self.earlier(item, dispatch):
             self.delete(name)
+
+    def delete_secret(self, name: str) -> None:
+        self.secrets_deleted.append(name)
 
 
 def _transition(sequence: int, at: datetime, **more: Any) -> dict[str, Any]:
@@ -555,16 +576,22 @@ def test_a_job_whose_end_cannot_be_read_is_not_deleted_uncounted() -> None:
             return super().status(name)
 
         def get(self, name: str) -> dict[str, Any] | None:
+            if name == readable:
+                return None if name not in self.jobs else {"metadata": {"name": name}}
             raise JobsError("GET job answered 503")
 
+    readable = f"sy-{label}-2"
     jobs = ReadsAway()
     jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.jobs[readable] = JobStatus(SUCCEEDED)
     counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
     stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 4}
     owner = telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 4), connect)
     with pytest.raises(JobsError):
         owner(stay)  # the timed-out stay's cleanup is retried, its Job kept
+    # Its per-job token Secret goes now all the same, and the batch's other Jobs with it.
     assert list(jobs.jobs) == [name]
+    assert jobs.secrets_deleted == [name]
     jobs.away = False
     owner(stay)  # the retry reads it, then deletes it
     assert not jobs.jobs
