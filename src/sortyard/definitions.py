@@ -27,7 +27,7 @@ import os
 import pathlib
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,13 +36,16 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import policy, states
+from sortyard.kernel import item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 KINDS = (STATE_TABLE, DECISION_POLICY)
-#: The states the running workflow keys rules on: a stored table keeps each, with its owner.
+#: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
+#: The rules levels the running workflow interprets that a table may be adopted at: 8, whose
+#: rules are partly in code, and 9, whose rules are all in the table (SY-DEC-040, amended).
+LEVELS = (8, states.RULES_IN_TABLE)
 #: What the first slice's definitions are of: the delivery item (spec/workflow.schema.json).
 NAME = "item"
 #: The ledger and audit object kind of an adoption.
@@ -116,25 +119,29 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
         record = states.to_record(states.load(text))
     image = _image_table()
     level = raw.get("version")
-    if level != image.version:
+    if level not in LEVELS:
         errors.append(
             f"version: the table states rules level {level!r}; the running workflow "
-            f"interprets level {image.version}"
+            f"interprets levels {list(LEVELS)}"
         )
     body = raw.get("states")
     body = body if isinstance(body, Mapping) else {}
-    for name in GUARDED:
+    # The slice limit (SY-DEC-040, section 5 and the I117 amendment): a table cannot drop or
+    # re-own checking, reviewing or fixing, at any level. Level 8 also keys its rules on them.
+    guarded = GUARDED
+    for name in guarded:
         wanted = image.states[name].owner
         state = body.get(name)
+        why = (
+            "the slice keeps it"
+            if level == states.RULES_IN_TABLE
+            else ("the running workflow keys rules on it")
+        )
         if not isinstance(state, Mapping):
-            errors.append(
-                f"state {name!r}: the running workflow keys rules on it; it must stay, "
-                f"owned by {wanted!r}"
-            )
+            errors.append(f"state {name!r}: {why}; it must stay, owned by {wanted!r}")
         elif state.get("owner") != wanted:
             errors.append(
-                f"state {name!r}: the running workflow keys rules on it; its owner must stay "
-                f"{wanted!r}, not {state.get('owner')!r}"
+                f"state {name!r}: {why}; its owner must stay {wanted!r}, not {state.get('owner')!r}"
             )
     checking = body.get("checking")
     if isinstance(checking, Mapping) and "limit" in checking:
@@ -145,11 +152,10 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             )
     # The owners a worker registers (`item.register` holds every worker to the image table's
     # non-decision owners) and the one decision step: a work state needs the first, a decision
-    # state the second.
+    # state the second. The executor and the reviewer work in the mode their state's name
+    # gives (`sortyard.lane.worker.MODES`).
     workers = {s.owner for s in image.states.values() if s.owner and not s.decision}
     decider = next(s.owner for s in image.states.values() if s.decision)
-    # The executor and the reviewer work in the mode their state's name gives
-    # (`sortyard.lane.worker.MODES`).
     modes = {name: image.states[name].owner for name in MODES}
     for name, state in body.items():
         if not isinstance(state, Mapping) or not isinstance(state.get("owner"), str):
@@ -187,16 +193,34 @@ def _table_errors(text: str) -> tuple[list[str], dict[str, Any] | None]:
             "rollback may run, clears links on no other"
         )
     # The running workflow judges a verify round itself and reports approved or findings
-    # (SY-DEC-024): reviewing must handle both, wherever they lead.
-    reviewing = body.get("reviewing")
-    nexts = reviewing.get("next") if isinstance(reviewing, Mapping) else None
-    if isinstance(nexts, Mapping):
+    # (SY-DEC-024): a review state must handle both, wherever they lead.
+    for name, state in body.items():
+        if not isinstance(state, Mapping) or not isinstance(state.get("next"), Mapping):
+            continue
+        nexts = state["next"]
+        if not (name == "reviewing" if level != states.RULES_IN_TABLE else "review" in state):
+            continue
         for verdict in ("approved", "findings"):
             if verdict not in nexts:
                 errors.append(
-                    f"state 'reviewing': the running workflow reports {verdict!r} from a "
+                    f"state {name!r}: the running workflow reports {verdict!r} from a "
                     "verify round; next must handle it"
                 )
+    # The rule keys of level 9 take values of their own only once no release that reads them as
+    # version 8 can be rolled back to: an item started on a table whose rules differ would not
+    # replay there (the follower's rollback check). Until then a level 9 table keeps the image
+    # table's rules; its states, limits, defaults and transitions are the project's.
+    if record is not None and level == states.RULES_IN_TABLE:
+        mine, shipped = item.rules_of(states.from_record(record)), item.rules_of(image)
+        if mine != shipped:
+            differ = [
+                f.name for f in fields(mine) if getattr(mine, f.name) != getattr(shipped, f.name)
+            ]
+            errors.append(
+                f"rules: {', '.join(differ)} differ from the image table's; a level 9 table keeps "
+                "its rule keys as shipped until no release that reads them as version 8 can be "
+                "rolled back to"
+            )
     return errors, (record if not errors else None)
 
 

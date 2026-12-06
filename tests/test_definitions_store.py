@@ -8,6 +8,7 @@ The checks run on text alone; the store's half runs on a fresh migrated Postgres
 from __future__ import annotations
 
 import functools
+import pathlib
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -26,6 +27,7 @@ from tests.pg import migrated_database, requires_postgres
 WS, OTHER = "ws-a", "ws-b"
 ACTOR = {"kind": "operator", "id": "op-a"}
 TABLE = states.shipped_text()
+V8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
 POLICY = policy.shipped_text()
 
 
@@ -39,7 +41,22 @@ def edited(text: str, old: str, new: str) -> str:
 
 def test_the_image_files_pass_every_check() -> None:
     assert d.check(d.STATE_TABLE, TABLE)[0] == []
+    assert d.check(d.STATE_TABLE, V8)[0] == []  # a level 8 table is still adopted
     assert d.check(d.DECISION_POLICY, POLICY)[0] == []
+
+
+def test_at_level_9_the_rule_keys_are_kept_as_shipped_for_now() -> None:
+    """The rules level 8 kept in code are keys of a level 9 table; until no release that reads
+    them as version 8 can be rolled back to, a stored table keeps them as shipped (an item on
+    other rules would not replay there). Its states, limits and transitions stay the
+    project's."""
+    text = edited(TABLE, "progress = {}\n", "")
+    text = edited(text, "keep = 20", "keep = 5")
+    errors, record = d.check(d.STATE_TABLE, text)
+    assert record is None and any(
+        e.startswith("rules:") and "progress" in e and "keep" in e for e in errors
+    ), errors
+    assert d.check(d.STATE_TABLE, edited(TABLE, 'limit = "30m"', 'limit = "45m"'))[0] == []
 
 
 def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
@@ -55,10 +72,17 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
     [
         # The loader's rules: a state with no exit.
         (edited(TABLE, 'next = { answered = "decision" }', "next = {}"), "state 'escalated'"),
-        # Dropping a state the running workflow keys rules on.
+        # At level 8, dropping a state the running workflow keys rules on.
         (
-            re.sub(r"\[states\.reviewing\].*?\n\n", "", TABLE, flags=re.S),
+            re.sub(r"\[states\.reviewing\].*?\n\n", "", V8, flags=re.S),
             "state 'reviewing'",
+        ),
+        # A state the executor owns under a name that gives it no mode.
+        (
+            TABLE.replace("[states.fixing]", "[states.repairing]").replace(
+                '"fixing"', '"repairing"'
+            ),
+            "state 'repairing'",
         ),
         # Re-owning one.
         (edited(TABLE, 'owner = "ci-adapter"', 'owner = "executor"'), "state 'checking'"),
@@ -81,7 +105,12 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
         # A verify round's verdict the table no longer handles.
         (edited(TABLE, 'findings = "fixing", ', ""), "state 'reviewing'"),
         # Another rules level.
-        (edited(TABLE, "version = 8", "version = 9"), "version"),
+        (edited(TABLE, "version = 9", "version = 7"), "version"),
+        # A rules level 9 key on a level 8 table.
+        (
+            edited(V8, 'owner = "ci-adapter"', 'owner = "ci-adapter"\nprobe = true'),
+            "state 'checking'",
+        ),
         # A checking limit a lane's check-limit cannot replace.
         (
             edited(TABLE, 'limit = "10m"', 'limit = { by = "risk-tier", low = "1m" }'),
@@ -98,7 +127,7 @@ def test_a_refused_table_names_the_state_and_the_rule(text: str, names: str) -> 
 def test_every_slice_rule_broken_is_reported() -> None:
     text = edited(TABLE, 'owner = "ci-adapter"', 'owner = "executor"')
     text = edited(text, 'owner = "merge-adapter"', 'owner = "deployer"')
-    text = edited(text, "version = 8", "version = 7")
+    text = edited(text, "version = 9", "version = 7")
     errors, _ = d.check(d.STATE_TABLE, text)
     assert len(errors) >= 3, errors
 
