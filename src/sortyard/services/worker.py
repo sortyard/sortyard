@@ -353,7 +353,7 @@ def _capacity(answer: str, head: str) -> dict[str, Any]:
     lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nested too deep to decode: not the capacity line
         said = None
     capacity = said.get("capacity") if isinstance(said, Mapping) else None
     if not isinstance(capacity, Mapping):
@@ -728,7 +728,7 @@ def _stuck(answer: str) -> str:
     lines = [line for line in answer.split("\n") if line.strip()]  # newlines only: as `_answered`
     try:
         said = json.loads(lines[-1]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):  # nested too deep to decode: not a stuck line
         return ""
     reason = (
         said.get("reason") if isinstance(said, Mapping) and said.get("outcome") == "stuck" else ""
@@ -747,7 +747,12 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
     status, answer = _sealed(work, str(record["key"]))
     seconds = max(time.time() - started, 0.0)
     if status == CAPACITY_STATUS:  # a capacity wait records none (SY-DEC-029 (3))
-        return _report(brief, work, state, record, status, answer)
+        try:
+            return _capacity(answer, str(record["before"]))
+        except WorkerError as error:  # no capacity line: a failed result, with its usage
+            return _with_usage(
+                {"outcome": FAILED, "reason": _reason(error)}, brief, status, answer, seconds
+            )
     if status != "0":
         failed = {
             "outcome": FAILED,

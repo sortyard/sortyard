@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from decimal import Decimal
+from decimal import MAX_EMAX, MIN_EMIN, Decimal, localcontext
 from typing import Any
 
 from sortyard.usage.ports import TOKEN_FIELDS, Billing, Money, ParsedUsage
@@ -160,7 +160,23 @@ def _add(into: dict[str, Decimal], money: Any) -> None:
             except ArithmeticError:
                 exact = value
             value = exact if exact.is_finite() else value
-        into[currency] = into.get(currency, Decimal(0)) + value
+        into[currency] = _sum(into.get(currency, Decimal(0)), value)
+
+
+# The most digits a total is kept to exactly: past this (an amount with an absurd exponent),
+# the sum is rounded to these digits rather than made as long as the exponents' span.
+EXACT_DIGITS = 1000
+
+
+def _sum(first: Decimal, second: Decimal) -> Decimal:
+    """`first + second` exactly (the default context would round to 28 digits, cutting an exact
+    reported amount), up to `EXACT_DIGITS` digits."""
+    low = min(int(first.as_tuple().exponent), int(second.as_tuple().exponent))
+    digits = max(first.adjusted(), second.adjusted()) - low + 2
+    with localcontext() as context:
+        context.prec = min(max(context.prec, digits), EXACT_DIGITS)
+        context.Emax, context.Emin = MAX_EMAX, MIN_EMIN
+        return first + second
 
 
 def totals(records: Iterable[Mapping[str, Any] | None]) -> dict[str, dict[str, Decimal]]:

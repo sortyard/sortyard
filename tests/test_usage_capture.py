@@ -536,3 +536,81 @@ def test_a_reported_cost_with_more_digits_than_a_float_holds_is_kept_exactly() -
     sent = json.loads(json.dumps(usage))  # as the worker's result carries it
     assert totals([sent])["unclassified"] == {"USD": Decimal("0.123456789012345678")}
     assert "exact" not in record(parsed(reported_cost=Money(Decimal("2.75"), "USD")), TABLE)["cost"]
+
+
+def test_a_capacity_exit_with_no_capacity_line_fails_keeping_its_usage(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capacity wait records none; an exit of its status without the capacity line is a
+    failed result, and the usage its answer gives is kept."""
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    brief = {"mode": "build", "branch": "b", "clone_url": "file:///x", "provider": "claude"}
+    output = fixture("claude/api-key-2.1.331.jsonl")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    work, state = _sealed_stay(tmp_path / "a", worker.CAPACITY_STATUS, output)
+    result = worker.push(brief, work, state)
+    assert result["outcome"] == worker.FAILED and result["usage"]["output_tokens"]
+    waited = output + '\n{"capacity":{"reset":null}}'
+    work, state = _sealed_stay(tmp_path / "b", worker.CAPACITY_STATUS, waited)
+    result = worker.push(brief, work, state)
+    assert result == {"outcome": "capacity", "head": HEAD, "reset": None}
+
+
+def test_a_fix_whose_answer_is_nested_too_deep_is_not_stuck_and_goes_on_to_git(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line too deep to decode is no stuck line (nor a capacity line): the fix goes on to
+    push its commits, not failing on the line before git runs."""
+    deep = '{"a":' + "[" * 100_000 + "]" * 100_000 + "}"
+    assert worker._stuck("done\n" + deep) == ""
+    with pytest.raises(worker.WorkerError):
+        worker._capacity(deep, HEAD)
+
+    def git(*args: Any, **kwargs: Any) -> str:
+        raise worker.WorkerError("git reached")
+
+    monkeypatch.setattr(worker, "git", git)
+    monkeypatch.setattr(worker, "_token", lambda: "")
+    work, state = _sealed_stay(tmp_path, "0", "done\n" + deep)
+    brief = {"mode": "fix", "branch": "b", "clone_url": "file:///x", "history": []}
+    assert worker.push(brief, work, state)["reason"] == "WorkerError: git reached"
+
+
+def test_claude_model_usage_without_token_counts_keeps_the_aggregate_counts() -> None:
+    line = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11},
+        "modelUsage": {"claude-sonnet-4-5": {"costUSD": 0.01}},
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (5, 7, 11)
+    assert got.model == "claude-sonnet-4-5" and got.by_model == ()
+
+
+def test_codex_completed_turns_some_without_usage_are_unreadable_not_a_subtotal() -> None:
+    lines = [
+        {"type": "thread.started"},
+        {"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 4}},
+        {"type": "turn.completed"},
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", output, 0)
+    assert capture("codex", output, 0) is None
+
+
+def test_a_total_keeps_an_exact_amount_past_the_default_decimal_digits() -> None:
+    exact = "1." + "2" * 28  # 29 significant digits
+    usage = {
+        "billing": "unknown",
+        "cost": {
+            "amount": float(exact),
+            "currency": "USD",
+            "basis": "unclassified",
+            "exact": exact,
+        },
+    }
+    assert totals([usage])["unclassified"] == {"USD": Decimal(exact)}
+    assert totals([usage, usage])["unclassified"] == {"USD": Decimal("2." + "4" * 28)}

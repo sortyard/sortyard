@@ -5,10 +5,11 @@ The CLI ends its output with one result object, a line of JSON:
 "output_tokens":..., "cache_read_input_tokens":..., "cache_creation_input_tokens":...},
 "modelUsage":{"<model>":{"inputTokens":..., "costUSD":...}, ...}}`. The last such line is read.
 
-Fields: tokens from `modelUsage` when it is there, each model's share kept apart (a stay that
-used a second model for small tasks has that model's tokens, priced at its own price), and from
-`usage` otherwise (input tokens there exclude cache reads and writes, as the record's do; the
-`usage` object counts the main model alone); the model named is the one with the most output
+Fields: tokens from `modelUsage` when it gives every model's counts, each model's share kept
+apart (a stay that used a second model for small tasks has that model's tokens, priced at its
+own price), and from `usage` otherwise, as when a model there gives a cost but no counts
+(input tokens there exclude cache reads and writes, as the record's do; the `usage` object
+counts the main model alone); the model named is the one with the most output
 tokens; `wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
 `total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
@@ -36,7 +37,9 @@ MODEL_FIELDS = (
 
 
 def _by_model(result: dict[str, Any]) -> tuple[ModelTokens, ...]:
-    """Each model's tokens in `modelUsage`, the one with the most output tokens first."""
+    """Each model's tokens in `modelUsage`, the one with the most output tokens first; none
+    when a model there gives no input or output count (only its cost, say): its tokens are
+    not known, and zeros in their place would lose the counts `usage` gives."""
     models = result.get("modelUsage")
     if not isinstance(models, dict) or not models:
         return ()
@@ -44,6 +47,8 @@ def _by_model(result: dict[str, Any]) -> tuple[ModelTokens, ...]:
     for name, used in models.items():
         if not isinstance(used, dict):
             raise UsageUnreadable(f"the usage of model {str(name)[:80]!r} is not an object")
+        if "inputTokens" not in used or "outputTokens" not in used:
+            return ()
         counts = {mine: count(used, theirs, 0) for mine, theirs in MODEL_FIELDS}
         found.append(ModelTokens(model=str(name), **counts))
     return tuple(sorted(found, key=lambda each: -each.output_tokens))
@@ -78,11 +83,17 @@ class ClaudeCodeParser:
             "cache_write_tokens": count(usage, "cache_creation_input_tokens", 0),
         }
         models = _by_model(result)
+        named = result.get("modelUsage")
         if models:
             counts = {mine: sum(getattr(m, mine) for m in models) for mine, _ in MODEL_FIELDS}
+            model: str | None = models[0].model
+        elif isinstance(named, dict) and len(named) == 1:  # sparse: still the model it names
+            model = str(next(iter(named)))
+        else:
+            model = None
         return ParsedUsage(
             provider=PROVIDER,
-            model=models[0].model if models else None,
+            model=model,
             **counts,
             wall_seconds=_seconds(result.get("duration_ms")),
             reported_cost=None if cost is None else Money(money(cost), "USD"),
