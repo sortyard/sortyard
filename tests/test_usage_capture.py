@@ -873,3 +873,57 @@ def test_claude_the_only_model_takes_usages_cache_counts_even_when_its_counts_di
     got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert got is not None
     assert (got.input_tokens, got.cache_read_tokens, got.cache_write_tokens) == (5, 11, 13)
+
+
+def test_claude_a_partial_usage_gives_its_cache_counts_to_the_model_its_counts_match() -> None:
+    """`usage` lacks its output count and there are two models omitting their cache counts:
+    the one whose input count is `usage`'s takes its cache counts, the other 0, none dropped."""
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 70},
+            "claude-haiku-4-5": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None
+    assert (got.input_tokens, got.cache_read_tokens, got.cache_write_tokens) == (8, 11, 13)
+    assert got.by_model[0] == ModelTokens("claude-sonnet-4-5", 5, 70, 11, 13)
+    assert got.by_model[1] == ModelTokens("claude-haiku-4-5", 3, 2, 0, 0)
+
+
+def test_claude_a_partial_usage_whose_cache_counts_fit_more_than_one_model_is_unreadable() -> None:
+    line = {
+        "type": "result",
+        "usage": {"cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"inputTokens": 5, "outputTokens": 70},
+            "claude-haiku-4-5": {"inputTokens": 3, "outputTokens": 2},
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    line["usage"] = {"cache_read_input_tokens": 0}  # 0 either way: nothing ambiguous
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None and got.cache_read_tokens == 0
+
+
+def test_claude_stream_without_model_usage_names_the_init_events_model() -> None:
+    lines = [
+        {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5-20250929"},
+        {"type": "result", "usage": {"input_tokens": 5, "output_tokens": 7}},
+    ]
+    output = "\n".join(json.dumps(each) for each in lines)
+    got = ClaudeCodeParser().parse("claude", output, 0)
+    assert got is not None and got.model == "claude-sonnet-4-5-20250929"
+    usage = capture("claude", output, 0)
+    assert usage is not None and usage["model"] == "claude-sonnet-4-5-20250929"
+    assert usage["cost"]["basis"] == "computed"  # priced at the model the stream named
+    one = json.dumps(lines[1])  # `--output-format json` has no init event: no model named
+    got = ClaudeCodeParser().parse("claude", one, 0)
+    assert got is not None and got.model is None

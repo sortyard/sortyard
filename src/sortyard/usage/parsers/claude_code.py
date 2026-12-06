@@ -7,9 +7,11 @@ The CLI ends its output with one result object, a line of JSON:
 
 Fields: tokens from `modelUsage`, each model's share kept apart (a stay that used a second
 model for small tasks has that model's tokens, priced at its own price), read even when `usage`
-is absent or lacks an input or output count (a cache count a model omits is then 0, or, for
-the only model, `usage`'s when it gives one); `usage` counts the main model alone (input
-tokens there exclude cache reads and writes, as the record's do), so a model whose counts are
+is absent or lacks an input or output count (a cache count a model omits is then `usage`'s
+for the only model or the one whose counts match those `usage` gives, 0 for another, and
+unreadable when more than one matches and those cache counts are not 0);
+`usage` counts the main model alone (input tokens there exclude cache reads and writes, as
+the record's do), so a model whose counts are
 `usage`'s takes the cache counts it omits from there (unless another model's counts are
 `usage`'s too and `usage`'s omitted cache counts are not 0: which model they are is then not
 there, unreadable; the only model is `usage`'s even when its counts differ), and
@@ -18,9 +20,9 @@ when one model in `modelUsage` gives no input or output count (a cost only, say)
 the counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is
 that model's, and the one omitting counts a side model whose tokens are not there: unreadable,
 not a part recorded as the whole, as when more than one model gives no counts); without
-`modelUsage` the tokens are `usage`'s; the model
-named is the one with the most output tokens; `wall_seconds` from `duration_ms` (a duration
-that is not a finite number is none);
+`modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init` event
+names; the model named is otherwise the one with the most output tokens;
+`wall_seconds` from `duration_ms` (a duration that is not a finite number is none);
 `total_cost_usd` is the reported cost. Billing: Claude Code
 reports a cost whether it runs on an API key or a subscription and says nothing of which, so
 billing is `unknown` (its cost is `unclassified` until a run binding says otherwise).
@@ -36,6 +38,14 @@ from sortyard.usage.parsers._json import count, money, objects
 from sortyard.usage.ports import ModelTokens, Money, ParsedUsage, UsageUnreadable
 
 PROVIDER = "anthropic"
+
+
+USAGE_FIELDS = (
+    ("input_tokens", "input_tokens"),
+    ("output_tokens", "output_tokens"),
+    ("cache_read_tokens", "cache_read_input_tokens"),
+    ("cache_write_tokens", "cache_creation_input_tokens"),
+)
 
 
 MODEL_FIELDS = (
@@ -137,6 +147,53 @@ def _with_usage(
     return [*found, ModelTokens(model=name, **aggregate)], None
 
 
+def _with_partial(named: list[tuple[str, dict[str, int]]], usage: Any) -> list[ModelTokens]:
+    """The models' tokens when `usage` lacks an input or output count (or is absent) and every
+    model gives both. `usage` counts the main model: a model whose counts match those `usage`
+    does give (or the only model) takes the cache counts it omits from `usage`; another takes 0.
+    When more than one model matches and `usage`'s omitted cache counts are not 0, which one
+    they are is not there: unreadable, not dropped."""
+    given_usage = _counts(usage)
+    caches = _caches(usage)
+    matching = [
+        name
+        for name, given in named
+        if all(given_usage[mine] == value for mine, value in given.items() if mine in given_usage)
+    ]
+    found = []
+    for name, given in named:
+        main = name in matching or len(named) == 1
+        omitted = [mine for mine in caches if mine not in given]
+        if main and len(named) > 1 and len(matching) > 1 and any(caches[m] for m in omitted):
+            raise UsageUnreadable(
+                f"model {name[:80]!r} omits cache counts and more than one model's counts are "
+                "`usage`'s: which one `usage`'s cache counts are is not there"
+            )
+        filled = {
+            mine: given.get(mine, caches.get(mine, 0) if main else 0) for mine, _ in MODEL_FIELDS
+        }
+        found.append(ModelTokens(model=name, **filled))
+    return found
+
+
+def _counts(usage: Any) -> dict[str, int]:
+    """The counts a `usage` object gives, by the record's names (those it omits not there)."""
+    if not isinstance(usage, dict):
+        return {}
+    return {mine: count(usage, theirs) for mine, theirs in USAGE_FIELDS if theirs in usage}
+
+
+def _init_model(objects_: list[dict[str, Any]]) -> str | None:
+    """The model the stream-json `system` `init` event names, the last one before the result
+    (the session the result ends), when it names one."""
+    model = None
+    for found in objects_:
+        if found.get("type") == "system" and found.get("subtype") == "init":
+            named = found.get("model")
+            model = named if isinstance(named, str) and named else None
+    return model
+
+
 def _seconds(duration: Any) -> float | None:
     if isinstance(duration, bool) or not isinstance(duration, int | float | Decimal):
         return None
@@ -149,10 +206,13 @@ def _seconds(duration: Any) -> float | None:
 
 class ClaudeCodeParser:
     def parse(self, agent: str, stdout: str, exit_code: int) -> ParsedUsage | None:
-        results = [found for found in objects(stdout) if found.get("type") == "result"]
-        if not results:
+        read = list(objects(stdout))
+        last = max(
+            (i for i, found in enumerate(read) if found.get("type") == "result"), default=None
+        )
+        if last is None:
             return None
-        result = results[-1]
+        result = read[last]
         usage = result.get("usage")
         cost = result.get("total_cost_usd")
         named = _by_model(result)
@@ -169,14 +229,7 @@ class ClaudeCodeParser:
                 "input_tokens" not in given or "output_tokens" not in given for _, given in named
             ):
                 raise UsageUnreadable("the result object has no usage for the tokens it costs")
-            caches = _caches(usage) if len(named) == 1 else {}
-            found = [
-                ModelTokens(
-                    model=name,
-                    **{mine: given.get(mine, caches.get(mine, 0)) for mine, _ in MODEL_FIELDS},
-                )
-                for name, given in named
-            ]
+            found = _with_partial(named, usage)
         else:
             found, sole = _with_usage(named, _aggregate(usage))
         models = tuple(sorted(found, key=lambda each: -each.output_tokens))
@@ -187,7 +240,8 @@ class ClaudeCodeParser:
         else:
             assert isinstance(usage, dict)
             counts = _aggregate(usage)  # `usage` is the stay's: the one model's, or unnamed
-            model = sole
+            # Named by `modelUsage`'s one model, else by the stream's init event.
+            model = sole or _init_model(read[:last])
         return ParsedUsage(
             provider=PROVIDER,
             model=model,
