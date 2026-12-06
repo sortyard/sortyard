@@ -2393,3 +2393,53 @@ def test_a_count_deferred_to_a_stalled_owed_write_is_made_by_its_deadline(
     restarted.recount_jobs(connect)
     assert restarted.job_outcomes.value(outcome="failed") == 0
     assert telemetry.job_outcomes.value(outcome="failed") == 1
+
+
+def test_a_count_deferred_to_a_stalled_owed_write_is_not_made_when_another_kernel_claimed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cleanup's owed write stalls; the Job's claim fails, so its count waits on that
+    write. Another kernel claims and counts the Job meanwhile: by the write's deadline the
+    ledger is asked again, and the Job is not counted here as well."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.05)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.5)
+    ledger = _StalledConnectLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    ledger.outage = False  # the outage ends; another kernel claims the Job and counts it
+    other = kernel_telemetry._JOB_CLAIM
+    assert ledger.execute(other, (86400, "ws-a", name, "ws-a", name)).fetchone() is not None
+    time.sleep(0.8)  # past the write's deadline
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    ledger.release.set()
+    assert _owe_writers_done()
+    assert not ledger.jobs_owed
+
+
+def test_a_settled_owed_write_leaves_no_deadline_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A count deferred to an owed write bounds it by a deadline; the write settling first
+    ends that deadline's thread at once, so settled writes leave no threads behind."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 60.0)
+    owings = [kernel_telemetry._Owing() for _ in range(20)]
+    for owing in owings:
+        owing.then(lambda w: None)
+        owing.bound()
+    assert any(t.name == "job-owe-deadline" for t in threading.enumerate())
+    for owing in owings:
+        owing.settle(True)
+    deadline = time.monotonic() + 5
+    while any(t.name == "job-owe-deadline" for t in threading.enumerate()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)

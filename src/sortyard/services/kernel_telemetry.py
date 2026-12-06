@@ -904,26 +904,67 @@ class KernelTelemetry:
             elif counted:
                 # Counted, its claim's commit failed: as unclaimed, counted no more here.
                 self.job_outcomes.inc(-1.0, **labels)
-                self._unclaimed_count(name, labels, owing)
+                self._unclaimed_count(name, labels, owing, stay)
             else:
-                self._unclaimed_count(name, labels, owing)
+                self._unclaimed_count(name, labels, owing, stay)
 
-    def _unclaimed_count(self, name: str, labels: dict[str, str], owing: Any) -> None:
+    def _unclaimed_count(
+        self, name: str, labels: dict[str, str], owing: Any, stay: Payload | None = None
+    ) -> None:
         """Count the Job `name`, which has no claim in the ledger and no owed row known to
         this call. If a cleanup's owed row for it is being written (`owing`, or one this
         process started), it is counted only if that write does not commit (owed, the sweep
-        counts it). Otherwise it is counted here and remembered: a cleanup listing it ended
-        later writes it counted, never owed, so no sweep counts it again."""
+        counts it); one that does not (failed, or abandoned by its deadline) leaves the count
+        to the ledger first, claimed again on the labelling thread (`_reclaim`): a kernel that
+        claimed the Job meanwhile counted it, so it is not counted here as well. Otherwise it is
+        counted here and remembered: a cleanup listing it ended later writes it counted, never
+        owed, so no sweep counts it again."""
         with self._lock:
             if not isinstance(owing, _Owing):
                 owing = self._owings.get(name)
             if not isinstance(owing, _Owing):
                 self._remember_unclaimed(name)
         if isinstance(owing, _Owing):
-            owing.then(lambda w: self._settle_unclaimed(labels, w, False, name))
+            owing.then(lambda w: self._owing_ended(name, labels, w, stay))
             owing.bound()  # a write that stalls is abandoned by its deadline: counted here
         else:
             self.job_outcomes.inc(1.0, **labels)
+
+    def _owing_ended(
+        self, name: str, labels: dict[str, str], written: bool, stay: Payload | None
+    ) -> None:
+        """The owed write a count was deferred to has ended: written, the sweep counts the Job;
+        not written, the ledger is asked again (never on the write's or deadline's thread)."""
+        if written:
+            return
+        if stay is None or "_connect" not in stay:
+            self._settle_unclaimed(labels, False, False, name)
+            return
+        self._later(lambda read=True: self._reclaim(name, labels, stay, read))
+
+    def _reclaim(self, name: str, labels: dict[str, str], stay: Payload, read: bool = True) -> None:
+        """Claim the Job `name` again, its deferred owed write not committed: claimed already
+        (by another kernel meanwhile), it is not counted; claimed now, it is counted; the claim
+        failing (or no read, the backlog full), it is counted here, unclaimed, once."""
+        counted = False
+        if read:
+            try:
+                with stay["_connect"]() as conn:
+                    conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
+                    tenant = str(stay["tenant"])
+                    row = conn.execute(
+                        _JOB_CLAIM, (self.claim_seconds, tenant, name, tenant, name)
+                    ).fetchone()
+                    if row is None:
+                        return  # counted already, by the kernel that claimed it
+                    self.job_outcomes.inc(1.0, **labels)
+                    counted = True
+                return
+            except Exception:
+                log.debug("no claim of the Job %s", name, exc_info=True)
+                if counted:
+                    self.job_outcomes.inc(-1.0, **labels)  # its commit failed: as unclaimed
+        self._settle_unclaimed(labels, False, False, name)
 
     def _remember_unclaimed(self, name: str) -> None:
         self._unclaimed[name] = None
@@ -964,6 +1005,7 @@ class _Owing:
         self._written: bool | None = None
         self._committing = False
         self._bounded = False
+        self._timer: threading.Timer | None = None
         self._deadline = time.monotonic() + OWE_DEADLINE_SECONDS
         self._then: list[Callable[[bool], None]] = []
 
@@ -981,12 +1023,16 @@ class _Owing:
             if self._bounded or self._written is not None:
                 return
             self._bounded = True
-        timer = threading.Timer(max(0.0, self._deadline - time.monotonic()), self._abandon)
+            # Set under the lock its settling reads: a write that settles first cancels it.
+            timer = self._timer = threading.Timer(
+                max(0.0, self._deadline - time.monotonic()), self._abandon
+            )
         timer.name, timer.daemon = "job-owe-deadline", True
         timer.start()
 
     def _abandon(self) -> None:
         with self._lock:
+            self._timer = None
             if self._committing or self._written is not None:
                 return
             self._written, then, self._then = False, self._then, []
@@ -997,6 +1043,9 @@ class _Owing:
             if self._written is not None:
                 return  # abandoned: settled already, as not written
             self._written, then, self._then = written, self._then, []
+            timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()  # settled: its deadline's thread ends now, not at the deadline
         self._follow(then, written)
 
     @staticmethod
