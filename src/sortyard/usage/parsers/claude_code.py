@@ -3,7 +3,9 @@
 The CLI ends its output with one result object, a line of JSON:
 `{"type":"result", ..., "duration_ms":..., "total_cost_usd":..., "usage":{"input_tokens":...,
 "output_tokens":..., "cache_read_input_tokens":..., "cache_creation_input_tokens":...},
-"modelUsage":{"<model>":{"inputTokens":..., "costUSD":...}, ...}}`. The last such line is read.
+"modelUsage":{"<model>":{"inputTokens":..., "costUSD":...}, ...}}`. The last such line is read;
+an output with more than one (one command relaying two sessions), or with a session's `init`
+after it (a session that gave no result), is unreadable: that result is not the stay's whole.
 
 Fields: tokens from `modelUsage`, each model's share kept apart (a stay that used a second model
 for small tasks has that model's tokens, priced at its own price), read even when `usage` is
@@ -456,6 +458,21 @@ class ClaudeCodeParser:
         last = max(shaped or tagged, default=None)
         if last is None:
             return None
+        if len(shaped) > 1:
+            # One command relaying two sessions: each result is its own session's, the last
+            # one short of the stay's by the others' tokens and cost.
+            raise UsageUnreadable(
+                "more than one session's result: the last one is not the stay's whole usage"
+            )
+        if any(
+            found.get("type") == "system" and found.get("subtype") == "init"
+            for found in read[last + 1 :]
+        ):
+            # A session started after the result and never gave its own: its tokens are in
+            # no result, and the one there is short of the stay's.
+            raise UsageUnreadable(
+                "a session started after the result and gave none: its tokens are not there"
+            )
         result = read[last]
         usage = result.get("usage")
         cost = result.get("total_cost_usd")

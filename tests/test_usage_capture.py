@@ -2399,6 +2399,9 @@ def test_a_later_legacy_codex_task_naming_no_submission_is_unreadable(bad: str) 
     second = first.replace('"id":"0"', '"id":"1"').replace(
         '"input_tokens":30200', '"input_tokens":40200'
     )
+    last = '"last_token_usage":{"input_tokens":12000,"cached_input_tokens":9000,"output_tokens":700'
+    assert last in second  # the second task's one request: what its total moved
+    second = second.replace(last, last.replace("12000", "10000").replace("9000", "0")[:-3] + "0")
     named = CodexParser().parse("codex", first + second, 0)
     assert named is not None and named.input_tokens == 40200 - 21000
     unnamed = second.replace('"id":"1",', "" if bad == "null" else f'"id":{bad},')
@@ -2670,6 +2673,8 @@ def test_an_earlier_shape_last_usage_with_writes_its_total_lacks_is_unreadable()
         {"type": "result", "result": "ok"},
         {"level": "info", "msg": {"step": "cleanup", "type": "done"}},
         {"id": "0", "level": "info", "msg": {"type": "task_complete"}},
+        {"msg": {"type": "cleanup_done"}},
+        {"id": "7", "msg": {"type": ["not", "a", "name"]}},
     ],
 )
 def test_a_json_log_tagged_result_or_holding_a_msg_object_hides_no_stuck_answer(
@@ -2771,3 +2776,59 @@ def test_a_log_naming_a_model_does_not_override_the_launchers_codex_model() -> N
     usage = capture("codex", log + "\n" + earlier, 0, model="gpt-5")
     assert usage is not None and usage == capture("codex", earlier, 0, model="gpt-5")
     assert usage["model"] == "gpt-5"
+
+
+def test_a_later_claude_session_without_a_result_leaves_the_earlier_result_no_verdict() -> None:
+    """A second Claude session started after the first one's result (its init, its messages)
+    and never gave a result: the first result's approval is no verdict of the review's."""
+    approve = '{"verdict":"approve","checked":["x"],"evidence":["pytest: ok"]}'
+    first = json.dumps({**RESULT, "result": approve})
+    init = {"type": "system", "subtype": "init", "session_id": "s2", "model": "m"}
+    said = {"type": "assistant", "session_id": "s2", "message": {"content": []}}
+    for later in ([init], [init, said]):
+        output = "\n".join([first, *(json.dumps(event) for event in later)])
+        assert worker._answered(output) == ""
+        with pytest.raises(worker.WorkerError):
+            worker._verdict(worker._answered(output), HEAD)
+    assert worker._answered(first) == approve
+
+
+def test_claude_results_of_two_sessions_or_a_session_after_the_result_are_unreadable() -> None:
+    """One command relaying two completed sessions: the last result is short of the stay's
+    by the first's tokens. So too a session started after the result that gave none."""
+    result = json.dumps({**RESULT, "usage": {"input_tokens": 5, "output_tokens": 7}})
+    assert ClaudeCodeParser().parse("claude", result, 0) is not None
+    init = json.dumps({"type": "system", "subtype": "init", "session_id": "s2"})
+    for output in (result + "\n" + result, result + "\n" + init):
+        with pytest.raises(UsageUnreadable):
+            ClaudeCodeParser().parse("claude", output, 0)
+
+
+def test_an_earlier_shape_last_usage_past_its_total_without_writes_is_unreadable() -> None:
+    """A count without cache writes whose last request used more input than the running
+    total moved: the two contradict each other."""
+    total = {"input_tokens": 250, "cached_input_tokens": 0, "output_tokens": 2}
+    info = {"total_token_usage": total, "last_token_usage": {**total, "input_tokens": 300}}
+    stream = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "token_count", "info": info}},
+        {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}},
+    ]
+    with pytest.raises(UsageUnreadable):
+        CodexParser().parse("codex", _legacy(stream), 0)
+
+
+def test_an_earlier_shape_prelude_before_the_first_task_is_read() -> None:
+    """Codex's `session_configured`, or a token count with no data, before submission 0's
+    start holds no tokens: the stay's usage is still read."""
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1)]
+    stream += [{"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}}]
+    want = CodexParser().parse("codex", _legacy(stream), 0)
+    assert want is not None
+    for prelude in (
+        {"id": "", "msg": {"type": "session_configured", "model": "gpt-5"}},
+        {"id": "", "msg": {"type": "token_count", "info": None}},
+    ):
+        assert CodexParser().parse("codex", _legacy([prelude, *stream]), 0) == want
+    with pytest.raises(UsageUnreadable):  # a measured count before the first start: cut
+        CodexParser().parse("codex", _legacy([_legacy_total(1, "0"), *stream]), 0)

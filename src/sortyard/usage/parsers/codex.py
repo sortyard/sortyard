@@ -38,7 +38,8 @@ cannot have their cache writes placed turn by turn. When Codex rerouted the sess
 another model (its `model_reroute` event or a notice that the request was routed to a fallback),
 the stay is unreadable too: its tokens are not all the model named's. In the earlier shape
 the output must open with its first task's start (`task_started`, of the first submission,
-id "0"; a later task's start opens a cut output whose running total holds tasks not there):
+id "0"; a later task's start opens a cut output whose running total holds tasks not there),
+after any prelude holding no tokens (`session_configured`, a token count with no data):
 the worker keeps only the
 end of a long output, and a cut one's first count holds turns that are not there. A usage
 object of all zeros is Codex's default when it has no token usage data: it is no usage, not a
@@ -202,13 +203,15 @@ def _covered(total: list[int], before: list[int], given: Any) -> None:
     count between them not written): the writes would be placed on the sum of requests,
     where one request's writes counted apart fit in another's input. Unreadable; so too when
     the count gives no last usage (missing or null): nothing shows the interval is one
-    request. Without writes the split is the same on a sum: nothing to check, unless its last
-    usage gives writes the interval has not (one request's writes are in its interval's):
-    the counts contradict each other, and which one is the stay's is not there."""
+    request. Without writes the split is the same on a sum: nothing more to check. A last usage
+    giving more of any count than the interval (one request's tokens are in its interval's,
+    with or without writes) contradicts it: which one is the stay's is not there."""
     interval = [now - then for now, then in zip(total, before or [0, 0, 0, 0], strict=True)]
-    if not interval[2] and isinstance(given, dict) and _counts(given)[2] > interval[2]:
+    if isinstance(given, dict) and any(
+        one > whole for one, whole in zip(_counts(given), interval, strict=True)
+    ):
         raise UsageUnreadable(
-            "a token count's last usage gives cache writes its total does not: they contradict"
+            "a token count's last usage gives more tokens than its total moved: they contradict"
         )
     if not interval[2] or not any(interval):
         return
@@ -217,6 +220,13 @@ def _covered(total: list[int], before: list[int], given: Any) -> None:
             "a token count's total covers more than its last usage: its cache writes cannot "
             "be placed request by request"
         )
+
+
+def _measured(msg: dict[str, Any]) -> bool:
+    """Whether an earlier-shape token count measured something: its `info` (null before any
+    turn) gives a total usage that is not Codex's all-zero default."""
+    found = msg.get("info")
+    return isinstance(found, dict) and any(_counts(found.get("total_token_usage")))
 
 
 def _named(event: dict[str, Any]) -> bool:
@@ -287,8 +297,17 @@ class CodexParser:
             raise UsageUnreadable(
                 "the task never completed: its last token count is not the stay's total"
             )
-        first = legacy[0]
-        if msgs[0].get("type") != "task_started" or first.get("id") != "0":
+        # Codex's prelude (its `session_configured`, a token count with no data before any
+        # turn) holds no tokens: the first task event or measured count opens the stream.
+        first = next(
+            (
+                e
+                for e in legacy
+                if e["msg"].get("type") in ("task_started", "task_complete")
+                or (e["msg"].get("type") == "token_count" and _measured(e["msg"]))
+            ),
+        )
+        if first["msg"].get("type") != "task_started" or first.get("id") != "0":
             # The worker keeps only the end of a long output: a stream not opening with its
             # first task's start (the first submission's, id "0") was cut, its first count
             # holding turns that are not there (a later task's running total among them).
@@ -300,6 +319,8 @@ class CodexParser:
         for event in legacy:
             msg = event["msg"]
             kind = msg.get("type")
+            if kind == "token_count" and not _measured(msg):
+                continue  # no count, or Codex's all-zero default: no data, no task's tokens
             if kind in ("task_started", "task_complete", "token_count") and not _named(event):
                 # An empty, missing or non-string submission id names no submission: nothing
                 # ties this start, count or completion to a task (two such ids would compare
@@ -337,9 +358,7 @@ class CodexParser:
                 open_task = False
             elif kind == "token_count":
                 found = msg.get("info")
-                total = _counts(found["total_token_usage"]) if isinstance(found, dict) else []
-                if not any(total):
-                    continue  # no count, or Codex's all-zero default: no data
+                total = _counts(found["total_token_usage"])
                 if open_task and event.get("id") != task:
                     # Another submission's count while this task is open: it measures that
                     # submission's turns, not this task's, which then has no count of its own.

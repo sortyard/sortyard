@@ -1014,14 +1014,34 @@ def _codex_event(event: object) -> bool:
     )
 
 
+# The `msg` types of Codex's earlier-shape events (its protocol's `EventMsg`).
+_LEGACY_TYPES = frozenset(
+    {
+        "session_configured", "task_started", "task_complete", "token_count", "agent_message",
+        "agent_message_delta", "agent_reasoning", "agent_reasoning_delta",
+        "agent_reasoning_raw_content", "agent_reasoning_raw_content_delta",
+        "agent_reasoning_section_break", "user_message", "exec_command_begin",
+        "exec_command_output_delta", "exec_command_end", "exec_approval_request",
+        "apply_patch_approval_request", "patch_apply_begin", "patch_apply_end",
+        "mcp_tool_call_begin", "mcp_tool_call_end", "mcp_list_tools_response",
+        "web_search_begin", "web_search_end", "background_event", "turn_diff", "turn_aborted",
+        "plan_update", "get_history_entry_response", "list_custom_prompts_response",
+        "conversation_path", "entered_review_mode", "exited_review_mode", "model_reroute",
+        "shutdown_complete", *_CODEX_NOTICES,
+    }
+)  # fmt: skip
+
+
 def _legacy_msg(event: object) -> Mapping[str, Any] | None:
     """The `msg` of an earlier-shape Codex event: an object holding only its submission `id` and
-    a `msg` object whose `type` is a string. A JSON log line with an object-valued `msg` and
-    fields of its own (a level, a time) is no Codex event: None."""
+    a `msg` object whose `type` is one of Codex's (`_LEGACY_TYPES`). A JSON log line with an
+    object-valued `msg` and fields of its own (a level, a time), or whose `msg` has a type of
+    its own (`{"msg":{"type":"done"}}`), is no Codex event: None."""
     if not isinstance(event, Mapping) or not set(event) <= {"id", "msg"}:
         return None
     msg = event.get("msg")
-    if not isinstance(msg, Mapping) or not isinstance(msg.get("type"), str):
+    kind = msg.get("type") if isinstance(msg, Mapping) else None
+    if not isinstance(kind, str) or kind not in _LEGACY_TYPES:
         return None
     return msg
 
@@ -1071,6 +1091,11 @@ def _events(answer: str, verdict: bool) -> list[str]:
             return lines[:end]  # the fix's own stuck line, standalone: the last line read
         if verdict and _verdict_object(event):
             return lines  # the review's own verdict: last only when nothing follows it
+        if verdict and _claude_session_event(event):
+            # A Claude session's own event (a later session's init, its messages) after an
+            # earlier result: that session never gave its result, so the earlier one is not
+            # the review's answer. The scan ends here, on no result (`_answered`: no verdict).
+            return lines[:end]
         if not _trailer(event) and (_codex_event(event) or _claude_result(event)):
             return lines[:end]
         # A trailer, or a line that is neither a Codex event nor Claude's result (a JSON
@@ -1094,6 +1119,19 @@ def _verdict_object(event: object) -> bool:
     `verdict` one a review gives (`approve`, `findings`, or a verify round's `verify`). Any
     other object with a `verdict` key is a log line, no answer."""
     return isinstance(event, Mapping) and event.get("verdict") in ("approve", "findings", "verify")
+
+
+def _claude_session_event(event: object) -> bool:
+    """Whether `event` is one of Claude Code's stream-json session events other than its
+    result: a `system` (its `init`), `assistant`, `user` or `stream_event` object naming its
+    session (`session_id`, a non-empty string). One after a result begins or continues a
+    session whose result is not there."""
+    return (
+        isinstance(event, Mapping)
+        and event.get("type") in ("system", "assistant", "user", "stream_event")
+        and isinstance(event.get("session_id"), str)
+        and bool(event["session_id"])
+    )
 
 
 def _claude_result(event: object) -> bool:
@@ -1243,6 +1281,8 @@ def _answered(answer: str, verdict: bool = True) -> str:
         # an earlier message in the stream is not proven final, so it is neither a verdict nor
         # the fix's answer, and a fix is not pushed past it (`_legacy_unfinished`).
         return said if _said(said) else ""
+    if verdict and _claude_session_event(last):
+        return ""  # a Claude session that gave no result: it gave no verdict either
     if _stuck_object(last):
         return "\n".join(lines)  # the fix's own stuck line, the lines after it trimmed
     if not str(last.get("type") or "").startswith(("turn.", "item.", "thread.")):
