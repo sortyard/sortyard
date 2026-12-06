@@ -13,6 +13,7 @@ write: it changes only with a release.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from sortyard import definitions
@@ -28,6 +29,7 @@ from sortyard.api.handlers import (
 from sortyard.api.store import ApiError, Doc, not_found, unprocessable
 
 _TEXT_LIMIT = 256 * 1024
+_VERSION = re.compile(r"[1-9][0-9]{0,8}")
 
 
 def _kind(req: Request) -> str:
@@ -58,7 +60,11 @@ def _text(body: Doc) -> str:
     text = body.get("text")
     if not isinstance(text, str) or not text.strip():
         raise unprocessable("text is the definition's TOML, a non-empty string")
-    if len(text.encode()) > _TEXT_LIMIT:
+    try:
+        size = len(text.encode())
+    except UnicodeEncodeError:
+        raise unprocessable("text is not valid Unicode (an unpaired surrogate)") from None
+    if size > _TEXT_LIMIT:
         raise unprocessable(f"text is longer than {_TEXT_LIMIT} bytes")
     return text
 
@@ -88,7 +94,7 @@ def get_definition_version(req: Request) -> Reply:
     kind = _kind(req)
     project = _project(req, req.query.get("project_id"))
     raw = req.params["version"]
-    number = int(raw) if raw.isdigit() and len(raw) < 10 else 0
+    number = int(raw) if _VERSION.fullmatch(raw) else 0
     found = definitions.version(req.conn, req.workspace_id, kind, number, project)
     if found is None:
         raise not_found("definition version", raw)
@@ -109,6 +115,8 @@ def adopt_definition_version(req: Request) -> Reply:
     kind = _kind(req)
     body = object_body(req)
     closed(body, {"text", "project_id", "reason"}, ("text",))
+    if "project_id" in body and body["project_id"] is None:
+        raise unprocessable("project_id names a project; leave it out for the workspace's own")
     project = _project(req, body.get("project_id"))
     if project is None:
         workspace_wide(req.principal, "the workspace's definition")

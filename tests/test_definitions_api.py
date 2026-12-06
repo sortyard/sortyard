@@ -132,3 +132,33 @@ def test_a_project_token_adopts_for_its_own_project_only(api: Api) -> None:
     assert api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW}).status == 201
     unknown = api.ws("POST", f"{BASE}/versions", "operator", {**body, "project_id": "proj-zz"})
     assert unknown.status == 404
+
+
+@requires_postgres
+def test_a_check_reports_each_broken_state_and_rule_and_what_cannot_be_stored(api: Api) -> None:
+    both = TABLE.replace('limit = "10m"', 'limit = "10x"', 1).replace(
+        'limit = "30m"', 'limit = "30x"', 1
+    )
+    r = api.ws("POST", f"{BASE}/check", "operator", {"text": both})
+    assert any("'checking'" in e for e in r.body["errors"]), r.body
+    assert any("'reviewing'" in e for e in r.body["errors"]), r.body
+    rules = (
+        'version = 1\n[[rules]]\ncause = "limit"\nanswer = "wait"\n'
+        '[[rules]]\ncause = "limit"\nanswer = "wait"\nreverse = ""\n'
+    )
+    r = api.ws("POST", "/definitions/decision-policy/check", "operator", {"text": rules})
+    assert len(r.body["errors"]) == 2, r.body
+    nul = 'version = 1\n[[rules]]\ncause = "limit"\nanswer = "wait"\nreverse = "a\\u0000b"\n'
+    r = api.ws("POST", "/definitions/decision-policy/check", "operator", {"text": nul})
+    assert r.body["ok"] is False, r.body
+    held = rows(api)
+    r = api.ws("POST", "/definitions/decision-policy/versions", "operator", {"text": nul})
+    assert r.status == 422 and rows(api) == held
+
+
+@requires_postgres
+def test_malformed_scopes_and_versions_are_refused(api: Api) -> None:
+    held = rows(api)
+    r = api.ws("POST", f"{BASE}/versions", "operator", {"text": SLOW, "project_id": None})
+    assert r.status == 422 and rows(api) == held
+    assert api.ws("GET", f"{BASE}/versions/%C2%B2", "viewer").status in (404, 422)

@@ -20723,7 +20723,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. New items of the scope run under it; items already running keep the version they started on.",
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. Admission does not read the registry yet (SY-DEC-040 entry 3, sy-definitions-pinning): until it does, items run on the image's table and the deployment's policy.",
         "security": [
           {
             "operatorSession": [
@@ -20922,7 +20922,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Every broken rule the text can be found to break: the loader's first (it stops there), then each of the registry's own (the rules level the running workflow interprets; checking, reviewing and fixing kept, with their owners; checking's limit a duration; every owner one a worker registers). Writes nothing.",
+        "description": "Every broken rule the text can be found to break: each state (or each policy rule) checked on its own, rules across states once every state passes, then the registry's own (the rules level the running workflow interprets; checking, reviewing and fixing kept, with their owners; checking's limit a duration; reviewing handling both verdicts; every owner one a worker registers or the decision step). Writes nothing.",
         "security": [
           {
             "operatorSession": [
