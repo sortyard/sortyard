@@ -4745,14 +4745,20 @@ carries it, without building it in this slice:
        while the item is in that stay; a request that arrives, or is still queued, after the
        stay ended is recorded on the timeline as not granted (`stale`) and changes nothing,
        so a tap can never act on a later stay or a later escalation of the same item.
-     - **`bound`:** the set of answers the tap may produce, `{answer.answer}`. Whatever
-       source the decision step takes (a policy rule that maps the request to another answer,
-       the item's default, the table's default, the repeat or escalation rules), when the
-       resulting answer is not in `bound` the workflow applies no answer: the interrupted
-       stay resumes as for a request that changed nothing, and the timeline records the
-       request as not granted (`outside_bound`, with the answer the decision would have
-       taken). A tap therefore cannot end in `withdraw` or any console-only answer, whatever
-       the policy file or defaults say.
+     - **`bound`:** the set of transitions the tap may produce, `{(answer.answer, target)}`,
+       the answer with the target its one-tap pair names ((4).3), checked at submission
+       against the item's pinned table. Whatever source the decision step takes (a policy
+       rule that maps the request to another answer, the item's default, the table's
+       default, the repeat or escalation rules), the workflow resolves the resulting answer
+       to its target in the pinned table, and when that pair (answer and target) is not in
+       `bound`, or the target is terminal, it applies no answer: the interrupted stay
+       resumes as for a request that changed nothing, and the timeline records the request
+       as not granted (`outside_bound`, with the answer and target the decision would have
+       taken). The table cannot change under a queued tap: an item's pinned table changes
+       only by a migration at the end of a stay (SY-DEC-040), which the `stay` check above
+       already refuses. A tap therefore cannot end in `withdraw`, a gate override or any
+       console-only transition, whatever the policy file, the defaults or the adopted table
+       say.
      - **`authorization`:** the id of the tap's **authorization record**, written by the API
        in the submitting transaction beside the outbox row, `valid`, with the tap's
        `expires`, principal, binding and acting identity. The checks at submission hold only
@@ -4891,6 +4897,32 @@ carries it, without building it in this slice:
      answer a later table adds until it is classified. Credential changes, role changes,
      invites, standing start authorizations and overriding a gate are not item answers and
      are never offered in a notification at all; the console is their only door.
+     **The class is of transitions, not of answer names.** Since SY-DEC-040 an item runs on
+     the state table its project adopted and pinned at admission, and an adopted table may
+     map any answer name to any state: `resume = "withdrawn"`, or `recheck = "merging"`
+     (past the review and checks gates), passes the registry's validation. A list of names
+     would let such a table turn a one-tap `resume` into a withdrawal or a gate override
+     with no second factor. So each entry of the data file is a pair, the answer and the
+     transition it must take: `resume → @origin`, `rebuild → building`,
+     `recheck → checking`, `wait → waiting`, matched against the decision state's `next` in
+     **the item's pinned table**, and the target must also be a non-terminal state of that
+     table (or `@origin`). An answer whose target in the pinned table differs from its pair,
+     or is terminal, is `console` for that item, whatever its name: it gets a console
+     button, `submitNotificationAnswer` refuses a tap of it with `console_only`, and a
+     session request for it needs a fresh second factor ((4).5). A project that renames
+     `building` therefore loses one-tap `rebuild` until the data file lists its pair; that
+     is the default-deny direction. The pairs, not the names, are what `bound` carries
+     ((4).2) and what the workflow checks against the transition it would take, so a table
+     cannot widen the class and a policy cannot reach a transition outside it. *Rejected:*
+     the answer name alone (a configured table re-points it, above); a per-table `one_tap`
+     flag on the transition (the table's author, a project admin, would then decide what
+     skips step-up, and a table adopted without a fresh second factor could mark
+     `withdraw` one-tap); a structural rule alone ("any non-terminal target") (it admits
+     `recheck → merging`, a gate override with a non-terminal target). And because an
+     adopted table or decision policy decides what each answer does, **adopting either
+     through the registry (SY-DEC-040's `adoptDefinitionVersion` and the console's Settings > Workflows page) is a
+     gate-override-class operation**: it needs a fresh second factor ((4).5), like the
+     other operations that change what a person may make Sortyard do.
   4. **Single-use and expiring.** A group is used by its first answer the workflow grants,
      from any recipient ((4).2); later presses change nothing and get the fixed `closed`
      reply below.
@@ -5012,9 +5044,11 @@ carries it, without building it in this slice:
      SDK) is that entry's open point, not settled here. This step-up rule applies to every
      destructive or security-related action of the list in (4).3, whether it was reached
      from a notification or not, and **the API enforces it, not the console**: the human
-     operations themselves (`requestItemChange` with an answer outside the one-tap data file,
-     the credential, role, invite, removal, standing-authorization and gate-override
-     operations, and `acceptAddressBinding` when it creates an acting identity, (1).3)
+     operations themselves (`requestItemChange` with an answer whose transition in the
+     item's pinned table is not a one-tap pair of the data file, (4).3, the credential, role,
+     invite, removal, standing-authorization and gate-override operations,
+     `adoptDefinitionVersion` (a state table or decision policy, (4).3), and
+     `acceptAddressBinding` when it creates an acting identity, (1).3)
      refuse a session whose `second_factor.at` is older than
      `notify.step_up_max_age` with 401 and a `step_up_required` problem, whatever client
      calls them; the console only reacts to that refusal by running the re-authentication.
@@ -5030,9 +5064,11 @@ carries it, without building it in this slice:
      into `withdraw` ((4).2), so checking the request alone would let a stale session reach
      a destructive answer. Every `requestItemChange` from a human session therefore carries
      the same `bound` as a tap: with a fresh second factor (within
-     `notify.step_up_max_age`), `bound` is every answer; without one, the request must name
-     a one-tap answer (else 401 `step_up_required`, above) and `bound` is the one-tap set of
-     the data file. When the workflow's decision would apply an answer outside `bound` it
+     `notify.step_up_max_age`), `bound` is every transition; without one, the request must
+     name an answer whose transition in the item's pinned table is a one-tap pair of the
+     data file ((4).3; else 401 `step_up_required`, above) and `bound` is the one-tap pairs
+     that table satisfies. When the workflow's decision would apply a transition outside
+     `bound` (an answer re-pointed by the adopted table included) it
      applies none, the stay resumes, and the timeline records `outside_bound` with
      `step_up_required` and the answer it would have taken; the console reads that back and
      offers the re-authentication, after which the person's request is sent again with
@@ -5491,7 +5527,11 @@ carries it, without building it in this slice:
   SY-DEC-036 (the dispatcher is outside the runtime's kernel and talks only to the API, rule
   1's "APIs for everything for agents" holds for every operation added here, and item 12's
   outbox is used as (5).6 says); SY-DEC-037 and SY-DEC-038 (no overlap: neither adds a
-  person-owned state or an event kind).
+  person-owned state or an event kind); SY-DEC-040 (an item's adopted and pinned state table
+  can re-point any answer, so the one-tap class is of answer-to-transition pairs checked
+  against the pinned table, and adopting a state table or decision policy takes the step-up
+  of (4).5, (4).3; a pinned table changes only at a stay's end, which the tap's `stay`
+  already bounds, (4).2); SY-DEC-041 (no overlap).
 - **Not here:** digests and quiet hours, escalation chains (notify a second person after a
   delay), free-text replies in a channel (the console takes those), a team channel recipient,
   other event kinds (spend, red main), mobile apps.
@@ -5843,24 +5883,34 @@ a build entry settles is listed as its open points; this record does not settle 
    `applied` commits; not `applied`, no answer is applied, the stay resumes, recorded
    `cancelled` with the reason, and the group reopens if unexpired, a read-back for a
    record already settled changing nothing); the one-tap data file `src/sortyard/api/notify_answers.toml`, default
-   deny, shipping `resume`, `rebuild`, `recheck`, `wait` ((4).3); audit `actor` = channel
+   deny, listing **answer-to-transition pairs**, shipping `resume → @origin`,
+   `rebuild → building`, `recheck → checking`, `wait → waiting`, each matched against the
+   decision state's `next` in the item's pinned table with a non-terminal target, an
+   answer the pinned table re-points being `console` for that item ((4).3); audit `actor` = channel
    identity, `on_behalf_of` = principal, the service account as transport in the detail;
    **a tapped `rebuild` binds its new run to (channel identity, tapping principal)** per
    SY-DEC-028 (3).4, with credentials resolved by (3).3 and (3).6 within the effective
    rights, the binding carried on the outbox row; `recheck`, `wait` and `resume` keep the
    stored binding; `rebuild` offered only to a recipient with `start_stages` ((4).1);
-   **step-up enforced by the API** ((4).5): `requestItemChange` with an answer outside the
-   one-tap file and every credential, role, invite, removal, standing-authorization and
-   gate-override operation, and `acceptAddressBinding` when it creates an acting identity
+   **step-up enforced by the API** ((4).5): `requestItemChange` with an answer whose
+   pinned transition is not a one-tap pair, every credential, role, invite, removal,
+   standing-authorization and gate-override operation, `adoptDefinitionVersion` (served by
+   amending SY-DEFINITIONS-REGISTRY-API's operation; the console's Settings > Workflows
+   page reacts to `step_up_required` as every console page does), and
+   `acceptAddressBinding` when it creates an acting identity
    (served by entry 2), refuse a session whose second factor is older than
    `notify.step_up_max_age` with 401 `step_up_required`, whatever the client; **and on the
-   outcome**: every human session request carries a `bound` (every answer with a fresh
-   second factor, the one-tap set without), the workflow applies nothing outside it and
-   records `outside_bound` with `step_up_required`. Remove any spec text that accepts
+   outcome**: every tap and every human session request carries a `bound` of
+   (answer, target) pairs (every transition with a fresh second factor, the one-tap pairs
+   the pinned table satisfies without), the workflow resolves the answer its decision
+   takes to its target in the pinned table, applies nothing outside `bound` or to a
+   terminal target, and records `outside_bound` with the answer and target (and
+   `step_up_required` for a session). Remove any spec text that accepts
    `withdraw` or a security action from a channel, lets a one-tap answer skip the
    principal's current rights, computes `answerable` for the caller's role only, sends the
    workflow signal inside the transaction, checks step-up only in the console or only on
-   the requested answer, offers `resume` in an escalated stay, or runs a tapped rebuild
+   the requested answer, classifies one-tap by answer name alone, offers `resume` in an
+   escalated stay, or runs a tapped rebuild
    under another principal's binding. Acceptance test: `tests/test_notify_answer.py` (a one-tap answer becomes a
    request on the item's timeline attributed to both parties; a second press, an expired
    one, one from another address, from a revoked binding, from a principal who lost the
@@ -5870,7 +5920,12 @@ a build entry settles is listed as its open points; this record does not settle 
    after the presser lost the item's project, each get back a reply naming no answer, no
    answerer and no grant; an answer not in the data file refused; a policy rule mapping a tapped `resume` to `withdraw`, and an item default of
    `withdraw` with no matching rule, each leave the item in its stay, recorded
-   `outside_bound`; a rolled-back submit sends no signal; a signal lost after commit is
+   `outside_bound`; an item pinned to an adopted table with `resume = "withdrawn"` or
+   `recheck = "merging"` gets a console button for that answer, a tap of it refused
+   `console_only`, a session's request for it without a fresh second factor refused
+   `step_up_required`, and a tapped `wait` that a policy rule maps to that `resume` recorded
+   `outside_bound`; `adoptDefinitionVersion` from a session with an old second factor
+   refused `step_up_required`; a rolled-back submit sends no signal; a signal lost after commit is
    resent and acted on once; a tap that reaches the workflow after the stay ended is
    recorded `stale`; a member's and an owner's `answerable` differ as the policy says;
    `requestItemChange` with `withdraw` from a session with an old second factor, called
@@ -5941,7 +5996,10 @@ a build entry settles is listed as its open points; this record does not settle 
    step-up for API callers without a browser, how a role or scope change finds the
    authorizations it cancels, the lock order among the four guard rows, the `notifier` column in
    `spec/PERMISSIONS.md`, the SSE keep-alive and filter parameters, the `edit` attempt
-   bound.
+   bound, the data file's syntax for an answer-to-transition pair, whether a workspace may
+   add pairs for its own renamed states (default deny keeps them `console` until it does),
+   and how the console's Settings > Workflows page shows which answers of a table are
+   one-tap.
 5. **`sy-notify-email`**: *SMTP channel adapter.* **Spec amendments:** address = verified
    mailbox; **email establishes no acting identity** ((1).2): `inbound = false`, `receive`
    raises `NotInteractive`, and every button, one-tap answers included, is a console link
