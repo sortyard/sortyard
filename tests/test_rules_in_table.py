@@ -1,7 +1,8 @@
 """Acceptance (SY-DEC-040, amended 2026-12-06): the rules the item workflow held in code are keys
-of a rules level 9 table, and the shipped table at level 9 is version 8 with those keys.
+of a rules level 9 table, and the level 9 table (tests/item_states_v9.toml, which the next
+release ships) is version 8 with those keys.
 
-- Proved equal: the version 8 table and the shipped level 9 table give the same rules (the one
+- Proved equal: the version 8 table and the level 9 table give the same rules (the one
   difference, the round budget's cause, cannot arise from level 7 on), and the same traces run
   on each give the same stays, owner calls, decisions and causes: the #178 and #170 loops, a
   red check the fixer cannot change, a stuck fixer, a verify round with a blocking finding, a
@@ -22,7 +23,7 @@ from typing import Any
 import pytest
 
 from sortyard.kernel.item import NO_PROGRESS, rules_of
-from sortyard.kernel.states import StateTable, load, shipped, shipped_text
+from sortyard.kernel.states import StateTable, load
 from tests.test_item_workflow import (
     HAPPY,
     SILENT,
@@ -39,11 +40,13 @@ from tests.test_item_workflow import (
 )
 
 V8 = load((pathlib.Path(__file__).parent / "item_states_v8.toml").read_text())
-V9 = shipped()
+V9_TEXT = (pathlib.Path(__file__).parent / "item_states_v9.toml").read_text()
+# Level 9 is read by this release and shipped by the next (SY-DEC-040, amended).
+V9 = load(V9_TEXT)
 D = "d" * 40
 
 
-def test_the_shipped_table_is_level_9_and_version_8_with_its_rules_as_keys() -> None:
+def test_the_level_9_table_is_version_8_with_its_rules_as_keys() -> None:
     assert (V8.version, V9.version) == (8, 9)
     old, new = rules_of(V8), rules_of(V9)
     differ = {
@@ -158,7 +161,7 @@ def probe_calls(table: StateTable) -> list[Any]:
 def test_the_status_probe_is_the_tables_and_runs_the_same() -> None:
     assert probe_calls(V8) == probe_calls(V9)
     assert probe_calls(V9) == [("outcome", None), ("limit-status", None)]
-    without = load(shipped_text().replace("probe = true\n", "", 1))
+    without = load(V9_TEXT.replace("probe = true\n", "", 1))
     # No probe: the limit's default runs at once, a retry with its action.
     assert probe_calls(without) == [("outcome", None), ("limit", "rerun-checks")]
 
@@ -166,7 +169,7 @@ def test_the_status_probe_is_the_tables_and_runs_the_same() -> None:
 def test_a_project_that_leaves_progress_off_reviewing_has_no_stop_there() -> None:
     """The #170 loop, which level 9 as shipped stops at the second review, runs on in a table
     without progress on reviewing."""
-    without = load(shipped_text().replace("progress = {}\n", "", 1))
+    without = load(V9_TEXT.replace("progress = {}\n", "", 1))
     assert rules_of(without).progress == {"fixing"}
     fakes = review_trace()
     run_until(fakes, without, lambda f: len(f.calls_for("reviewing")) > 3)
@@ -174,9 +177,7 @@ def test_a_project_that_leaves_progress_off_reviewing_has_no_stop_there() -> Non
 
 
 def test_a_review_that_blocks_on_no_kind_passes_a_new_security_finding() -> None:
-    lenient = load(
-        shipped_text().replace('blocking = ["security", "data-loss"]', "blocking = []", 1)
-    )
+    lenient = load(V9_TEXT.replace('blocking = ["security", "data-loss"]', "blocking = []", 1))
     fakes = blocking_verify()
     assert stopped_or_merged(fakes, lenient) == "merged"
     assert len(fakes.calls_for("reviewing")) == 2  # the full review, then one verify round
@@ -187,7 +188,7 @@ def test_a_level_9_table_cannot_strand_an_item() -> None:
     queue for a slot), and a progress guard needs a decision to send a round to."""
     from sortyard.kernel.states import StateTableError
 
-    released_wait = shipped_text().replace(
+    released_wait = V9_TEXT.replace(
         '[states.waiting]\nowner = "need"', '[states.waiting]\nowner = "need"\nslot = "release"', 1
     )
     with pytest.raises(StateTableError, match="leads only to a decision"):

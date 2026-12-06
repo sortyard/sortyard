@@ -1841,7 +1841,7 @@ def pin_for(
         f"definition: {d.kind} {d.scope} version {d.version}: {error}"
         for d in found.values()
         if d.scope != "default"
-        for error in definitions.check(d.kind, d.text)[0]
+        for error in definitions.check(d.kind, d.text, definitions.READ)[0]
     ]
     if stale:
         raise ApiError(
