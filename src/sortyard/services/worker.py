@@ -1023,7 +1023,7 @@ def _trailer(event: object) -> bool:
     )
 
 
-def _events(answer: str) -> list[str]:
+def _events(answer: str, verdict: bool) -> list[str]:
     """The non-blank lines of what the command printed, without the Codex events that end it
     and carry no answer (`_trailer`): a warning that its stream lagged written after its final
     `turn.completed`, an earlier-shape token count repeated after its `task_complete` - and
@@ -1036,6 +1036,8 @@ def _events(answer: str) -> list[str]:
     no answer, so the stuck line is still the last one read (a stuck answer is never pushed
     past). A review's own verdict (`_verdict_object`) is never found past a line after it: the
     lines are then as they are, that line last (an approval must be the answer's last line).
+    Only the answer of the round's own shape is one (`verdict`: a review's verdict, else a
+    fix's stuck line): an object of the other shape is a log line, trimmed, and ends no scan.
     The lines as they are when no Codex event, Claude result or answer of the agent's own is
     left."""
     lines = [line for line in answer.split("\n") if line.strip()]
@@ -1044,9 +1046,9 @@ def _events(answer: str) -> list[str]:
             event = json.loads(lines[end - 1])
         except (ValueError, RecursionError):
             continue  # no JSON: a plain line, no event
-        if _stuck_object(event):
+        if not verdict and _stuck_object(event):
             return lines[:end]  # the fix's own stuck line, standalone: the last line read
-        if _verdict_object(event):
+        if verdict and _verdict_object(event):
             return lines  # the review's own verdict: last only when nothing follows it
         if not _trailer(event) and (_codex_event(event) or _claude_result(event)):
             return lines[:end]
@@ -1068,9 +1070,9 @@ def _stuck_object(event: object) -> bool:
 
 def _verdict_object(event: object) -> bool:
     """Whether `event` is a review's verdict of the agent's own, printed standalone: its
-    `verdict` one a review gives (`approve`, `findings`). Any other object with a `verdict`
-    key is a log line, no answer."""
-    return isinstance(event, Mapping) and event.get("verdict") in ("approve", "findings")
+    `verdict` one a review gives (`approve`, `findings`, or a verify round's `verify`). Any
+    other object with a `verdict` key is a log line, no answer."""
+    return isinstance(event, Mapping) and event.get("verdict") in ("approve", "findings", "verify")
 
 
 def _claude_result(event: object) -> bool:
@@ -1107,7 +1109,7 @@ def _legacy_unfinished(answer: str) -> bool:
     that carry no answer, `_events`) that is not a `task_complete` completing the task last
     started (`_own_completion`) with its message (`last_agent_message` a string): the
     started task's answer is not in it."""
-    lines = _events(answer)
+    lines = _events(answer, verdict=False)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
@@ -1132,7 +1134,7 @@ def _said(message: object) -> TypeGuard[str]:
 def _codex_stream(answer: str) -> bool:
     """Whether the command printed Codex's `exec --json` events (its last line one of them,
     after any notices that end it)."""
-    lines = _events(answer)
+    lines = _events(answer, verdict=False)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):
@@ -1156,7 +1158,7 @@ def _answered(answer: str, verdict: bool = True) -> str:
     stuck answer seen is not one to push past (stuck commits nothing); a fix of that stream
     with no stuck line seen is not pushed (`push`): the dropped message may have been one.
     Codex notices ending the stream (`_events`) are not its last event."""
-    lines = _events(answer)
+    lines = _events(answer, verdict)
     try:
         last = json.loads(lines[-1]) if lines else None
     except (ValueError, RecursionError):

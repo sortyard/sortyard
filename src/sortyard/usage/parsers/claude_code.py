@@ -149,6 +149,12 @@ def _with_usage(
         ]
         counted = {mine: aggregate.get(mine, 0) for mine, _ in MODEL_FIELDS}
         return [*sides, ModelTokens(model=init, **counted)], None
+    if len(named) > 1 and not short and not matching:
+        # `usage` counts the main model and no model listed has its counts: the main model's
+        # tokens are in none of them, so their sum is a part of the stay's, not the whole.
+        raise UsageUnreadable(
+            "no model's counts are `usage`'s: the main model's tokens are not in modelUsage"
+        )
     if len(short) == 1 and short[0] == init and init not in matching:
         matching = []  # the init event names the model lacking a count: it is `usage`'s
     for name, given in named:

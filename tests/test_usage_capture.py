@@ -1059,12 +1059,52 @@ def test_claude_cache_counts_no_model_matches_are_unreadable_not_zero(partial: b
         ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert capture("claude", json.dumps(line), 0) is None
     usage["cache_read_input_tokens"] = 0  # 0 either way: nothing dropped
+    if not partial:  # a whole `usage` no model's counts are: the main model's are in none
+        with pytest.raises(UsageUnreadable):
+            ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+        return
     got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert got is not None and got.cache_read_tokens == 0
     usage["cache_read_input_tokens"] = 11
     line["modelUsage"]["claude-haiku-4-5"]["cacheReadInputTokens"] = 11  # type: ignore[index]
     got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
     assert got is not None and got.cache_read_tokens == 11  # a model gives its own
+
+
+def test_claude_no_listed_model_has_usage_counts_is_no_subtotal() -> None:
+    """`usage` counts the main model; when every listed model gives its own counts and none
+    are `usage`'s, the main model's tokens are in no model: their sum is no stay's total."""
+    line = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 40,
+            "output_tokens": 900,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+        },
+        "modelUsage": {
+            "claude-sonnet-4-5": {
+                "inputTokens": 5,
+                "outputTokens": 70,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+            },
+            "claude-haiku-4-5": {
+                "inputTokens": 3,
+                "outputTokens": 2,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+            },
+        },
+    }
+    with pytest.raises(UsageUnreadable):
+        ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert capture("claude", json.dumps(line), 0) is None
+    line["modelUsage"]["claude-sonnet-4-5"].update(  # type: ignore[index]
+        inputTokens=40, outputTokens=900
+    )
+    got = ClaudeCodeParser().parse("claude", json.dumps(line), 0)
+    assert got is not None and got.output_tokens == 902
 
 
 def test_codex_earlier_shape_a_later_task_without_a_count_is_no_total() -> None:
@@ -2064,7 +2104,7 @@ def test_stdout_ending_with_json_that_is_no_object_is_reported(
     a review it gives no verdict is a failed result, never a report push could not make."""
     monkeypatch.setattr(worker, "git", lambda *a, **k: "")
     monkeypatch.setattr(worker, "_token", lambda: "")
-    assert worker._events(line) == [line]
+    assert worker._events(line, verdict=True) == [line]
     assert worker._answered(line) == line
     work, state = _sealed_stay(tmp_path, "0", line)
     brief = {"mode": "review", "branch": "b", "clone_url": "file:///x"}
@@ -2154,7 +2194,7 @@ def test_a_line_that_is_no_event_ending_codex_stream_hides_no_stuck_answer(
             {"id": "0", "msg": {"type": "task_complete", "last_agent_message": stuck}},
         ]
     output = "\n".join([*(json.dumps(event) for event in events), trailer])
-    assert worker._events(output) == output.split("\n")[:-1]
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
     result = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (result["outcome"], result["reason"]) == ("stuck", "needs a person")
 
@@ -2216,8 +2256,8 @@ def test_a_line_that_is_no_event_after_claudes_result_hides_no_stuck_answer(
     stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
     result = {"type": "result", "subtype": "success", "is_error": False, "result": stuck}
     output = "\n".join([json.dumps(result), trailer])
-    assert worker._events(output) == output.split("\n")[:-1]
-    assert worker._answered(output) == stuck
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
+    assert worker._answered(output, verdict=False) == stuck
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
 
@@ -2290,8 +2330,8 @@ def test_a_standalone_stuck_answer_after_claudes_result_is_the_fixs_answer(
     stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
     result = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
     output = "\n".join([json.dumps(result), stuck])
-    assert worker._events(output) == output.split("\n")
-    assert worker._answered(output) == output
+    assert worker._events(output, verdict=False) == output.split("\n")
+    assert worker._answered(output, verdict=False) == output
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
 
@@ -2309,7 +2349,7 @@ def test_a_line_after_a_standalone_stuck_answer_pushes_no_fix(
     result = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
     lines = [json.dumps(result)] if claude else ["working on it"]
     output = "\n".join([*lines, stuck, trailer])
-    assert worker._events(output) == output.split("\n")[:-1]
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
     assert worker._stuck(worker._answered(output, verdict=False)) == "needs a person"
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
@@ -2332,8 +2372,8 @@ def test_a_json_log_keyed_like_an_answer_hides_no_stuck_answer(
     stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
     result = {"type": "result", "subtype": "success", "is_error": False, "result": stuck}
     output = "\n".join([json.dumps(result), json.dumps(log)])
-    assert worker._events(output) == output.split("\n")[:-1]
-    assert worker._answered(output) == stuck
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
+    assert worker._answered(output, verdict=False) == stuck
     got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
     assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
 
@@ -2342,6 +2382,39 @@ def test_a_line_after_a_standalone_verdict_leaves_no_verdict() -> None:
     """A review's verdict is its answer's last line: one with a line after it is not read."""
     approve = json.dumps({"verdict": "approve"})
     output = "\n".join([approve, "cleanup: done"])
-    assert worker._events(output) == output.split("\n")
+    assert worker._events(output, verdict=True) == output.split("\n")
     with pytest.raises(worker.WorkerError):
         worker._verdict(worker._answered(output), "abc")
+
+
+def test_a_standalone_verify_after_claudes_result_is_the_reviews_answer() -> None:
+    """A verify round's verdict printed on its own after an earlier Claude result approving
+    everything is the final answer: the finding it marks unfixed stays unfixed."""
+    approve = json.dumps(
+        {"verdict": "verify", "fixed": {"k": True}, "new": [], "evidence": ["ran it"]}
+    )
+    final = json.dumps(
+        {"verdict": "verify", "fixed": {"k": False}, "new": [], "evidence": ["ran it"]}
+    )
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": approve}
+    output = "\n".join([json.dumps(result), final])
+    assert worker._events(output, verdict=True) == output.split("\n")
+    got = worker._verdict(worker._answered(output), "abc", ["k"])
+    assert (got["outcome"], got["fixed"]) == ("findings", "0")
+
+
+@pytest.mark.parametrize(
+    "log", [{"verdict": "approve"}, {"verdict": "findings"}, {"verdict": "verify"}]
+)
+def test_a_review_shaped_log_hides_no_fixs_stuck_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, log: dict[str, Any]
+) -> None:
+    """A fix's answer is a stuck line: a cleanup object shaped like a review's verdict after
+    Claude's result is a log line, and the result's stuck line is still the fix's."""
+    stuck = json.dumps({"outcome": "stuck", "reason": "needs a person"})
+    result = {"type": "result", "subtype": "success", "is_error": False, "result": stuck}
+    output = "\n".join([json.dumps(result), json.dumps(log)])
+    assert worker._events(output, verdict=False) == output.split("\n")[:-1]
+    assert worker._answered(output, verdict=False) == stuck
+    got = _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)
+    assert (got["outcome"], got["reason"]) == ("stuck", "needs a person")
