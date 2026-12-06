@@ -1,6 +1,8 @@
 """From an HTTP request to an operation's answer: route, authenticate, authorize, run.
 
-The order is the contract's: an unknown route is 404; a missing or unknown token is 401; a
+The order is the contract's: an unknown route is 404; a missing or unknown token is 401 (a
+bearer token, or a person's session: a ``sys_`` bearer or the console's session cookie,
+`sortyard.api.signin`; a non-GET by the cookie without the console's header is 403); a
 role outside the operation's ``x-sortyard-roles`` (permissions.OPERATIONS), or a token of
 another workspace, is 403 — all before any object is read or the body is looked at. Then the
 body is parsed (400 if malformed) and the handler runs inside one transaction; its refusals
@@ -18,7 +20,7 @@ from urllib.parse import parse_qsl, unquote
 
 import psycopg
 
-from sortyard.api import auth, credentials, handlers, permissions
+from sortyard.api import auth, credentials, handlers, permissions, signin
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
@@ -92,6 +94,23 @@ def dispatch(
         return None
     op, params = routed
     token = bearer(headers)
+    # A person signed in through the console holds the session as a cookie (signin.py); the
+    # console names, in its header, whose session it believes it holds.
+    console: str | None = None
+    if token is None:
+        token = signin.session_token(headers)
+        if token is not None:
+            console = signin.console_header(headers)
+            if method != "GET" and not console:
+                return problem(
+                    ApiError(
+                        403,
+                        "Forbidden",
+                        f"a request authenticated by the session cookie needs the "
+                        f"{signin.CSRF_HEADER} header",
+                        "csrf",
+                    )
+                )
     if token is None:
         return problem(
             ApiError(401, "Unauthorized", "a bearer token is required", "unauthenticated")
@@ -115,6 +134,7 @@ def dispatch(
                 signal_item,
                 kernel,
                 credential_store,
+                console,
             )
     except psycopg.Error as exc:
         log.exception("database error in %s", op.operation_id)
@@ -133,10 +153,25 @@ def _authorized(
     signal_item: handlers.SignalItem | None,
     kernel: handlers.Kernel | None,
     credential_store: credentials.Credentials | None = None,
+    console: str | None = None,
 ) -> Answer:
     principal = auth.authenticate(conn, token)
     if principal is None:
         return problem(ApiError(401, "Unauthorized", "unknown or expired token", "unauthenticated"))
+    if console is not None:
+        # By the cookie: a write must name the session's own principal, and no request may
+        # name another one (the tab checked one person's session; the cookie now holds
+        # another's). `1` is the console before it knows whose session it holds: reads only.
+        named = console == principal.actor.get("id")
+        if not named and (op.method != "GET" or console != "1"):
+            return problem(
+                ApiError(
+                    401,
+                    "Unauthorized",
+                    "the session cookie is not the session this console checked",
+                    "session_changed",
+                )
+            )
     if principal.role not in op.roles:
         return problem(
             ApiError(

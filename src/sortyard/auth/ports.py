@@ -36,6 +36,12 @@ class AuthConfigError(AuthError):
     second factor. The service refuses to start on it."""
 
 
+class AuthNotConfigured(AuthConfigError):
+    """The adapter's required settings (its issuer, its client) are not set at all: browser
+    sign-in is off and the adapter is never used, rather than the service refusing to start.
+    A setting that is present but wrong is an `AuthConfigError`, and the service refuses."""
+
+
 class NotInteractive(AuthError):
     """`begin` of an adapter with no browser flow (the token-verifying adapter)."""
 

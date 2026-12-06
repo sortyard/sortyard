@@ -221,7 +221,7 @@
         "tags": [
           "Admin"
         ],
-        "description": "Answers from the bearer token alone, so it lives outside /v1/workspaces/{workspace_id}: the token names its workspace. 200 for a live token of any role, 401 for an unknown, expired or revoked one (or one whose role binding no longer grants it). project_id is null when the token is workspace-wide. Neither the token nor its hash is ever returned.",
+        "description": "Answers from the bearer token alone, so it lives outside /v1/workspaces/{workspace_id}: the token names its workspace. A person signed in through the auth adapter presents their session instead (the console's sortyard_session cookie, or the sys_ session token as a bearer; src/sortyard/api/signin.py): an owner or admin answers role admin, role=member operator, a viewer viewer, and actor is the principal. 200 for a live token of any role, 401 for an unknown, expired or revoked one (or one whose role binding no longer grants it). project_id is null when the token is workspace-wide. Neither the token nor its hash is ever returned.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17432,7 +17432,7 @@
                             ]
                           },
                           "cause": {
-                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out) or rounds (its round limit was reached).",
+                            "description": "What moved the item into this stay: start, outcome, decision, request, limit (the state's limit ran out), rounds (its round limit was reached) or no-progress (the item came back to the same work on the same head).",
                             "type": "string"
                           },
                           "entered_at": {

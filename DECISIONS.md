@@ -1492,6 +1492,20 @@ open points; this record does not settle it.
    per SY-DEC-021 still limits backlog writes). Open points: mapping of existing accounts
    to principals and project scopes.
 
+**Applied ahead of entries 6 and 8 (2026-12-05, owner intent I111: console sign-in through the
+identity provider).** `sy-console-oidc-signin` builds the browser half: `/v1/auth/start`,
+`/v1/auth/callback` and `/v1/auth/sign-out` (`src/sortyard/api/signin.py`), the session held
+as an HttpOnly SameSite=Strict cookie and accepted by the API beside bearer tokens, and the
+console's "Sign in with <provider>" with the token field behind a break-glass link. From entry
+6 it builds the first-owner claim (`sortyard-api --declare-owner`, migration 0018), settling
+these open points for now: a claim declares an issuer and a subject or a verified email; a
+declared subject must match exactly, else the email must be asserted verified and equal (case
+folded); five mismatched presentations spend the code; a code lives 24 hours by default, at
+most 7 days. From entry 8 it settles, for now, how a session acts on the §7 matrix: owner and
+admin as `admin`, `role=member` as `operator`, viewer as `viewer`, the member's project scope
+as a project-scoped binding's. Left to the entries: `--on-behalf-of` on operator tokens, the
+`break_glass` flag and `sortyard auth whoami` (6); refusing ordinary human operator tokens (8).
+
 ## SY-DEC-029 — Usage is recorded per stay in the outcome, priced from a data file; a spent budget pauses dispatch (2026-12-03)
 
 - **Context:** SORTYARD item `sy-spend-design-33` (design; origin: owner intent I99, Sortyard's
@@ -2359,6 +2373,24 @@ the entry's existing spec that this record requires before it is admitted.
 - **Replaces:** the round caps, by history in the fix brief, the fixer's `stuck` outcome and the
   time limits on hung work. **To reverse:** a table version 8 with a round limit again (the
   loader would have to read `repeat-finding` again).
+- **Amendment (2026-12-05): a round that changed nothing stops the item (state-table version
+  8).** On pegasus, sy-tracker-model-rule (#178) ran about 1,525 runs in 18 hours on one head:
+  each fix pushed nothing (`no-change`) against a recorded finding it could not fix (it needed a
+  predecessor decision record), checking found the same head green, the verify round reported
+  the same finding not fixed, and fixing was dispatched again. The fixer never answered `stuck`,
+  and version 7 kept no record that would see the repeat. sy-review-verdict-recorded-36 (#170)
+  looped reviewing -> checking -> reviewing on one head for hours: GitHub's pull request kept
+  an old head while the branch had moved, so each review answered `moved` and checking gave the
+  same head back. Under I102 the evidence of no progress is the round itself, not a count: an
+  outcome that would send the item to fixing or reviewing on a head (and for a fix with a
+  finding) it already went there with since its last decision, or to a fix on a head a fix left
+  unchanged (`no-change`), sends it to the decision instead, with the cause `no-progress` and
+  the reason; no stay is recorded for the work not dispatched. It is always escalated, whatever
+  answers it (a policy's recheck would restart the loop), so a person is asked. A decision (a
+  person's too) starts the record over. No round is counted
+  and no cap is added. Checking is not stopped, so a red head behind its base is still brought
+  up to date there (SY-V3-RED-FIXED-ON-BASE). An item on version 7 or before keeps its rules on
+  replay (`tests/item_states_v7.toml`).
 
 ## SY-DEC-035 — A renewal does not revoke the token it renews (2026-12-04)
 

@@ -189,6 +189,29 @@ kernel:
   # patch that Secret and patch sortyard-credential-byos-claude, nothing else.
   signIn:
     image: ""
+  # People sign in to the console through an identity provider (src/sortyard/api/signin.py,
+  # SY-DEC-028 (1)): the authorization-code flow with PKCE, ending in a session cookie. On when
+  # publicUrl is set: the origin the browser reaches the API at (https; the redirect URI to
+  # register at the provider is publicUrl + /v1/auth/callback). `workspace` is the workspace a
+  # session is in. `provider` names the adapter (SORTYARD_AUTH_PROVIDER; empty: oidc). The
+  # generic OIDC adapter's settings are under `oidc`: the issuer, the client id (or the
+  # `client-id` key of existingSecret), the client secret (the `client-secret` key of
+  # existingSecret, a Secret the operator makes), the second-factor evidence rule (JSON; there is
+  # no default, and none that accepts a sign-in without a second factor), and the `claims`
+  # request (JSON; Google: request `amr`). The Secret's keys are optional: while it is missing the
+  # API starts with browser sign-in off. Operator tokens stay for machines and break-glass.
+  auth:
+    publicUrl: ""
+    workspace: ""
+    provider: ""
+    label: ""
+    oidc:
+      issuer: ""
+      clientId: ""
+      existingSecret: ""
+      evidence: ""
+      claims: ""
+      scopes: ""
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # The port the kernel serves its Prometheus metrics on, at /metrics (SORTYARD_METRICS_PORT;
