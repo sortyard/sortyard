@@ -10,12 +10,12 @@ credential may not take; a slot is never shared by two credentials (a collision 
 never written over), and a personal credential needs a slot nothing is stored at yet. What is
 personal is what this registry says, not the shape (`personal_slots`): a shared credential
 stored under such a name before the reservation stays the workspace's. The workspace's
-credential and subscription APIs neither list nor write a personal one, and the kernel's
-unbound credential pool never runs a Job on one. Who may set, rotate and
-remove one is `principals.can`'s (2).4 rows: a shared credential is an owner's or admin's; a
-personal one its owner's alone, whatever their role short of viewer; nobody acts on another
-principal's personal credential. Removing a member revokes their personal credentials in the
-workspace (`principals.remove_member`).
+credential and subscription APIs neither list nor write a personal one or another workspace's
+(`foreign_slots`), and the kernel's unbound credential pool never runs a Job on either. Who
+may set, rotate and remove one is `principals.can`'s (2).4 rows: a shared credential is an
+owner's or admin's; a personal one its owner's alone, whatever their role short of viewer;
+nobody acts on another principal's personal credential. Removing a member revokes their
+personal credentials in the workspace (`principals.remove_member`).
 
 **Settings.** `credential_pin` and `credential_kind`, per stage of a workspace and per item
 (`credential_setting`), both nullable. The kind resolves by specificity, never merged: the
@@ -598,6 +598,19 @@ def personal_slots(conn: Conn) -> frozenset[str]:
     return frozenset(r[0] for r in rows)
 
 
+def foreign_slots(conn: Conn, workspace_id: str | None) -> frozenset[str]:
+    """The store slots that are not ``workspace_id``'s shared credentials to list, use or
+    register: every personal credential's, and every one registered as another workspace's (a
+    backing store reused after the credential workspace changed). With no workspace (None:
+    no credential workspace is configured) every registered slot is foreign."""
+    rows = conn.execute(
+        "SELECT slot FROM sortyard.model_credential"
+        " WHERE scope = 'personal' OR workspace_id IS DISTINCT FROM %s",
+        [workspace_id],
+    ).fetchall()
+    return frozenset(r[0] for r in rows)
+
+
 def foreign_slot(conn: Conn, workspace_id: str, slot: str) -> str | None:
     """Why ``slot`` is not ``workspace_id``'s to write or remove as a shared credential: it is
     registered as a personal credential, or as another workspace's (a backing store reused
@@ -680,14 +693,7 @@ def sync_shared(conn: Conn, workspace_id: str, secrets: CredentialStore) -> list
     registered as personal or as another workspace's, and drops the rows of those no longer
     set. Answers the registered ids. The API service runs it at start and on each listing."""
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"credential-sync:{workspace_id}"])
-    taken = {
-        r[0]
-        for r in conn.execute(
-            "SELECT id FROM sortyard.model_credential"
-            " WHERE scope = 'personal' OR workspace_id <> %s",
-            [workspace_id],
-        ).fetchall()
-    }
+    taken = foreign_slots(conn, workspace_id)
     found = sorted(slot for slot in stored_slots(secrets) if slot not in taken)
     for slot in found:
         register_shared(conn, workspace_id, slot)

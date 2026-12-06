@@ -162,7 +162,8 @@ kernel:
   credentialStore: ""
   # The workspace the installation's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): the
   # credential API (credentials, subscriptions, sign-ins) answers only there, any other workspace
-  # gets 404. Empty: nothing is shared by default, and every credential operation answers 503
+  # gets 404; the kernel gets it too, so Jobs never run on a credential registered as another
+  # workspace's. Empty: nothing is shared by default, and every credential operation answers 503
   # (reason credential_workspace).
   credentialWorkspace: ""
   # Claude Code sign-in from the console (Settings > Subscriptions). Claude Code has no device

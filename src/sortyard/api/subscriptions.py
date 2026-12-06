@@ -175,8 +175,10 @@ def _typed_name(body: Doc) -> str:
     """The credential name a sign-in writes: what the person typed, slugified.
 
     A name is typed by a person, not picked from a list, so it is normalized
-    (slots.slugify), never refused for its shape; the one refusal is a name with no
-    letter or digit in it, which has no slug to store under.
+    (slots.slugify), never refused for its shape but in two cases: a name with no
+    letter or digit in it, which has no slug to store under, and a name with a personal
+    credential's shape (slots.is_reserved, SY-DEC-028 (3)): a sign-in signs the workspace
+    in, and every personal credential's slot has that shape, so a sign-in never reaches one.
     """
     name = body.get("name", slots.DEFAULT)
     if not isinstance(name, str):
@@ -184,7 +186,22 @@ def _typed_name(body: Doc) -> str:
     slug = slots.slugify(name)
     if not slug:
         raise unprocessable("that name has no letters or digits: type a name with at least one")
+    if slots.is_reserved(slug):
+        raise unprocessable(
+            f"{slug!r} has the shape reserved for personal credentials: type another name",
+            "credential_slot",
+        )
     return slug
+
+
+def _not_shared(req: Request, slot: str) -> str | None:
+    """Why a sign-in may not complete at ``slot`` (a personal credential's, another
+    workspace's, or a personal name's shape), under the slot's write lock until the request's
+    transaction ends; None when it may."""
+    req.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"credential:{slot}",))
+    if slots.is_reserved(slot.rpartition("/")[2]):
+        return f"{slot!r} has the shape reserved for personal credentials"
+    return credential_precedence.foreign_slot(req.conn, req.workspace_id, slot)
 
 
 # --- Codex by device code ---------------------------------------------------------------------
@@ -268,6 +285,9 @@ def poll_codex_sign_in(req: Request) -> Reply:
     if written:
         # An earlier poll wrote this flow's credential and failed before its records were
         # committed: finish them, without asking the issuer again (the code is single-use).
+        if (taken := _not_shared(req, slot)) is not None:
+            reason = f"signed in, but the credential is not the workspace's: {taken}"
+            return Reply(200, _view(_end(req, flow, "failed", reason), url))
         return Reply(200, _view(_complete(req, row, slot, None), url))
     try:
         if row["authorization_code"] is None:
@@ -289,7 +309,7 @@ def poll_codex_sign_in(req: Request) -> Reply:
             return Reply(200, {**_view(row, url), "reason": f"{error}; still waiting"})
         return Reply(200, _view(_end(req, flow, "failed", str(error)), url))
     document, claims = codex_auth_json(tokens)
-    if (taken := credential_precedence.foreign_slot(req.conn, req.workspace_id, slot)) is not None:
+    if (taken := _not_shared(req, slot)) is not None:
         reason = f"signed in, but the credential is not the workspace's to write: {taken}"
         return Reply(200, _view(_end(req, flow, "failed", reason), url))
     try:
@@ -473,6 +493,9 @@ def poll_claude_sign_in(req: Request) -> Reply:
     # when the Job's own report was lost or the poll comes after the flow's deadline.
     stored = _stored_at(req, slot, row["flow_id"])
     if stored is not None:
+        if (taken := _not_shared(req, slot)) is not None:
+            reason = f"signed in, but the credential is not the workspace's: {taken}"
+            return Reply(200, _claude_view(_end(req, row["flow_id"], "failed", reason)))
         credential_precedence.register_shared(req.conn, req.workspace_id, slot)
         record_status(
             req,
@@ -646,7 +669,8 @@ def list_subscriptions(req: Request) -> Reply:
         clock = cursor.execute("SELECT clock_timestamp() AS now").fetchone()
     assert clock is not None
     now: datetime = clock["now"]
-    personal = credential_precedence.personal_slots(req.conn)
+    # Neither a personal credential nor another workspace's is this workspace's to see.
+    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     items = []
     for provider, kind in PROVIDERS.items():
         try:
@@ -656,7 +680,7 @@ def list_subscriptions(req: Request) -> Reply:
         slots_of = {
             f"{kind}/{found['name']}": found
             for found in listed
-            if f"{kind}/{found['name']}" not in personal  # its owner's alone
+            if f"{kind}/{found['name']}" not in foreign
         }
         out = marked(req.conn, slots_of, now.timestamp())  # out of quota (SY-DEC-031)
         named = [

@@ -13,6 +13,7 @@ fresh migrated Postgres (tests/pg.py).
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import functools
 from collections.abc import Iterator
@@ -1104,3 +1105,43 @@ def test_a_shared_slot_of_another_workspace_is_not_this_ones(
         cp.check_shared_slot(conn, WS, theirs.id, stored=True)
     cp.check_shared_slot(conn, OTHER_WS, theirs.id, stored=True)
     cp.check_shared_slot(conn, WS, "byok/anthropic/unregistered", stored=True)
+
+
+@requires_postgres
+def test_the_pool_and_the_listings_keep_out_of_another_workspaces_slots(
+    conn: psycopg.Connection[Any],
+) -> None:
+    """A backing store reused after the credential workspace changed: what the registry holds
+    as another workspace's is foreign to this one, like a personal credential; neither the
+    workspace's listings nor the kernel's unbound pool use it."""
+    olga = join(conn, "olga", "owner", OTHER_WS)
+    owner = join(conn, "owen", "owner")
+    alice = join(conn, "alice", "member")
+    theirs, _ = put(conn, olga, scope="workspace", provider="claude", kind="key", name="theirs")
+    ours, _ = put(conn, owner, scope="workspace", provider="claude", kind="key", name="ours")
+    mine, _ = put(conn, alice, scope="personal", provider="claude", kind="key", name="mine")
+    assert cp.foreign_slots(conn, WS) == {theirs.id, mine.id}
+    assert cp.foreign_slots(conn, OTHER_WS) == {ours.id, mine.id}
+    assert cp.foreign_slots(conn, None) == {theirs.id, ours.id, mine.id}
+    stored = [c.id.rpartition("/")[2] for c in (theirs, ours, mine)] + ["unregistered"]
+
+    @contextlib.contextmanager
+    def connect() -> Iterator[psycopg.Connection[Any]]:
+        yield conn
+
+    def pool(workspace: str | None) -> list[str]:
+        made = StoreCredentialPool(
+            _Listing(stored),  # type: ignore[arg-type]
+            connect,  # type: ignore[arg-type]
+            workspace=workspace,
+        )
+        return sorted(u["slot"] for u in made.usable(["byok/anthropic"])[0])
+
+    assert pool(WS) == ["byok/anthropic/ours", "byok/anthropic/unregistered"]
+    assert pool(None) == ["byok/anthropic/unregistered"]
+    # The registry follows the store for this workspace, and leaves another's alone.
+    secrets = FakeSecrets()
+    for name in stored:
+        secrets.put(f"byok/anthropic/{name}", {"ANTHROPIC_API_KEY": b"x"})
+    assert cp.sync_shared(conn, WS, secrets) == [ours.id, "byok/anthropic/unregistered"]  # type: ignore[arg-type]
+    assert cp.get_credential(conn, theirs.id).workspace_id == OTHER_WS  # type: ignore[union-attr]

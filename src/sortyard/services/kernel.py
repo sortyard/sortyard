@@ -193,6 +193,9 @@ class Settings:
     # The credential store the API writes (SORTYARD_CREDENTIAL_STORE): Jobs run on its
     # credentials only when it is the kubernetes store, whose Secrets a Job references.
     credential_store: str = "kubernetes"
+    # The workspace the store's credentials belong to (SORTYARD_CREDENTIAL_WORKSPACE): Jobs
+    # never run on a credential the registry holds as personal or as another workspace's.
+    credential_workspace: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -252,6 +255,7 @@ class Settings:
             decisions=decisions,
             interval=interval,
             credential_store=env.get("SORTYARD_CREDENTIAL_STORE") or "kubernetes",
+            credential_workspace=env.get("SORTYARD_CREDENTIAL_WORKSPACE") or None,
         )
 
     def jobs(self) -> Jobs:
@@ -327,7 +331,9 @@ def credential_pool(settings: Settings, jobs: Jobs) -> StoreCredentialPool | Non
     if not isinstance(jobs, KubeJobs):
         return None
     connect = functools.partial(psycopg.connect, settings.conninfo)
-    return StoreCredentialPool(KubernetesCredentialStore(jobs), connect)
+    return StoreCredentialPool(
+        KubernetesCredentialStore(jobs), connect, workspace=settings.credential_workspace
+    )
 
 
 def assemble(settings: Settings) -> Runtime:

@@ -14,7 +14,8 @@ names the slot, its keys and the actor. The API never calls the store's `read`. 
 set here is registered as the workspace's shared credential for the resolver
 (`sortyard.credential_precedence`, SY-DEC-028 (3)), and a listing registers what the store
 holds besides (`sync_shared`). A personal credential (the registry's: `personal_slots`) is
-neither listed nor reached here: it is its owner's alone. A new credential may not take a
+neither listed nor reached here: it is its owner's alone; nor is one the registry holds as
+another workspace's (`foreign_slots`). A new credential may not take a
 personal one's name shape (`slots.is_reserved`); one stored under it before stays the
 workspace's.
 
@@ -165,10 +166,11 @@ def list_credentials(req: Request) -> Reply:
     out = marked(req.conn, every, time.time())
     # The resolver's registry follows the store (a sign-in or an earlier version wrote there).
     _call(lambda: credential_precedence.sync_shared(req.conn, req.workspace_id, credentials))
-    personal = credential_precedence.personal_slots(req.conn)
+    # Neither a personal credential nor another workspace's is this workspace's to see.
+    foreign = credential_precedence.foreign_slots(req.conn, req.workspace_id)
     kinds = []
     for kind in KINDS:
-        shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in personal]
+        shared = [f for f in listed[kind] if f.get("set") and f"{kind}/{f['name']}" not in foreign]
         entries = [_entry(kind, f, writers, out) for f in shared]
         kinds.append({"kind": kind, "keys": list(keys_of(kind)), "credentials": entries})
     return Reply(200, {"kinds": kinds})

@@ -23,19 +23,27 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from sortyard.credential_precedence import foreign_slots
 from sortyard.secrets import CredentialStore
 from sortyard.secrets.capacity import EXHAUST, Connect, marker_of, out_of_capacity
 from sortyard.secrets.slots import DEFAULT, RETIRED, data_key, keys_of, secret_name
 from sortyard.secrets.store import RetiredCredential
 
-_PERSONAL = "SELECT slot FROM sortyard.model_credential WHERE scope = 'personal'"
-
 
 class StoreCredentialPool:
+    """``workspace`` is the workspace the store's credentials belong to
+    (SORTYARD_CREDENTIAL_WORKSPACE): a Job never runs on a credential the registry holds as
+    personal or as another workspace's (with none configured: on no registered one)."""
+
     def __init__(
-        self, store: CredentialStore, connect: Connect, clock: Callable[[], float] = time.time
+        self,
+        store: CredentialStore,
+        connect: Connect,
+        clock: Callable[[], float] = time.time,
+        workspace: str | None = None,
     ) -> None:
         self._store, self._connect, self._clock = store, connect, clock
+        self._workspace = workspace
 
     @property
     def store(self) -> CredentialStore:
@@ -48,14 +56,15 @@ class StoreCredentialPool:
             kind: {entry["name"]: entry for entry in self._store.list(kind) if entry.get("set")}
             for kind in dict.fromkeys(kinds)
         }
-        personal: set[str] = set()
-        if any(stored.values()):  # the registry says which are personal, not a name's shape
+        foreign: frozenset[str] = frozenset()
+        if any(stored.values()):  # the registry says whose each is, not a name's shape
             with self._connect() as conn:
-                personal = {r[0] for r in conn.execute(_PERSONAL).fetchall()}
+                foreign = foreign_slots(conn, self._workspace)
         for kind, found in stored.items():  # the kinds' order, then `default`, then by name
             # A personal credential is used only on its owner's behalf (SY-DEC-028 (3).6): a
-            # Job this pool launches is bound to no principal, so it never runs on one.
-            found = {n: e for n, e in found.items() if f"{kind}/{n}" not in personal}
+            # Job this pool launches is bound to no principal, so it never runs on one; nor on
+            # another workspace's.
+            found = {n: e for n, e in found.items() if f"{kind}/{n}" not in foreign}
             if kind in RETIRED:  # one with only the earlier format's file must sign in again
                 found = {n: e for n, e in found.items() if not self._retired(f"{kind}/{n}")}
             for name in sorted(found, key=lambda n: (n != DEFAULT, n)):

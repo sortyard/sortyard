@@ -604,3 +604,22 @@ def test_a_shared_credential_registered_to_another_workspace_is_not_removed_here
         r = api.ws(method, f"/credentials/{slot}", "admin", token)
         assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
     assert _registered(api, slot) == [(slot, OTHER_WS, "workspace", "claude", "subscription")]
+    # Nor does either listing show it, nor a sign-in reach it.
+    assert "theirs" not in names(api, "byos/claude")
+    subs = api.ws("GET", "/subscriptions", "admin")
+    assert subs.status == 200, subs.body
+    assert "theirs" not in {c["name"] for p in subs.body["items"] for c in p["credentials"]}
+    r = api.ws("POST", "/credentials/byos/claude/sign-in", "admin", {"name": "theirs"})
+    assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body
+    assert _registered(api, slot) == [(slot, OTHER_WS, "workspace", "claude", "subscription")]
+
+
+@requires_postgres
+def test_a_sign_in_never_takes_a_personal_credentials_name_shape(api: Api) -> None:
+    """Every personal credential's slot has the reserved shape, registered yet or not (one
+    being added): neither sign-in starts under such a name, so neither completes there."""
+    for provider in ("codex", "claude"):
+        r = api.ws(
+            "POST", f"/credentials/byos/{provider}/sign-in", "admin", {"name": "p-0123abcd-mine"}
+        )
+        assert (r.status, r.body["reason_code"]) == (422, "credential_slot"), r.body

@@ -499,3 +499,9 @@ def test_jobs_run_on_stored_credentials_only_with_the_kubernetes_store(
     assert isinstance(kernel.credential_pool(settings, jobs), StoreCredentialPool)
     other = kernel.Settings.from_env({**env, "SORTYARD_CREDENTIAL_STORE": "vault"})
     assert kernel.credential_pool(other, other.jobs()) is None
+    # The pool knows whose the store's credentials are (another workspace's are never used).
+    assert settings.credential_workspace is None
+    ours = kernel.Settings.from_env({**env, "SORTYARD_CREDENTIAL_WORKSPACE": "ws-estate"})
+    assert ours.credential_workspace == "ws-estate"
+    pool = kernel.credential_pool(ours, ours.jobs())
+    assert pool is not None and pool._workspace == "ws-estate"
