@@ -2443,3 +2443,47 @@ def test_a_settled_owed_write_leaves_no_deadline_thread(monkeypatch: pytest.Monk
     while any(t.name == "job-owe-deadline" for t in threading.enumerate()):
         assert time.monotonic() < deadline
         time.sleep(0.01)
+
+
+def test_a_deferred_count_whose_owed_write_failed_is_made_while_the_labeller_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cleanup's owed write stalls past its deadline, so the Job is claimed again. A label
+    read stalled on the labelling thread does not hold that claim: the Job is counted (claimed
+    in the ledger) by the deadline, and no sweep counts it again."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.05)
+    monkeypatch.setattr(kernel_telemetry, "OWE_DEADLINE_SECONDS", 0.5)
+    ledger = _StalledConnectLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    stalled = threading.Event()
+
+    def stall(read: bool = True) -> None:  # a label read that stalls
+        stalled.wait(10)
+
+    telemetry._later(stall)
+    ledger.outage = False  # claims succeed again
+    try:
+        deadline = time.monotonic() + 5
+        while telemetry.job_outcomes.value(outcome="failed") == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+    finally:
+        stalled.set()
+        ledger.release.set()
+    assert telemetry.settled(5)
+    assert _owe_writers_done()
+    assert not ledger.jobs_owed
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    assert restarted.job_outcomes.value(outcome="failed") == 0
+    assert telemetry.job_outcomes.value(outcome="failed") == 1

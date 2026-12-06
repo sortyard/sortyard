@@ -89,6 +89,7 @@ OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed
 # a write not committing by then is abandoned (it rolls back) and the Job is counted here.
 OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
+_RECLAIMERS = 4  # claims again of Jobs whose owed write did not commit, alive at once, at most
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
 _CALL_ONLY = ("_ended", "_owed", "_owing")  # what a call holds of its own, never kept past it
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
@@ -239,6 +240,7 @@ class KernelTelemetry:
         # The owed-row writers alive (`owe_ended`): a cleanup finding none free writes no
         # owed row (its Jobs are counted in this process), so stalled writers never pile up.
         self._writers = threading.BoundedSemaphore(_OWE_WRITERS)
+        self._reclaimers = threading.BoundedSemaphore(_RECLAIMERS)
         # The Jobs this process counted with no claim in the ledger (their claim failed): a
         # cleanup listing one ended later writes it counted, never owed, so no sweep counts it
         # again. And the Jobs a cleanup is writing owed (each its write): a claim failing while
@@ -915,7 +917,7 @@ class KernelTelemetry:
         this call. If a cleanup's owed row for it is being written (`owing`, or one this
         process started), it is counted only if that write does not commit (owed, the sweep
         counts it); one that does not (failed, or abandoned by its deadline) leaves the count
-        to the ledger first, claimed again on the labelling thread (`_reclaim`): a kernel that
+        to the ledger first, claimed again on a thread of its own (`_owing_ended`): a kernel that
         claimed the Job meanwhile counted it, so it is not counted here as well. Otherwise it is
         counted here and remembered: a cleanup listing it ended later writes it counted, never
         owed, so no sweep counts it again."""
@@ -934,37 +936,60 @@ class KernelTelemetry:
         self, name: str, labels: dict[str, str], written: bool, stay: Payload | None
     ) -> None:
         """The owed write a count was deferred to has ended: written, the sweep counts the Job;
-        not written, the ledger is asked again (never on the write's or deadline's thread)."""
+        not written, the ledger is asked again on a thread of its own (`_reclaim`), never on
+        the labelling thread, whose backlog a stalled label read can hold, nor on the write's
+        or deadline's. With `_RECLAIMERS` such claims alive already (stalled), the Job is
+        counted here at once, unclaimed."""
         if written:
             return
-        if stay is None or "_connect" not in stay:
+        if stay is None or "_connect" not in stay or not self._reclaimers.acquire(False):
             self._settle_unclaimed(labels, False, False, name)
             return
-        self._later(lambda read=True: self._reclaim(name, labels, stay, read))
+        gate = _Owing()  # the claim, too, is bounded by a deadline: abandoned, counted here
+        gate.then(lambda done: None if done else self._settle_unclaimed(labels, False, False, name))
 
-    def _reclaim(self, name: str, labels: dict[str, str], stay: Payload, read: bool = True) -> None:
-        """Claim the Job `name` again, its deferred owed write not committed: claimed already
-        (by another kernel meanwhile), it is not counted; claimed now, it is counted; the claim
-        failing (or no read, the backlog full), it is counted here, unclaimed, once."""
-        counted = False
-        if read:
+        def reclaim() -> None:
             try:
-                with stay["_connect"]() as conn:
-                    conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
-                    tenant = str(stay["tenant"])
-                    row = conn.execute(
-                        _JOB_CLAIM, (self.claim_seconds, tenant, name, tenant, name)
-                    ).fetchone()
-                    if row is None:
-                        return  # counted already, by the kernel that claimed it
-                    self.job_outcomes.inc(1.0, **labels)
-                    counted = True
-                return
-            except Exception:
-                log.debug("no claim of the Job %s", name, exc_info=True)
-                if counted:
-                    self.job_outcomes.inc(-1.0, **labels)  # its commit failed: as unclaimed
-        self._settle_unclaimed(labels, False, False, name)
+                gate.settle(self._reclaim(name, labels, stay, gate))
+            except Exception:  # telemetry never fails what it watches
+                log.exception("telemetry of an owed Job")
+                gate.settle(False)
+            finally:
+                self._reclaimers.release()
+
+        try:
+            threading.Thread(target=reclaim, name="job-reclaim", daemon=True).start()
+        except Exception:
+            self._reclaimers.release()
+            gate.settle(False)
+            return
+        gate.bound()
+
+    def _reclaim(self, name: str, labels: dict[str, str], stay: Payload, gate: _Owing) -> bool:
+        """Claim the Job `name` again, its deferred owed write not committed: claimed already
+        (by another kernel meanwhile), it is not counted; claimed now, it is counted. True when
+        settled so; False (the claim failing, or abandoned by `gate`'s deadline before its
+        commit, then rolled back) leaves it to be counted here, unclaimed, once."""
+        counted = False
+        try:
+            with stay["_connect"]() as conn:
+                conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
+                tenant = str(stay["tenant"])
+                row = conn.execute(
+                    _JOB_CLAIM, (self.claim_seconds, tenant, name, tenant, name)
+                ).fetchone()
+                if row is None:
+                    return True  # counted already, by the kernel that claimed it
+                if not gate.committing():
+                    raise _Abandoned(name)  # past its deadline: counted there; roll back
+                self.job_outcomes.inc(1.0, **labels)
+                counted = True
+            return True
+        except Exception:
+            log.debug("no claim of the Job %s", name, exc_info=True)
+            if counted:
+                self.job_outcomes.inc(-1.0, **labels)  # its commit failed: as unclaimed
+            return False
 
     def _remember_unclaimed(self, name: str) -> None:
         self._unclaimed[name] = None
