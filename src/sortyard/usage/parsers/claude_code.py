@@ -24,7 +24,10 @@ input or output count (a cost only, say), it takes `usage`'s and the others keep
 counts it does give are `usage`'s and no other model already has `usage`'s (then `usage` is that
 model's, and the one omitting counts a side model whose tokens are not there: unreadable, not a
 part recorded as the whole, as when more than one model gives no counts; unless the stream's
-init event names the model omitting counts: `usage` is then its, the others side models);
+init event names the model omitting counts: `usage` is then its, the others side models; and
+when the init event names a model `modelUsage` lists not, and no model listed has `usage`'s
+counts, `usage` is the init model's, kept beside the side models listed; a side model whose
+input and output counts happen to be `usage`'s contradicts no cache count of the init model's);
 without `modelUsage` the tokens are `usage`'s, the model the one stream-json's `system` `init`
 event names; the model named is the init event's when it is one of `modelUsage`'s (the
 session's main model, even when a side model wrote more output), otherwise the one with the
@@ -135,6 +138,16 @@ def _with_usage(
     ]
     matching = _main(matching, init, [name for name, _ in giving])
     short = [name for name, given in named if (name, given) not in giving]
+    if init is not None and named and init not in dict(named) and not short and not matching:
+        # The init event names the main model, which `usage` counts, and `modelUsage` lists it
+        # not, nor a model whose counts are `usage`'s: those listed are side models, and
+        # `usage` is the init event's model's, its tokens kept beside theirs.
+        sides = [
+            ModelTokens(model=name, **{mine: given.get(mine, 0) for mine, _ in MODEL_FIELDS})
+            for name, given in named
+        ]
+        counted = {mine: aggregate.get(mine, 0) for mine, _ in MODEL_FIELDS}
+        return [*sides, ModelTokens(model=init, **counted)], None
     if len(short) == 1 and short[0] == init and init not in matching:
         matching = []  # the init event names the model lacking a count: it is `usage`'s
     for name, given in named:
@@ -155,7 +168,7 @@ def _with_usage(
         }
         found.append(ModelTokens(model=name, **filled))
     if len(named) > 1:
-        _conflicting(giving, aggregate, matching, init)
+        _conflicting(giving, aggregate, matching, init, [name for name, _ in named])
     if not lacking:
         if named:  # no model named: the tokens are `usage`'s, its cache counts with them
             _taken(named, aggregate, bool(matching) or len(named) == 1)
@@ -215,7 +228,7 @@ def _with_partial(
         }
         found.append(ModelTokens(model=name, **filled))
     if len(named) > 1:
-        _conflicting(named, {**given_usage, **caches}, matching, init)
+        _conflicting(named, {**given_usage, **caches}, matching, init, [n for n, _ in named])
     _taken(named, caches, bool(matching) or len(named) == 1)
     return found
 
@@ -240,11 +253,14 @@ def _conflicting(
     usage: dict[str, int],
     matching: list[str],
     init: str | None,
+    listed: list[str],
 ) -> None:
     """Raise when no model's counts are `usage`'s, yet a model's input and output counts
-    (those `usage` gives) are `usage`'s, so it is `usage`'s model (the init event's when it
-    names one of them), and a cache count both give differs: which of the two is the stay's
-    is not there, and neither is dropped for the other."""
+    (those `usage` gives) are `usage`'s, so it is `usage`'s model, and a cache count both give
+    differs: which of the two is the stay's is not there, and neither is dropped for the other.
+    When the init event names one of the models `listed` (one lacking counts too), `usage` is
+    that model's: a side model whose input and output counts happen to be `usage`'s has its
+    own cache counts, no contradiction of `usage`'s."""
     if matching:
         return
     shared = [mine for mine in ("input_tokens", "output_tokens") if mine in usage]
@@ -255,7 +271,7 @@ def _conflicting(
         for name, given in named
         if all(mine in given and given[mine] == usage[mine] for mine in shared)
     ]
-    if init in [name for name, _ in mains]:
+    if init in listed:
         mains = [(name, given) for name, given in mains if name == init]
     caches = ("cache_read_tokens", "cache_write_tokens")
     if mains and all(

@@ -1573,3 +1573,51 @@ def test_a_price_table_string_jsonb_refuses_is_no_table_and_the_tokens_stay(bad:
     fake = StrictUsageParser("claude", b"{}", parsed)
     got = capture("claude", "{}", 0, find=lambda _: fake, table=lambda: parse_table(text))
     assert got is not None
+
+
+def test_claude_init_model_modelusage_omits_keeps_usage_beside_the_side_model() -> None:
+    """The init event names Sonnet; `modelUsage` lists only Haiku, whose counts are not
+    `usage`'s: `usage` is Sonnet's, kept beside Haiku's own, and the record is Sonnet's."""
+    result = {
+        "type": "result",
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 13,
+        },
+        "modelUsage": {"claude-haiku-4-5": {"inputTokens": 50, "outputTokens": 90}},
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    shares = {
+        s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens, s.cache_write_tokens)
+        for s in got.by_model
+    }
+    assert shares == {"claude-sonnet-4-5": (5, 7, 11, 13), "claude-haiku-4-5": (50, 90, 0, 0)}
+    assert (got.input_tokens, got.output_tokens, got.cache_read_tokens) == (55, 97, 11)
+    # Haiku's counts are `usage`'s: it is `usage`'s model, whatever the init event names.
+    result["modelUsage"] = {"claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7}}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and [s.model for s in got.by_model] == ["claude-haiku-4-5"]
+    assert got.cache_read_tokens == 11
+
+
+def test_claude_side_models_cache_count_is_no_contradiction_of_the_init_models_usage() -> None:
+    """The init event names Sonnet, which gives a cost only: `usage` is Sonnet's. Haiku's input
+    and output happen to be `usage`'s and its cache reads differ: no contradiction, Sonnet
+    takes `usage`'s counts and Haiku keeps its own."""
+    result = {
+        "type": "result",
+        "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 11},
+        "modelUsage": {
+            "claude-sonnet-4-5": {"costUSD": 0.01},
+            "claude-haiku-4-5": {"inputTokens": 5, "outputTokens": 7, "cacheReadInputTokens": 3},
+        },
+    }
+    init = {"type": "system", "subtype": "init", "model": "claude-sonnet-4-5"}
+    got = ClaudeCodeParser().parse("claude", json.dumps(init) + "\n" + json.dumps(result), 0)
+    assert got is not None and got.model == "claude-sonnet-4-5"
+    shares = {s.model: (s.input_tokens, s.output_tokens, s.cache_read_tokens) for s in got.by_model}
+    assert shares == {"claude-sonnet-4-5": (5, 7, 11), "claude-haiku-4-5": (5, 7, 3)}

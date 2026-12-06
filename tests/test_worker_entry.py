@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import collections.abc
+import functools
 import hashlib
 import hmac
 import json
@@ -1558,6 +1559,37 @@ def test_a_command_past_its_limit_is_stopped_with_sigterm_and_its_commit_on_stop
     assert (status, answer) == (entry.LIMIT_STATUS, "")
     assert git("log", "-1", "--format=%s", cwd=repo) == "wip"
     assert (repo / "work.txt").read_text() == "kept"
+
+
+def test_a_command_stopped_at_its_limit_keeps_what_it_wrote_before_and_during_its_stop(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A command stopped at its limit keeps as its answer what its own process wrote before the
+    limit and in its grace: a CLI's final events, which carry the stay's usage (SY-DEC-029), are
+    written as it stops. One killed after its grace keeps what it wrote before."""
+    script = tmp_path / "stops.py"
+    script.write_text(
+        "import os, signal, sys\n"
+        "os.write(1, b'before\\n')\n"
+        "def stop(*_):\n"
+        "    os.write(1, b'during\\n')\n"
+        "    os._exit(124)\n"
+        "signal.signal(signal.SIGTERM, stop if sys.argv[1] == 'exit' else signal.SIG_IGN)\n"
+        "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})\n"
+        "while True:\n"
+        "    signal.pause()\n"
+    )
+    for how, expected_status, expected in (
+        ("exit", entry.LIMIT_STATUS, "before\nduring\n"),
+        ("ignore", "-9 (stopped at its limit)", "before\n"),
+    ):
+        argv = [sys.executable, str(script), how]
+        grace = 60.0 if how == "exit" else 0.5
+        run = functools.partial(
+            entry._run, argv, "", tmp_path, dict(os.environ), limit=1.0, grace=grace
+        )
+        status, answer = _blocked(run)
+        assert (status, answer) == (expected_status, expected)
 
 
 def test_a_command_that_ignores_sigterm_is_killed_after_its_grace(tmp_path: pathlib.Path) -> None:

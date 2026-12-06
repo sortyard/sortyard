@@ -27,8 +27,10 @@ GitHub token:
   stop, as a command that stops itself at its limit does: 124 says its work is committed and
   whatever it checks of it has passed (estate-agent's credential check, say). Any other exit,
   or SIGKILL, is that status with " (stopped at its limit)", and nothing is pushed for it.
-  The command's answer is what its own process wrote to its standard
-  output, read from a socket and held in memory: a review's verdict, or the capacity line.
+  A stopped command's answer is what it wrote before and during its stop: its usage is read
+  from it, never a verdict or a stuck line. The command's answer is what its own process wrote
+  to its standard output, read from a socket and held in memory: a review's verdict, or the
+  capacity line.
   When the command has exited, every process it left is killed, and only then is the sentinel
   written: the exit status and the answer, with a keyed digest of both. The container exits 0.
 - `sortyard-worker push` (holds the token): waits for the sentinel, checks its digest with the
@@ -672,6 +674,11 @@ class AttestedOutput:
         self._echo, self._limit = echo, limit
 
     @property
+    def limit(self) -> int:
+        """The most bytes of the child's answer kept: its last ones."""
+        return self._limit
+
+    @property
     def child_fd(self) -> int:
         """The descriptor to give the child as its standard output."""
         return self._theirs.fileno()
@@ -748,38 +755,47 @@ def _run(
     process wrote to its standard output (`AttestedOutput`). Everything written there is copied
     to our output; only the command's own pieces are its answer. A command still running after
     `limit` seconds (whether or not its output is still open) is stopped: SIGTERM, then after
-    `grace` seconds SIGKILL. It then has no answer, and its status is `LIMIT_STATUS` only when it
-    exited 124 itself (its work kept, its checks passed); else its own, marked as stopped."""
+    `grace` seconds SIGKILL. Its answer is then what it wrote before and during the stop (the
+    stay's usage is read from it; no verdict or stuck line is, `_report`), and its status is
+    `LIMIT_STATUS` only when it exited 124 itself (its work kept, its checks passed); else its
+    own, marked as stopped."""
     until = None if limit is None else time.monotonic() + limit
+    answer = b""
     with AttestedOutput(echo=sys.stdout.buffer) as output:
         child = _start(argv, text, cwd, output.child_fd, env)
         try:
             answer = output.collect(child, timeout=limit)
             child.wait(timeout=_left(until))  # it closed its output: still held to the limit
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             print("the agent command ran past its limit: stopped", file=sys.stderr)
-            code = _stop(child, output, grace)
-            return (
-                LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
-            ), ""
+            if isinstance(error.output, bytes):  # collected before the limit (not after exit)
+                answer = error.output
+            code, more = _stop(child, output, grace)
+            answer = (answer + more)[-output.limit :]
+            status = LIMIT_STATUS if str(code) == LIMIT_STATUS else f"{code} (stopped at its limit)"
+            return status, answer.decode(errors="replace")
     return str(child.returncode), answer.decode(errors="replace")
 
 
-def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> int:
+def _stop(child: subprocess.Popen[Any], output: AttestedOutput, grace: float) -> tuple[int, bytes]:
     """Stop the command at its limit: SIGTERM, read what it writes while it commits for up to
     `grace` seconds, then SIGKILL. The signals go to its pid, which nothing has reaped (not
     through `Popen`, which would reap a command that ended meanwhile, losing its exit to
-    `collect`); it is reaped here, at the end, and its exit status returned."""
+    `collect`); it is reaped here, at the end, and its exit status returned with what its own
+    process wrote meanwhile (its stream's last events, say, which carry its usage)."""
     until = time.monotonic() + grace
+    more = b""
     with contextlib.suppress(ProcessLookupError):
         os.kill(child.pid, signal.SIGTERM)
     try:
-        output.collect(child, timeout=grace)
+        more = output.collect(child, timeout=grace)
         child.wait(timeout=_left(until))
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if isinstance(error.output, bytes):
+            more = error.output
         with contextlib.suppress(ProcessLookupError):
             os.kill(child.pid, signal.SIGKILL)
-    return child.wait()
+    return child.wait(), more
 
 
 def _budget(brief: Mapping[str, Any], work: pathlib.Path) -> tuple[float | None, float]:
