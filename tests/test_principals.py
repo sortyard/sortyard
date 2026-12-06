@@ -390,6 +390,22 @@ def test_a_session_needs_a_second_factor_and_reads_the_role_now(
     # A stranger with a second factor is still not a member.
     with refused("not_a_member"):
         p.start_session(conn, WS, assertion("stranger"))
+    # The deployer's waiver (I114): a session begun without a second factor records so.
+    waived = dataclasses.replace(
+        assertion("mia", factor=False),
+        second_factor=SecondFactor(False, None, None, "claim", waived="I114"),
+    )
+    plain = p.start_session(conn, WS, assertion("mia"))
+    bare = p.start_session(conn, WS, waived)
+    rows = dict(
+        (row[0], row[1:])
+        for row in conn.execute(
+            "SELECT id, second_factor_asserted, second_factor_waiver"
+            " FROM sortyard.principal_session WHERE id = ANY(%s)",
+            [[plain.id, bare.id]],
+        ).fetchall()
+    )
+    assert rows == {plain.id: (True, None), bare.id: (False, "I114")}
 
 
 @requires_postgres

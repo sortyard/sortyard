@@ -477,6 +477,46 @@ def test_oidc_named_provider_refusals_hold_under_every_rule(issuer: Issuer) -> N
     assert flow(adapter(issuer, entra_claim), issuer, claims).second_factor.asserted
 
 
+GOOGLE = {"rule": "amr_mfa", "provider": "google", "source": DOCS}
+WAIVER = "I114: until the app brand is verified"
+
+
+def test_google_without_amr_is_refused_by_default(issuer: Issuer) -> None:
+    assert refused(adapter(issuer, GOOGLE), issuer, {}).code == "second_factor_missing"
+    error = refused(adapter(issuer, GOOGLE), issuer, {"amr": ["pwd"]})
+    assert error.code == "second_factor_insufficient"
+
+
+def test_the_deployer_waiver_accepts_google_without_amr_as_no_second_factor(
+    issuer: Issuer,
+) -> None:
+    """Owner intent I114: with `accept_without_second_factor` set, a Google token with no
+    `amr` signs in, recorded as no second factor (never as one); a token that evidences one is
+    still recorded as asserted; the token's other checks still hold."""
+    waived = adapter(issuer, {**GOOGLE, "accept_without_second_factor": WAIVER})
+    for claims in ({}, {"amr": ["pwd"]}):
+        factor = flow(waived, issuer, claims).second_factor
+        assert factor == SecondFactor(False, None, factor.at, "claim", waived=WAIVER)
+    factor = flow(waived, issuer, {"amr": ["pwd", "mfa"]}).second_factor
+    assert factor.asserted and factor.waived is None and factor.method == "pwd+mfa"
+    assert refused(waived, issuer, {"nonce": "another"}).code == "nonce_mismatch"
+    assert refused(waived, issuer, {"aud": "another-client"}).code == "audience_mismatch"
+    # Core accepts no second factor only with a waiver's reason on it.
+    bare = an_assertion(False)
+    blank = SecondFactor(False, None, None, "claim", waived="  ")
+    for unexplained in (bare, dataclasses.replace(bare, second_factor=blank)):
+        with pytest.raises(AuthRefused):
+            accept(unexplained)
+    reasoned = SecondFactor(False, None, None, "claim", waived=WAIVER)
+    assert accept(dataclasses.replace(bare, second_factor=reasoned)).second_factor == reasoned
+
+
+@pytest.mark.parametrize("waiver", ["", "  ", True, 1])
+def test_the_waiver_must_state_its_reason(waiver: Any) -> None:
+    with pytest.raises(AuthConfigError, match="accept_without_second_factor"):
+        EvidenceRule.parse({**GOOGLE, "accept_without_second_factor": waiver})
+
+
 # The adapter verifies the token itself.
 
 

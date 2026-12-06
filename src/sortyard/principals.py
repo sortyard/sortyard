@@ -1057,7 +1057,8 @@ def start_session(
     now: dt.datetime | None = None,
 ) -> Session:
     """A session in ``workspace_id`` for the human ``assertion`` names: only from an assertion
-    core accepts (second factor asserted), only for a member, and never past the assertion."""
+    core accepts (second factor asserted, or waived by the deployer's evidence rule, which the
+    session records), only for a member, and never past the assertion."""
     _accepted(assertion, now)
     who = assertion.principal
     principal_id = ensure_principal(conn, who.issuer, who.subject, who.display_name, who.email)
@@ -1068,11 +1069,21 @@ def start_session(
     expires = min(_now(conn) + ttl, assertion.expires_at)
     token = SESSION_PREFIX + secrets.token_urlsafe(32)
     session_id = f"session-{uuid.uuid4().hex}"
+    factor = assertion.second_factor
     conn.execute(
         "INSERT INTO sortyard.principal_session"
-        " (id, workspace_id, principal_id, token_sha256, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s)",
-        [session_id, workspace_id, principal_id, _sha256(token), expires],
+        " (id, workspace_id, principal_id, token_sha256, expires_at,"
+        " second_factor_asserted, second_factor_waiver)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        [
+            session_id,
+            workspace_id,
+            principal_id,
+            _sha256(token),
+            expires,
+            factor.asserted is True,
+            None if factor.asserted is True else factor.waived,
+        ],
     )
     return Session(session_id, found, expires, token)
 

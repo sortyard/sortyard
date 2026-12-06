@@ -2,8 +2,11 @@
 
 A second factor is required whatever the adapter: an adapter that cannot assert one is refused
 at start (`require_capable`), and a session is never started from an assertion whose second
-factor is not asserted (`accept`), even if the adapter let it through. There is no deployer
-switch to waive either check.
+factor is not asserted (`accept`), even if the adapter let it through. The one waiver is the
+deployer's, in the evidence rule (`accept_without_second_factor`, owner intent I114): an
+assertion that says no second factor was asserted (`asserted=False`) and carries the rule's
+reason (`waived`) is accepted, and the session records it as such. The capability check has no
+waiver.
 """
 
 from __future__ import annotations
@@ -44,7 +47,8 @@ def accept(assertion: Assertion, now: dt.datetime | None = None) -> Assertion:
     if not principal.issuer or not principal.subject:
         raise AuthRefused("invalid_assertion", "the assertion names no issuer and subject")
     factor = assertion.second_factor
-    if factor.asserted is not True:
+    waived = factor.asserted is False and isinstance(factor.waived, str) and factor.waived.strip()
+    if factor.asserted is not True and not waived:
         raise AuthRefused(
             "second_factor_missing",
             f"no second factor is asserted for this sign-in (method seen: {factor.method!r})",
