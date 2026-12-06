@@ -180,7 +180,9 @@
    "cursor",
    "limit"
   ],
-  "listItemProjects": [],
+  "listItemProjects": [
+   "project_id"
+  ],
   "listItemRuns": [],
   "listItems": [
    "cursor",
