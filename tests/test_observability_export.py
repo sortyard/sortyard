@@ -280,6 +280,56 @@ def test_a_collector_redirect_carries_no_otlp_header_elsewhere() -> None:
         collector.server_close()
 
 
+def test_an_oversized_collector_reply_is_read_no_further_than_its_cap() -> None:
+    """A collector answering with an endless body has at most REPLY_BYTES of it read: the
+    export counts, and the process's memory holds no more of the reply than that."""
+    from sortyard import telemetry as module
+
+    sent: list[int] = []
+
+    class Collector(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Length", str(1 << 40))  # a terabyte, it says
+            self.end_headers()
+            chunk = b"x" * 65536
+            try:
+                for _ in range(64):  # 4 MiB offered; far more than the cap
+                    self.wfile.write(chunk)
+                    sent.append(len(chunk))
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    collector = ThreadingHTTPServer(("127.0.0.1", 0), Collector)
+    threading.Thread(target=collector.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{collector.server_address[1]}"
+    read: list[int] = []
+    real = http.client.HTTPResponse.read
+
+    def counting(self: http.client.HTTPResponse, amt: int | None = None) -> bytes:
+        assert amt is not None and amt <= module.REPLY_BYTES  # never the whole reply
+        got = real(self, amt)
+        read.append(len(got))
+        return got
+
+    try:
+        tracer = Tracer.from_env("sortyard-api", Registry(), {"OTEL_EXPORTER_OTLP_ENDPOINT": base})
+        start = datetime(2026, 12, 5, tzinfo=UTC)
+        tracer.span("x", trace="a" * 32, span="b" * 16, start=start, end=start, attributes={})
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(http.client.HTTPResponse, "read", counting)
+            tracer.flush()
+        assert tracer.exported.value() == 1
+        assert sum(read) <= module.REPLY_BYTES
+    finally:
+        collector.shutdown()
+        collector.server_close()
+
+
 @requires_postgres
 def test_the_api_counts_requests_by_operation_and_project_and_serves_them(
     monkeypatch: pytest.MonkeyPatch,
@@ -472,9 +522,7 @@ class FakeJobs:
         return self.jobs.get(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
-        # The Jobs and the per-job Secrets so labelled, as `KubeJobs.earlier` lists them.
-        mine = [n for n in dict.fromkeys([*self.jobs, *sorted(self.secrets)])]
-        mine = [n for n in mine if n.startswith(f"sy-{item}-")]
+        mine = [n for n in self.jobs if n.startswith(f"sy-{item}-")]
         return [n for n in mine if int(n.split("-")[2]) < dispatch]
 
     def delete(self, name: str) -> None:
@@ -904,15 +952,12 @@ def test_one_refused_job_keeps_no_other_jobs_secret_or_delete_waiting() -> None:
     jobs = Refusing()
     for name in (first, second, third):
         jobs.jobs[name] = JobStatus(SUCCEEDED)
-        jobs.secrets.add(name)
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
-    # The unread third went all the same, and so did the first, whose Secret could not be
-    # deleted: no Secret holds a Job's delete. Its Secret is listed by its label, so the retry
-    # deletes it then.
-    assert sorted(jobs.jobs) == [second]
+    # The unread third went all the same; the first, whose Secret could not be deleted, stays
+    # (as the refused second does), so the retry lists it and deletes its Secret then.
+    assert sorted(jobs.jobs) == [first, second]
     assert jobs.secrets_deleted == [second, third]  # the third's not again: it stayed gone
-    assert jobs.secrets == {first}
     with pytest.raises(JobsError):
         telemetry.jobs(jobs).delete_earlier(label, 4)  # type: ignore[arg-type]
     assert first in jobs.earlier(label, 4)
@@ -1403,8 +1448,7 @@ def test_a_stalled_secret_read_after_the_jobs_go_holds_no_other_secrets_delete(
 
 def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> None:
     """A Secret put back while its Job stood whose delete then fails has no Job to list it by:
-    the cleanup fails, and its retry, in a kernel started afresh, finds it by its label and
-    deletes it (nothing is kept in the memory of the process that failed)."""
+    the cleanup fails, and its retry deletes the Secret first."""
     telemetry = KernelTelemetry()
     label = item_label("ws-a", "ITEM-9")
     name = f"sy-{label}-3"
@@ -1413,9 +1457,8 @@ def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> N
         refuse = False
 
         def delete_job(self, name: str) -> None:
-            if name in self.jobs:
-                self.secrets.add(name)  # a launch's retry, right before the Job goes
-                self.refuse = True
+            self.secrets.add(name)  # a launch's retry, right before the Job goes
+            self.refuse = True
             super().delete_job(name)
 
         def delete_secret(self, name: str) -> None:
@@ -1431,6 +1474,5 @@ def test_a_secret_whose_delete_fails_after_its_job_went_goes_on_the_retry() -> N
         counted.delete_earlier(label, 5)
     assert not jobs.jobs and jobs.secrets == {name}
     jobs.refuse = False
-    restarted = KernelTelemetry().jobs(jobs)  # type: ignore[arg-type]
-    restarted.delete_earlier(label, 5)
+    counted.delete_earlier(label, 5)
     assert not jobs.secrets

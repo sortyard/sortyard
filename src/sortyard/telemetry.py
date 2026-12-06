@@ -45,6 +45,9 @@ REQUEST_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0
 SPAN_KIND_INTERNAL, SPAN_KIND_SERVER = 1, 2
 OUTBOX = 5000  # spans waiting for the collector, at most
 BATCH = 256
+# Of a collector's reply, at most this much is read (its body says nothing the export needs):
+# an oversized reply never fills the process's memory.
+REPLY_BYTES = 64 * 1024
 
 
 def _escape(value: str) -> str:
@@ -379,7 +382,7 @@ class Tracer:
             )
             try:
                 with _OPENER.open(request, timeout=10) as reply:
-                    reply.read()
+                    reply.read(REPLY_BYTES)
                 self.exported.inc(len(batch), service=self.service)
             except OSError as error:
                 log.warning("trace export to %s failed: %s", self.endpoint, error)

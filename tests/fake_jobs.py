@@ -37,8 +37,6 @@ CONTRACT = pathlib.Path(__file__).parent / "contracts" / "kubernetes" / "openapi
 METADATA_ONLY = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 STATUS = "io.k8s.apimachinery.pkg.apis.meta.v1.Status"
 PARTIAL = "PartialObjectMetadata"
-METADATA_LIST = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
-PARTIAL_LIST = "PartialObjectMetadataList"
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 _PREFIX = "#/definitions/"
 
@@ -59,19 +57,6 @@ class Contract:
             "type": "object",
             "required": ["apiVersion", "kind", "metadata"],
             "properties": {"apiVersion": text, "kind": {"enum": [PARTIAL]}, "metadata": meta},
-        }
-        # Its list form (meta/v1 PartialObjectMetadataList): each item's metadata only.
-        items = {"type": "array", "items": {"$ref": _PREFIX + PARTIAL}}
-        listed = {"$ref": _PREFIX + "io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta"}
-        definitions[PARTIAL_LIST] = {
-            "type": "object",
-            "required": ["apiVersion", "kind", "metadata", "items"],
-            "properties": {
-                "apiVersion": text,
-                "kind": {"enum": [PARTIAL_LIST]},
-                "metadata": listed,
-                "items": items,
-            },
         }
         # The published schemas let unknown fields through; the API server does not keep
         # them. Held strictly here, a misspelt field is refused.
@@ -208,8 +193,8 @@ class FakeCluster:
                 status, body = self._operate(method, operation, where, query, headers, request)
                 if status < 300:
                     schema = operation["responses"][str(status)]["schema"]["$ref"]
-                    if body.get("kind") in (PARTIAL, PARTIAL_LIST):
-                        schema = body["kind"]
+                    if body.get("kind") == PARTIAL:
+                        schema = PARTIAL
                     schema = schema.removeprefix(_PREFIX)
             for error in self.contract.errors(schema, body):
                 self.violations.append(f"response to {method} {split.path}: {error}")
@@ -257,21 +242,7 @@ class FakeCluster:
         if method == "POST":
             return self._create(resource, request)
         if operation["operationId"].startswith("list"):
-            listed = self._list(resource, query.get("labelSelector", ""))
-            if resource == "secret":
-                if headers.get("Accept") != METADATA_LIST:  # Secrets are listed by metadata only
-                    self.secret_data_reads += len(listed["items"])
-                    return 200, listed
-                return 200, {
-                    "kind": PARTIAL_LIST,
-                    "apiVersion": "meta.k8s.io/v1",
-                    "metadata": {},
-                    "items": [
-                        {"kind": PARTIAL, "apiVersion": "meta.k8s.io/v1", "metadata": i["metadata"]}
-                        for i in listed["items"]
-                    ],
-                }
-            return 200, listed
+            return 200, self._list(resource, query.get("labelSelector", ""))
         current = self.objects.get((resource, name))
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')
@@ -384,8 +355,8 @@ class FakeCluster:
             if kind == resource
             and all((found["metadata"].get("labels") or {}).get(k) == v for k, v in wanted.items())
         ]
-        kind = {"pod": "PodList", "job": "JobList", "secret": "SecretList"}[resource]
-        version = "batch/v1" if resource == "job" else "v1"
+        kind = {"pod": "PodList", "job": "JobList"}[resource]
+        version = "v1" if resource == "pod" else "batch/v1"
         return {"kind": kind, "apiVersion": version, "metadata": {}, "items": items}
 
     def _remove(self, resource: str, name: str, *, cascade: bool = True) -> None:

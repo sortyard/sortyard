@@ -32,7 +32,7 @@ from sortyard.lane.jobs import (
     KubeJobs,
 )
 from sortyard.lane.worker import WorkerConfig, job_name, manifest
-from tests.fake_jobs import CONTRACT, PARTIAL, PARTIAL_LIST, STATUS, Contract, FakeCluster
+from tests.fake_jobs import CONTRACT, PARTIAL, STATUS, Contract, FakeCluster
 from tests.worker_harness import LANE, TOKEN
 
 CONFIG = WorkerConfig(agents={"build": ["agent"], "fix": ["agent"], "review": ["agent"]})
@@ -123,9 +123,6 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
             expected = operation["responses"][str(exchange.status)]["schema"]["$ref"]
             if exchange.response["kind"] == PARTIAL:
                 assert exchange.schema == PARTIAL and "data" not in exchange.response
-            elif exchange.response["kind"] == PARTIAL_LIST:  # Secrets listed by metadata only
-                assert exchange.schema == PARTIAL_LIST and expected.endswith(".SecretList")
-                assert all("data" not in item for item in exchange.response["items"])
             else:
                 assert expected.endswith(exchange.schema)
                 assert expected.rsplit(".", 1)[1] == exchange.response["kind"]
@@ -137,8 +134,7 @@ def test_every_fake_response_matches_the_kubernetes_schema_for_its_kind_and_the_
             assert consumes == ["*/*"] or sent in consumes
         assert contract.errors(exchange.schema, exchange.response) == []
         kinds.add(exchange.response["kind"])
-    every = {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL, PARTIAL_LIST}
-    assert kinds == every
+    assert kinds == {"Job", "JobList", "ConfigMap", "Secret", "PodList", "Status", PARTIAL}
     # The answers that carry the port's meaning were all seen: created, found, not found,
     # already there.
     seen = {(exchange.method, exchange.status) for exchange in exchanges}
@@ -175,8 +171,8 @@ def test_a_response_or_request_that_does_not_match_the_schema_is_refused() -> No
             jobs.launch(long_name, brief="{}", token=mint, stamp="100")
         auth = {"Authorization": f"Bearer {cluster.token}", "Content-Type": "application/json"}
         base = f"/api/v1/namespaces/{cluster.namespace}"
-        # Listing ConfigMaps and watching pods are not operations the port has.
-        assert cluster.handle("GET", f"{base}/configmaps", auth, b"")[0] == 404
+        # Listing Secrets and watching pods are not operations the port has.
+        assert cluster.handle("GET", f"{base}/secrets", auth, b"")[0] == 404
         assert cluster.handle("GET", f"{base}/pods?watch=1&bogus=1", auth, b"")[0] == 400
         assert cluster.handle("POST", f"{base}/configmaps", auth, b'{"data": 7}')[0] == 422
         # A body must say what it is: JSON for a create, a patch type for a patch.
@@ -270,17 +266,18 @@ def test_the_earlier_dispatches_of_an_item_are_deleted_by_label_with_what_they_c
         assert cluster.names("job") == left and cluster.violations == []
 
 
-def test_an_earlier_dispatchs_secret_left_without_its_job_is_found_by_label_and_deleted() -> None:
-    """A per-job Secret whose Job is gone already (its delete failed once the Job went) is
-    listed by its label, its metadata only, and deleted: the retry needs no memory of it."""
+def test_a_per_job_secret_is_owned_by_its_job_so_the_cluster_deletes_one_left_behind() -> None:
+    """A per-job Secret names its Job as its owner, so one whose delete failed once its Job
+    was gone goes with the Job by the cluster's garbage collector: no Secret need be listed
+    (the kernel cannot list Secrets) and no restart of the kernel leaves one behind."""
     with cluster_with_lane_secrets() as cluster:
         jobs = client(cluster)
-        for name in ("sy-one-1", "sy-one-2"):
-            jobs.launch(job(name), brief="{}", token=mint, stamp="100")
-        cluster._remove("job", "sy-one-1", cascade=False)  # the Job gone, its Secret left
-        assert jobs.earlier("one", 2) == ["sy-one-1"]
-        jobs.delete_earlier("one", 2)
-        assert cluster.names("secret") == ["deploy-token", "model-api-key", "sy-one-2"]
+        jobs.launch(job("sy-one-1"), brief="{}", token=mint, stamp="100")
+        uid = cluster.get("job", "sy-one-1")["metadata"]["uid"]
+        owners = cluster.get("secret", "sy-one-1")["metadata"]["ownerReferences"]
+        assert [(o["kind"], o["name"], o["uid"]) for o in owners] == [("Job", "sy-one-1", uid)]
+        jobs.delete_job("sy-one-1")  # the Job goes, its Secret not deleted by name
+        assert "sy-one-1" not in cluster.names("secret")
         assert cluster.violations == [] and cluster.secret_data_reads == 0
 
 
