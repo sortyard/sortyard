@@ -182,7 +182,8 @@ class KernelTelemetry:
     def _owner(self, name: str, call: Owner | Look, connect: Callable[[], Conn]) -> Owner | Look:
         @functools.wraps(call)
         def wrapped(stay: Payload) -> Payload | None:
-            token = _STAY.set({**stay, "_connect": connect})
+            held: Payload = {**stay, "_connect": connect, "_ended": []}
+            token = _STAY.set(held)
             result = "error"
             try:
                 reply = call(stay)
@@ -190,6 +191,7 @@ class KernelTelemetry:
                 return reply
             finally:
                 _STAY.reset(token)
+                self._ended_after(held)
                 self._count_call(name, stay, result, connect)
                 self.sweep()
 
@@ -214,11 +216,13 @@ class KernelTelemetry:
         @functools.wraps(record)
         def wrapped(transition: Payload) -> None:
             # The cleanup of an item that ends deletes its Jobs: read them as of this item.
-            token = _STAY.set({**transition, "_connect": connect})
+            held: Payload = {**transition, "_connect": connect, "_ended": []}
+            token = _STAY.set(held)
             try:
                 record(transition)
             finally:
                 _STAY.reset(token)
+                self._ended_after(held)
                 self._recorded_once(transition, connect)
 
         return wrapped
@@ -311,10 +315,9 @@ class KernelTelemetry:
         finally:
             self._sweeping.release()
 
-    def _job_labels(self, name: str) -> tuple[Where, str]:
+    def _job_labels(self, name: str, stay: Payload | None) -> tuple[Where, str]:
         """The project, lane and stage of the Job `name`: of the item whose stay or record step
-        is running, and the state of the stay that dispatched it."""
-        stay = _STAY.get()
+        is running (`stay`), and the state of the stay that dispatched it."""
         if stay is None:
             return Where(UNKNOWN, UNKNOWN), UNKNOWN
         connect, tenant, item = stay["_connect"], str(stay["tenant"]), str(stay["item"])
@@ -345,16 +348,33 @@ class KernelTelemetry:
             return
         stage = str(stay.get("state"))
         self._claim(self._stages, name, stage)
-        self._claim(self._open, name, dict(stay))
-        where, _ = self._job_labels(name)
+        self._claim(self._open, name, {k: v for k, v in stay.items() if k != "_ended"})
+        where, _ = self._job_labels(name, stay)
         self.dispatches.inc(project=where.project, lane=where.lane, stage=stage)
 
-    def ended(self, name: str, status: JobStatus) -> None:
+    def seen_ended(self, name: str, status: JobStatus) -> None:
+        """The Job `name` was seen to end by the call that is running: counted once that call
+        returns, so its labels (database reads) never come before what the call does next with
+        the Job (its per-job Secret deleted at once). Outside such a call, counted now."""
+        stay = _STAY.get()
+        if stay is None or not isinstance(stay.get("_ended"), list):
+            self.ended(name, status, stay)
+        else:
+            stay["_ended"].append((name, status))
+
+    def _ended_after(self, held: Payload) -> None:
+        for name, status in held["_ended"]:
+            try:
+                self.ended(name, status, held)
+            except Exception:  # telemetry never fails the call it watches
+                log.exception("telemetry of the Job %s", name)
+
+    def ended(self, name: str, status: JobStatus, stay: Payload | None = None) -> None:
         with self._lock:
             self._open.pop(name, None)
         if not self._claim(self._ended, name):
             return
-        where, stage = self._job_labels(name)
+        where, stage = self._job_labels(name, stay if stay is not None else _STAY.get())
         self.job_outcomes.inc(
             project=where.project,
             lane=where.lane,
@@ -383,9 +403,11 @@ class _CountedJobs:
         return self._inner.get(name)
 
     def status(self, name: str) -> JobStatus | None:
+        # Its labels are read after the caller's call returns: the worker deletes an ended Job's
+        # per-job Secret right after this read, and no label read comes first.
         status = self._inner.status(name)
         if status is not None and status.phase != RUNNING:
-            self._telemetry.ended(name, status)
+            self._telemetry.seen_ended(name, status)
         return status
 
     def delete_secret(self, name: str) -> None:
@@ -398,7 +420,9 @@ class _CountedJobs:
         Its full status reads its pods too; when that read fails, the Job's own conditions
         still say how it ended and why. Telemetry never fails the call it watches."""
         try:
-            status = self.status(name)
+            status = self._inner.status(name)
+            if status is not None and status.phase != RUNNING:
+                self._telemetry.ended(name, status)
             return "gone" if status is None else "running" if status.phase == RUNNING else "ended"
         except Exception:
             log.debug("status of %s", name, exc_info=True)

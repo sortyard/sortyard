@@ -809,3 +809,62 @@ def test_the_api_serves_no_metrics_without_a_scrape_token(monkeypatch: pytest.Mo
             urllib.request.urlopen(api.base + "/metrics", timeout=5)
         assert unserved.value.code == 404
         assert b"proj-a" not in unserved.value.read()
+
+
+def test_an_ended_jobs_secret_goes_before_its_labels_are_read() -> None:
+    """The worker reads a Job's status and, when it has ended, deletes its per-job Secret at
+    once: the Job's labels (database reads) are resolved only after the call returns."""
+    calls: list[tuple[str, str]] = []
+
+    class Ledger(FakeLedger):
+        def execute(self, sql: str, params: Any = ()) -> FakeLedger:
+            calls.append(("ledger", sql.split()[1]))
+            return super().execute(sql, params)
+
+    class Watched(FakeJobs):
+        def delete_secret(self, name: str) -> None:
+            calls.append(("secret", name))
+            super().delete_secret(name)
+
+    telemetry, ledger, jobs = KernelTelemetry(), Ledger(), Watched()
+    connect: Any = ledger
+    name = f"sy-{item_label('ws-a', 'ITEM-9')}-4"
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    ledger.stages[4] = "building"
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+
+    def observe(stay: Any) -> None:  # the worker's observe: status, then the Secret
+        status = counted.status(name)
+        assert status is not None and status.phase == FAILED
+        assert not calls  # nothing read for the labels yet
+        counted.delete_secret(name)
+
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "building", "dispatch": 4}
+    telemetry._owner("worker", observe, connect)(stay)
+    assert calls[0] == ("secret", name)
+    assert any(kind == "ledger" for kind, _ in calls[1:])
+    assert (
+        telemetry.job_outcomes.value(
+            project="proj-a",
+            lane="walwarden",
+            stage="building",
+            outcome="failed",
+            reason="BackoffLimitExceeded",
+        )
+        == 1
+    )
+
+
+def test_the_kernel_serves_no_metrics_without_a_scrape_token() -> None:
+    registry = Registry()
+    registry.counter("sortyard_x_total", "x", ("project",)).inc(project="proj-a")
+    server = serve_metrics(registry, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.server_address[1]}/metrics"
+    try:
+        with pytest.raises(urllib.error.HTTPError) as unserved:
+            urllib.request.urlopen(url, timeout=5)
+        assert unserved.value.code == 404
+        assert b"proj-a" not in unserved.value.read()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -32,8 +32,8 @@ observability:
   otlpEndpoint: ""
   # The bearer token a scrape of /metrics must carry, on the API and the kernel
   # (SORTYARD_METRICS_TOKEN): the key `key` of an existing Secret in the release namespace.
-  # Empty: the kernel's /metrics needs network reach only, and the API serves no /metrics
-  # (its port is every caller's).
+  # Empty: neither serves /metrics (their series name projects), and the kernel opens no
+  # metrics port.
   metricsToken:
     existingSecret: ""
     key: token
@@ -216,7 +216,8 @@ kernel:
   # Seconds between two passes of the observer loop over the open stays.
   observerIntervalSeconds: 15
   # The port the kernel serves its Prometheus metrics on, at /metrics (SORTYARD_METRICS_PORT;
-  # the container port `metrics`). 0: no metrics are served.
+  # the container port `metrics`), only behind observability.metricsToken: with no token Secret
+  # set, no port is opened. 0: no metrics are served.
   metricsPort: 9464
   # How long the pod waits at start for the engine to answer before it fails and is restarted.
   engineWaitSeconds: 300

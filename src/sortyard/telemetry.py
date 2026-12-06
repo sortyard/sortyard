@@ -5,8 +5,8 @@ standard library alone:
 
 - **metrics** in the Prometheus text exposition format (version 0.0.4), served at
   `GET /metrics`: by the API on its own port, by the kernel on `SORTYARD_METRICS_PORT`. A scrape
-  carries the bearer token in `SORTYARD_METRICS_TOKEN` when one is set; with none, the kernel's
-  needs network reach only and the API (whose port every caller reaches) serves none;
+  carries the bearer token in `SORTYARD_METRICS_TOKEN`; with none set, neither serves any (their
+  series name projects, and a pod's port is reachable from the cluster network);
 - **traces** over OTLP/HTTP (JSON encoding) to `OTEL_EXPORTER_OTLP_ENDPOINT` (or
   `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, the full URL), the OpenTelemetry Collector's own
   receiver, when one is set. Spans wait in a bounded outbox and are sent by one background
@@ -171,11 +171,13 @@ def authorized(header: str | None, token: str | None) -> bool:
 def serve_metrics(
     registry: Registry, host: str, port: int, token: str | None = None
 ) -> ThreadingHTTPServer:
-    """Serve `GET /metrics` on a daemon thread; `shutdown()` the server to stop it."""
+    """Serve `GET /metrics` on a daemon thread; `shutdown()` the server to stop it.
+
+    Only to a scrape that carries `token`: with none, every request is answered 404."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.split("?", 1)[0] != "/metrics":
+            if self.path.split("?", 1)[0] != "/metrics" or not token:
                 self.send_error(404)
             elif not authorized(self.headers.get("Authorization"), token):
                 self.send_error(401)

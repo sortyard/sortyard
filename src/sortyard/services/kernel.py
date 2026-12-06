@@ -40,7 +40,8 @@ optional credentials.
   SORTYARD_DECISION_POLICY                    a decision policy file (default: the shipped one)
   SORTYARD_OBSERVER_INTERVAL_SECONDS          seconds between observer passes (default 15)
   SORTYARD_METRICS_PORT                       serve Prometheus metrics at /metrics on this
-                                              port (sortyard.services.kernel_telemetry)
+                                              port (sortyard.services.kernel_telemetry),
+                                              only when SORTYARD_METRICS_TOKEN is set
   SORTYARD_METRICS_TOKEN                      the bearer token a scrape must carry
   OTEL_EXPORTER_OTLP_ENDPOINT                 send each stay as a span to this OTLP/HTTP
                                               collector (sortyard.telemetry)
@@ -377,16 +378,19 @@ async def serve(
     """Run the worker and the observer loop until `stop` is set (0) or one of them ends (1).
 
     Its metrics and spans go to `telemetry` (by default a new one, its spans sent to the OTLP
-    collector the environment names); the metrics are served on `metrics_port` when set."""
+    collector the environment names); the metrics are served on `metrics_port` when it and the
+    scrape token are both set: their series name projects, and the port is the cluster's."""
     if telemetry is None:
         metrics = Metrics()
         telemetry = KernelTelemetry(metrics, Tracer.from_env(SERVICE, metrics, os.environ))
     runtime = assemble(settings, telemetry)
-    scrape = (
-        serve_metrics(telemetry.registry, "0.0.0.0", settings.metrics_port, settings.metrics_token)
-        if settings.metrics_port is not None
-        else None
-    )
+    scrape = None
+    if settings.metrics_port is not None and settings.metrics_token:
+        scrape = serve_metrics(
+            telemetry.registry, "0.0.0.0", settings.metrics_port, settings.metrics_token
+        )
+    elif settings.metrics_port is not None:
+        log.warning("no metrics served: SORTYARD_METRICS_PORT needs SORTYARD_METRICS_TOKEN")
     registry = Registry()
     runtime.register(registry)  # refuses a table owner with no function
     engine = await Engine.connect(settings.engine_target, namespace=settings.engine_namespace)
