@@ -4625,11 +4625,20 @@ carries it, without building it in this slice:
        unapplied would keep its content in the channel after the setting changed or the
        channel was drained).
      **The residual, recorded:** on Slack and Telegram, a member who loses access may read a
-     message filled before the change (or filled by a call begun before it) until its
-     `redact` edit is applied, which is one claim cycle for a reported fill and at most
-     `fill_hold` after the redaction is written for any attempt that may still land, retried with backoff
-     up to `notify.redact_deadline`; that is the same exposure as a message read just
-     before the revocation, which no revocation recalls. A vendor that applies a request
+     message filled before the change, or filled after it by a `fill` **claimed** before it
+     (the claim committed first under the guard rows' share locks, so the sweep found it
+     claimed; its vendor call may begin up to `send_window` after the claim and land up to
+     `fill_hold` after it), until its `redact` edit is applied, which is one claim cycle for
+     a reported fill and at most `fill_hold` after the redaction is written for any attempt
+     that may still land, retried with backoff up to `notify.redact_deadline`. No `fill`
+     claimed after the change commits carries content (its locked re-read closes it
+     `ineligible`), and no `send` ever does; so the exposure is bounded in elapsed time by
+     `fill_hold` plus one claim cycle and ends with the trailing `redact` applied after the
+     late fill. That is the same exposure as a message read just before the revocation,
+     which no revocation recalls (the dispatcher-side re-check before the call is rejected
+     below). *Rejected* as well: holding the revoking transaction until every claimed
+     fill's hold has passed (an admin's removal of a member would wait on a vendor, and a
+     dispatcher that never reports would block it). A vendor that applies a request
      more than `vendor_settle` after the dispatcher abandoned it is outside what any sender
      can order, and a message a vendor will not let the bot edit for the whole deadline
      (the bot blocked, the workspace gone) or a drain the deployer abandons stays readable;
@@ -4662,7 +4671,45 @@ carries it, without building it in this slice:
      member for good); the Web Push service worker fetching the question into the browser
      notification (the operating system keeps it outside the console session, on lock
      screens and in notification history, where no edit or redaction reaches).
-
+  6. **The failure scenarios the review raised, each closed by a rule of this record** (a
+     map, not new rules; each names the test that holds it):
+     - *A claimed delivery, and the recipient loses project access before the vendor
+       call.* A `send` carries no item content on any channel ((1).1, (2).5), so
+       delivering it after the loss discloses nothing, and its `link` resolves to not-found
+       for anyone who may not see the item. Only a `fill` carries the title, reason and
+       question; its claim and the access change serialize on the guard rows ((2).5), so a
+       fill claimed after the change is closed `ineligible`, and one claimed before it is
+       removed by the sweep's trailing `redact`, which waits that fill's `fill_hold` and
+       lands after it (the residual of (2).5). Tests: Build entry 3 (a `redact` due after
+       an in-flight fill is applied after it) and Build entry 4 (claim and revocation
+       ordering).
+     - *The vendor accepts a Slack or Telegram message but its outcome (and so its
+       `DeliveryRef`) is lost.* What was accepted was a content-free `send`; content is
+       written only by a `fill` row, which exists only once the `send` row's `sent`
+       outcome and `DeliveryRef` are recorded, and which edits that recorded ref; a `fill`
+       whose own outcome is lost targets a ref the API already holds, so the `redact` or
+       `strip` edits it whether or not the fill was reported. An orphaned first message
+       stays content-free for good and is never filled. Test: Build entry 3 (a crash after
+       an ambiguous send leaves two content-free messages and no item content; a `fill`
+       only by `edit` of a recorded ref).
+     - *A channel set `one_tap = false` still discloses content.* The setting is a content
+       setting, not only a button setting ((4).6): no `fill` row is written or claimed for
+       the channel (the claim locks and re-reads the recorded setting), so its messages
+       stay the content-free text, and recording the setting strips every delivery that
+       may hold content, whatever its group's state ((2).5). Tests: Build entries 4, 6 and
+       7 (with `one_tap = false` the message stays content-free).
+     - *A dispatcher suspended between its pre-call check and the vendor call restores a
+       removed fill.* Every elapsed-time bound is read on `CLOCK_BOOTTIME`, which counts
+       suspension, never `CLOCK_MONOTONIC`; the clock is read again when the call returns
+       and an attempt past `send_window` plus `call_timeout` is reported `overran`, which
+       writes a new trailing removal after it ((2).5). Test: Build entry 3 (the fake boot
+       clock moved on and the fake `CLOCK_MONOTONIC` not: the fill is never sent).
+     - *A deployer's table maps a one-tap answer name to a destructive transition.* The
+       one-tap class is a set of transitions in the item's pinned table, not of answer
+       names; a tap or a stale session carries a `bound` of the one-tap pairs that table
+       satisfies, the workflow applies nothing outside it (`outside_bound`), and adopting
+       a table needs a fresh second factor ((4).3, (4).5). Test: Build entry 4 (an item
+       pinned to a table with `resume = "withdrawn"` is not withdrawn by a tap).
 
   **(3) Who receives it.**
   1. Each principal binds **verified addresses per channel** ((1).3): any number per channel,
@@ -5966,7 +6013,10 @@ a build entry settles is listed as its open points; this record does not settle 
    `expires`, settled by the outbox drain, reopens the group and another recipient's held
    delivery is then sent; a `redact` row due after `expires` is still claimed and
    applied; a delivery queued before
-   the recipient's removal, or retried after it, closed `ineligible` and never sent; an
+   the recipient's removal, or retried after it, closed `ineligible` and never sent; a
+   `fill` claim racing a project-scope removal either commits first and is found by the
+   removal's sweep (a trailing `redact` written for its delivery) or reads the removal and
+   is closed `ineligible` with no content in its claim, never neither; an
    open stay whose entering Event became visible below a prepared `seq` returned by
    `listUnpreparedStays`; a tap accepted and then, before the workflow applies it, made
    stale by its binding's revocation, the principal's removal or loss of the right or the
