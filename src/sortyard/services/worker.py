@@ -1003,7 +1003,8 @@ def _reason(error: BaseException) -> str:
 
 _CODEX_NOTICES = ("error", "warning", "stream_error")  # Codex's notice events
 # Claude Code's stream-json events naming their session other than its result: a tool's
-# progress or a rate-limit notice names its session as a message does.
+# progress, a rate-limit notice, a prompt suggestion, an auth or autocompact status names its
+# session as a message does.
 CLAUDE_SESSION_EVENTS = (
     "system",
     "assistant",
@@ -1011,6 +1012,9 @@ CLAUDE_SESSION_EVENTS = (
     "stream_event",
     "tool_progress",
     "rate_limit_event",
+    "prompt_suggestion",
+    "auth_status",
+    "autocompact_state",
 )
 _LEGACY_TRAILERS = (*_CODEX_NOTICES, "token_count")  # earlier-shape events carrying no answer
 
@@ -1245,12 +1249,12 @@ def _lagged(answer: str) -> bool:
         msg = _legacy_msg(event)
         item = event.get("item") if event.get("type") == "item.completed" else None
         for notice in (event, msg, item):  # an `item.completed` error item is a notice too
-            if (
-                isinstance(notice, Mapping)
-                and notice.get("type") in _CODEX_NOTICES
-                and isinstance(notice.get("message"), str)
-                and "lagged" in notice["message"]
-            ):
+            if not isinstance(notice, Mapping) or notice.get("type") not in _CODEX_NOTICES:
+                continue
+            error = notice.get("error")  # a notice may say it in its nested `error.message`
+            nested = error.get("message") if isinstance(error, Mapping) else None
+            said = (notice.get("message"), nested)
+            if any(isinstance(text, str) and "lagged" in text for text in said):
                 return True
     return False
 

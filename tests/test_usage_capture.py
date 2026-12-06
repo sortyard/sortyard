@@ -2893,7 +2893,10 @@ def test_a_later_claude_session_event_after_the_result_is_unreadable() -> None:
     assert ClaudeCodeParser().parse("claude", json.dumps(result) + "\n" + json.dumps(own), 0)
 
 
-@pytest.mark.parametrize("kind", ["tool_progress", "rate_limit_event"])
+@pytest.mark.parametrize(
+    "kind",
+    ["tool_progress", "rate_limit_event", "prompt_suggestion", "auth_status", "autocompact_state"],
+)
 def test_a_claude_tool_or_rate_limit_event_of_another_session_is_a_session_boundary(
     kind: str,
 ) -> None:
@@ -2922,4 +2925,34 @@ def test_a_structured_log_whose_error_says_lagged_is_no_dropped_codex_event() ->
     want = CodexParser().parse("codex", _legacy(stream), 0)
     assert want is not None
     log = {"level": "warn", "error": {"message": "read replica lagged by 3s"}}
+    assert CodexParser().parse("codex", _legacy([log, *stream]), 0) == want
+
+
+@pytest.mark.parametrize("where", ["msg", "top"])
+def test_a_notice_whose_nested_error_says_lagged_leaves_the_completion_no_verdict(
+    where: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex notice saying its stream lagged in its nested `error.message` is a lag notice
+    as one saying it in its `message`: the earlier-shape approval before it is no verdict."""
+    approve = json.dumps({"verdict": "approve", "findings": []})
+    notice = {"type": "error", "error": {"message": "event stream lagged; dropped 2"}}
+    lag = {"id": "0", "msg": notice} if where == "msg" else notice
+    lines = [
+        {"id": "0", "msg": {"type": "task_started"}},
+        {"id": "0", "msg": {"type": "task_complete", "last_agent_message": approve}},
+        lag,
+    ]
+    output = "\n".join(json.dumps(line) for line in lines)
+    assert worker._answered(output) == ""
+    assert _legacy_fix_pushes_nothing(tmp_path, monkeypatch, output)["outcome"] == "failed"
+
+
+def test_a_structured_log_whose_error_item_says_lagged_is_no_dropped_codex_event() -> None:
+    """A JSON log line whose own `item` of type error says a replica lagged is no Codex error
+    item: a complete earlier-shape transcript is still read."""
+    done = {"id": "0", "msg": {"type": "task_complete", "last_agent_message": "done"}}
+    stream = [{"id": "0", "msg": {"type": "task_started"}}, _legacy_total(1, "0"), done]
+    want = CodexParser().parse("codex", _legacy(stream), 0)
+    assert want is not None
+    log = {"level": "warn", "item": {"type": "error", "message": "read replica lagged by 3s"}}
     assert CodexParser().parse("codex", _legacy([log, *stream]), 0) == want

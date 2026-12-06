@@ -449,7 +449,8 @@ def _shaped(result: dict[str, Any]) -> bool:
 
 
 # Claude Code's stream-json events that name their session (`session_id`) other than its
-# result: a tool's progress or a rate-limit notice names its session as a message does.
+# result: a tool's progress, a rate-limit notice, a prompt suggestion, an auth or autocompact
+# status names its session as a message does.
 SESSION_EVENTS = (
     "system",
     "assistant",
@@ -457,6 +458,9 @@ SESSION_EVENTS = (
     "stream_event",
     "tool_progress",
     "rate_limit_event",
+    "prompt_suggestion",
+    "auth_status",
+    "autocompact_state",
 )
 
 

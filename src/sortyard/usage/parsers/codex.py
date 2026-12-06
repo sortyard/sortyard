@@ -122,7 +122,13 @@ def _lagged(events: list[dict[str, Any]]) -> bool:
         item, error, msg = event.get("item"), event.get("error"), _msg(event)
         said = [  # notices, never an agent's own message (which may say "lagged" itself)
             event.get("message") if event.get("type") in NOTICES else None,
-            item.get("message") if isinstance(item, dict) and item.get("type") == "error" else None,
+            # An error item is Codex's only in its `item.` events: a structured log's own
+            # `item` (of type error, saying a replica lagged) is no dropped event of Codex's.
+            item.get("message")
+            if str(event.get("type") or "").startswith("item.")
+            and isinstance(item, dict)
+            and item.get("type") == "error"
+            else None,
             # A nested `error` is Codex's only on its notices and failed turns: a structured
             # log's own `error.message` (replica lag, say) is no dropped event of Codex's.
             error.get("message")
