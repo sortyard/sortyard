@@ -2323,6 +2323,7 @@ the entry's existing spec that this record requires before it is admitted.
   `console/src/settings/subscriptions.test.tsx` (an operator sees and drives both sign-ins).
 - **To reverse:** drop `operator` from those operations' roles (code, spec, PERMISSIONS.md) and
   from the console's `SIGNS_IN`.
+>>>>>>> origin/main
 
 
 ## SY-DEC-034 — Fix rounds stop on evidence, not round caps: history in the brief, the fixer's stuck, time limits (2026-12-03)
@@ -2720,8 +2721,9 @@ the entry's existing spec that this record requires before it is admitted.
   2. **Connecting a repository with no hand-made App.** GitHub's App-manifest flow creates the
      user's own App: id, private key, webhook secret. **Starting it.** For a signed-in owner's or
      admin's session the console calls `startGithubAppManifest`, which answers the manifest
-     (name, the permissions the lane needs, `public: false`, and as `redirect_url` a console
-     route on the API's own origin) and a `state`: a single-use value issued for the purpose
+     (name, the permissions the lane needs, `public: false`, as `redirect_url` a console
+     route on the API's own origin, and as `setup_url` the console's install route, which
+     GitHub's post-install redirect needs) and a `state`: a single-use value issued for the purpose
      *manifest* to that session, unexpired, recorded server side as #183's sign-in requests
      are. The console form-posts the manifest to GitHub with that `state`. **The browser
      carries the code to the exchange.** GitHub redirects the browser to the console route
@@ -2747,7 +2749,12 @@ the entry's existing spec that this record requires before it is admitted.
      key. So it exists on Sortyard's side only in the memory of that one request: it is never
      written to a database row, Secret, ConfigMap, Temporal payload, log line or audit entry
      (the audit entry names the action, the principal and the `state`'s id, never the code),
-     never handed to another process, and never returned by any operation. The private key
+     never handed to another process, and never returned by any operation. Two log paths
+     would otherwise carry it, and both are closed, on success and on failure: the API's
+     request log redacts the query of both console redirect routes as it already redacts
+     `/v1/auth/callback` (`log_message` in `src/sortyard/services/api.py`), and the GitHub
+     client's error for the conversion names its path with the code replaced
+     (`GitHubError` carries the request path today, `src/sortyard/lane/github.py`). The private key
      and webhook secret are held in the same request only to write them to the slot, and no
      operation returns them. *Rejected:* handing the code to the kernel through a Secret or
      any other record (the code is as good as the key, so a stored code is a stored key that
@@ -2762,8 +2769,10 @@ the entry's existing spec that this record requires before it is admitted.
      Secret `sortyard-credential-github-app`, keys `default.<file>`, as every kind is kept). It
      is a workspace-shared credential of the installation's credential workspace
      (`kernel.credentialWorkspace`, SY-DEC-028 (3)); it is never personal. Only
-     `convertGithubAppManifest` writes it: no `setCredential` names it, and the store's
-     `describe` and `list` report only whether it is set. It is not a model kind: no provider
+     `convertGithubAppManifest` writes it: every generic credential operation
+     (`setCredential`, `removeCredential`, the subscription sign-ins and anything else that
+     parses a slot) refuses the kind with 403 `reserved_kind`, so it is neither set nor removed
+     through the API, and the store's `describe` and `list` report only whether it is set. It is not a model kind: no provider
      template names it in `credentials` (SY-DEC-031), so no Job mounts it, and it has no
      capacity mark. **Key custody, as it is.** The API process writes the slot through the
      store as it writes the model kinds' Secrets today, with the same Role rule (the kind's
@@ -2804,9 +2813,17 @@ the entry's existing spec that this record requires before it is admitted.
      person's authority, are taken only from a signed-in session (#183's `sortyard_session`
      cookie, or its `sys_` bearer) whose member role is owner or admin: an operator token,
      even an admin's, is refused 403 `session_required`, a member session 403 `role`, a
-     project-scoped session 403 `project_scope`. Each start, conversion, binding and probe is
-     audited with its actor (and `on_behalf_of` once SY-DEC-028's `sy-two-party-audit` lands)
-     in the same transaction as its effect (SY-DEC-036 API-first rule 4). The four operations
+     project-scoped session 403 `project_scope`, and all four are answered only for the
+     credential workspace (`kernel.credentialWorkspace`), as the credential API is (another
+     workspace 404). Each start, conversion, binding and probe writes
+     its AuditLog entry, with `actor` and `on_behalf_of` (SY-DEC-028 (4)), and its ledger
+     Event in one Postgres transaction (SY-DEC-036 API-first rule 4, the store's mutation
+     paper trail). The Secret and ConfigMap writes are Kubernetes writes and cannot share that
+     transaction; the order is the GitHub call, then the Kubernetes write, then the audit entry
+     and Event, so no Event claims a write that did not happen. The write-once slot holds under
+     concurrency: the conversion's Secret write is conditional on the `resourceVersion` it read
+     when it found the slot empty, so of two concurrent conversions one stores its App and the
+     other is refused `app_exists` with its App's `html_url`. The four operations
      are API operations with rows in the permission matrix and `spec/openapi.json` (rule 1).
      Their idempotency (rule 5): each start issues a fresh `state` and has no other effect;
      a conversion or binding consumes its `state`, so a repeat is refused `state_used` and
@@ -2851,7 +2868,12 @@ the entry's existing spec that this record requires before it is admitted.
      was written by that principal, and records a binding of the same repository and
      `installation_id`; otherwise it refuses with `no_authorizing_principal` and serves
      nothing. A candidate that carries only a repository, the gap this closes, is therefore
-     never bound. *Rejected:* a candidate with no principal (the kernel could not tell an
+     never bound, and every verdict names who authorized it. This check is the API's word,
+     not independent evidence: the candidate and the audit entry are both written by the API,
+     so a compromised API could name a real admin. What a compromised API still cannot do is
+     bind a repository outside the pinned account or an installation of another App (check
+     (iii)); evidence of the admin's authorization the kernel can check without trusting the
+     API is an open point under sy-onboard-github-app-manifest. *Rejected:* a candidate with no principal (the kernel could not tell an
      admin's binding from anything else that wrote the ConfigMap); taking the authority from
      the GitHub installation (below, it names none). **Verdict invalidation.** Each time the
      router reads the credential to serve the port it recomputes the fingerprint from the
@@ -2870,7 +2892,8 @@ the entry's existing spec that this record requires before it is admitted.
      on the account approved it. The record therefore claims **no installer identity and no
      installer authority**; Sortyard's authority for a binding is its own, from (i). It binds
      on three facts: (i) the `state` and the candidate's provenance, checked as above, so the
-     Sortyard principal who asked for this repository is known, audited and an owner or admin;
+     Sortyard principal who asked for this repository is recorded, audited and, by the API's
+     session check, an owner or admin;
      (ii) the manifest sets `public: false`, so GitHub lets the App be installed only on the
      account that owns it, the account `kernel.github.manifestOwner` pins; (iii) as the App
      (its own JWT, signed with the stored key), the kernel reads `GET /app` (its `id` the
@@ -2935,19 +2958,26 @@ the entry's existing spec that this record requires before it is admitted.
      lane and admission refuses it with the reason. **Admission trigger.** There is no
      automatic admission pass: main admits a backlog entry only through the explicit
      `admitBacklogEntry` operation (SY-DEC-021, SORTYARD-274; admin's or operator's), and an
-     entry merely created stays `open`. The connect step therefore, once check (b) passes,
-     creates the entry and then calls `admitBacklogEntry` on it, in the same request and as the
-     same signed-in principal; that call is the admission. If admission is refused (no lane
+     entry merely created stays `open`. Binding answers *pending* and the router's verdict comes
+     later, so admission is not part of the binding request: once the binding is verified,
+     check (b) passes and line (c) is true for the reader, the console offers **Start the
+     starter item**, a separate request (`startStarterItem`) by the signed-in owner or admin
+     that creates the entry and calls `admitBacklogEntry` on it in that request, as that
+     principal; that call is the admission. The API refuses it 409 `not_verified` before the
+     verdict and 409 `no_credential` when line (c) is not true for that principal, so the item
+     is never admitted before a model credential it can run on exists. If admission is refused (no lane
      declares the repository, for one) the entry stays `open`, line (d) or (e) is false and
      its `detail` carries the refusal, and the console offers the admit again; the user never
-     writes the entry. **Run binding.** The connect step is a human action by a signed-in
-     owner or admin, and its `admitBacklogEntry` call is the starter item's authorized start:
-     the principal who made that call is the one the item's runs are bound to (SY-DEC-028
-     (3).4), so the starter item needs no standing start authorization; later items do, as
-     SY-DEC-028 says. There is no interim path: the signed-in session and the first-owner claim
-     exist on main (#183, applied ahead of SY-DEC-028's entries 6 and 8); run binding and
-     two-party audit come from `sy-principals-acting-identities`, `sy-credential-precedence`
-     and `sy-two-party-audit`, and the build entries below that need them depend on them. **Model credential.**
+     writes the entry. **Run binding.** The start is a human action by a signed-in owner or
+     admin, and its `admitBacklogEntry` call is the starter item's authorized start: the
+     principal who made that call is the one the item's runs are bound to (SY-DEC-028 (3).4;
+     the binding is stored by `sy-credential-precedence`, entry 4, and enforced by
+     `sy-standing-start-authorization`, entry 7), so the starter item needs no standing start
+     authorization. Later items are as SY-DEC-028 says: a person's authorized start, or a
+     standing start authorization for unattended dispatch. There is no interim path: the signed-in session and the first-owner claim
+     exist on main (#183, applied ahead of SY-DEC-028's entries 6 and 8); principals and
+     memberships come from `sy-principals-acting-identities` (3), the stored run binding from
+     `sy-credential-precedence` (4) and two-party audit from `sy-two-party-audit` (5), and the build entries below that need them depend on them. **Model credential.**
      SY-DEC-031 already carries a stored credential to the Job: the starter lane's provider
      templates name their kinds in `kernel.worker.providers.<p>.credentials` (Claude first:
      `["byos/claude", "byok/anthropic"]`; Codex: `["byos/codex", "byok/openai"]`), so a
@@ -3057,9 +3087,10 @@ issued to that session, the candidate records that principal, and the connect st
 `admitBacklogEntry` binds the starter item's runs to that principal), a first owner on a fresh
 install, and audit with `actor` and `on_behalf_of`. The signed-in session (cookie and CSRF rule)
 and the first-owner claim code are on main since #183, applied ahead of SY-DEC-028's entries 6
-and 8. Still to come from SY-DEC-028's entries: `sy-principals-acting-identities` (3, run
-binding), `sy-credential-precedence` (4, the bound principal's credential) and
-`sy-two-party-audit` (5, `on_behalf_of`). No entry below that needs those is admitted until the
+and 8. Still to come from SY-DEC-028's entries: `sy-principals-acting-identities` (3,
+principals and memberships, which the provenance check reads), `sy-credential-precedence` (4,
+the stored run binding and the bound principal's credential) and `sy-two-party-audit` (5,
+`on_behalf_of`); enforcement of run binding is `sy-standing-start-authorization` (7). No entry below that needs those is admitted until the
 entries it names are merged; each entry states its own set.
 
 **Sequencing.** SY-DEC-036's phases are unchanged and this record adds none. These entries are
@@ -3075,7 +3106,7 @@ build lead places them in MILESTONES.md when applying them.
   repository or starter entry or item of another project is selected or reported; audited as
   a read. Line (e) is the starter backlog entry's `admitted` state (its `admit` ledger Event),
   not a running item state, so it stays true after the merge. Add the operation to
-  `spec/openapi.json` and its role row to PERMISSIONS.md. It reads the verified repository
+  `spec/openapi.json` and its role row to `spec/PERMISSIONS.md`. It reads the verified repository
   binding of point 2 and asks the router for check (b); it never reads the key. Line (c) uses
   SY-DEC-031's capacity state and resolves only over credentials the reader may see: shared
   ones and the reader's own personal ones (before admission the reader is the one it
@@ -3083,15 +3114,14 @@ build lead places them in MILESTONES.md when applying them.
   reads shared credentials alone and is
   `done: null`, with a `detail` that names no personal credential, when none is usable; a
   test reads the checklist as another viewer while the bound principal's personal credential
-  is set, unset and out of capacity, and gets the same answer each time. It depends on no
-  identity entry (it reads with today's tokens, where only shared credentials exist, and is
-  audited as other reads are); the per-reader personal step lands with SY-DEC-028's
-  `sy-credential-precedence`. Open: the exact `detail` text and the `item_run`
+  is set, unset and out of capacity, and gets the same answer each time. It depends on
+  SY-DEC-028's `sy-two-party-audit` (its read entry carries `actor` and `on_behalf_of`); the
+  per-reader personal step lands with `sy-credential-precedence`. Open: the exact `detail` text and the `item_run`
   field that says merged; how one repository is chosen when several are connected (proposed:
   the newest).
 - **sy-onboard-github-app-manifest:** amend its spec to point 2: the four API operations
   (`startGithubAppManifest`, `convertGithubAppManifest`, `startGithubInstallation`,
-  `bindGithubRepository`) in `spec/openapi.json` and PERMISSIONS.md, each taken only from an
+  `bindGithubRepository`) in `spec/openapi.json` and `spec/PERMISSIONS.md`, each taken only from an
   owner's or admin's signed-in session (#183's cookie with its CSRF header, or its `sys_`
   bearer; an operator token 403 `session_required`, a member 403 `role`, a project-scoped
   session 403 `project_scope`), audited in the same transaction as its effect, a conversion or
@@ -3127,9 +3157,20 @@ build lead places them in MILESTONES.md when applying them.
   that `account.id`, a token for it granted); the verdict, with its authorizing principal and
   the App id and public-key fingerprint, written only by the kernel to the binding ConfigMap,
   recomputed on every read and unverified on any difference (never the Secret's generation
-  label); no installer identity or authority claimed. It depends on sy-secret-store (merged,
-  #127) and the session of #183 (merged); the `on_behalf_of` half of its audit lands with
-  SY-DEC-028's `sy-two-party-audit`. Open: the manifest's permission list, the console routes,
+  label); no installer identity or authority claimed. All four operations are answered only for the credential workspace, write their audit
+  entry and ledger Event in one transaction after the Kubernetes write, and the conversion's
+  Secret write is conditional on the empty slot's `resourceVersion` (`app_exists` to the
+  loser of a race); every generic credential operation refuses `github/app` 403
+  `reserved_kind`; the request log redacts both redirect routes' queries and the conversion's
+  `GitHubError` names its path without the code (tests: a failed and a successful conversion
+  leave the code in no log line). It depends on sy-secret-store (merged, #127), the session of
+  #183 (merged), and SY-DEC-028's `sy-principals-acting-identities` (the memberships the
+  provenance check reads) and `sy-two-party-audit` (`actor` and `on_behalf_of`). Open:
+  evidence of the admin's authorization the kernel can check without trusting the API (the
+  candidate and audit entry are the API's word); failure recovery and replay when the
+  conversion succeeds at GitHub but the Secret write, or the audit entry after it, fails (the
+  App exists on GitHub and the code is spent); the registration endpoint (a user's or an
+  organization's new-App page) chosen from `kernel.github.manifestOwner`; the manifest's permission list, the console routes,
   the `state`s' storage and lifetime, when the router re-reads the store (watch or poll), how
   the kernel's verdict is audited against the authorizing principal, whether a binding is
   re-checked when its authorizing principal later loses owner or admin, the error codes when
@@ -3139,16 +3180,23 @@ build lead places them in MILESTONES.md when applying them.
   and then check (b) of point 4; it is an owner's or admin's action, and it is the starter
   item's authorized start (the item's runs bind to that principal, SY-DEC-028 (3).4). It
   enables the first repository from the stored credential (the install on the repository, the
-  binding), makes the starter backlog entry of point 3 only when the repository is connected,
-  names the starter lane in the entry, and then calls `admitBacklogEntry` on it in the same
-  request as the same signed-in principal: that explicit call is the admission and carries
-  the authorized start (no automatic admission pass exists); a refused admission leaves the
-  entry `open` with the reason on the checklist, and the console offers the admit again. Drop
+  binding); after the verdict, `startStarterItem` (an API operation in `spec/openapi.json` and
+  `spec/PERMISSIONS.md`, answered only for the credential workspace; a separate request by the owner's or
+  admin's session, 409 `not_verified` before the verdict, 409 `no_credential` when line (c)
+  is not true for that principal) makes the starter backlog entry of point 3, names the
+  starter lane in it and calls `admitBacklogEntry` on it in that request as that principal:
+  that explicit call is the admission and carries the authorized start (no automatic
+  admission pass exists); a refused admission leaves the entry `open` with the reason on the
+  checklist, and the console offers the start again. Drop
   any wording about a hand-made App, a personal access token or an `--on-behalf-of` interim
   binding. It depends on sy-onboard-github-app-manifest and sy-onboard-first-item, on the
   session and first-owner claim of #183 (merged), and on SY-DEC-028's
-  `sy-principals-acting-identities` (run binding to the principal) and `sy-two-party-audit`
-  (the binding, probe and admission audited with `actor` and `on_behalf_of`). Open: how the connected repository's declaration
+  `sy-principals-acting-identities` (principals and memberships), `sy-credential-precedence`
+  (the run binding stored on the starter item's runs) and `sy-two-party-audit` (the binding,
+  probe and admission audited with `actor` and `on_behalf_of`). Open: the request sequencing
+  (how the console learns the verdict before offering the start, and what it shows when the
+  verdict is a refusal); how credential readiness is judged for the start when the principal's
+  credential is personal and out of capacity;  how the connected repository's declaration
   in the starter lane reaches both the API and the kernel, which today load Helm-managed lane
   files from a read-only ConfigMap mount at start (options to weigh: the console asking the
   user to run `helm upgrade` with the repository added, which counts against the bar; a lane
@@ -3171,8 +3219,9 @@ build lead places them in MILESTONES.md when applying them.
   path-filtered so they do not run; with no check run at all on the head the lane's automatic
   discovery (`src/sortyard/lane/github.py`) leaves the item pending, so the spec says either
   to declare the check names or to require one always-running check. The fresh goldfish
-  repository's setup (default branch, a trivial always-running check, branch protection, the
-  App installed) is also listed there and in sy-onboard-goldfish.
+  repository's setup (default branch, a trivial always-running check, branch protection) is
+  also listed there and in sy-onboard-goldfish; it has no App installed and no binding, since
+  creating and installing the App is part of the timed path.
 - **sy-console-onboarding:** amend its spec: it renders the onboarding read and starts the
   manifest flow (a form post to GitHub with the `state` from `startGithubAppManifest`, shown
   to an owner's or admin's session only) and the install step, serves the two redirect routes
@@ -3189,11 +3238,14 @@ build lead places them in MILESTONES.md when applying them.
   mode, the `helm install` line setting `kernel.github.manifest` and the reader's own account
   as `kernel.github.manifestOwner`) and includes the first owner's sign-in (`sortyard-api --declare-owner` and the claim code, #183,
   through an MFA-asserting identity provider). Open: whether to say
-  to pre-pull images (the clock still includes them); which provider the page leads with.
+  to pre-pull images (the clock still includes them); which provider the page leads with; how
+  the replica exercises manifest mode (its values supply a preconfigured fake App today,
+  `replica/values.yaml`).
 - **sy-onboard-goldfish:** amend its spec to point 5: the run follows only the public docs,
   records per-step time, total continuous wall time from `helm install` returning to the merge
   and which of met, missed or not reached it is, and friction, and writes
-  `docs/goldfish/onboarding.md`; it is the last of the seven and depends on all the others
+  `docs/goldfish/onboarding.md`; it starts with no App and no binding (manifest mode, the App
+  created and installed inside the timed path); it is the last of the seven and depends on all the others
   merged. Its finding states the measured figure, and the bar is replaced by it in a
   follow-on record. Open: which agent and model, the cluster to use, the fresh test
   repository's setup (CI conditions of sy-onboard-first-item), the identity provider the
