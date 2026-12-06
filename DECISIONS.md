@@ -4025,11 +4025,10 @@ carries it, without building it in this slice:
 Built as owner-directed in "Amended 2026-12-06: the rules in code move into the table" above.
 The item workflow reads its rules from the table from rules level 9 (`sortyard.kernel.item.Rules`,
 `rules_of`); up to level 8 `rules_of` gives exactly the rules the code held, each from the
-version that brought it, so running items replay unchanged. The level 9 table
-(`tests/item_states_v9.toml`, shipped by the next release, below) is version 8 with those rules
-written as keys (`review`, `probe`, `history` and `[history]`,
+version that brought it, so running items replay unchanged. The shipped table is level 9
+(from the second release, below): version 8 with those rules written as keys (`review`, `probe`, `history` and `[history]`,
 `progress`, `slot = "release"`, and on the decision state `not-by-table` and `always-person`;
-the file says what each does). Proved equal: the version 8 table
+`src/sortyard/kernel/item_states.toml` says what each does). Proved equal: the version 8 table
 and the level 9 table give the same rules (the round budget's cause aside, which no table from
 version 7 can raise), the whole item-workflow suite runs on level 9 unchanged, and the #178,
 #170, red-unchanged, stuck, blocking-verify and probe traces give the same stays, calls,
@@ -4048,9 +4047,19 @@ adopts level 9 tables with rule values of their own. Below level 9 a top-level `
 ignored, as the releases before ignored every top-level key they did not read. The commit
 that first shipped level 9 (04e382e) was never installed: its pin was refused, and on
 2026-12-06 the estate held no level 9 table or pin. It must not be installed while 854cd7f is a
-rollback target. The next release also has the worker pack a verify report by the item's own
-blocking kinds (today it marks an overflow as `security`). The loader already refuses, at level 9,
-a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
+rollback target.
+
+The second release (sy-level9-adopt, 2026-12-06, with 3bbed37 as the rollback floor) ships the
+level 9 table and adopts level 9 tables with rule values of their own, so a project changes
+which finding kinds block, the progress guard, the probe and the history. The level the
+registry adopts is a deployment setting, `SORTYARD_ADOPT_LEVEL` (chart `definitions.adoptLevel`;
+empty adopts every level the image reads): a later level is read by one release and adopted by
+moving the setting once that release is the rollback floor, which is a pin change, not a second
+code release. A refusal under the setting names it. A level 9 review call carries the table's
+blocking kinds, and the worker packs a verify report by them: findings of other kinds are
+ordinary, and the overflow slot is marked with the item's first blocking kind, not `security`.
+
+The loader refuses, at level 9, a `slot = "release"` state that leads anywhere but a decision, and a progress guard in a table
 with no decision state; each decision state's `not-by-table` and `always-person` apply to that
 state only, and an `unchanged-by` outcome spends a head only for the state that names it.
 

@@ -507,6 +507,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             inputs.enter(resuming=resumed)
         if state.name in rules.review:  # its review's record, on the stay (from version 4)
             detail = {**detail, "recorded": recorded}  # None: this stay is the full review
+            if table.version > 8:  # the kinds that block, which the worker packs a report by
+                detail = {**detail, "blocking": list(rules.review[state.name])}
         await ctx.step(
             RECORD_STEP,
             {

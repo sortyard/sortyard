@@ -28,7 +28,6 @@ WS, OTHER = "ws-a", "ws-b"
 ACTOR = {"kind": "operator", "id": "op-a"}
 TABLE = states.shipped_text()
 V8 = (pathlib.Path(__file__).parent / "item_states_v8.toml").read_text()
-V9 = (pathlib.Path(__file__).parent / "item_states_v9.toml").read_text()
 POLICY = policy.shipped_text()
 
 
@@ -42,19 +41,24 @@ def edited(text: str, old: str, new: str) -> str:
 
 def test_the_image_files_pass_every_check() -> None:
     assert d.check(d.STATE_TABLE, TABLE)[0] == []
-    assert TABLE == V8  # this release ships level 8
+    assert d.check(d.STATE_TABLE, V8)[0] == []  # a level 8 table is still adopted
     assert d.check(d.DECISION_POLICY, POLICY)[0] == []
 
 
-def test_a_level_9_table_is_read_but_not_adopted_in_this_release() -> None:
-    """The workflow reads level 9 (every path rule a table key), but the release before this
-    one reads only level 8: a stored level 9 table would stop that project's admission there
-    after a rollback, and an item pinned to one would not replay. So it is refused, by name,
-    until no such release can be rolled back to."""
-    errors, record = d.check(d.STATE_TABLE, V9)
-    assert record is None and any("rules level 9" in e and "not yet adopted" in e for e in errors)
-    assert len(errors) == 1, errors  # otherwise the table is sound
-    assert d.check(d.STATE_TABLE, V9, d.READ) == ([], states.to_record(states.load(V9)))
+def test_the_adopted_level_is_the_deployments_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new rules level is read by one release and adopted once that release is the rollback
+    floor: the setting moves then, not the code. At 8 a level 9 table is refused, naming the
+    setting; it is still admitted from when stored (READ)."""
+    blocking = edited(TABLE, 'blocking = ["security", "data-loss"]', 'blocking = ["security"]')
+    assert d.check(d.STATE_TABLE, blocking)[0] == []  # unset: every level read
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "9")
+    assert d.check(d.STATE_TABLE, blocking)[0] == []
+    monkeypatch.setenv(d.ADOPT_LEVEL_ENV, "8")
+    errors, record = d.check(d.STATE_TABLE, blocking)
+    assert record is None and len(errors) == 1 and d.ADOPT_LEVEL_ENV in errors[0], errors
+    assert "adoptLevel" in errors[0]
+    assert d.check(d.STATE_TABLE, V8)[0] == []
+    assert d.check(d.STATE_TABLE, blocking, d.READ)[0] == []
 
 
 def test_a_level_8_table_with_a_history_section_still_passes() -> None:
@@ -111,7 +115,7 @@ def test_a_changed_limit_or_transition_or_an_added_state_is_the_users() -> None:
         # A verify round's verdict the table no longer handles.
         (edited(TABLE, 'findings = "fixing", ', ""), "state 'reviewing'"),
         # Another rules level.
-        (edited(TABLE, "version = 8", "version = 7"), "version"),
+        (edited(TABLE, "version = 9", "version = 7"), "version"),
         # A rules level 9 key on a level 8 table.
         (
             edited(V8, 'owner = "ci-adapter"', 'owner = "ci-adapter"\nprobe = true'),
@@ -133,7 +137,7 @@ def test_a_refused_table_names_the_state_and_the_rule(text: str, names: str) -> 
 def test_every_slice_rule_broken_is_reported() -> None:
     text = edited(TABLE, 'owner = "ci-adapter"', 'owner = "executor"')
     text = edited(text, 'owner = "merge-adapter"', 'owner = "deployer"')
-    text = edited(text, "version = 8", "version = 7")
+    text = edited(text, "version = 9", "version = 7")
     errors, _ = d.check(d.STATE_TABLE, text)
     assert len(errors) >= 3, errors
 

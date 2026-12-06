@@ -1789,3 +1789,16 @@ def test_claude_sign_in_gives_the_job_its_own_narrow_account_and_the_api_no_job_
     assert "SORTYARD_SIGN_IN_IMAGE" not in env_of(
         container_of(off[("Deployment", "sy-sortyard-kernel")], "kernel")
     )
+
+
+def test_the_adopted_rules_level_is_a_value_set_on_the_api() -> None:
+    """SY-DEC-040, amended: the highest rules level the registry adopts is a deployment setting,
+    so a later level is adopted by a pin change. Empty, the API gets no variable and adopts every
+    level its image reads."""
+    on = keyed(render("--set", "definitions.adoptLevel=8"))
+    api_env = env_of(container_of(on[("Deployment", "sy-sortyard-api")], "api"))
+    assert api_env["SORTYARD_ADOPT_LEVEL"]["value"] == "8"
+    off = keyed(render())
+    assert "SORTYARD_ADOPT_LEVEL" not in env_of(
+        container_of(off[("Deployment", "sy-sortyard-api")], "api")
+    )

@@ -1,6 +1,5 @@
 """Acceptance (SY-DEC-040, amended 2026-12-06): the rules the item workflow held in code are keys
-of a rules level 9 table, and the level 9 table (tests/item_states_v9.toml, which the next
-release ships) is version 8 with those keys.
+of a rules level 9 table, and the shipped table, at level 9, is version 8 with those keys.
 
 - Proved equal: the version 8 table and the level 9 table give the same rules (the one
   difference, the round budget's cause, cannot arise from level 7 on), and the same traces run
@@ -23,7 +22,7 @@ from typing import Any
 import pytest
 
 from sortyard.kernel.item import NO_PROGRESS, rules_of
-from sortyard.kernel.states import StateTable, load
+from sortyard.kernel.states import StateTable, load, shipped_text
 from tests.test_item_workflow import (
     HAPPY,
     SILENT,
@@ -40,13 +39,12 @@ from tests.test_item_workflow import (
 )
 
 V8 = load((pathlib.Path(__file__).parent / "item_states_v8.toml").read_text())
-V9_TEXT = (pathlib.Path(__file__).parent / "item_states_v9.toml").read_text()
-# Level 9 is read by this release and shipped by the next (SY-DEC-040, amended).
+V9_TEXT = shipped_text()  # the shipped table is level 9
 V9 = load(V9_TEXT)
 D = "d" * 40
 
 
-def test_the_level_9_table_is_version_8_with_its_rules_as_keys() -> None:
+def test_the_shipped_table_is_level_9_and_version_8_with_its_rules_as_keys() -> None:
     assert (V8.version, V9.version) == (8, 9)
     old, new = rules_of(V8), rules_of(V9)
     differ = {
@@ -119,6 +117,10 @@ def _seen(fakes: Fakes) -> tuple[list[Any], list[Any], list[Any]]:
         for e in fakes.events
     ]
     # The escalated stay's owner may be called after the run is read: its calls are not timed.
+    # A level 9 review call also names the table's blocking kinds, for the worker to pack its
+    # report by: they are the version 8 kinds, and set aside for the comparison.
+    blocking = [c["detail"].pop("blocking") for c in fakes.calls if "blocking" in c["detail"]]
+    assert all(kinds == ["security", "data-loss"] for kinds in blocking), blocking
     calls = [
         (c["state"], c["cause"], c.get("action"), c["detail"], c.get("history"))
         for c in fakes.calls

@@ -80,6 +80,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "sortyard.postgres.secretName" . }}
                   key: password
+            {{- with .Values.definitions.adoptLevel }}
+            # The highest rules level the definition registry adopts (SY-DEC-040).
+            - name: SORTYARD_ADOPT_LEVEL
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.engine.enabled }}
             - name: SORTYARD_ENGINE_TARGET
               value: {{ include "sortyard.engine.target" . | quote }}
