@@ -2,7 +2,7 @@
 // session token for the picked project, it shows the project's counts by state kind as Stat tiles
 // and its queue as a Board, one column per state, each card with its reason and blockers and a
 // link to the item.
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import board from "../../../src/sortyard/console/views/board.json";
 import { viewErrors } from "./runtime";
@@ -12,7 +12,7 @@ const QUEUE = {
   items: [
     { id: "sy-1", title: "Ship the board", milestone_id: null, risk_tier: "low", state: "working", owner: "worker", limit: "1 hour", reason: null, entered_at: null, age_seconds: 125, blocked_by: [], ended_blockers: {} },
     { id: "sy-2", title: "Wire the picker", milestone_id: null, risk_tier: "low", state: "queued", owner: "conductor", limit: null, reason: "waits on its blocker", entered_at: null, age_seconds: 90061, blocked_by: ["sy-1", "sy-0"], ended_blockers: { "sy-0": "withdrawn" } },
-    { id: "sy-3", title: "Draw the tiles", milestone_id: null, risk_tier: "low", state: "working", owner: "worker", limit: null, reason: null, entered_at: null, age_seconds: 3, blocked_by: [], ended_blockers: {} },
+    { id: "lane:job", title: "Draw the tiles", milestone_id: null, risk_tier: "low", state: "working", owner: "worker", limit: null, reason: null, entered_at: null, age_seconds: 3, blocked_by: [], ended_blockers: {} },
   ],
 };
 const COUNTS = { items: [{ project_id: "proj a", counts: { queue: 7, work: 2, need: 1, decision: 4, terminal: 11 } }] };
@@ -62,13 +62,24 @@ test("the board renders a fake queue answer as columns with reasons and links", 
   expect(columns.map((c) => c.title)).toEqual(["working", "queued"]);
   expect(columns.map((c) => c.cards.length)).toEqual([2, 1]);
   expect(columns[1].cards[0]).toContain("Reason: waits on its blocker");
-  expect(columns[1].cards[0]).toContain("Blocked by: sy-1, sy-0");
+  // A blocker that ended without merging is named with its terminal state.
+  expect(columns[1].cards[0]).toContain("Blocked by: sy-1, sy-0 (withdrawn)");
   expect(columns[1].cards[0]).toContain("conductor");
   expect(columns[0].cards[0]).toContain("2m 5s");
 
   // Every card links to its item.
   const hrefs = Array.from(container.querySelectorAll("section a")).map((a) => a.getAttribute("href"));
-  expect(hrefs.sort()).toEqual(["#/items/sy-1", "#/items/sy-2", "#/items/sy-3"]);
+  expect(hrefs.sort()).toEqual(["#/items/lane%3Ajob", "#/items/sy-1", "#/items/sy-2"]);
+
+  // A project with no items: its counts list it with zeros, and every tile shows 0, not blank.
+  cleanup();
+  vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+    url === "/v1/workspaces/ws-1/views/board" ? Response.json({ ...board, builtin: true })
+    : url.includes("/item-projects") ? Response.json({ items: [{ project_id: "proj a", counts: { queue: 0, work: 0, need: 0, decision: 0, terminal: 0 } }] })
+    : Response.json({ items: [] })));
+  const empty = render(<ViewPage workspaceId="ws-1" target={{ viewId: "board", params: { project_id: "proj a" } }} />);
+  expect(await screen.findByText("No items")).toBeTruthy();
+  await waitFor(() => expect((empty.container.textContent ?? "").match(/0/g)?.length).toBe(5));
 
   // Read-only: only GETs, each with the session token.
   for (const [, init] of fn.mock.calls) expect((init?.method ?? "GET").toUpperCase()).toBe("GET");

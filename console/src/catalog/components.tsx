@@ -60,6 +60,7 @@ const BoardItem = z
     age_seconds: z.union([z.number().int().min(0), path]).nullable().optional(),
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), path]).nullable().optional(),
+    ended_blockers: z.union([z.record(z.string(), Text), path]).nullable().optional(),
   })
   .passthrough();
 
@@ -757,7 +758,10 @@ export function formatAge(v: unknown): string {
   return parts.join(" ");
 }
 
-const ITEM_ID = /^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/;
+// An item id as the item schema allows it (spec/common.schema.json#/$defs/id, copied: the image's
+// console stage has only the catalog schema): `lane:job`, `a/b`. The row template percent-encodes it
+// as one segment.
+const ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 const records = (v: unknown): Resolved[] =>
   Array.isArray(v) ? v.filter((x): x is Resolved => typeof x === "object" && x !== null && !Array.isArray(x)) : [];
 const strings = (v: unknown): string[] =>
@@ -769,6 +773,11 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
   const age = formatAge(item.age_seconds);
   const reason = literal(item.reason);
   const blockers = strings(item.blocked_by);
+  // A blocker that ended without merging (getProjectQueue's ended_blockers) is named with its state.
+  const ended = (b: string): string => {
+    const e = item.ended_blockers;
+    return typeof e === "object" && e !== null && !Array.isArray(e) && Object.hasOwn(e, b) ? literal((e as Resolved)[b]) : "";
+  };
   const body = (
     <Card className="flex flex-col gap-1 p-3">
       <span className="break-all text-xs text-slate-500">
@@ -801,6 +810,13 @@ function BoardCard({ item, href, other }: { item: Resolved; href: string | null;
             <span key={i}>
               {i > 0 ? ", " : null}
               <InertText value={b} />
+              {ended(b) !== "" ? (
+                <>
+                  {" ("}
+                  <InertText value={ended(b)} />
+                  {")"}
+                </>
+              ) : null}
             </span>
           ))}
         </span>
@@ -828,6 +844,7 @@ const BOUND_ITEM = z
     age_seconds: z.unknown(),
     reason: Text.nullable().optional(),
     blocked_by: z.union([z.array(Text), z.unknown()]).optional(),
+    ended_blockers: z.union([z.record(z.string(), Text), z.unknown()]).optional(),
   })
   .strip();
 

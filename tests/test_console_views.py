@@ -118,7 +118,10 @@ def test_the_project_counts_read_keeps_only_the_asked_project(api: Api) -> None:
     assert "proj-a" in [p["project_id"] for p in every]
     one = api.ws("GET", "/item-projects?project_id=proj-a", "viewer").body["items"]
     assert one == [p for p in every if p["project_id"] == "proj-a"]
-    assert api.ws("GET", "/item-projects?project_id=no-such", "viewer").body == {"items": []}
+    # A project with no items is listed with zero counts, so the board's tiles show 0, not blank.
+    empty = api.ws("GET", "/item-projects?project_id=no-such", "viewer").body
+    zeros = dict.fromkeys(("queue", "work", "need", "decision", "terminal"), 0)
+    assert empty == {"items": [{"project_id": "no-such", "counts": zeros}]}
     # A project-confined token asking for another project sees none.
     confined = api.ws("GET", "/item-projects?project_id=proj-b", "grooming-agent")
     assert confined.status == 200 and confined.body == {"items": []}

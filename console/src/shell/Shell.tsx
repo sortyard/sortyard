@@ -25,6 +25,7 @@ export function initialTheme(): "light" | "dark" {
 // what a Board card links to) is the item destination; `#/overview/...` stays the Overview, so a
 // Table row link there keeps showing the Overview.
 const ITEM_ROUTE = "items";
+const BOARD_ROUTE = "/board/{project_id}";
 interface Route {
   segments: string[];
   path: string;
@@ -159,6 +160,18 @@ export function Shell({
     else sessionStorage.removeItem(PROJECT_KEY);
   }
 
+  // Picking a project opens its board (DESIGN §6 view 1), the console's home once a project is
+  // picked: the saved view routed `/board/{project_id}`, else the built-in `board`. "All projects"
+  // leaves the screen as it is.
+  function choose(id: string) {
+    pick(id);
+    if (!id) return;
+    const board = views.find((v) => v.spec?.route === BOARD_ROUTE)?.id ?? "board";
+    clearRoute(["/console/v", board, id].map((s, i) => (i ? encodeURIComponent(s) : s)).join("/"));
+    setRoute(routeFromHash());
+    contentRef.current?.focus();
+  }
+
   // A fixed screen chosen in the navigation is shown as chosen. Otherwise `/v/<view_id>` opens that
   // view, a saved view's route (`/settings`, `/`) opens that view before a fixed screen of the same
   // path, and a fixed screen's own path opens it only when no saved route takes it.
@@ -246,7 +259,7 @@ export function Shell({
           <select
             id="project-picker"
             value={project}
-            onChange={(e) => pick(e.target.value)}
+            onChange={(e) => choose(e.target.value)}
             className="min-w-0 max-w-full rounded border border-slate-300 px-2 py-1 text-slate-900 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
           >
             <option value="">All projects</option>

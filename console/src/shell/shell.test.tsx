@@ -48,6 +48,8 @@ test("a valid token reaches the shell with role and workspace; token only in ses
   await screen.findByText("p1");
   fireEvent.change(screen.getByLabelText("Project"), { target: { value: "p1" } });
   expect(sessionStorage.getItem("sortyard.project")).toBe("p1");
+  // Picking a project opens its board, the console's home once a project is picked.
+  expect(window.location.pathname).toBe("/console/v/board/p1");
   fireEvent.click(screen.getByText("Sign out"));
   expect(sessionStorage.getItem("sortyard.token")).toBeNull();
   await screen.findByText("Sign in to Sortyard");
