@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, unquote
 import psycopg
 
 from sortyard.api import auth, credentials, handlers, permissions, signin
+from sortyard.api import definitions as _definitions  # noqa: F401  (registers its handlers)
 from sortyard.api import subscriptions as _subscriptions  # noqa: F401  (registers its handlers)
 from sortyard.api import views as _views  # noqa: F401  (registers its handlers)
 from sortyard.api.store import ApiError, Conn
@@ -230,5 +231,5 @@ _BODY_REQUIRED = {
     "createAlert", "instructIntegrator", "createRoleBinding", "issueServiceAccountToken",
     "requestItemChange", "admitItem", "createBacklogEntry", "updateBacklogEntry",
     "rankBacklogEntry", "dropBacklogEntry", "updateProviderConfig", "setCredential",
-    "submitClaudeSignIn",
+    "submitClaudeSignIn", "adoptDefinitionVersion", "checkDefinition",
 }  # fmt: skip

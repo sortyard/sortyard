@@ -8635,530 +8635,6 @@
         "x-sortyard-mcp-tool": "get_archetype_version"
       }
     },
-    "/v1/workspaces/{workspace_id}/workflows": {
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/workspace_id"
-        }
-      ],
-      "get": {
-        "operationId": "listWorkflows",
-        "x-sortyard-status": "design",
-        "summary": "List Workflow definitions (latest versions)",
-        "tags": [
-          "Definitions"
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/cursor"
-          },
-          {
-            "$ref": "#/components/parameters/limit"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "items"
-                  ],
-                  "properties": {
-                    "items": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "workflow.schema.json"
-                      }
-                    },
-                    "next_cursor": {
-                      "$ref": "#/components/schemas/NextCursor"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          },
-          {
-            "operatorSession": [
-              "viewer"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "conductor"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "grooming-agent"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator",
-          "viewer",
-          "conductor",
-          "grooming-agent"
-        ],
-        "x-sortyard-mcp-tool": "list_workflows",
-        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
-      },
-      "post": {
-        "operationId": "createWorkflow",
-        "x-sortyard-status": "design",
-        "summary": "Propose a new Workflow definition",
-        "tags": [
-          "Definitions"
-        ],
-        "description": "Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions. (SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "workflow.schema.json"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "DB-only mode: version created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "workflow.schema.json"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DefinitionProposal"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "422": {
-            "$ref": "#/components/responses/Unprocessable"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator"
-        ],
-        "x-sortyard-idempotency": {
-          "replay": "refused",
-          "key": "the body's `id`",
-          "status": "409"
-        }
-      }
-    },
-    "/v1/workspaces/{workspace_id}/workflows/{workflow_id}": {
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/workspace_id"
-        },
-        {
-          "name": "workflow_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "$ref": "common.schema.json#/$defs/id"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "getWorkflow",
-        "x-sortyard-status": "design",
-        "summary": "Get the latest Workflow version",
-        "tags": [
-          "Definitions"
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "workflow.schema.json"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          },
-          {
-            "operatorSession": [
-              "viewer"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "conductor"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "grooming-agent"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator",
-          "viewer",
-          "conductor",
-          "grooming-agent"
-        ],
-        "x-sortyard-mcp-tool": "get_workflow",
-        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
-      }
-    },
-    "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions": {
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/workspace_id"
-        },
-        {
-          "name": "workflow_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "$ref": "common.schema.json#/$defs/id"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "listWorkflowVersions",
-        "x-sortyard-status": "design",
-        "summary": "List the immutable versions of a Workflow",
-        "tags": [
-          "Definitions"
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/cursor"
-          },
-          {
-            "$ref": "#/components/parameters/limit"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "items"
-                  ],
-                  "properties": {
-                    "items": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "workflow.schema.json"
-                      }
-                    },
-                    "next_cursor": {
-                      "$ref": "#/components/schemas/NextCursor"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          },
-          {
-            "operatorSession": [
-              "viewer"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "conductor"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "grooming-agent"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator",
-          "viewer",
-          "conductor",
-          "grooming-agent"
-        ],
-        "x-sortyard-mcp-tool": "list_workflow_versions",
-        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
-      },
-      "post": {
-        "operationId": "proposeWorkflowVersion",
-        "x-sortyard-status": "design",
-        "summary": "Propose a new Workflow version",
-        "tags": [
-          "Definitions"
-        ],
-        "description": "Versions are immutable and content-hashed; running chains keep the version they pinned (§5.1a). Refused with 409 while the sync controller reports `definitions: stale` (§5.1b): the system keeps running on the last materialised versions. (SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "workflow.schema.json"
-              }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "DB-only mode: version created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "workflow.schema.json"
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "Git mode (§5.1): the change was proposed as a pull request against the definitions repo and becomes a version once the sync controller materialises it.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DefinitionProposal"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
-          },
-          "422": {
-            "$ref": "#/components/responses/Unprocessable"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator"
-        ],
-        "x-sortyard-idempotency": {
-          "replay": "refused",
-          "key": "the body's `id` and `version`",
-          "status": "409"
-        }
-      }
-    },
-    "/v1/workspaces/{workspace_id}/workflows/{workflow_id}/versions/{version}": {
-      "parameters": [
-        {
-          "$ref": "#/components/parameters/workspace_id"
-        },
-        {
-          "name": "workflow_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "$ref": "common.schema.json#/$defs/id"
-          }
-        },
-        {
-          "name": "version",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "$ref": "common.schema.json#/$defs/version"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "getWorkflowVersion",
-        "x-sortyard-status": "design",
-        "summary": "Get one Workflow version",
-        "tags": [
-          "Definitions"
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "workflow.schema.json"
-                }
-              }
-            }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          }
-        },
-        "security": [
-          {
-            "operatorSession": [
-              "admin"
-            ]
-          },
-          {
-            "operatorSession": [
-              "operator"
-            ]
-          },
-          {
-            "operatorSession": [
-              "viewer"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "conductor"
-            ]
-          },
-          {
-            "serviceAccountToken": [
-              "grooming-agent"
-            ]
-          }
-        ],
-        "x-sortyard-roles": [
-          "admin",
-          "operator",
-          "viewer",
-          "conductor",
-          "grooming-agent"
-        ],
-        "x-sortyard-mcp-tool": "get_workflow_version",
-        "description": "(SY-DEC-040: a Workflow is now one adopted version of the item state table or decision policy, no longer a stage list materialised from git; these design-only operations are replaced by the registry's /definitions operations when they are routed, and removed then.)"
-      }
-    },
     "/v1/workspaces/{workspace_id}/roles": {
       "parameters": [
         {
@@ -20998,6 +20474,539 @@
           }
         ]
       }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getEffectiveDefinition",
+        "summary": "The definition that applies to a project or the workspace",
+        "tags": [
+          "Admin"
+        ],
+        "description": "With `project_id`: the project's latest version, else the workspace's, else the image's (`scope` says which). Without: the workspace's latest version, else the image's. A project-confined token names its own project.",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "The project whose definition to read; absent: the workspace's own.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          }
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Definition"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}/default": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getDefaultDefinition",
+        "summary": "The image's definition",
+        "tags": [
+          "Admin"
+        ],
+        "description": "The file Sortyard ships (src/sortyard/kernel/item_states.toml or decision_policy.toml), byte for byte. It has no write: it changes only with a release.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Definition"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}/versions": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listDefinitionVersions",
+        "summary": "Every version one scope adopted, newest first",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "The project whose definition to read; absent: the workspace's own.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          }
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Definition"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "adoptDefinitionVersion",
+        "summary": "Adopt a new version",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Checks the text (every rule `checkDefinition` reports) and, when it breaks none, writes it as the scope's next version with its audit entry and ledger Event; refused (422, reason `definition`, with `errors`) otherwise, and nothing is written. `project_id` names the project's scope; absent, the workspace's, which a project-confined token may not adopt. The same text, adopter and reason as the scope's latest version adopt nothing and answer that version (200); any other adoption is a version of its own. Re-adopting an earlier version's text makes a new version with that content: the way back. New items of the scope run under it; items already running keep the version they started on.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the scope (kind and project_id), the text, the adopter and the reason, compared with the scope's latest version",
+          "status": "200"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "$ref": "workflow.schema.json#/properties/text"
+                  },
+                  "project_id": {
+                    "$ref": "workflow.schema.json#/properties/project_id"
+                  },
+                  "reason": {
+                    "$ref": "workflow.schema.json#/properties/reason"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Definition"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Definition"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}/versions/{version}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          }
+        },
+        {
+          "name": "version",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,8}$"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getDefinitionVersion",
+        "summary": "One adopted version",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "The project whose definition to read; absent: the workspace's own.",
+            "schema": {
+              "$ref": "common.schema.json#/$defs/id"
+            }
+          }
+        ],
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          },
+          {
+            "operatorSession": [
+              "viewer"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator",
+          "viewer"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Definition"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{workspace_id}/definitions/{kind}/check": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/workspace_id"
+        },
+        {
+          "name": "kind",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          }
+        }
+      ],
+      "post": {
+        "operationId": "checkDefinition",
+        "summary": "Check a definition's text without adopting it",
+        "tags": [
+          "Admin"
+        ],
+        "description": "Every broken rule the text can be found to break: the loader's first (it stops there), then each of the registry's own (the rules level the running workflow interprets; checking, reviewing and fixing kept, with their owners; checking's limit a duration; every owner one a worker registers). Writes nothing.",
+        "security": [
+          {
+            "operatorSession": [
+              "admin"
+            ]
+          },
+          {
+            "operatorSession": [
+              "operator"
+            ]
+          }
+        ],
+        "x-sortyard-roles": [
+          "admin",
+          "operator"
+        ],
+        "x-sortyard-idempotency": {
+          "replay": "returns-existing",
+          "key": "the kind and the text: the same text gets the same answer, and nothing is written",
+          "status": "200"
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "text"
+                ],
+                "properties": {
+                  "text": {
+                    "$ref": "workflow.schema.json#/properties/text"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "ok",
+                    "errors"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -21818,6 +21827,75 @@
               "null"
             ],
             "format": "date-time"
+          }
+        }
+      },
+      "Definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A definition of the registry (SY-DEC-040): the item state table or the decision policy, as one scope adopted it, or the image's own (`scope: default`, no version, adopter or time).",
+        "required": [
+          "kind",
+          "scope",
+          "project_id",
+          "version",
+          "text",
+          "adopted_by",
+          "adopted_at",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "state-table",
+              "decision-policy"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "project",
+              "workspace",
+              "default"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "text": {
+            "type": "string",
+            "description": "The TOML text, as adopted (for a default, the image's file byte for byte)."
+          },
+          "adopted_by": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The actor that adopted it; null for a default."
+          },
+          "adopted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }
