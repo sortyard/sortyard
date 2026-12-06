@@ -951,6 +951,7 @@ def test_stalled_scrape_connections_are_bounded_and_cut(monkeypatch: pytest.Monk
     monkeypatch.setattr(telemetry, "SCRAPE_DEADLINE", 1.0)
     registry = Registry()
     registry.counter("sortyard_x_total", "x").inc()
+    before = threading.active_count()  # other tests' threads, in this process, not counted
     server = serve_metrics(registry, "127.0.0.1", 0, token="s3cret")
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/metrics"
@@ -960,7 +961,8 @@ def test_stalled_scrape_connections_are_bounded_and_cut(monkeypatch: pytest.Monk
         for conn in stalled:
             conn.sendall(b"GET /metrics HTTP/1.1\r\n")  # and never the rest
         time.sleep(0.3)
-        assert threading.active_count() < 10 + 2 * telemetry.SCRAPE_CONNECTIONS
+        # The listener's own thread, and a handler and a deadline timer per held connection.
+        assert threading.active_count() - before <= 1 + 2 * telemetry.SCRAPE_CONNECTIONS
         refused = 0
         for conn in stalled:
             conn.settimeout(5)
