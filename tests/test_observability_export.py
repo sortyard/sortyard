@@ -2147,3 +2147,95 @@ def test_a_cleanup_whose_job_delete_fails_still_deletes_every_secret() -> None:
         counted.delete_earlier(label, 5)
     assert sorted(jobs.secrets_deleted) == sorted(names)
     assert list(jobs.jobs) == [names[0]]
+
+
+class _SlowClaimlessLedger(_SlowLedger):
+    """A ledger whose owed-row write stalls until released and whose Job claims fail."""
+
+    outage = True
+
+    def execute(self, sql: str, params: Any = ()) -> _Row:
+        if self.outage and "job_counted" in sql and "RETURNING" in sql:
+            raise OSError("write outage")
+        return super().execute(sql, params)
+
+
+def _owe_writers_done(timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(t.name == "job-owe" for t in threading.enumerate()):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_a_late_owed_write_whose_claim_failed_is_counted_once_in_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cleanup stops waiting for its owed write; the Job's claim then fails (an outage);
+    the write commits late. The Job is owed in the ledger, so this kernel does not count it
+    as well: the sweep after the outage counts it, once in all."""
+    from sortyard.services import kernel_telemetry
+
+    monkeypatch.setattr(kernel_telemetry, "OWE_SECONDS", 0.05)
+    ledger = _SlowClaimlessLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    telemetry, jobs = KernelTelemetry(), FakeJobs()
+    jobs.jobs[f"sy-{label}-3"] = JobStatus(FAILED, reason="DeadlineExceeded")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    ledger.release.set()  # the owed write commits late
+    assert _owe_writers_done()
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    assert ledger.jobs_owed
+    ledger.outage = False  # the outage ends
+    restarted = KernelTelemetry()
+    restarted.recount_jobs(connect)
+    total = telemetry.job_outcomes.value(outcome="failed")
+    assert total + restarted.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
+
+
+def test_a_late_owed_write_that_fails_leaves_the_job_counted_here() -> None:
+    """The owed write never commits and the claim fails: this kernel counts the Job, once."""
+    from sortyard.services import kernel_telemetry
+
+    owing = kernel_telemetry._Owing()
+    telemetry = KernelTelemetry()
+    labels = {"project": "p", "lane": "l", "stage": "s", "outcome": "failed", "reason": "r"}
+    owing.then(lambda w: telemetry._settle_unclaimed(labels, w, False))
+    assert telemetry.job_outcomes.value(outcome="failed") == 0
+    owing.settle(False)
+    assert telemetry.job_outcomes.value(outcome="failed") == 1
+
+
+def test_a_job_read_ended_whose_pods_are_unread_is_counted_though_it_is_gone_next() -> None:
+    """The Job's own conditions say it failed, its pods' read fails, and it is gone before
+    any read again: its outcome, from those conditions, is still counted."""
+    from sortyard.lane.jobs import PodsUnread
+
+    telemetry, ledger = KernelTelemetry(), FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+
+    class Vanishing(FakeJobs):
+        def status(self, name: str) -> JobStatus | None:
+            self.jobs.pop(name, None)  # gone by the next read
+            raise PodsUnread("GET pods answered 503", JobStatus(FAILED, reason="BackoffLimit"))
+
+        def get(self, name: str) -> dict[str, Any] | None:
+            return None
+
+    jobs = Vanishing()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimit")
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 3}
+    verdicts: list[str] = []
+    telemetry._owner("w", lambda s: verdicts.append(counted.settle(name)), connect)(stay)  # type: ignore[attr-defined]
+    assert verdicts == ["ended"]
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="BackoffLimit") == 1

@@ -58,6 +58,16 @@ class JobsError(Exception):
     """A request to the cluster failed. The message never holds a request or response body."""
 
 
+class PodsUnread(JobsError):
+    """A Job's status read found it ended by its own conditions, then its pods' read failed:
+    `ended` is how the conditions say it ended (no result message), so a caller that only
+    needs the outcome keeps it even if the Job is gone by the time it reads again."""
+
+    def __init__(self, message: str, ended: JobStatus) -> None:
+        super().__init__(message)
+        self.ended = ended
+
+
 @dataclass(frozen=True)
 class JobStatus:
     """A Job's phase (`RUNNING`, `SUCCEEDED`, `FAILED`), its result container's message and the
@@ -259,7 +269,11 @@ class KubeJobs:
         phase, reason = job_phase(job)
         if phase == RUNNING:
             return JobStatus(RUNNING)
-        for pod in self._labelled(f"{self._core}/pods", JOB_LABEL, name):
+        try:
+            pods = self._labelled(f"{self._core}/pods", JOB_LABEL, name)
+        except JobsError as error:
+            raise PodsUnread(str(error), JobStatus(phase, reason=reason)) from None
+        for pod in pods:
             for container in (pod.get("status") or {}).get("containerStatuses") or ():
                 terminated = (container.get("state") or {}).get("terminated")
                 if container.get("name") == RESULT_CONTAINER and terminated:

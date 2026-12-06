@@ -72,7 +72,7 @@ from typing import Any
 from sortyard.kernel.item import Owner, Payload, Record
 from sortyard.kernel.observer import Look
 from sortyard.kernel.store import Conn
-from sortyard.lane.jobs import RUNNING, JobStatus, job_phase
+from sortyard.lane.jobs import RUNNING, JobStatus, PodsUnread, job_phase
 from sortyard.lane.jobs import Jobs as JobsPort
 from sortyard.lane.runtime import Runtime
 from sortyard.lane.worker import item_label
@@ -87,7 +87,7 @@ SWEEP_SECONDS = 60.0  # how often the Jobs launched and not yet seen to end are 
 OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed rows
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
 _OWED_PER_ITEM = 1_000  # an item's transitions owed their counts, at most
-_CALL_ONLY = ("_ended", "_owed")  # what a call holds of its own, never kept past it
+_CALL_ONLY = ("_ended", "_owed", "_owing")  # what a call holds of its own, never kept past it
 _BACKLOG = 10_000  # counts waiting for their labels; one past it is counted with known labels
 # A Job's name: sy-<item label>-<dispatch>, or -f<n> after it for a failover's.
 _JOB_NAME = re.compile(r"sy-([0-9a-f]+)-([0-9]+)(?:-f[0-9]+)?")
@@ -758,17 +758,22 @@ class KernelTelemetry:
                 for name, status in ended
             ]
 
+            owing = _Owing()
+
             def write() -> None:
+                done = False
                 try:
                     with connect() as conn:
                         conn.execute(f"SET LOCAL statement_timeout = {int(OWE_SECONDS * 1000)}")
                         for row in rows:
                             conn.execute(_JOB_OWE, row)
+                    done = True
                     written.set()
                 except Exception:
                     log.debug("no owed rows for the Jobs of %s", stay["item"], exc_info=True)
                 finally:
                     self._writers.release()
+                    owing.settle(done)
 
             try:
                 threading.Thread(target=write, name="job-owe", daemon=True).start()
@@ -778,6 +783,14 @@ class KernelTelemetry:
             owed = stay.get("_owed")
             if written.wait(OWE_SECONDS) and isinstance(owed, set):
                 owed.update(name for name, _ in ended)
+            else:
+                # Not written in time (or no set to hold it): it may still commit. Each count
+                # of these Jobs the ledger decides is settled once the write ends, owed or not.
+                pending = stay.get("_owing")
+                if not isinstance(pending, dict) and isinstance(stay, dict):
+                    pending = stay["_owing"] = {}
+                if isinstance(pending, dict):
+                    pending.update((name, owing) for name, _ in ended)
         for name, status in ended:
             self.seen_ended(name, status)
 
@@ -819,9 +832,13 @@ class KernelTelemetry:
             "outcome": status.phase.lower(),
             "reason": status.reason or UNKNOWN,
         }
+        owing = stay.get("_owing", {}).get(name) if stay is not None else None
         if not read or stay is None:
             if stay is not None and name in stay.get("_owed", ()):
                 return  # owed in the ledger: the sweep counts it, with its labels, once
+            if isinstance(owing, _Owing):  # owed if its late write commits: counted if not
+                owing.then(lambda w: None if w else self.job_outcomes.inc(1.0, **labels))
+                return
             self.job_outcomes.inc(1.0, **labels)
             return
         # Claimed in the database so a restarted kernel seeing the Job again counts it no more,
@@ -843,10 +860,47 @@ class KernelTelemetry:
                 counted = True
         except Exception:
             log.debug("no claim of the Job %s", name, exc_info=True)
-            if owed and counted:
-                self.job_outcomes.inc(-1.0, **labels)
-            elif not owed and not counted:
-                self.job_outcomes.inc(1.0, **labels)
+            if not owed and isinstance(owing, _Owing):
+                # Its owed row's write was not done in time and may still commit: once it ends,
+                # the Job is counted as owed (by the sweep, so not here) or as not (here, once).
+                owing.then(lambda w: self._settle_unclaimed(labels, w, counted))
+            else:
+                self._settle_unclaimed(labels, owed, counted)
+
+    def _settle_unclaimed(self, labels: dict[str, str], owed: bool, counted: bool) -> None:
+        """A Job whose claim failed: one the ledger holds owed is left to the sweep (its count,
+        if made, taken back); one it holds no owed row for is counted here, once."""
+        if owed and counted:
+            self.job_outcomes.inc(-1.0, **labels)
+        elif not owed and not counted:
+            self.job_outcomes.inc(1.0, **labels)
+
+
+class _Owing:
+    """The write of a cleanup's owed rows, not done when the cleanup stopped waiting for it:
+    what is to follow from whether it committed runs once it ends (at once if it has)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._written: bool | None = None
+        self._then: list[Callable[[bool], None]] = []
+
+    def settle(self, written: bool) -> None:
+        with self._lock:
+            self._written, then, self._then = written, self._then, []
+        for follow in then:
+            try:
+                follow(written)
+            except Exception:  # telemetry never fails what it watches
+                log.exception("telemetry of an owed Job")
+
+    def then(self, follow: Callable[[bool], None]) -> None:
+        with self._lock:
+            if self._written is None:
+                self._then.append(follow)
+                return
+            written = self._written
+        follow(written)
 
 
 class _CountedJobs:
@@ -869,8 +923,16 @@ class _CountedJobs:
 
     def status(self, name: str) -> JobStatus | None:
         # Its labels are read after the caller's call returns: the worker deletes an ended Job's
-        # per-job Secret right after this read, and no label read comes first.
-        status = self._inner.status(name)
+        # per-job Secret right after this read, and no label read comes first. A read that
+        # found the Job ended and then failed on its pods still counts how it ended.
+        try:
+            status = self._inner.status(name)
+        except PodsUnread as error:
+            try:
+                self._telemetry.seen_ended(name, error.ended)
+            except Exception:  # telemetry never fails the call it watches
+                log.exception("telemetry of the Job %s", name)
+            raise
         if status is not None:
             try:
                 if status.phase == RUNNING:
@@ -906,6 +968,9 @@ class _CountedJobs:
             if status is None:
                 return "gone", None
             return ("running", None) if status.phase == RUNNING else ("ended", status)
+        except PodsUnread as error:  # ended by its conditions: kept, though it may be gone now
+            log.debug("pods of %s", name, exc_info=True)
+            return "ended", error.ended
         except Exception:
             log.debug("status of %s", name, exc_info=True)
         try:
