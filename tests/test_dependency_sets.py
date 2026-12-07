@@ -15,6 +15,7 @@ pinned at admission like the state table.
 from __future__ import annotations
 
 import functools
+import pathlib
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import timedelta
@@ -29,15 +30,32 @@ from sortyard.kernel import capabilities
 from sortyard.kernel.capabilities import CapabilityError, load, set_record, set_text, with_set
 from sortyard.lane.runtime import pinned_lane
 from tests.api_harness import WS, Api, FakeStarts, running_api
+from tests.fake_kernel_api import Contract
 from tests.kernel_db import SPEC
 from tests.pg import requires_postgres
 from tests.worker_harness import LANE
 
-ACTOR = {"kind": "operator", "id": "op-a"}
+CONTRACT = Contract()
 SLOW_LANE = replace(LANE, name="slowlane", check_limit=timedelta(minutes=150))
-#: Every lane file the repository runs: the worker tests' lane, the shipped example, and one with
-#: a check-limit.
-LIVE = (LANE, load(capabilities.example_text()), SLOW_LANE)
+_DIGEST = "registry.example/w@sha256:" + "0" * 64
+#: The replica's lane (replica/lane.toml), its image placeholder given a digest as replica.sh does.
+REPLICA = load(
+    (pathlib.Path(__file__).parent.parent / "replica" / "lane.toml")
+    .read_text()
+    .replace("__WORKER_IMAGE__", _DIGEST)
+)
+#: A lane whose names TOML must escape: a check named with a quote and a backslash.
+QUOTED = replace(
+    LANE,
+    name="quoted",
+    repositories={
+        name: replace(repository, checks=('ci "unit"', "lint \\n tab\tbell\x07", "ü ✓"))
+        for name, repository in LANE.repositories.items()
+    },
+)
+#: Every lane file the repository runs: the worker tests' lane, the shipped example, the
+#: replica's, one with a check-limit, and one with names TOML must escape.
+LIVE = (LANE, load(capabilities.example_text()), REPLICA, SLOW_LANE, QUOTED)
 
 
 def body(item: str, project: str = "proj-a", **over: Any) -> dict[str, Any]:
@@ -59,15 +77,24 @@ def starts() -> FakeStarts:
 
 @pytest.fixture
 def api(starts: FakeStarts) -> Iterator[Api]:
-    kernel = handlers.Kernel({LANE.name: LANE, SLOW_LANE.name: SLOW_LANE}, starts)
+    kernel = handlers.Kernel({lane.name: lane for lane in LIVE}, starts)
     yield from running_api(kernel=kernel)
 
 
 def adopt(api: Api, text: str, project: str | None = None) -> int:
-    with api.db() as conn:
-        adopted, _ = d.adopt(conn, WS, d.DEPENDENCY_SET, text, actor=ACTOR, project=project)
-    assert adopted.version is not None
-    return adopted.version
+    """Adopt through the registry API (adoptDefinitionVersion), as an operator does."""
+    asked: dict[str, Any] = {"text": text, **({"project_id": project} if project else {})}
+    reply = api.ws("POST", f"/definitions/{d.DEPENDENCY_SET}/versions", "operator", asked)
+    assert reply.status == 201, reply.body
+    version: int = reply.body["version"]
+    return version
+
+
+def contract_errors(operation: str, path: str, reply: Any) -> list[str]:
+    """What spec/openapi.json says is wrong with a reply of the real API."""
+    found = CONTRACT.find("GET", f"/v1/workspaces/{WS}{path}")
+    assert found is not None and found[0].id == operation, path
+    return CONTRACT.response_errors(found[0], reply.status, "application/json", reply.body)
 
 
 def timeline_set(api: Api, item: str) -> dict[str, Any]:
@@ -133,6 +160,66 @@ def test_live_lane_files_adopt_as_version_1_and_admit_the_same(api: Api) -> None
             "POST", "/items", "operator", body(f"{item}-X", project, needs=["secret:NEW_TOKEN"])
         )
         assert x.status == 422 and "undeclared-need" in str(x.body)
+
+
+@requires_postgres
+def test_the_registry_api_checks_adopts_and_reads_dependency_sets(api: Api) -> None:
+    """dependency-set is a kind of the registry's API: checked, adopted, listed and read back,
+    and an item's definitions, the set's ref among them, are what the spec documents."""
+    base = f"/definitions/{d.DEPENDENCY_SET}"
+    default = api.ws("GET", f"{base}/default", "viewer")
+    assert default.status == 200 and default.body["scope"] == "default"
+    assert contract_errors("getDefaultDefinition", f"{base}/default", default) == []
+    assert api.ws("POST", "/items", "operator", body("PIN-0")).status == 201
+    for path, operation in (
+        ("/items/PIN-0", "getItem"),
+        ("/items/PIN-0/timeline", "getItemTimeline"),
+    ):
+        reply = api.ws("GET", path, "viewer")
+        assert reply.body["definitions"][d.DEPENDENCY_SET]["scope"] == "default"
+        assert contract_errors(operation, path, reply) == []
+    bad = api.ws("POST", f"{base}/check", "operator", {"text": "version = 1\nimages = {}\n"})
+    assert bad.status == 200 and not bad.body["ok"] and "unknown-key" in bad.body["errors"][0]
+    good = api.ws("POST", f"{base}/check", "operator", {"text": set_text(LANE)})
+    assert good.body == {"ok": True, "errors": []}
+    assert adopt(api, set_text(LANE), "proj-a") == 1
+    read = api.ws("GET", f"{base}?project_id=proj-a", "viewer")
+    assert read.body["scope"] == "project" and read.body["text"] == set_text(LANE)
+    assert contract_errors("getEffectiveDefinition", f"{base}", read) == []
+    listed = api.ws("GET", f"{base}/versions?project_id=proj-a", "viewer")
+    assert [v["version"] for v in listed.body["items"]] == [1]
+    assert api.ws("GET", f"{base}/versions/1?project_id=proj-a", "viewer").status == 200
+    assert api.ws("POST", "/items", "operator", body("PIN-1")).status == 201
+    reply = api.ws("GET", "/items/PIN-1", "viewer")
+    assert reply.body["definitions"][d.DEPENDENCY_SET]["version"] == 1
+    assert contract_errors("getItem", "/items/PIN-1", reply) == []
+
+
+@requires_postgres
+@pytest.mark.parametrize("lane", LIVE, ids=lambda lane: lane.name)
+def test_each_live_lane_as_a_projects_version_1_admits_as_its_file(
+    api: Api, lane: capabilities.Lane
+) -> None:
+    """Each live lane file, adopted as proj-a's version 1, admits and refuses every item as the
+    file does for proj-b, which adopted nothing: the same needs resolved, the same refusals."""
+    assert adopt(api, set_text(lane), "proj-a") == 1
+    declared = [f"secret:{name}" for name in lane.secrets]
+    declared += [f"service:{name}" for name in lane.services]
+    for n, repository in enumerate(lane.repositories):
+        for k, needs in enumerate((declared, ["secret:NOT_DECLARED"], ["service:not-declared"])):
+            replies = {}
+            for project in ("proj-a", "proj-b"):
+                asked = body(f"{project}-{n}-{k}", project, lane=lane.name, needs=needs)
+                reply = api.ws("POST", "/items", "operator", {**asked, "repository": repository})
+                replies[project] = (reply.status, reply.body.get("needs"))
+            assert replies["proj-a"] == replies["proj-b"], (repository, needs)
+            assert replies["proj-a"][0] == (201 if k == 0 else 422)
+            if k == 0:
+                item = f"proj-a-{n}-{k}"
+                assert timeline_set(api, item)["version"] == 1
+                assert timeline_set(api, f"proj-b-{n}-{k}")["scope"] == "default"
+                connect = functools.partial(psycopg.connect, api.conninfo)
+                assert pinned_lane(connect, WS, item, lane) == lane
 
 
 @requires_postgres

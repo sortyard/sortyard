@@ -435,13 +435,23 @@ def _duration(limit: timedelta) -> str:
     return f"{seconds}s"
 
 
+def _quoted(value: str) -> str:
+    """`value` as a TOML basic string: a quote, a backslash and every control character escaped,
+    so that it reads back as `value` whatever it holds."""
+    escaped = "".join(
+        "\\" + c if c in '"\\' else f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c
+        for c in value
+    )
+    return f'"{escaped}"'
+
+
 def set_text(lane: Lane) -> str:
     """A lane file's dependencies as the text of a dependency set: what a project adopts as its
     version 1 to run as the lane file runs it (`with_set(lane, set_record(set_text(lane)))`
-    is `lane`)."""
+    is `lane`). Every name is written as a TOML string that reads back as it is."""
 
     def strings(values: Iterable[str]) -> str:
-        return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+        return "[" + ", ".join(map(_quoted, values)) + "]"
 
     lines = ["version = 1"]
     extra = [n.text for n in lane.defaults if n.kind not in _UNNAMED]
@@ -449,12 +459,12 @@ def set_text(lane: Lane) -> str:
     if lane.check_limit is not None:
         lines.append(f'check-limit = "{_duration(lane.check_limit)}"')
     for repository in lane.repositories.values():
-        lines += ["", "[[repositories]]", f'name = "{repository.name}"']
+        lines += ["", "[[repositories]]", f"name = {_quoted(repository.name)}"]
         if repository.workflow_files:
             lines.append("workflow-files = true")
         if repository.checks is not None:
             lines.append(f"checks = {strings(repository.checks)}")
     for section, names in (("secrets", lane.secrets), ("services", lane.services)):
         for name in names:
-            lines += ["", f"[[{section}]]", f'name = "{name}"']
+            lines += ["", f"[[{section}]]", f"name = {_quoted(name)}"]
     return "\n".join(lines) + "\n"

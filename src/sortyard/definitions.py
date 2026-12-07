@@ -44,9 +44,9 @@ STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
 #: repositories, secrets, services and check-limit, adopted per workspace or project. Its default
 #: is the item's lane file itself (an empty record): nothing changes until a set is adopted.
 DEPENDENCY_SET = "dependency-set"
-KINDS = (STATE_TABLE, DECISION_POLICY)
-#: Every kind the registry stores and admission pins. The API serves KINDS.
-ALL_KINDS = (*KINDS, DEPENDENCY_SET)
+#: Every kind the registry stores, the API serves and admission pins.
+KINDS = (STATE_TABLE, DECISION_POLICY, DEPENDENCY_SET)
+ALL_KINDS = KINDS
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
 #: The rules levels a stored table is admitted from: every level the workflow reads.
