@@ -21,7 +21,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
-from sortyard import scope as scopes
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]

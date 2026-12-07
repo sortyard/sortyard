@@ -26,7 +26,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from sortyard import scope as scopes
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import REPOSITORY, CapabilityError, Lane, Need
 from sortyard.kernel.states import StateTable, merged_states, shipped
 from sortyard.kernel.store import (

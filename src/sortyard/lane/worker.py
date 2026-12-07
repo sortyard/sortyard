@@ -59,7 +59,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sortyard import scope as scopes
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,

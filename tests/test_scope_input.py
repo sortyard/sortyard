@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from sortyard import scope as scopes
 from sortyard.api.handlers import finding_rounds
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.admission import Admission, Refused, admit
 from sortyard.kernel.store import Items
 from sortyard.lane.worker import FIX, REVIEW, Work, WorkerConfig, brief, job_name, scoped
