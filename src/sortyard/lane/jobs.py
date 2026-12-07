@@ -100,7 +100,8 @@ class Jobs(Protocol):
 
     def close_secret(self, name: str) -> None:
         """Mark the per-job secret's stay closed (`STAY_KEY`) and empty its token, when the
-        secret exists: the Job's push refuses to move the branch from then on."""
+        secret exists and the Job owns it: the Job's push refuses to move the branch from then
+        on. A Secret of the name the Job does not own is not changed."""
 
     def secret_minted(self, name: str) -> str | None:
         """The mint stamp of the Secret (empty when it has none), from its metadata only; or
@@ -268,8 +269,21 @@ class KubeJobs:
     def close_secret(self, name: str) -> None:
         # Its stay is no longer current: the push it mounts it for refuses, and the token is
         # emptied, before the Secret is deleted (a pod keeps a deleted Secret's last content).
-        patch = {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}}
-        self._call("PATCH", f"{self._core}/secrets/{name}", patch, absent=404, content=MERGE_PATCH)
+        # Only the Job's own, as `delete_secret`: a Secret of the name the Job does not own (an
+        # operator's, or one beside a probe, which makes none) is left as it is. The version
+        # read is the patch's precondition, so one made again under the name is not touched.
+        path = f"{self._core}/secrets/{name}"
+        found = self._call("GET", path, absent=404, accept=METADATA_ONLY)
+        if found is None:
+            return
+        owners = found["metadata"].get("ownerReferences") or ()
+        if not any(o.get("kind") == "Job" and o.get("name") == name for o in owners):
+            return
+        version = found["metadata"].get("resourceVersion")
+        patch: dict[str, Any] = {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}}
+        if version:
+            patch["metadata"] = {"resourceVersion": version}
+        self._call("PATCH", path, patch, absent=(404, 409), content=MERGE_PATCH)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for job in self._labelled(f"{self._batch}/jobs", ITEM_LABEL, item):

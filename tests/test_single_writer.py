@@ -60,7 +60,8 @@ def test_a_later_dispatch_closes_the_stay_of_a_running_earlier_job_before_deleti
             for e in w.cluster.exchanges
             if e.path.endswith(f"/secrets/{fix}") and e.method in ("PATCH", "DELETE")
         ]
-        assert writes[0] == ("PATCH", {"stringData": {STAY_KEY: CLOSED, TOKEN_KEY: ""}})
+        assert writes[0][0] == "PATCH"
+        assert writes[0][1]["stringData"] == {STAY_KEY: CLOSED, TOKEN_KEY: ""}
         assert writes[-1][0] == "DELETE"
         # A Job that already ended has nothing left to push: it is deleted, not patched.
         w.cluster.finish(review, json.dumps({"outcome": "approved", "head": "0" * 40}))
@@ -70,6 +71,27 @@ def test_a_later_dispatch_closes_the_stay_of_a_running_earlier_job_before_deleti
             for e in w.cluster.exchanges
             if e.path.endswith(f"/secrets/{review}") and e.method == "PATCH"
         ]
+
+
+def test_closing_an_earlier_stay_leaves_a_secret_of_its_name_the_job_does_not_own() -> None:
+    """A Secret under the earlier Job's name that the Job does not own (an operator's, or one
+    beside a probe, which makes none) is neither patched nor deleted when the stay closes."""
+    with world() as w:
+        launcher = w.launcher()
+        launcher.launch(call("ITEM-1", "fixing", 3))
+        fix = job_name(TENANT, "ITEM-1", 3)
+        with w.cluster._lock:
+            w.cluster.objects.pop(("secret", fix))
+        w.cluster.add_secret(fix, {TOKEN_KEY: "operator-managed"})
+        launcher.launch(call("ITEM-1", "reviewing", 4, limit_seconds=1800.0))
+        assert w.cluster.secret_value(fix, TOKEN_KEY) == "operator-managed"
+        assert STAY_KEY not in w.cluster.get("secret", fix)["data"]
+        assert not [
+            e
+            for e in w.cluster.exchanges
+            if e.path.endswith(f"/secrets/{fix}") and e.method in ("PATCH", "DELETE")
+        ]
+        assert not w.cluster.violations
 
 
 def _late_fix(root: pathlib.Path, made: dict[str, Any], stay: str) -> tuple[int, dict[str, Any]]:
