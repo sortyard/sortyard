@@ -2292,7 +2292,12 @@ def checking_limit(
     between the table's limit and the ceiling; else the table's own."""
     if lane is not None and lane.check_limit is not None:
         return with_checking_limit(table, lane.check_limit)
-    return with_history_limit(table, longest_check(req.conn, asked.repository))
+    # Only the checks the base wants count: the lane's configured ones, else those the base
+    # branch's latest heads ran (what the CI adapter kept, by base and head).
+    repository = lane.repositories.get(asked.repository) if lane is not None else None
+    names = repository.checks if repository is not None else None
+    longest = longest_check(req.conn, asked.repository, asked.base, names)
+    return with_history_limit(table, longest)
 
 
 def keep_pin(

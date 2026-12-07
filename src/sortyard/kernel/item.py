@@ -524,8 +524,10 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             limit = _limit_for(state, tier, detail, entered)
             deadline = None if limit is None else entered + limit
         resume = None
-        if not resumed and not state.decision:
-            began = entered  # when the stay began: a resumed one keeps its own
+        if not resumed and not state.decision and move.get("from_state") != state.name:
+            # When the stay began: a resumed one keeps its own, and so does one its default
+            # retried (the retry does not restart CI, so the ceiling counts from the first).
+            began = entered
         if not state.decision and not state.terminal:
             # A decision is a pass, not a stay: inputs wait for the stay that follows it.
             inputs.enter(resuming=resumed)
@@ -692,9 +694,14 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
             "limit_seconds": None if left is None else left.total_seconds(),
             "deadline": None if deadline is None else deadline.isoformat(),
         }
-        if resumed:
+        probing = False
+        if resumed and state.running is None:
             # The owner was dispatched before the request; its outcome is still awaited.
             outcome = await inputs.next(state, dispatch, deadline)
+        elif resumed:
+            # A stay with a `running` ceiling is probed on resuming too, so a run in progress
+            # still extends it (an item on a table without the key resumes as before).
+            probing = True
         elif not repeated:
             try:
                 reply = await ctx.step(OWNER_STEP, call, limit=left)
@@ -706,36 +713,65 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                     # Not an outcome this state has. Keep it for the record and wait out the
                     # limit for one that is.
                     cause, unknown, outcome = "unknown-outcome", outcome[0], None
-                while outcome is None and state.name in rules.probe and deadline and left:
-                    # The end of a checking stay: the owner is asked once, as a limit, for what
-                    # the CI provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within
-                    # the last half STEP_TIMEOUT of the stay, so an unread status leaves the limit
-                    # where it was; no answer, or one this state has no outcome for, leaves the
-                    # limit to the default.
-                    outcome = await inputs.next(
-                        state, dispatch, deadline - min(STEP_TIMEOUT / 2, left)
-                    )
-                    if outcome is None and (rest := deadline - ctx.now()) > timedelta(0):
-                        with suppress(LimitPassed, StepFailed):
-                            ask = {**call, "cause": LIMIT_STATUS, "action": None}
-                            ask["deadline"] = deadline.isoformat()
-                            ask["limit_seconds"] = rest.total_seconds()
-                            outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
-                        if outcome is not None and outcome[0] == RUNNING and state.running:
-                            # A run the provider reports in progress is not late (a table with
-                            # `running`, sy-checking-limit-from-history): the stay goes on, a
-                            # limit at a time, until it has lasted the ceiling. An item on a
-                            # table without the key is answered as before.
-                            later = _extended(state, began, deadline, ctx.now())
-                            outcome = None
-                            if later is not None:
-                                deadline, left = later, later - ctx.now()
-                                continue
-                        if outcome is not None and outcome[0] not in state.next:
-                            outcome = None
-                    break
-                if outcome is None:
-                    outcome = await inputs.next(state, dispatch, deadline)
+                probing = True
+        # The start window (a limit worked out from history, sy-checking-limit-from-history):
+        # the head is first probed at the table's own limit, so one no run started for is found
+        # out then, as before; one whose run is in progress, or pending, waits for the limit.
+        early = None
+        if state.start is not None and deadline is not None and began + state.start < deadline:
+            early = began + state.start if began + state.start > ctx.now() else None
+        while (
+            probing
+            and outcome is None
+            and state.name in rules.probe
+            and deadline
+            and left
+            and left > timedelta(0)
+        ):
+            # The end of a checking stay: the owner is asked once, as a limit, for what the CI
+            # provider's status says (SY-DEP-OUTAGE-WAIT-CI-4). It is asked within the last half
+            # STEP_TIMEOUT of the stay, so an unread status leaves the limit where it was; no
+            # answer, or one this state has no outcome for, leaves the limit to the default.
+            at = early or deadline
+            outcome = await inputs.next(
+                state,
+                dispatch,
+                at - min(STEP_TIMEOUT / 2, left if early is None else at - ctx.now()),
+            )
+            if outcome is None and (rest := at - ctx.now()) > timedelta(0):
+                with suppress(LimitPassed, StepFailed):
+                    ask = {**call, "cause": LIMIT_STATUS, "action": None}
+                    ask["deadline"] = deadline.isoformat()
+                    ask["limit_seconds"] = rest.total_seconds()
+                    if state.running is not None:
+                        # Only a stay with a ceiling is told it may be answered `running`: an
+                        # adopted table that has an outcome of that name is asked as before.
+                        ask["running"] = True
+                    outcome = _outcome(await ctx.step(OWNER_STEP, ask, limit=rest))
+                if early is not None:
+                    # At the start window only a head's verdict (no run started for it, say)
+                    # ends the stay; a run in progress or a pending head waits for the limit.
+                    early = None
+                    if outcome is not None and outcome[0] not in state.next:
+                        outcome = None
+                    if outcome is None:
+                        left = deadline - ctx.now()
+                        continue
+                if outcome is not None and outcome[0] == RUNNING and state.running:
+                    # A run the provider reports in progress is not late (a table with
+                    # `running`, sy-checking-limit-from-history): the stay goes on, a limit at a
+                    # time, until it has lasted the ceiling. An item on a table without the key
+                    # is answered as before.
+                    later = _extended(state, began, deadline, ctx.now())
+                    outcome = None
+                    if later is not None:
+                        deadline, left = later, later - ctx.now()
+                        continue
+                if outcome is not None and outcome[0] not in state.next:
+                    outcome = None
+            break
+        if outcome is None and probing:
+            outcome = await inputs.next(state, dispatch, deadline)
         at_limit = detail.get("at_limit") if declared_limit.kind == "by-need" else None
         if outcome is None and cause == "limit" and at_limit in [*state.next]:  # any JSON value
             outcome = (str(at_limit), detail)  # a need that ends at a known time (SY-DEC-017)

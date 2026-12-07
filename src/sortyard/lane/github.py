@@ -472,7 +472,8 @@ Outage = Callable[[], bool | None]
 Count = Callable[[Payload, str, str, str | None], int | None]
 # Keeps the durations of a repository's completed check runs (sortyard.check_run_duration), from
 # which an item's checking limit is worked out at admission (sy-checking-limit-from-history).
-Durations = Callable[[str, Sequence[Check]], None]
+# By repository, base branch and head, so a limit is worked out from the checks the base wants now.
+Durations = Callable[[str, str, str, Sequence[Check]], None]
 
 
 def branch_of(item: str) -> str:
@@ -561,16 +562,16 @@ class _Adapter:
         (the failed ones for `red`). The latest run of each name is the one that counts. The
         third is the detail entry saying whether those names are configured (`CHECKS_CONFIGURED`):
         with none configured they are the names GitHub reported for the head's runs. `ran`, when
-        given, is filled with the latest run of each name."""
+        given, is filled with the latest run of each wanted name, whatever the head's state."""
         names = target.checks
         if names is None:
             names = self._port.required_checks(token, target.repository, pull.base) or None
         named = {CHECKS_CONFIGURED: names is not None}
         runs = self._port.checks(token, target.repository, pull.head)
         latest = {run.name: run for run in sorted(runs, key=lambda run: run.at)}
-        if ran is not None:
-            ran.update(latest)
         wanted = sorted(latest if names is None else set(names))
+        if ran is not None:
+            ran.update((name, latest[name]) for name in wanted if name in latest)
         failed = [name for name in wanted if name in latest and latest[name].failed]
         if failed:
             return "red", failed, named
@@ -624,7 +625,7 @@ class CiAdapter(_Adapter):
         outage: Outage = lambda: None,
         *,
         count: Count = lambda call, key, head, said: None,
-        durations: Durations = lambda repository, runs: None,
+        durations: Durations = lambda repository, base, head, runs: None,
     ) -> None:
         super().__init__(port, target_of, outage)
         self._count, self._durations = count, durations
@@ -646,7 +647,9 @@ class CiAdapter(_Adapter):
             return _waiting("pull request is already merged", **seen)
         ran: dict[str, Check] = {}
         state, names, named = self._checks(token, target, pull, ran)
-        self._keep(target.repository, [ran[n] for n in names if n in ran])
+        # Every wanted check's run counts, not only the ones that say red: a slow check that
+        # passed beside a quick failure is the one the limit must fit.
+        self._keep(target.repository, pull, list(ran.values()))
         if (
             state == "red"
             and not call.get("runless")
@@ -672,11 +675,12 @@ class CiAdapter(_Adapter):
                     return self._unread(call, stay, pull, {**seen, **named, **red})
             return Observation("red", {**seen, **named, **red})
         if state == "pending":
-            running = sorted(n for n in names if n in ran and not ran[n].done)
-            if call.get("runless") and running:
+            # In progress: started and not ended. A queued run has not started executing.
+            running = sorted(n for n in names if n in ran and ran[n].status == "in_progress")
+            if call.get("runless") and call.get("running") and running:
                 # At the limit, a run the provider reports in progress is not late: the answer
-                # says so, and a table with a `running` ceiling waits for it (an older table has
-                # no such outcome, so it is no answer there, as before).
+                # says so, to a stay with a `running` ceiling (its call says so), which waits for
+                # it. Any other stay is answered as before, even one with an outcome of the name.
                 said = {"waiting": "check run in progress", "running": running}
                 return Observation(RUNNING, {**seen, **named, **said})
             if call.get("runless") and not self._port.checks(token, target.repository, pull.head):
@@ -686,14 +690,14 @@ class CiAdapter(_Adapter):
             return _waiting("checks pending" if names else "no check has reported", **seen)
         return Observation("green", {**seen, **named, "checks": names})
 
-    def _keep(self, repository: str, runs: list[Check]) -> None:
+    def _keep(self, repository: str, pull: Pull, runs: list[Check]) -> None:
         """What the head's wanted checks took, those that have ended: kept, so the next item of
         the repository is given a checking limit they fit in. A store that fails does not stop
         the look."""
         done = [run for run in runs if run.seconds is not None]
         if done:
             with suppress(Exception):
-                self._durations(repository, done)
+                self._durations(repository, pull.base, pull.head, done)
 
     def _runless(self, call: Payload, pull: Pull, seen: dict[str, Any]) -> Observation:
         """A head no check run started for, at the limit, on a stay that takes output-unavailable:

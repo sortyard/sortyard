@@ -1419,7 +1419,8 @@ def test_checking_at_its_limit_waits_on_github_actions_in_an_outage_and_resumes_
         w.fake.check(w.repo, pull.head, "test", None)
         # A head with a run in progress is not late (sy-checking-limit-from-history): answered
         # running, which a table with a `running` ceiling waits on and an older one ignores.
-        late = look(limit)
+        assert look(limit) is None  # a stay without a ceiling is not told so
+        late = look({**limit, "running": True})
         assert late is not None and late["outcome"] == "running"
         assert not any(w.calls(op) for op in ("pulls/update-branch", "pulls/update"))
 

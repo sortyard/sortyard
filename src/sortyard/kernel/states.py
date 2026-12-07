@@ -119,6 +119,9 @@ class State:
     #: does). `running` (on a probe state, sy-checking-limit-from-history): a run the owner
     #: reports in progress at the limit is not late; the stay is extended, a limit at a time,
     #: until it has lasted this long (the ceiling). None: the limit is final, as before.
+    #: `start` (set by `with_history_limit` when it raises the limit above the table's): the start
+    #: window, the table's own limit, at which a head is first probed, so a head no run started
+    #: for is found out then, not at the longer limit worked out from history.
     review: tuple[str, ...] | None = None
     probe: bool = False
     history: bool = False
@@ -128,6 +131,7 @@ class State:
     not_by_table: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     always_person: tuple[str, ...] = ()
     running: timedelta | None = None
+    start: timedelta | None = None
 
     @property
     def kind(self) -> str:
@@ -538,6 +542,7 @@ def to_record(table: StateTable) -> dict[str, Any]:
                 "always_person": list(state.always_person),
                 # Only when set, so a record made before the key reads back the same.
                 **({"running": _seconds(state.running)} if state.running is not None else {}),
+                **({"start": _seconds(state.start)} if state.start is not None else {}),
             }
     reasons, initial = dict(table.reasons), table.initial
     record = {"version": table.version, "initial": initial, "reasons": reasons, "states": states}
@@ -561,6 +566,7 @@ def _rules_of(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "not_by_table": {k: tuple(v) for k, v in (raw.get("not_by_table") or {}).items()},
         "always_person": tuple(raw.get("always_person") or ()),
         "running": _duration(raw.get("running")),
+        "start": _duration(raw.get("start")),
     }
 
 
@@ -649,7 +655,9 @@ def with_history_limit(table: StateTable, longest: float | None) -> StateTable:
         if chosen == limit.duration:
             continue
         text = f"{int(chosen.total_seconds())}s"
-        states[name] = replace(state, limit=replace(limit, text=text, duration=chosen))
+        longer = replace(limit, text=text, duration=chosen)
+        # The table's own limit stays the start window: a head no run started for is probed then.
+        states[name] = replace(state, limit=longer, start=limit.duration)
     return replace(table, states=states)
 
 
