@@ -1364,7 +1364,10 @@ class _Deletes:
     cancellation. A cleanup starts a bounded number of threads, never one per Job. A thread
     that cannot start (a resource limit) is no error: a lane with no thread of its own has its
     calls run on the calling thread, in `wait`. A lane's threads stay, idle, until `close`.
-    The calls catch their own errors."""
+    A call submitted `late` (a Secret's delete again, after its Job's) goes after every call
+    not late, its own lane's or, run on the calling thread, another's: so on the calling
+    thread a stalled late call holds no later Job's cancellation. The calls catch their own
+    errors."""
 
     SECRET, JOB = "secret", "job"
     _MOST: ClassVar[dict[str, int]] = {SECRET: _SECRET_DELETERS, JOB: _JOB_DELETERS}
@@ -1375,14 +1378,18 @@ class _Deletes:
             self.SECRET: deque(),
             self.JOB: deque(),
         }
+        self._late: dict[str, deque[Callable[[], object]]] = {
+            self.SECRET: deque(),
+            self.JOB: deque(),
+        }
         self._live = {self.SECRET: 0, self.JOB: 0}
         self._running = {self.SECRET: 0, self.JOB: 0}
         self._closed = False
         self._threads: list[threading.Thread] = []
 
-    def submit(self, lane: str, call: Callable[[], object]) -> None:
+    def submit(self, lane: str, call: Callable[[], object], *, late: bool = False) -> None:
         with self._cond:
-            self._queued[lane].append(call)
+            (self._late if late else self._queued)[lane].append(call)
             start = self._live[lane] < self._MOST[lane]
             if start:
                 self._live[lane] += 1
@@ -1417,15 +1424,18 @@ class _Deletes:
     def _work(self, lane: str) -> None:
         while True:
             with self._cond:
-                while not self._queued[lane] and not self._closed:
+                while not self._pending(lane) and not self._closed:
                     self._cond.wait()
-                if not self._queued[lane]:
+                if not self._pending(lane):
                     self._live[lane] -= 1
                     self._cond.notify_all()
                     return
-                call = self._queued[lane].popleft()
+                call = (self._queued[lane] or self._late[lane]).popleft()
                 self._running[lane] += 1
             self._run(lane, call)
+
+    def _pending(self, lane: str) -> bool:
+        return bool(self._queued[lane] or self._late[lane])
 
     def wait(self, *lanes: str, serve: tuple[str, ...] = ()) -> None:
         """Return once every call submitted to `lanes` (every lane, when none is named; those
@@ -1434,21 +1444,29 @@ class _Deletes:
         or not, hold nothing that waits for the others. A lane in `serve` is not waited for
         either, but its calls no thread of its own serves run here too, before this returns:
         so they are never left queued behind what the caller does next. Those of a waited lane
-        run first: a Secret delete run here never waits behind a Job delete run here."""
+        run first: a Secret delete run here never waits behind a Job delete run here. Calls
+        submitted `late` run here only once no call not late is left to run here: a Secret's
+        delete again, stalled, holds no later Job's delete."""
         lanes = lanes or (self.SECRET, self.JOB)
         served = tuple(lanes) + tuple(lane for lane in serve if lane not in lanes)
         while True:
             with self._cond:
                 while True:
-                    lane = next(
-                        (lane for lane in served if self._queued[lane] and not self._live[lane]),
+                    found = next(
+                        (
+                            (lane, queue)
+                            for queues in (self._queued, self._late)
+                            for lane in served
+                            if (queue := queues[lane]) and not self._live[lane]
+                        ),
                         None,
                     )
-                    if lane is not None:
-                        call = self._queued[lane].popleft()
+                    if found is not None:
+                        lane, queue = found
+                        call = queue.popleft()
                         self._running[lane] += 1
                         break
-                    if not any(self._running[lane] or self._queued[lane] for lane in lanes):
+                    if not any(self._running[lane] or self._pending(lane) for lane in lanes):
                         return
                     self._cond.wait()
             self._run(lane, call)
@@ -1567,14 +1585,17 @@ class _CountedJobs:
         cluster's garbage collector removes it besides.) A cleanup never starts a thread per Job,
         and one that cannot start a thread runs its deletes on those it has and on its own (every
         Secret delete it runs before any Job delete it runs, so no stalled Job delete there
-        holds a Secret's revocation). The ended Jobs' owed write to the ledger (`owe_begin`)
-        starts before any delete, on a thread of its own, so no delete, stalled or not, holds
-        it. Once every Secret's delete has been tried (the running Jobs' deletes are not waited
-        for), it is waited for a bounded time, and only then are those Jobs, which run
-        nothing, deleted (again on those threads): a kernel that stops before counting them
-        leaves them to the next sweep, never lost with the deleted Jobs. No ledger write ever
-        holds a running Job's delete. Their
-        labels are read only after the calling step returns, as for every Job seen to end.
+        holds a Secret's revocation; and each Secret's delete again, after its Job's, after
+        every Job delete it runs, so none stalled there holds a later Job's cancellation). The
+        ended Jobs' owed write to the ledger (`owe_begin`) starts once the delete threads have
+        (so it takes no thread slot a delete would have had) and before any delete runs on the
+        calling thread, on a thread of its own, so no delete, stalled or not, holds it. Once
+        every Secret's delete has been tried (the running Jobs' deletes are not waited for), it
+        is waited for a bounded time, and only then are those Jobs, which run nothing, deleted
+        (again on those threads): a kernel that stops before counting them leaves them to the
+        next sweep, never lost with the deleted Jobs. No ledger write ever holds a running
+        Job's delete. Their labels are read only after the calling step returns, as for every
+        Job seen to end.
 
         A launch retry can put back a Job's Secret between that Secret's delete and the Job's
         (while the outcomes are written, say): so once each Job's delete has been tried, its
@@ -1605,8 +1626,12 @@ class _CountedJobs:
             attempt(self._inner.delete_job, name)
             # Whatever the Job's delete did: a Secret a launch retry put back goes too, on the
             # Secret lane, so no stalled Secret delete holds a Job-lane thread.
+            # Submitted late: run on the calling thread, it goes after every Job delete still to
+            # run there, so a stalled Secret delete again holds no later Job's cancellation.
             deletes.submit(
-                _Deletes.SECRET, functools.partial(attempt, self._inner.delete_secret, name)
+                _Deletes.SECRET,
+                functools.partial(attempt, self._inner.delete_secret, name),
+                late=True,
             )
 
         revoked: set[str] = set()
@@ -1617,18 +1642,21 @@ class _CountedJobs:
                     revoked.add(name)
 
         ended = [(name, status) for name, status in listed if status is not None]
-        # The ended Jobs' owed write starts first, on a thread of its own: no delete, stalled
-        # or not, run here or on a thread, ever holds it; nor does it hold any delete.
         finish: Callable[[], None] | None = None
         try:
-            finish = self._telemetry.owe_begin(ended)
-        except Exception:  # telemetry never fails the cleanup it watches
-            log.exception("telemetry of the Jobs of %s", item)
-        try:
+            # The delete threads start first: the owed writer never takes a thread slot a
+            # Secret's revocation or a Job's cancellation would have had. Submitting runs no
+            # delete here, so the owed write still starts before any delete run here.
             for name, status in listed:
                 deletes.submit(_Deletes.SECRET, functools.partial(first, name))
                 if status is None:  # running: cancelled at once, never behind a Secret delete
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
+            # The ended Jobs' owed write, on a thread of its own: no delete, stalled or not,
+            # run here or on a thread, ever holds it; nor does it hold any delete.
+            try:
+                finish = self._telemetry.owe_begin(ended)
+            except Exception:  # telemetry never fails the cleanup it watches
+                log.exception("telemetry of the Jobs of %s", item)
             # Only the Secret deletes are waited for before the owed write is: a running Job's
             # delete (its ConfigMap's) that stalls on a Job thread holds no ended Job's outcome.
             # Running Jobs' deletes no Job thread serves (none could start) run here too, after

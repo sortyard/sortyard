@@ -1224,6 +1224,85 @@ def test_a_cleanup_with_no_delete_threads_revokes_every_secret_and_owes_before_a
     assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
 
+def test_a_cleanup_with_no_delete_threads_runs_secret_deletes_again_after_every_job_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When no delete thread can start, a Job's Secret deleted again after its Job runs on the
+    calling thread only after every running Job's delete: one stalled there holds no later
+    Job's cancellation."""
+    label = item_label("ws-a", "ITEM-9")
+    names = [f"sy-{label}-{n}" for n in (1, 2, 3)]
+    release = threading.Event()
+    stalled = threading.Event()
+    calls: dict[str, int] = {}
+
+    class Stalling(FakeJobs):
+        def delete_secret(self, name: str) -> None:
+            calls[name] = calls.get(name, 0) + 1
+            if calls[name] == 2:  # its delete again, after its Job's
+                stalled.set()
+                assert release.wait(10)
+            super().delete_secret(name)
+
+    jobs = Stalling()
+    for name in names:
+        jobs.jobs[name] = JobStatus(RUNNING)
+        jobs.secrets.add(name)
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "job-delete":
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    thread = threading.Thread(
+        target=KernelTelemetry().jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 6),
+    )
+    real_start(thread)
+    try:
+        assert stalled.wait(5)
+        assert not jobs.jobs  # every running Job cancelled before the stalled Secret delete
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert not jobs.jobs and not jobs.secrets
+
+
+def test_the_owed_writer_takes_no_thread_slot_before_the_delete_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cleanup starts its delete threads before the ended Jobs' owed writer: with thread
+    slots for only the delete lanes, both lanes get a thread of their own."""
+    from sortyard.services import kernel_telemetry
+
+    telemetry, jobs, label = KernelTelemetry(), FakeJobs(), item_label("ws-a", "ITEM-9")
+    running, ended = f"sy-{label}-1", f"sy-{label}-2"
+    jobs.jobs[running] = JobStatus(RUNNING)
+    jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.secrets |= {running, ended}
+    real_start = threading.Thread.start
+    started: list[str] = []
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name in ("job-delete", "job-owe"):
+            started.append(thread.name)
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "_connect": FakeLedger()}
+    token = kernel_telemetry._STAY.set(stay)
+    try:
+        telemetry.jobs(jobs).delete_earlier(label, 6)  # type: ignore[arg-type]
+    finally:
+        kernel_telemetry._STAY.reset(token)
+    assert started[:2] == ["job-delete", "job-delete"]
+    assert "job-owe" in started
+    assert not jobs.jobs and not jobs.secrets
+
+
 def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:
     """A launch retry that puts a Job's Secret back after the cleanup revoked it (while the
     ended Jobs' outcomes are written, here) leaves no Secret behind: each Job's Secret is
