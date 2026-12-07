@@ -68,7 +68,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 from sortyard.kernel.item import Owner, Payload, Record
 from sortyard.kernel.observer import Look
@@ -91,6 +91,10 @@ OWE_SECONDS = 2.0  # how long a cleanup waits, at most, for its ended Jobs' owed
 OWE_DEADLINE_SECONDS = 30.0
 _OWE_WRITERS = 2  # owed-row writers alive at once, at most (a stalled one counts until it ends)
 _DELETERS = 8  # threads deleting a cleanup's Jobs at once, at most (the calling one included)
+# Of those, the threads deleting Secrets and those deleting Jobs (and their ConfigMaps): apart,
+# so Job deletes that stall hold no Secret delete, and Secret deletes that stall no Job's.
+_SECRET_DELETERS = _DELETERS // 2
+_JOB_DELETERS = _DELETERS - _SECRET_DELETERS - 1
 _RECLAIMERS = 4  # threads claiming again Jobs whose owed write did not commit, at most
 # Reclaiming threads alive at all, at most, those a deadline released while stalled in the
 # ledger included: past it, Jobs waiting wait until one of those returns from the ledger.
@@ -1328,38 +1332,109 @@ class _Owing:
         follow(written)
 
 
-def _each_at_once(calls: list[Callable[[], None]]) -> None:
-    """Run every call, at most `_DELETERS` at once (the calling thread one of them), and return
-    once all have returned. Each worker takes the next call not yet taken, so no call waits on
-    another's unless every worker is busy; a cleanup listing many Jobs starts a bounded number
-    of threads, never one per Job. A thread that cannot start (a resource limit) is no error:
-    the calls run on the workers already started and on this thread. The calls catch their
-    own errors."""
-    pending = iter(calls)
-    lock = threading.Lock()
+class _Deletes:
+    """A cleanup's deletes, on two lanes of bounded threads: Secret deletes on up to
+    `_SECRET_DELETERS`, Job deletes (each with its ConfigMap's) on up to `_JOB_DELETERS`. No
+    lane's call ever waits on the other's threads, so Job or ConfigMap deletes that stall,
+    however many, hold no Secret delete, and Secret deletes that stall hold no other Job's
+    cancellation. A cleanup starts a bounded number of threads, never one per Job. A thread
+    that cannot start (a resource limit) is no error: a lane with no thread of its own has its
+    calls run on the calling thread, in `wait`. A lane's threads stay, idle, until `close`.
+    The calls catch their own errors."""
 
-    def work() -> None:
-        while True:
-            with lock:
-                call = next(pending, None)
-            if call is None:
-                return
-            call()
+    SECRET, JOB = "secret", "job"
+    _MOST: ClassVar[dict[str, int]] = {SECRET: _SECRET_DELETERS, JOB: _JOB_DELETERS}
 
-    threads: list[threading.Thread] = []
-    for _ in range(min(len(calls), _DELETERS) - 1):
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._queued: dict[str, deque[Callable[[], object]]] = {
+            self.SECRET: deque(),
+            self.JOB: deque(),
+        }
+        self._live = {self.SECRET: 0, self.JOB: 0}
+        self._running = 0
+        self._closed = False
+        self._threads: list[threading.Thread] = []
+
+    def submit(self, lane: str, call: Callable[[], object]) -> None:
+        with self._cond:
+            self._queued[lane].append(call)
+            start = self._live[lane] < self._MOST[lane]
+            if start:
+                self._live[lane] += 1
+            self._cond.notify_all()
+        if not start:
+            return
         thread = threading.Thread(
-            target=contextvars.copy_context().run, args=(work,), name="job-delete", daemon=True
+            target=contextvars.copy_context().run,
+            args=(self._work, lane),
+            name="job-delete",
+            daemon=True,
         )
         try:
             thread.start()
-        except RuntimeError:  # no thread to be had: the calls run on those that started
-            log.warning("cleanup runs its deletes on %d threads", len(threads) + 1)
-            break
-        threads.append(thread)
-    work()
-    for thread in threads:
-        thread.join()
+            self._threads.append(thread)
+        except RuntimeError:  # no thread to be had: the calling thread runs this lane's calls
+            log.warning("cleanup runs its %s deletes on fewer threads", lane)
+            with self._cond:
+                self._live[lane] -= 1
+                self._cond.notify_all()
+
+    def _run(self, call: Callable[[], object]) -> None:
+        try:
+            call()
+        except Exception:
+            log.exception("cleanup delete")
+        finally:
+            with self._cond:
+                self._running -= 1
+                self._cond.notify_all()
+
+    def _work(self, lane: str) -> None:
+        while True:
+            with self._cond:
+                while not self._queued[lane] and not self._closed:
+                    self._cond.wait()
+                if not self._queued[lane]:
+                    self._live[lane] -= 1
+                    self._cond.notify_all()
+                    return
+                call = self._queued[lane].popleft()
+                self._running += 1
+            self._run(call)
+
+    def wait(self) -> None:
+        """Return once every call submitted (those the calls submit included) has returned,
+        running on this thread the calls of a lane no thread of its own serves."""
+        while True:
+            with self._cond:
+                while True:
+                    lane = next(
+                        (
+                            lane
+                            for lane, queued in self._queued.items()
+                            if queued and not self._live[lane]
+                        ),
+                        None,
+                    )
+                    if lane is not None:
+                        call = self._queued[lane].popleft()
+                        self._running += 1
+                        break
+                    if not self._running and not any(self._queued.values()):
+                        return
+                    self._cond.wait()
+            self._run(call)
+
+    def close(self) -> None:
+        """End the threads and wait for them to end. Called once `wait` has returned (or
+        raised: then the calls still running end on their own), when no more calls come."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            threads, self._threads = self._threads, []
+        for thread in threads:
+            thread.join(1.0)  # idle, they end at once; one still in a call is left to it
 
 
 class _CountedJobs:
@@ -1456,12 +1531,12 @@ class _CountedJobs:
         shows ended (its stay timed out before any look saw it) is counted from the listing's
         own conditions, outcome and reason.
 
-        The Jobs are taken on up to `_DELETERS` threads at once, each Job whole on one: its
-        Secret deleted and, when it runs, the Job deleted right after it. So a Secret delete
-        that stalls holds no other Job's cancellation, and a Job delete (or its ConfigMap's)
-        that stalls holds no other Job's Secret revocation, unless as many stall as there are
-        threads; a cleanup never starts a thread per Job, and one that cannot start a thread
-        runs its deletes on those it has. Once all have been
+        The deletes run on two lanes of bounded threads (`_Deletes`): Secret deletes on one,
+        Job deletes (each with its ConfigMap's) on the other. A running Job is deleted as soon
+        as its Secret's delete returns. So Secret deletes that stall hold no other Job's
+        cancellation, and Job or ConfigMap deletes that stall, however many, hold no Secret's
+        revocation; a cleanup never starts a thread per Job, and one that cannot start a thread
+        runs its deletes on those it has and on its own. Once all have been
         tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`, waited
         for a bounded time), and only then are those Jobs, which run nothing, deleted (again
         on those threads): a kernel that stops before counting them leaves them to the
@@ -1492,10 +1567,15 @@ class _CountedJobs:
                     failed.append(error)
                 return False
 
+        deletes = _Deletes()
+
         def delete_revoked(name: str) -> None:
             attempt(self._inner.delete_job, name)
-            # Whatever the Job's delete did: a Secret a launch retry put back goes too.
-            attempt(self._inner.delete_secret, name)
+            # Whatever the Job's delete did: a Secret a launch retry put back goes too, on the
+            # Secret lane, so no stalled Secret delete holds a Job-lane thread.
+            deletes.submit(
+                _Deletes.SECRET, functools.partial(attempt, self._inner.delete_secret, name)
+            )
 
         revoked: set[str] = set()
 
@@ -1504,17 +1584,23 @@ class _CountedJobs:
                 with lock:
                     revoked.add(name)
                 if status is None:
-                    delete_revoked(name)
+                    deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
 
-        _each_at_once([functools.partial(first, name, status) for name, status in listed])
-        ended = [(name, status) for name, status in listed if status is not None]
         try:
-            self._telemetry.owe_ended(ended)
-        except Exception:  # telemetry never fails the cleanup it watches
-            log.exception("telemetry of the Jobs of %s", item)
-        _each_at_once(
-            [functools.partial(delete_revoked, name) for name, _ in ended if name in revoked]
-        )
+            for name, status in listed:
+                deletes.submit(_Deletes.SECRET, functools.partial(first, name, status))
+            deletes.wait()
+            ended = [(name, status) for name, status in listed if status is not None]
+            try:
+                self._telemetry.owe_ended(ended)
+            except Exception:  # telemetry never fails the cleanup it watches
+                log.exception("telemetry of the Jobs of %s", item)
+            for name, _ in ended:
+                if name in revoked:
+                    deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
+            deletes.wait()
+        finally:
+            deletes.close()
         if failed:
             raise failed[0]
 

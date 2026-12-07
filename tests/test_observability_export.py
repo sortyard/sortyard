@@ -1037,6 +1037,49 @@ def test_a_cleanup_of_many_jobs_starts_bounded_threads_and_survives_none_to_star
     assert peak[0] <= before + kernel_telemetry._DELETERS + 1  # the labeller at most beside
 
 
+@pytest.mark.parametrize("stalled_call", ["job", "configmap"])
+def test_job_deletes_stalled_on_every_thread_hold_no_secret_revocation(stalled_call: str) -> None:
+    """Job (or ConfigMap) deletes that stall on more Jobs than a cleanup has threads hold no
+    Secret's delete: Secrets are deleted on threads of their own."""
+    from sortyard.services import kernel_telemetry
+
+    label = item_label("ws-a", "ITEM-9")
+    names = [f"sy-{label}-{n}" for n in range(1, kernel_telemetry._DELETERS * 2 + 1)]
+    release = threading.Event()
+    stalled: list[str] = []
+
+    class Stalling(FakeJobs):
+        def delete_job(self, name: str) -> None:
+            if stalled_call == "job":
+                stalled.append(name)
+                assert release.wait(10)
+            super().delete_job(name)
+            if stalled_call == "configmap":  # the port deletes the ConfigMap after the Job
+                stalled.append(name)
+                assert release.wait(10)
+
+    jobs = Stalling()
+    for name in names:
+        jobs.jobs[name] = JobStatus(RUNNING)
+        jobs.secrets.add(name)
+    cleanup = threading.Thread(
+        target=KernelTelemetry().jobs(jobs).delete_earlier,  # type: ignore[arg-type]
+        args=(label, 40),
+    )
+    cleanup.start()
+    try:
+        deadline = time.monotonic() + 5
+        while jobs.secrets and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not jobs.secrets  # every Secret revoked while the Job deletes stall
+        assert stalled  # and they do stall
+    finally:
+        release.set()
+        cleanup.join(10)
+    assert not cleanup.is_alive()
+    assert not jobs.jobs and not jobs.secrets
+
+
 def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:
     """A launch retry that puts a Job's Secret back after the cleanup revoked it (while the
     ended Jobs' outcomes are written, here) leaves no Secret behind: each Job's Secret is
