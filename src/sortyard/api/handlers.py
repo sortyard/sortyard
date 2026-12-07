@@ -1297,7 +1297,9 @@ def get_item_timeline(req: Request) -> Reply:
     return Reply(
         200,
         {
-            "items": _evidence(ledger.timeline(req.conn, req.workspace_id, item_id) or []),
+            "items": [
+                _served(e) for e in ledger.timeline(req.conn, req.workspace_id, item_id) or []
+            ],
             "definitions": pinned[0] if pinned is not None else None,
         },
     )
@@ -1460,33 +1462,40 @@ def _named(value: Any) -> Any:
     }
 
 
-def _is_proof(value: list[Any]) -> bool:
-    """Whether `value` is a build's proof as the worker writes it: entries naming a command."""
-    return bool(value) and all(isinstance(p, dict) and "command" in p for p in value)
-
-
 def _evidence(value: Any) -> Any:
-    """`value` (an item's detail, or a timeline entry) with a build's proof shown as what was
-    run (each command, masked) and a fix's answers as their codes (SY-DEC-043), at any depth:
-    what a command printed and what a fixer wrote can repeat a credential, and are kept on the
-    item's record, not served."""
+    """`value` (an item's detail, or a workflow event of its timeline) with worker evidence
+    (SY-DEC-043) cut to what may be served, at any depth: a build's `proof` as each entry's
+    `what` and `command` (masked), a fix's `answers` as their `codes`; anything else under those
+    keys is withheld. What a command printed and what a fixer wrote can repeat a credential, and
+    are kept on the item's record, not served. An amendment's inputs are not evidence: the
+    timeline serves amendment events as recorded (`_served`)."""
     if isinstance(value, list):
         return [_evidence(inner) for inner in value]
     if not isinstance(value, dict):
         return value
     shown: dict[str, Any] = {}
     for key, inner in value.items():
-        if key == "proof" and isinstance(inner, list) and _is_proof(inner):
+        if key == "proof":
             shown[key] = [
-                {k: _masked(p[k]) for k in ("what", "command") if k in p}
-                for p in inner
+                {k: _masked(p[k]) for k in ("what", "command") if isinstance(p.get(k), str)}
+                for p in (inner if isinstance(inner, list) else [])
                 if isinstance(p, dict)
             ]
-        elif key == "answers" and isinstance(inner, dict) and isinstance(inner.get("codes"), str):
-            shown[key] = {"codes": inner["codes"]} if isinstance(inner.get("codes"), str) else {}
+        elif key == "answers":
+            codes = inner.get("codes") if isinstance(inner, dict) else None
+            shown[key] = {"codes": codes} if isinstance(codes, str) else {}
         else:
             shown[key] = _evidence(inner)
     return shown
+
+
+def _served(entry: Any) -> Any:
+    """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
+    whole; any other with its worker evidence cut (`_evidence`)."""
+    transition = entry.get("transition") if isinstance(entry, dict) else None
+    if isinstance(transition, dict) and transition.get("name") == "amend":
+        return entry
+    return _evidence(entry)
 
 
 def _when(value: datetime | None) -> str | None:

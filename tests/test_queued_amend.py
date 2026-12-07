@@ -329,7 +329,11 @@ def test_an_amended_spec_holding_answers_or_proof_keys_is_shown_whole(api: Api) 
     """The timeline withholds only worker evidence (a proof of commands, answers as codes):
     an item's own inputs under the same names are shown as they were given."""
     admit(api, "amend-keys")
-    spec = {**SPEC, "answers": {"required": "a legitimate item input"}, "proof": ["a step"]}
+    spec = {
+        **SPEC,
+        "answers": {"codes": "a legitimate item input"},
+        "proof": [{"command": "make check", "output": "expected: ok"}],
+    }
     assert amend(api, "amend-keys", spec=spec).status == 200
     timeline = api.ws("GET", "/items/amend-keys/timeline", "viewer").body
     (event,) = [e for e in timeline["items"] if e["transition"]["name"] == "amend"]

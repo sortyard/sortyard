@@ -18108,7 +18108,7 @@
             "$ref": "#/components/responses/Unprocessable"
           },
           "503": {
-            "description": "The database does not hold input versions yet: an upgrade's migration has not run.",
+            "description": "Amending is not possible here now. Either the database does not hold input versions yet, because an upgrade's migration has not run (`reason_code` `migration`), or this deployment has amending in place turned off (`reason_code` `setting`: `SORTYARD_AMEND_IN_PLACE`, chart `items.amendInPlace`), as it is while the release it can be rolled back to does not read input versions.",
             "content": {
               "application/problem+json": {
                 "schema": {
