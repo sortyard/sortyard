@@ -1555,30 +1555,39 @@ def _evidence(value: Any) -> Any:
     return shown
 
 
+def redacted(detail: Any) -> Any:
+    """A stored detail as every item read serves it: getItem, getItemTimeline, listItemRuns and
+    getItemFindings (audit of 2026-12-07, S1: one function, so no read serves less redacted
+    text than another). Worker evidence is cut to what may be served (`_evidence`); what a
+    check printed or a worker wrote is withheld at any depth (`_shown`: PRINTED, findings by
+    blocking kind, a `finding` not in the CI adapter's form); check names not configured are
+    withheld (`_named`); and every credential-shaped string left is masked (`_masked`)."""
+    return _masked(_named(_shown(_evidence(detail))))
+
+
+def _details(value: Any) -> Any:
+    """`value` (a timeline Event) with every `detail` in it, at any depth, `redacted`: a
+    decision carries the stay it came from (a red one's failed checks' raw output, an
+    unrelated-failure decision's check and fixer logs among it), which may repeat any credential
+    a check printed. Credential-shaped text anywhere else in the Event is masked."""
+    if isinstance(value, dict):
+        return {
+            key: redacted(inner) if key == "detail" else _details(inner)
+            for key, inner in value.items()
+        }
+    if isinstance(value, list):
+        return [_details(inner) for inner in value]
+    return _masked(value)
+
+
 def _served(entry: Any) -> Any:
     """A timeline entry as served: an amendment's (its inputs, previous and new, as given)
-    whole; any other with its worker evidence cut (`_evidence`), and its decision's question
-    detail served as listItemRuns serves a stay's (`_questioned`)."""
+    with credential-shaped text masked; any other with its worker evidence cut and every
+    detail in it `redacted`."""
     transition = entry.get("transition") if isinstance(entry, dict) else None
     if isinstance(transition, dict) and transition.get("name") == "amend":
-        return entry
-    return _questioned(_evidence(entry))
-
-
-def _questioned(entry: Any) -> Any:
-    """`entry` (a timeline Event) with its decision's question detail as a stay's detail is
-    served: a decision carries the stay it came from, a red one's failed checks' raw output and
-    a fixer's reason among it (an unrelated-failure decision carries both, sy-red-on-base), which
-    may repeat any credential a check printed, so it is withheld as listItemRuns withholds it."""
-    facts = entry.get("facts") if isinstance(entry, dict) else None
-    decision = facts.get("decision") if isinstance(facts, dict) else None
-    question = decision.get("question") if isinstance(decision, dict) else None
-    if not isinstance(question, dict) or "detail" not in question:
-        return entry
-    assert isinstance(facts, dict) and isinstance(decision, dict)
-    shown = _masked(_named(_shown(question["detail"])))
-    question = {**question, "detail": shown}
-    return {**entry, "facts": {**facts, "decision": {**decision, "question": question}}}
+        return _masked(entry)
+    return _details(_evidence(entry))
 
 
 def _when(value: datetime | None) -> str | None:
@@ -1597,7 +1606,7 @@ def list_item_runs(req: Request) -> Reply:
             "entered_at": _when(row["entered_at"]),
             "left_at": _when(row["left_at"]),
             "deadline": _when(row["deadline"]),
-            "detail": _masked(_named(_shown(_evidence(row["detail"] or {})))),
+            "detail": redacted(row["detail"] or {}),
         }
         for row in rows
     ]
@@ -1769,7 +1778,9 @@ def get_item_findings(req: Request) -> Reply:
     item_id = load_item(req)
     with req.conn.cursor(row_factory=dict_row) as cursor:
         rows = cursor.execute(_FINDING_RUNS, (req.workspace_id, item_id)).fetchall()
-    rounds = finding_rounds(rows)
+    # Read through the one redaction every item read uses (audit S1): the rounds are built
+    # from what listItemRuns would serve of each stay, never from more.
+    rounds = finding_rounds([{**row, "detail": redacted(row["detail"])} for row in rows])
     known = [r["open"] for r in rounds if r["open"] is not None]
     return Reply(
         200,
@@ -1978,7 +1989,7 @@ def get_item(req: Request) -> Reply:
             # detail can hold a red check's output, the base's (red-on-base) and an
             # unrelated-failure decision's check and fixer logs, any of which may repeat a
             # credential a check printed. `question` is read from the stored detail, whole.
-            "detail": _masked(_named(_shown(_evidence(found["detail"] or {})))),
+            "detail": redacted(found["detail"] or {}),
             "workflow_id": workflow_id(req.workspace_id, item_id),
         },
     )

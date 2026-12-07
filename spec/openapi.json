@@ -16682,7 +16682,7 @@
         "tags": [
           "Work"
         ],
-        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with, served as listItemRuns serves a stay's: what a check printed (a red check's output, the base's, an unrelated-failure decision's check and fixer logs) and what a worker wrote are withheld, and credential-shaped text is masked; `question` is read from the stored detail. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way.",
+        "description": "A read of the kernel's projection (HARNESS-V3 section 3.2): the item's spec, lane, repository, base branch, needs and links as admitted, which is what filing it again elsewhere needs, and its state with the owner, limit, reason and the detail it entered the state with, served as listItemRuns serves a stay's: what a check printed (a red check's output, the base's, an unrelated-failure decision's check and fixer logs) and what a worker wrote are withheld, and credential-shaped text is masked; `question` is read from the stored detail. Nothing here is read from the engine: an item whose workflow has ended (merged, withdrawn) is read the same way. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -16959,7 +16959,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Every transition of the item's workflow as a ledger Event: the state left, the state entered, the owner, the limit and the typed reason. `facts.lifecycle.kind` is the harness.lifecycle.v1 kind of the transition, or null where that format has none.",
+        "description": "Every transition of the item's workflow as a ledger Event: the state left, the state entered, the owner, the limit and the typed reason. `facts.lifecycle.kind` is the harness.lifecycle.v1 kind of the transition, or null where that format has none. Each Event's `detail` (a decision's question detail among them) is redacted, and credential-shaped text elsewhere in it is masked. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17060,7 +17060,7 @@
         "tags": [
           "Work"
         ],
-        "description": "Every stay of the item in a state (sortyard.item_run), in sequence order: the state, its owner, limit and typed reason, the state left and the cause, when it was entered and left, the dispatch and attempt of the work, the action, the deadline, and `detail` as the lane runtime recorded it on the stay (`pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them). `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. A caller confined to a project reads only that project's items.",
+        "description": "Every stay of the item in a state (sortyard.item_run), in sequence order: the state, its owner, limit and typed reason, the state left and the cause, when it was entered and left, the dispatch and attempt of the work, the action, the deadline, and `detail` as the lane runtime recorded it on the stay (`pull_request`, `branch`, `checks`, `verdict` and `findings` where it recorded them). `getItemTimeline` gives the ledger Events of the same transitions; `getItem` gives only the current stay's detail. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
@@ -17264,7 +17264,7 @@
         "tags": [
           "Work"
         ],
-        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items.",
+        "description": "The convergence of the item's reviews (the owner's signal: open findings should fall round on round to zero). Every review round (the full review, and a verify round on tables before SY-DEC-043) with its verdict and the findings that block, and every fix round those findings went to with the fixer's answer to each (SY-DEC-043), each round with the findings open after it; `open` is the last round's count that is known, null before any review. Read from the item's stays (listItemRuns) and served by the same rules: a finding is its place and its blocking kind, an answer its code. Never a finding's key or text, nor a fixer's reason: what a reviewer or fixer wrote can repeat a credential a check printed. A caller confined to a project reads only that project's items. Every detail an item read serves (getItem, getItemTimeline, listItemRuns, getItemFindings) goes through one redaction: what a check printed and what a worker wrote are withheld at any depth, findings are served by blocking kind alone, check names not configured are withheld, and credential-shaped text is masked.",
         "responses": {
           "200": {
             "description": "OK",
