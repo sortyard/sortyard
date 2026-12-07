@@ -1435,8 +1435,11 @@ def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() ->
         for n in range(60)
     ]
     result = entry._verdict(verify_answer({}, new), "f" * 64, [], ("correctness",))
-    carried = [found for found in result["new"] if "kind" in found]
-    assert carried and {found["kind"] for found in carried} == {"correctness"}
+    # A security finding keeps its kind (no scope sets it aside: audit S3), but packs as an
+    # ordinary one here: after the blocking ones, and never counted in the overflow.
+    carried = [found for found in result["new"] if found.get("kind") == "correctness"]
+    kinds = [found.get("kind") for found in result["new"]]
+    assert "security" not in kinds or kinds.index("security") > kinds.index("correctness")
     more = carried[-1]
     assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
     assert "correctness findings did not fit" in more["text"]

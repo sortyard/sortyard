@@ -686,7 +686,9 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         # worker image that tags by its own list cannot make another kind a person's.
         pinned = (stay or {}).get("blocking") if isinstance(stay, Mapping) else None
         if isinstance(pinned, list):
-            allowed = set(map(str, pinned))
+            # A security or data-loss finding keeps its kind whatever the table lists: no scope
+            # sets it aside (audit of 2026-12-07, S3), and the scope split reads the kind.
+            allowed = set(map(str, pinned)) | scopes.NEVER_OUTSIDE
             findings = [
                 {k: v for k, v in f.items() if k != "kind" or v in allowed}
                 if isinstance(f, Mapping)
@@ -724,8 +726,23 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
 
 
 # A fix's answers as the worker writes them (SY-DEC-043): one code per finding handed in.
-_CODES = re.compile(r"(?:[fasdu-]|c\d{1,4})(?:,(?:[fasdu-]|c\d{1,4}))*")
+# `u` (unrelated-failure) answers a failing check on its own outcome, never a review finding.
+_CODE = re.compile(r"[fasd-]|c(\d{1,4})")
 _SETTLED = frozenset("fas")  # fixed, already-fixed, stale
+
+
+def _codes(codes: Any, handed: int) -> list[str]:
+    """One code per finding handed in: each as given when valid for that finding, else "-" (a
+    conflict names another finding handed in; `u` and anything else is no answer)."""
+    given = codes.split(",") if isinstance(codes, str) else []
+    given = (given + ["-"] * handed)[:handed]
+    valid = []
+    for n, code in enumerate(given):
+        matched = _CODE.fullmatch(code)
+        other = matched.group(1) if matched else None
+        ok = matched is not None and (other is None or (int(other) < handed and int(other) != n))
+        valid.append(code if ok else "-")
+    return valid
 
 
 def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: Any) -> str:
@@ -736,8 +753,7 @@ def _answered(outcome: str, detail: dict[str, Any], handed: list[Any], began: An
     finding pass). Otherwise a commit is fixed, and answers alone are replied."""
     answers = detail.get("answers")
     codes = answers.get("codes") if isinstance(answers, Mapping) else None
-    given = codes.split(",") if isinstance(codes, str) and _CODES.fullmatch(codes) else []
-    given = (given + ["-"] * len(handed))[: len(handed)]
+    given = _codes(codes, len(handed))
     unresolved = [
         n
         for n, found in enumerate(handed)

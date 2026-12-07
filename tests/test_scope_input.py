@@ -365,3 +365,26 @@ def test_a_security_or_data_loss_finding_is_never_outside_the_scope() -> None:
     )
     assert verify is not None
     assert verify["detail"]["new"] == [LEAK_ELSEWHERE] and "outside" not in verify["detail"]
+
+
+SCOPE: dict[str, Any] = {"repositories": [APP]}
+
+
+def test_a_grave_finding_outside_the_scope_is_kept_whatever_the_table_lists() -> None:
+    """Audit of 2026-12-07 (S3), on a table whose `blocking` lists security alone: the worker
+    packs a data-loss finding with its kind, so the scope split keeps it for the fix."""
+    from sortyard.services.worker import _finding
+
+    loss = {"key": "loss", "text": "drops rows", "kind": "data-loss", "repository": "x/infra"}
+    packed = _finding(loss, 200, ("security",))
+    assert packed["kind"] == "data-loss"
+    assert scopes.inside(SCOPE, APP, packed)
+
+
+def test_a_finding_whose_kind_is_not_text_is_placed_by_its_anchor() -> None:
+    """A malformed kind (a list, an object) is no grave kind and never raises: the finding is
+    judged by its anchor like any other."""
+    for kind in (["security"], {"security": 1}, 7):
+        finding = {**ELSEWHERE, "kind": kind}
+        assert scopes.inside(SCOPE, APP, finding) is False
+        assert scopes.inside(SCOPE, APP, {"key": "k", "text": "t", "kind": kind}) is True

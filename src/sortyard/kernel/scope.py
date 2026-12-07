@@ -66,7 +66,8 @@ def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
     scope sets it aside, in the worker's packing or in the lane's split."""
     if not isinstance(finding, Mapping):
         return True
-    if finding.get("kind") in NEVER_OUTSIDE:
+    kind = finding.get("kind")
+    if isinstance(kind, str) and kind in NEVER_OUTSIDE:
         return True
     named = finding.get("repository")
     named = named.strip() if isinstance(named, str) else ""

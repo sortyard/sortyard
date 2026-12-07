@@ -2108,6 +2108,13 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
         "outcome": "unresolved",
         "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
     }
+    # Each code is judged for its finding: `u` answers a failing check, never a review finding,
+    # and a conflict names another finding handed in. Any other is no answer.
+    for codes, unresolved in (("u,f", [0]), ("c7,f", [0]), ("c0,f", [0]), ("c1,f", [])):
+        judged = outcome_of("fixing", result("replied", answers={"codes": codes}), 0.0, fixing)
+        assert judged is not None
+        assert judged["detail"].get("unresolved", []) == unresolved, codes
+        assert judged["outcome"] == ("unresolved" if unresolved else "replied"), codes
     answers = {"codes": "s,s", "reasons": {"0": "already so", "1": "so too"}}
     got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
     assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
@@ -2116,15 +2123,18 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
 
 def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> None:
     """An older worker image tags findings by its own list; the stay's table (level 9
-    `blocking`) decides which kinds block, so a kind it does not list is no person's."""
+    `blocking`) decides which other kinds block, so a kind it does not list is no person's. A
+    security or data-loss finding keeps its kind whatever the table lists: no scope sets it
+    aside (audit of 2026-12-07, S3)."""
     found = [
         {"key": "a", "text": "t", "kind": "data-loss"},
         {"key": "b", "text": "t", "kind": "security"},
+        {"key": "c", "text": "t", "kind": "performance"},
     ]
     stay = {"recorded": None, "blocking": ["security"]}
     got = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, stay)
     assert got is not None
-    assert got["detail"]["findings"] == [{"key": "a", "text": "t"}, found[1]]
+    assert got["detail"]["findings"] == [found[0], found[1], {"key": "c", "text": "t"}]
     # A stay that does not say (before level 9) keeps the worker's tags.
     old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
     assert old is not None and old["detail"]["findings"] == found
