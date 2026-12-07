@@ -66,6 +66,8 @@ ci = "registry.test/walwarden/ci@{DIGEST}"
 [[repositories]]
 name = "{REPO}"
 checks = ["{CHECK}"]
+# The proof the worker runs (T1): the agent's committed file is in the checkout it runs in.
+proof = {{ tests = "git ls-files | grep -q . && echo tests ok", system = "echo up", seconds = 60 }}
 
 [[repositories]]
 name = "{OTHER_REPO}"

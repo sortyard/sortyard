@@ -108,7 +108,13 @@ def test_one_item_goes_admitted_to_merged_with_no_hand_action(tmp_path: pathlib.
                 for r in w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
                 if r["state"] == "checking"
             ]
-            assert [p["what"] for p in built[0]["detail"]["proof"]] == ["tests", "system"]
+            # The worker ran the lane's proof commands (T1) on the head it pushed: served as
+            # what ran, its exit status and that head; never what it printed.
+            proof = built[0]["detail"]["proof"]
+            assert [p["what"] for p in proof] == ["tests", "system"]
+            assert [p["exit"] for p in proof] == [0, 0]
+            assert {p["head"] for p in proof} == {built[0]["detail"]["head"]}
+            assert all("output" not in p for p in proof)
             assert len(job_creates(w)) == 2
             # The runtime opened the pull request, once, with the item's title and a body
             # naming the item, and it was merged once at the commit the review read.
