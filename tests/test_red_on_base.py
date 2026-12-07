@@ -14,6 +14,7 @@ import json
 import pathlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -26,12 +27,13 @@ from sortyard.kernel.states import load, shipped_text
 from sortyard.lane.github import BASE_GREEN, CiAdapter, base_green
 from sortyard.lane.worker import FIX, UNRELATED_RULE, Work, WorkerConfig, brief, outcome_of
 from sortyard.services import worker as entry
-from tests.test_item_workflow import Fakes, kernel, stopped_or_merged
+from tests.test_item_workflow import Fakes, kernel, stopped_or_merged, until
 from tests.test_lane_github import LANE, REPO, TENANT, World
 from tests.test_red_carries_failure import LOG, TEST, Looks, OnGitHub, world
 from tests.worker_harness import agent_command, make_remote, remote_head, run_worker
 
 TABLE = load(shipped_text())
+WAIT = "waiting-on-base"
 H = "a" * 40
 CALL = {"tenant": TENANT, "item": "ITEM-1", "state": "fixing-checks", "dispatch": 5, "attempt": 0}
 OTHER = (
@@ -56,19 +58,32 @@ class Waits(OnGitHub):
         return super().owner(call)
 
 
-def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The lane runtime as the kernel service builds it, on the strict GitHub fake."""
+def lane_runtime(w: World, monkeypatch: pytest.MonkeyPatch, fakes: Waits | None = None) -> Any:
+    """The lane runtime as the kernel service builds it, on the strict GitHub fake. Its
+    observer reads the open stays from `fakes` as the projection would: the item's current
+    stay, shaped as its owner's last call (tenant, item, state, owner, dispatch, detail)."""
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from sortyard.lane import runtime
+
+    def open_stays() -> list[dict[str, Any]]:
+        if fakes is None or not fakes.events:
+            return []
+        state = TABLE.states[fakes.events[-1]["state"]]
+        calls = fakes.calls_for(state.name)
+        if state.owner is None or not calls:
+            return []
+        return [{**calls[-1], "owner": state.owner}]
 
     declared = SimpleNamespace(workflow_files=False, checks=None)
     lane: Any = SimpleNamespace(repositories={REPO: declared})
     spec = SimpleNamespace(
         lane="l", repository=REPO, base="main", needs=(), spec={}, item="ITEM-1", title="t"
     )
-    items = SimpleNamespace(spec=lambda t, i: spec, record_probe=None, reviewed_head=None)
+    items = SimpleNamespace(
+        spec=lambda t, i: spec, record_probe=None, reviewed_head=None, open_stays=open_stays
+    )
     monkeypatch.setattr(runtime, "Items", lambda connect: items)
     return runtime.build(
         connect=MagicMock(),
@@ -98,27 +113,38 @@ def test_red_on_base_waits_with_no_fix_round_and_resumes_when_the_base_is_green(
     with world() as w:
         base, head = red_on_base(w)
         ci = CiAdapter(w.port, w.target_of, lambda: False, count=Looks().count)
-        built = lane_runtime(w, monkeypatch)
-        fakes = Waits(ci=ci, need=built)
+        fakes = Waits(ci=ci)
+        built = fakes.need = lane_runtime(w, monkeypatch, fakes)
 
         async def scenario() -> Any:
             async with kernel(fakes, TABLE) as k:
                 identifier = await k.start(table=TABLE)
-                await k.idle_in(identifier, "waiting")
-                # The base goes green: a new commit on main whose check passed.
+                await k.idle_in(identifier, WAIT)
+                observer = built.observer(k.engine)  # the kernel service's own poller
+                # The base stays red for two days: no limit ends the wait, no decision is asked,
+                # and the observer's passes send nothing.
+                assert await observer.run_pass() == 0
+                for dispatched in (2, 3, 4):
+                    await k.clock.advance(timedelta(hours=24, minutes=1))
+                    await until(
+                        lambda: asyncio.sleep(0, len(fakes.calls_for(WAIT))),
+                        lambda n, d=dispatched: n == d,  # type: ignore[misc]
+                        "the base-green wait dispatched again",
+                    )
+                    await k.idle_in(identifier, WAIT)
+                    assert fakes.calls_for(WAIT)[-1]["detail"]["need"] == BASE_GREEN
+                    assert await observer.run_pass() == 0
+                assert len(fakes.calls_for(WAIT)) == 4  # dispatched again at each limit
+                assert not fakes.questions and "escalated" not in fakes.states()
+                # The base goes green: a new commit on main whose check passed. The observer's
+                # next pass sees it through the runtime's look and delivers the outcome.
                 green = w.fake.push(w.repo, "main")
                 w.fake.check(w.repo, green, "test", "success")
-                # The observer's poll of the wait: the runtime's look, its reply delivered.
-                wait = {**fakes.calls_for("waiting")[-1], "owner": NEED_OWNER}
-                reply = built.looks[NEED_OWNER](dict(wait))
-                assert reply is not None and reply["outcome"] == "operational"
-                assert reply["detail"] == {BASE_GREEN: {"head": head, "base_head": base}}
-                await send_outcome(
-                    k.engine, identifier, state="waiting", outcome="operational",
-                    detail=reply["detail"],
-                )  # fmt: skip
+                assert await observer.run_pass() == 1
                 # Checked again: the red head is brought up to date from the green base.
                 await k.idle_in(identifier, "checking")
+                waited = fakes.calls_for("checking")[-1]["detail"].get(BASE_GREEN)
+                assert waited == {"head": head, "base_head": base}
                 updated = w.repo.pull_of("sortyard/ITEM-1")
                 assert updated.head != head and updated.updates == 1
                 w.fake.check(w.repo, updated.head, "test", "success")
@@ -131,16 +157,17 @@ def test_red_on_base_waits_with_no_fix_round_and_resumes_when_the_base_is_green(
                 return await k.result(identifier)
 
         assert asyncio.run(scenario())["state"] == "merged"
-        states = fakes.states()
-        assert states[3:] == ["checking", "waiting", "checking", "reviewing", "merging", "merged"]
+        states = [
+            state for i, state in enumerate(fakes.states()) if fakes.states()[i - 1 : i] != [state]
+        ]
+        assert states[3:] == ["checking", WAIT, "checking", "reviewing", "merging", "merged"]
         # No fix round was dispatched, and no decision was asked.
         assert not fakes.calls_for("fixing-checks") and not fakes.calls_for("fixing")
         assert not fakes.questions
-        (wait,) = fakes.calls_for("waiting")
-        detail = wait["detail"]
+        detail = fakes.calls_for(WAIT)[0]["detail"]
         assert detail["need"] == BASE_GREEN and detail["base_head"] == base
         assert detail["base_failed"] == ["test"] and detail["head"] == head
-        moved = [e for e in fakes.events if e["state"] == "waiting"]
+        moved = [e for e in fakes.events if e["state"] == WAIT]
         assert moved[0]["outcome"] == RED_ON_BASE
         # No check was re-run (rerun = 0).
         assert not w.fake.seen("checks/rerequest-run")
@@ -166,7 +193,7 @@ def test_the_same_test_red_on_base_is_red_on_base_only_on_a_stay_that_takes_it()
         stay = {"outcomes": sorted(TABLE.states["checking-after-fix"].next)}
         on_base = ci({**call, "cause": "outcome", "detail": stay})
         assert on_base is not None and on_base["outcome"] == RED_ON_BASE
-        assert TABLE.states["checking-after-fix"].next[RED_ON_BASE] == "waiting-after-fix"
+        assert TABLE.states["checking-after-fix"].next[RED_ON_BASE] == WAIT + "-after-fix"
         assert TEST in json.dumps(on_base["detail"]["base_output"])
         older = ci({**call, "cause": "outcome", "detail": {"outcomes": ["green", "red"]}})
         assert older is not None and older["outcome"] == "red"

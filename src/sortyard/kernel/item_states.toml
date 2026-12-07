@@ -29,8 +29,9 @@
 #                       default says. A head no check run started for by the limit is too.
 #                       Red on the base too (sy-red-on-base, plan C3): a red head whose failed
 #                       checks are red on the base branch's head as well is red-on-base, not red:
-#                       no fix is sent, and the item waits (waiting, or waiting-after-fix) on the
-#                       need base-green, which polls the base head's checks; green there, it goes
+#                       no fix is sent, and the item waits (waiting-on-base, or its -after-fix
+#                       twin) on the need base-green, which polls the base head's checks, with no
+#                       end (its limit dispatches the need owner again); green there, it goes
 #                       back to the checks, where a red head behind its base is first brought up
 #                       to date, and is checked again. No check is re-run (SY-DEC-040: rerun 0).
 #   fixing, fixing-checks
@@ -296,7 +297,7 @@ limit = "10m"
 running = "3h"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision", red-on-base = "waiting" }
+next = { green = "reviewing", red = "fixing-checks", dependency-unavailable = "waiting", output-unavailable = "decision", red-on-base = "waiting-on-base" }
 
 [states.checking-after-fix]
 owner = "ci-adapter"
@@ -305,7 +306,7 @@ limit = "10m"
 running = "3h"
 default = { retry = 1, then = "decision", action = "rerun-checks" }
 reason = "checks-running"
-next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision", red-on-base = "waiting-after-fix" }
+next = { green = "merging", red = "fixing", dependency-unavailable = "waiting-after-fix", output-unavailable = "decision", red-on-base = "waiting-on-base-after-fix" }
 
 [states.reviewing]
 owner = "reviewer"
@@ -351,6 +352,24 @@ limit = { by = "need", otherwise = "24h" }
 default = { to = "decision" }
 reason = "waiting-on-need"
 next = { closed = "checking-after-fix", operational = "checking-after-fix" }
+
+# The waits on base-green (sy-red-on-base): a base red for days is not this change's fault, so
+# the limit does not take the item to a decision (and, repeated, to escalated, where nothing
+# polls the base): the need owner is dispatched again with a fresh limit, and the observer goes
+# on polling the base's checks, so a base that goes green at any time resumes the item.
+[states.waiting-on-base]
+owner = "need"
+limit = { by = "need", otherwise = "24h" }
+default = { redispatch = true }
+reason = "waiting-on-need"
+next = { operational = "checking" }
+
+[states.waiting-on-base-after-fix]
+owner = "need"
+limit = { by = "need", otherwise = "24h" }
+default = { redispatch = true }
+reason = "waiting-on-need"
+next = { operational = "checking-after-fix" }
 
 [states.decision]
 decision = true
