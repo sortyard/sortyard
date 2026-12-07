@@ -16549,6 +16549,14 @@
                     "x-sortyard-api-defined": true,
                     "description": "The item's spec. It states an `outcome` and lists `acceptance`: at least one test, each {test, name}. Anything else in it is handed to the worker as written.",
                     "type": "object"
+                  },
+                  "scope": {
+                    "x-sortyard-api-defined": true,
+                    "description": "What the item may change (plan item X1; DECISIONS.md SY-DEC-040, P10: `repositories`, each one of the lane's, and optionally `paths`); null or absent: its own repository.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 }
               }
@@ -18245,6 +18253,14 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "scope": {
+                    "x-sortyard-api-defined": true,
+                    "description": "What the item may change (plan item X1; DECISIONS.md SY-DEC-040, P10: `repositories`, each one of the lane's, and optionally `paths`); null or absent: its own repository.",
+                    "type": [
+                      "object",
+                      "null"
+                    ]
                   }
                 }
               }

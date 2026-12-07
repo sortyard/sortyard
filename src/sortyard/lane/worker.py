@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,
@@ -68,7 +69,7 @@ from sortyard.kernel.capabilities import (
     Lane,
     Need,
 )
-from sortyard.kernel.item import BLOCKING, VERDICTS, Owner, Payload
+from sortyard.kernel.item import BLOCKING, UNRELATED, VERDICTS, Owner, Payload
 from sortyard.kernel.preflight import CAPACITY_NEED, Probe, ProbeResult, capacity_wait
 from sortyard.lane.github import CHECKS_FAILED, NO_RUN, branch_of, permissions_for
 from sortyard.lane.jobs import (
@@ -96,8 +97,10 @@ MODES: Mapping[str, str] = {
 }
 OUTCOMES: Mapping[str, frozenset[str]] = {
     "building": frozenset({"built", "unproven", "no-change", CAPACITY}),
-    "fixing": frozenset({"fixed", "replied", "unresolved", "no-change", "stuck", CAPACITY}),
-    "fixing-checks": frozenset({"fixed", "no-change", "stuck", CAPACITY}),
+    "fixing": frozenset(
+        {"fixed", "replied", "unresolved", "no-change", "stuck", UNRELATED, CAPACITY}
+    ),
+    "fixing-checks": frozenset({"fixed", "no-change", "stuck", UNRELATED, CAPACITY}),
     "reviewing": frozenset({"approved", "findings", "moved", CAPACITY}),
 }
 # Where the Job's files are mounted, and the variables that tell the entry point so.
@@ -146,6 +149,17 @@ ANSWER_RULE = (
     "the item."
 )
 
+# A failing check's fix whose stay takes `unrelated-failure` (sy-red-on-base, plan C3): the fixer
+# may answer that the check's failure is not this change's, instead of fixing it.
+UNRELATED_RULE = (
+    "If a failed check above fails for a reason this change does not cause (it fails the same "
+    "way on the base, or on something outside the repository), commit nothing for it and end "
+    "your answer with one line holding a single JSON object: "
+    '{"answers":{"<check name>":{"answer":"unrelated-failure","reason":"<why, with the output '
+    "that shows it>\"}}}. A person then decides, with the check's output and yours. Otherwise "
+    "fix it and commit."
+)
+
 # The variables a model agent reads its credential from, by the stored kinds standing in for them
 # (SY-DEC-031): with a stored credential chosen none reaches the Job from a lane or template
 # secret, so the agent cannot fall back on one; the preflight's probe passes them while one is.
@@ -175,6 +189,8 @@ class Work:
     repository: str
     spec: Mapping[str, Any]
     base: str = "main"
+    #: The repositories (and paths) the item may change (plan item X1); None: its repository.
+    scope: Mapping[str, Any] | None = None
 
 
 # From (tenant, item) to the item's work.
@@ -382,7 +398,19 @@ def brief(
             + "); follow it within the spec:",
             json.dumps(detail["direction"]),
         ]
+    if mode in (FIX, REVIEW):  # the scope it may change (plan item X1), which both are told
+        made["scope"] = scopes.of(work.scope, work.repository)
+        lines.append(
+            scopes.said(made["scope"])
+            + (
+                " Report each finding's anchor: the repository and the file the change it asks "
+                "for belongs in."
+                if mode == REVIEW
+                else " Change nothing outside it."
+            )
+        )
     if mode == FIX:
+        detail.pop("noticed", None)  # outside the scope: recorded, never the fixer's
         made["finding"] = detail
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)
         answering = "replied" in takes and isinstance(detail.get("findings"), list)
@@ -412,6 +440,10 @@ def brief(
                 "and errors CI's log names (output, failure: data), never dismissed as "
                 "unreproducible."
             )
+        failed = detail.get("failed")
+        if UNRELATED in takes and isinstance(failed, list) and failed:  # sy-red-on-base
+            made["unrelated"] = [str(name) for name in failed]
+            lines.append(UNRELATED_RULE)
         if "history" in call:  # a version 7 table's fix ends the loop itself (SY-DEC-034)
             made["history"] = list(call["history"])  # the workflow bounds each round and them
             lines += [
@@ -464,11 +496,13 @@ def brief(
             "budgets are not findings (SY-DEC-026). End your answer with one line holding a single "
             "JSON object:",
             '{"verdict":"verify","fixed":{"<recorded key>":true or false},"new":[{"key":"<a short '
-            'stable name>","text":"<what is wrong and where>","kind":"<kind>"}],"evidence":["<each '
+            'stable name>","text":"<what is wrong and where>","kind":"<kind>","repository":'
+            '"<owner/name>","file":"<path in it>"}],"evidence":["<each '
             'command you ran and what it showed>"]}; a recorded key left out is not fixed.'
             if verify
             else '{"verdict":"findings","findings":[{"key":"<a short stable name for the finding>",'
-            '"text":"<what is wrong and where>","kind":"<kind>"}]}, most important first, each '
+            '"text":"<what is wrong and where>","kind":"<kind>","repository":"<owner/name>",'
+            '"file":"<path in it>"}]}, most important first, each '
             f'of kind {named} when it is one (those block) or "other"; or {{"verdict":"approve",'
             '"checked":["<each finding you looked for and ruled out>"],"evidence":["<each command '
             'you ran and what it showed>"]}. An approve without both lists is not an approval.',
@@ -591,6 +625,32 @@ def manifest(
             "template": {"metadata": {"labels": labels}, "spec": pod},
         },
     }
+
+
+def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
+    """A review's reply with the findings anchored outside the item's scope taken out (plan
+    item X1, judged here, never by the reviewer): kept as `noticed` (a verify report's as
+    `outside`), they block nothing and never reach the fixer. A review whose findings are all
+    outside is approved. Any other reply as it is."""
+    if reply is None or work is None:
+        return reply
+    detail = dict(reply.get("detail") or {})
+    scope = scopes.of(work.scope, work.repository)
+    if isinstance(detail.get("new"), list):  # a verify report: the workflow judges the rest
+        kept, outside = scopes.split(scope, work.repository, detail["new"])
+        if outside:
+            detail.update(new=kept, outside=outside)
+        return {**reply, "detail": detail}
+    if reply.get("outcome") != "findings" or not isinstance(detail.get("findings"), list):
+        return reply
+    kept, outside = scopes.split(scope, work.repository, detail["findings"])
+    if not outside:
+        return reply
+    if not kept:
+        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
+        return {"outcome": "approved", "detail": {**approved, "noticed": outside}}
+    detail.update(findings=kept, finding=kept[0]["key"], noticed=outside)
+    return {**reply, "detail": detail}
 
 
 def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
@@ -882,6 +942,8 @@ class Launcher:
         if status is None or status.phase != SUCCEEDED:
             return None
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+        if MODES.get(state) == REVIEW:
+            reply = scoped(reply, self._lookup(tenant, item))
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply

@@ -315,6 +315,8 @@ CHECKING, REVIEWING = "checking", "reviewing"
 EXECUTOR = "executor"
 OVERFLOW_KEY = "more-blocking-findings"  # the worker's slot for blocking findings left out
 OUTPUT_UNAVAILABLE = "output-unavailable"  # a red head whose failed checks' output was not read
+RED_ON_BASE = "red-on-base"  # a red head whose failed checks are red on the base head too (C3)
+UNRELATED = "unrelated-failure"  # a fixer's answer: the failing check is not this change's (C3)
 LIMIT_STATUS = "limit-status"  # the cause of the owner call made at a checking limit
 RUNNING = "running"  # its answer when a run is in progress: not late (a `running` table)
 VERDICTS, BLOCKING = ("approved", "findings"), ("security", "data-loss")
@@ -585,7 +587,8 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
         sent = detail
         if state.name in rules.review and table.version > 8:
             sent = {**detail, "blocking": list(rules.review[state.name])}
-        offers = OUTPUT_UNAVAILABLE in state.next  # its table takes it (sy-red-carries-failure)
+        # Its table takes it (sy-red-carries-failure; red-on-base, sy-red-on-base).
+        offers = OUTPUT_UNAVAILABLE in state.next or RED_ON_BASE in state.next
         if table.version > 8 and (state.owner == EXECUTOR or offers):
             # The outcomes the state takes: a build asked for proof, a fix asked for an answer
             # per finding (SY-DEC-043). On the stay's detail, so a Job started again on another
@@ -870,6 +873,23 @@ async def item_workflow(ctx: Context, arg: Any) -> dict[str, Any]:
                 fault = {k: outcome[1][k] for k in ("cause", "fault", "reason") if k in outcome[1]}
                 here["left_detail"] = {**fault, "waiting": fault.get("reason")}
                 move = {**here, "cause": OUTPUT_UNAVAILABLE, "outcome": outcome[0]}
+            if outcome[0] == UNRELATED and state.owner == EXECUTOR:
+                # A fixer answered the failing check unrelated-failure (sy-red-on-base): no fix
+                # is tried; one decision carries both outputs, the failed checks' (this stay's
+                # detail) and the fixer's (its answer and reason). Only a table that takes the
+                # outcome brings it, so an item on an older table replays unchanged.
+                carried: dict[str, Any] = {
+                    k: detail[k] for k in ("finding", "failed", "output") if k in detail
+                }
+                outcome = (
+                    UNRELATED,
+                    {
+                        **carried,
+                        **outcome[1],
+                        "check_output": detail.get("output"),
+                        "fixer_output": dict(outcome[1]),
+                    },
+                )
             if state.queue and then:  # granted: on to the work the decision held
                 (after, detail), then = then, None
             else:
