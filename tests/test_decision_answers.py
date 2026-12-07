@@ -1,0 +1,580 @@
+"""Acceptance (sy-decision-answers; plan item D3, P5 of SY-DEC-040's I117 amendment): the answers
+a person can give a decision are the set continue, choose, direct, waive, defer,
+accept-out-of-scope, change-spec, re-scope, relink, restart, withdraw and wait.
+
+- Each question offers only the answers that fit its cause (the shipped table's `answers` on its
+  decision state), and requestItemChange refuses any other with 422.
+- Who may give which is the decision policy's, by role: an operator's waiver of a security or
+  data-loss finding is refused (403) naming the role it takes, admin.
+- defer of an unresolved finding (a one-pass fix round) closes it, admits a linked follow-up item
+  carrying it, and the item goes on to its checks and merges.
+- change-spec on an item with a branch writes a new input version and sends the item to fixing
+  on that branch; restart is the only answer that discards the branch.
+
+The item workflow, the engine (its test server), the ledger, the database and the API service are
+real; only the owners are scripted, with replies in the shapes the worker gives them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+import psycopg
+import pytest
+
+from sortyard.api import handlers
+from sortyard.engine import Registry
+from sortyard.engine.testing import time_skipping_engine
+from sortyard.kernel import policy as policies
+from sortyard.kernel.item import register, start_item, workflow_id
+from sortyard.kernel.ledger import Ledger
+from sortyard.kernel.states import ASKED, FIX, ORIGIN, load, shipped, shipped_text
+from tests.api_harness import WS, Api, FakeSignals, FakeStarts, running_api
+from tests.kernel_db import SPEC, enter
+from tests.kernel_harness import Owners, until
+from tests.pg import requires_postgres
+from tests.worker_harness import LANE
+
+A, B, C = ("a" * 40, "b" * 40, "c" * 40)
+PERSON_ANSWERS = (
+    "continue", "choose", "direct", "waive", "defer", "accept-out-of-scope", "change-spec",
+    "re-scope", "relink", "restart", "withdraw", "wait",
+)  # fmt: skip
+CAUSES = ("unproven", "unresolved", "no-change", "stuck", "no-progress", "limit", "unanswered")
+NEW_SPEC = {
+    "outcome": "the changed outcome",
+    "acceptance": [{"name": "the changed test", "test": "tests/test_changed.py"}],
+}
+
+
+# --- the table and the policy -------------------------------------------------------------------
+
+
+def test_each_cause_lists_the_answers_that_fit_it_and_every_answer_is_the_tables() -> None:
+    decision = shipped().states["decision"]
+    assert set(CAUSES) | {"request"} == set(decision.answers)
+    listed = {answer for answers in decision.answers.values() for answer in answers}
+    assert set(PERSON_ANSWERS) <= listed <= set(decision.next)
+    # Closing a finding fits only a question with findings left open.
+    for closing in ("waive", "defer", "accept-out-of-scope"):
+        assert [c for c in CAUSES if closing in decision.answers[c]] == ["unresolved"]
+    assert decision.answers["unanswered"] == ("withdraw", "wait")
+    # A question of no progress is not answered by doing the same work again.
+    assert "continue" not in decision.answers["no-progress"]
+    assert policies.offered(decision.answers, "unrunnable") == decision.answers["limit"]
+
+
+def test_restart_is_the_only_answer_that_discards_the_branch() -> None:
+    """Every answer but restart goes on from the item's branch: a fix on it, its checks, back to
+    the question's state, a wait, or the end; restart alone goes to a build from the base."""
+    table = shipped()
+    decision = table.states["decision"]
+    before_branch = {"admitted", "preflight", "building"}
+    starts_over = [a for a in PERSON_ANSWERS if decision.next[a] in before_branch]
+    assert starts_over == ["restart"]
+    # A person's words for the work go to the fix after the review, the build before it.
+    for words in ("choose", "direct", "change-spec", "re-scope"):
+        assert decision.next[words] == FIX
+    assert decision.next["continue"] == decision.next["relink"] == ASKED
+    for closing in ("waive", "defer", "accept-out-of-scope"):
+        assert decision.next[closing] == "checking-after-fix"
+
+
+def test_the_loader_takes_answers_only_from_a_decision_state_and_only_its_own() -> None:
+    text = shipped_text()
+    bad = text.replace('unanswered = ["withdraw", "wait"]', 'unanswered = ["withdraw", "merge"]')
+    with pytest.raises(ValueError, match="merge"):
+        load(bad)
+    moved = text.replace(
+        'next = { merged = "merged", conflict = "fixing", moved = "checking-after-fix" }',
+        'next = { merged = "merged", conflict = "fixing", moved = "@asked" }',
+    )
+    with pytest.raises(ValueError, match="only a decision state"):
+        load(moved)
+    assert ORIGIN != ASKED
+
+
+def question(kind: str | None, answer: str = "waive") -> dict[str, Any]:
+    request = {"answer": answer, **({"kind": kind} if kind else {})}
+    return {"state": "escalated", "cause": "request", "request": request}
+
+
+def test_the_shipped_policy_keeps_the_waiver_of_a_grave_finding_for_an_admin() -> None:
+    shipped_policy = policies.shipped()
+    for grave in ("security", "data-loss"):
+        assert not policies.grants(shipped_policy, question(grave), "waive", "operator")
+        assert policies.grants(shipped_policy, question(grave), "waive", "admin")
+    assert policies.grants(shipped_policy, question("other"), "waive", "operator")
+    for answer in PERSON_ANSWERS:
+        if answer != "waive":
+            assert policies.grants(shipped_policy, question(None, answer), answer, "operator")
+        assert policies.grants(shipped_policy, question("security", answer), answer, "admin")
+        for role in ("viewer", "conductor", "build-worker"):
+            assert not policies.grants(shipped_policy, question(None, answer), answer, role)
+
+
+# --- the API and a running item -----------------------------------------------------------------
+
+
+def found(key: str, kind: str | None = None) -> dict[str, str]:
+    return {"key": key, "text": f"{key}: what the reviewer saw"} | ({"kind": kind} if kind else {})
+
+
+def review(head: str, *findings: dict[str, Any]) -> dict[str, Any]:
+    detail = {"head": head, "finding": findings[0]["key"], "findings": list(findings), "dropped": 0}
+    return {"outcome": "findings", "detail": detail}
+
+
+def unresolved(head: str, *places: int) -> dict[str, Any]:
+    """A one-pass fix that left findings without a settling answer (sortyard.services.worker)."""
+    codes = ",".join("d" if n in places else "f" for n in range(max(places) + 1))
+    answers = {"codes": codes, "reasons": {str(n): "not so" for n in places}}
+    return {"outcome": "unresolved", "detail": {"head": head, "answers": answers,
+                                                "unresolved": list(places)}}  # fmt: skip
+
+
+ESCALATES = {
+    "checking": [{"outcome": "green", "detail": {"head": A}}],
+    "reviewing": [review(A, found("leak", "security"), found("naming"))],
+    "fixing": [unresolved(B, 0, 1)],
+}
+
+
+class Running:
+    """An API service whose admissions start real item workflows on the test engine, decided by
+    the item's pinned policy as the lane runtime decides (sortyard.lane.runtime)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, engine: Any) -> None:
+        self.loop, self.engine = loop, engine
+        self.conninfo = ""
+        self.started: list[str] = []
+
+    def connect(self) -> psycopg.Connection[Any]:
+        return psycopg.connect(self.conninfo)
+
+    def start(self, tenant: str, item: str, risk_tier: str, table: Any) -> None:
+        self.started.append(item)
+        run = start_item(self.engine, item, tenant=tenant, risk_tier=risk_tier, table=table)
+        asyncio.run_coroutine_threadsafe(run, self.loop).result(30)
+
+    def signal(self, workflow: str, name: str, payload: Any) -> None:
+        sent = self.engine.signal(workflow, name, payload)
+        asyncio.run_coroutine_threadsafe(sent, self.loop).result(30)
+
+    def decide(self, question: Mapping[str, Any]) -> Any:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT decision_policy FROM sortyard.item_spec"
+                " WHERE workspace_id = %s AND item_id = %s",
+                (question["tenant"], question["item"]),
+            ).fetchone()
+        chosen = policies.from_record(row[0]) if row and row[0] else policies.shipped()
+        reply = chosen.decide(question)
+        if reply is None:
+            return None
+        extra = policies.detail(question, reply["answer"])
+        return reply if extra is None else {**reply, "detail": extra}
+
+
+def admit_body(item: str) -> dict[str, Any]:
+    return {
+        "id": item,
+        "project_id": "proj-a",
+        "title": item,
+        "lane": LANE.name,
+        "repository": "walwarden/app",
+        "spec": SPEC,
+    }
+
+
+def runs_of(api: Api, item: str) -> list[tuple[str, Any]]:
+    with psycopg.connect(api.conninfo) as conn:
+        rows = conn.execute(
+            "SELECT state, detail FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s"
+            " ORDER BY sequence",
+            (WS, item),
+        ).fetchall()
+    return [(row[0], row[1]) for row in rows]
+
+
+def path_of(api: Api, item: str) -> list[str]:
+    return [state for state, _ in runs_of(api, item)]
+
+
+def answered(
+    item: str, script: dict[str, list[Any]], ask: Callable[[Api], Any], until_state: str
+) -> dict[str, Any]:
+    """Admit `item` through the API, run it on the owners' `script` until it is escalated, send
+    what `ask` sends, and run it until it is in `until_state`. What was answered, and the path."""
+    owners = Owners(script={f"{item}/{state}": list(r) for state, r in script.items()})
+
+    async def scenario() -> dict[str, Any]:
+        async with time_skipping_engine() as skipping:
+            running = Running(asyncio.get_running_loop(), skipping.engine)
+            kernel = handlers.Kernel({LANE.name: LANE}, running.start, connect=running.connect)
+            serving = running_api(signal_item=running.signal, kernel=kernel)
+            api = await asyncio.to_thread(next, serving)
+            running.conninfo = api.conninfo
+            registry = Registry()
+            by_owner = {s.owner: owners.owner for s in shipped().states.values() if s.owner}
+            record = Ledger(functools.partial(psycopg.connect, api.conninfo)).record
+            register(registry, owners=by_owner, decide=running.decide, record=record)
+            worker = asyncio.create_task(skipping.engine.run_worker(registry))
+            try:
+                admitted = await asyncio.to_thread(api.ws, "POST", "/items", "operator",
+                                                   admit_body(item))  # fmt: skip
+                assert admitted.status == 201, admitted.body
+
+                async def last() -> list[str]:
+                    return await asyncio.to_thread(path_of, api, item)
+
+                await until(last, lambda p: p[-1:] == ["escalated"], f"{item} escalated")
+                got = await asyncio.to_thread(api.ws, "GET", f"/items/{item}", "viewer")
+                asks = await asyncio.to_thread(api.ws, "GET", "/projects/proj-a/asks", "viewer")
+                reply = await asyncio.to_thread(ask, api)
+                if reply.status == 202:
+                    await until(last, lambda p: p[-1:] == [until_state], f"{item} {until_state}")
+                follow_up = reply.body.get("follow_up") if reply.status == 202 else None
+                return {
+                    "question": got.body["question"],
+                    "reply": reply,
+                    "path": await last(),
+                    "runs": await asyncio.to_thread(runs_of, api, item),
+                    "follow_up": follow_up
+                    and (
+                        await asyncio.to_thread(api.ws, "GET", f"/items/{follow_up}", "viewer")
+                    ).body,
+                    "started": running.started,
+                    "calls": owners.calls,
+                    "view": await asyncio.to_thread(api.ws, "GET", f"/items/{item}", "viewer"),
+                    "asks": asks.body["asks"],
+                    "findings": (
+                        await asyncio.to_thread(api.ws, "GET", f"/items/{item}/findings", "viewer")
+                    ).body,
+                }
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                await asyncio.to_thread(next, serving, None)
+
+    return asyncio.run(scenario())
+
+
+def send(item: str, answer: str, role: str = "operator", **body: Any) -> Callable[[Api], Any]:
+    def ask(api: Api) -> Any:
+        sent = {"answer": answer, "reason": f"a person answers {answer}", **body}
+        return api.ws("POST", f"/items/{item}/requests", role, sent)
+
+    return ask
+
+
+@requires_postgres
+def test_an_unresolved_finding_answered_defer_is_closed_followed_up_and_the_item_merges() -> None:
+    ran = answered("defer-a", ESCALATES, send("defer-a", "defer"), "merged")
+    assert ran["question"]["cause"] == "unresolved" and "defer" in ran["question"]["answers"]
+    reply = ran["reply"]
+    assert reply.status == 202, reply.body
+    follow_up = reply.body["follow_up"]
+    assert follow_up == ran["started"][1]  # admitted like any item: its workflow was started
+    path = ran["path"]
+    after = path[path.index("escalated") + 1 :]
+    # On to the checks after the fix and the merge: no second fix round, no second review.
+    assert after == ["decision", "admitted", "checking-after-fix", "merging", "merged"]
+    assert path.count("fixing") == 1 and path.count("reviewing") == 1
+    (detail,) = [d for state, d in ran["runs"] if state == "checking-after-fix"]
+    # The finding is closed on the item: what closed it, which, and where it went.
+    assert detail["closed"] == {"answer": "defer", "findings": [0, 1], "follow_up": follow_up}
+    assert detail["head"] == B
+    # The follow-up carries the findings and waits for the item it came from.
+    item = ran["follow_up"]
+    assert item["blocked_by"] == ["defer-a"]
+    assert (item["lane"], item["repository"], item["project_id"]) == (
+        LANE.name, "walwarden/app", "proj-a",
+    )  # fmt: skip
+    deferred = item["spec"]["deferred"]
+    assert deferred["from"] == "defer-a"
+    # Carried by reference, by place and kind: never a reviewer's key or text, which the
+    # follow-up's title, spec and pull request body would publish.
+    assert deferred["findings"] == [
+        {"index": 0, "kind": "security"}, {"index": 1, "kind": None},
+    ]  # fmt: skip
+    fixing_stay = next(n for n, (state, _) in enumerate(ran["runs"], 1) if state == "fixing")
+    assert deferred["stay"] == fixing_stay
+    published = repr([item["title"], item["spec"]["outcome"], item["spec"]["acceptance"]])
+    assert "leak" not in published and "what the reviewer saw" not in published
+    assert "what the reviewer saw" not in repr(item["spec"])
+    first_test: Any = SPEC["acceptance"]
+    assert item["spec"]["acceptance"][0]["test"] == first_test[0]["test"]
+    # The findings a person closed are not open any more.
+    findings = ran["findings"]
+    assert findings["open"] == 0, findings
+    fix_round = [r for r in findings["rounds"] if r["kind"] == "fix"][-1]
+    assert [f.get("closed") for f in fix_round["findings"]] == ["defer", "defer"]
+    # The console's open asks list the question and the answers it takes.
+    (ask,) = ran["asks"]
+    assert ask["cause"] == "unresolved" and ask["answers"] == ran["question"]["answers"]
+
+
+@requires_postgres
+def test_change_spec_writes_an_input_version_and_sends_the_item_to_fixing_on_its_branch() -> None:
+    script = {
+        **ESCALATES,
+        "fixing": [unresolved(B, 1), {"outcome": "fixed", "detail": {"head": C}}],
+    }
+    ask = send("spec-a", "change-spec", spec=NEW_SPEC)
+    ran = answered("spec-a", script, ask, "merged")
+    reply = ran["reply"]
+    assert reply.status == 202, reply.body
+    assert reply.body["input_version"] == 2
+    path = ran["path"]
+    after = path[path.index("escalated") + 1 :]
+    assert after == ["decision", "admitted", "fixing", "checking-after-fix", "merging", "merged"]
+    assert "building" not in after  # the branch is kept: no build from the base
+    view = ran["view"].body
+    assert (view["spec"], view["input_version"]) == (NEW_SPEC, 2)
+    fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
+    assert fix["detail"]["head"] == B  # on the head the first fix left
+    assert fix["detail"]["input_version"] == 2
+    assert fix["detail"]["finding"].startswith("change-spec: ")
+
+
+@requires_postgres
+def test_restart_sends_the_item_to_a_build_again() -> None:
+    ran = answered("restart-a", ESCALATES, send("restart-a", "restart"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    path = ran["path"]
+    after = path[path.index("escalated") + 1 :]
+    assert after[:3] == ["decision", "admitted", "building"]
+
+
+def test_restart_builds_from_the_base_and_no_other_answer_does() -> None:
+    """restart's build is told to start the branch again (the worker then checks out the base,
+    not the work tip); a person's other answers carry no such word."""
+    request = {"id": "req-1", "answer": "restart", "reason": "again", "via": policies.CHECKED}
+    asked = {"state": "escalated", "cause": "request", "request": request, "detail": {}}
+    assert policies.detail(asked, "restart") == {
+        "answered": {"answer": "restart", "request": "req-1"}, "restart": True,
+    }  # fmt: skip
+    for answer in PERSON_ANSWERS:
+        if answer != "restart":
+            got = policies.detail({**asked, "request": {**request, "answer": answer}}, answer)
+            assert not (got or {}).get("restart"), answer
+
+
+@requires_postgres
+def test_change_spec_before_the_review_goes_to_a_build_and_the_review_not_to_a_fix() -> None:
+    """Before its review an item's new spec is built on its branch and goes through the checks
+    and the review: never to a fix, whose checks would lead straight to the merge."""
+    script = {
+        "building": [
+            {"outcome": "unproven", "detail": {"head": A, "reason": "no proof"}},
+            {"outcome": "built", "detail": {"head": B}},
+        ],
+    }
+    ran = answered("early-a", script, send("early-a", "change-spec", spec=NEW_SPEC), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    assert ran["question"]["cause"] == "unproven"
+    path = ran["path"]
+    after = path[path.index("escalated") + 1 :]
+    assert "fixing" not in after and "checking-after-fix" not in after
+    assert after[:3] == ["decision", "admitted", "building"]
+    assert after.index("checking") < after.index("reviewing") < after.index("merging")
+    build = [c for c in ran["calls"] if c["state"] == "building"][-1]
+    assert build["detail"]["direction"].startswith("a person answers change-spec")
+    assert not build["detail"].get("restart")
+
+
+@requires_postgres
+def test_direct_on_an_unresolved_question_carries_the_open_findings_to_the_fix() -> None:
+    """A person's words do not drop the findings left open: the fix is handed them again, and
+    asked for an answer to each."""
+    script = {
+        **ESCALATES,
+        "fixing": [unresolved(B, 0, 1), {"outcome": "fixed", "detail": {"head": C}}],
+    }
+    ran = answered("direct-a", script, send("direct-a", "direct"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    fix = [c for c in ran["calls"] if c["state"] == "fixing"][-1]
+    assert [f["key"] for f in fix["detail"]["findings"]] == ["leak", "naming"]
+    assert fix["detail"]["findings"][0]["kind"] == "security"
+    assert fix["detail"]["direction"] == "a person answers direct"
+    assert "carry" not in fix["detail"]
+
+
+def test_the_answers_rules_match_only_a_request_checked_against_the_question() -> None:
+    """An item whose table lists no answers (admitted before them, decided by the deployment's
+    policy) sends requests requestItemChange did not check: the rules for a person's answers do
+    not match them, so the policy decides them as it did before."""
+    shipped_policy = policies.shipped()
+    for answer in ("withdraw", "recheck", "continue", "waive"):
+        sent: dict[str, Any] = {"answer": answer, "by": {"role": "admin"}}
+        legacy: dict[str, Any] = {"state": "building", "cause": "request", "request": sent}
+        assert shipped_policy.decide(legacy) is None, answer
+        checked = {**legacy, "request": {**sent, "via": policies.CHECKED}}
+        assert shipped_policy.decide(checked) is not None, answer
+    operator = {"state": "building", "cause": "request",
+                "request": {"answer": "withdraw", "by": {"role": "operator"}}}  # fmt: skip
+    assert shipped_policy.decide(operator) is not None  # the rule it always had
+
+
+class _Drained:
+    def __init__(self, signals: list[Any]) -> None:
+        self.signals = signals
+
+    def drain_signals(self, name: str) -> list[Any]:
+        drained, self.signals = self.signals, []
+        return drained
+
+
+def test_the_workflow_takes_a_bound_answer_in_its_stay_alone() -> None:
+    """A request bound to the stay of the question it was checked against (`stay`) is taken in
+    that stay alone: once the item moved on, an answer authorized for one question (a waiver of
+    an ordinary finding) is not applied to a later one. One bound to none is taken as before."""
+    from sortyard.kernel.item import _Inputs
+
+    def request(rid: str, **more: Any) -> dict[str, Any]:
+        return {"kind": "request", "request": {"id": rid, "answer": "waive", **more}}
+
+    ctx = _Drained([request("r1", stay=4), request("r2", stay=5), request("r3")])
+    inputs = _Inputs(ctx, take_requests=True)  # type: ignore[arg-type]
+    inputs.stay = 5
+    inputs.enter(resuming=False)
+    assert [r["id"] for r in inputs.requests] == ["r2", "r3"]
+
+
+@requires_postgres
+def test_a_checked_request_names_the_stay_it_was_checked_in(api: Api) -> None:
+    held(api, "bind-a", "escalated", escalated_with("outcome", "stuck"))
+    with psycopg.connect(api.conninfo) as conn:
+        row = conn.execute(
+            "SELECT sequence FROM sortyard.item WHERE workspace_id = %s AND id = %s",
+            (WS, "bind-a"),
+        ).fetchone()
+    assert row is not None
+    ok = api.ws("POST", "/items/bind-a/requests", "operator", {"answer": "wait", "reason": "x"})
+    assert ok.status == 202, ok.body
+    assert api.signals is not None
+    (sent,) = api.signals.sent
+    assert sent[1]["request"]["stay"] == row[0]
+    assert sent[1]["request"]["via"] == policies.CHECKED
+
+
+@requires_postgres
+def test_an_operators_waiver_of_a_security_finding_is_refused_naming_the_admin_role() -> None:
+    ran = answered("waive-a", ESCALATES, send("waive-a", "waive"), "escalated")
+    reply = ran["reply"]
+    assert reply.status == 403, reply.body
+    assert reply.body["reason_code"] == "decision_policy"
+    assert "security" in reply.body["detail"] and "admin" in reply.body["detail"]
+    assert reply.body["roles"] == ["admin"]
+    assert ran["path"][-1] == "escalated"  # nothing was sent: the item still waits
+
+
+@requires_postgres
+def test_an_admins_waiver_of_a_security_finding_goes_on_to_the_checks_and_merge() -> None:
+    ran = answered("waive-b", ESCALATES, send("waive-b", "waive", "admin"), "merged")
+    assert ran["reply"].status == 202, ran["reply"].body
+    path = ran["path"]
+    assert path[path.index("escalated") + 1 :][:3] == ["decision", "admitted", "checking-after-fix"]
+
+
+# --- refusals at requestItemChange, on items set in place ----------------------------------------
+
+
+@pytest.fixture
+def api() -> Iterator[Api]:
+    signals = FakeSignals(set())
+    holder: dict[str, str] = {}
+    kernel = handlers.Kernel(
+        {LANE.name: LANE}, FakeStarts(), connect=lambda: psycopg.connect(holder["conninfo"])
+    )
+    serving = running_api(signal_item=signals, kernel=kernel)
+    api = next(serving)
+    holder["conninfo"] = api.conninfo
+    yield api
+    next(serving, None)
+
+
+def held(api: Api, item: str, state: str, detail: dict[str, Any]) -> None:
+    """Admit `item` and set it in `state` with `detail`, as its workflow's record step would."""
+    reply = api.ws("POST", "/items", "operator", admit_body(item))
+    assert reply.status == 201, reply.body
+    assert api.signals is not None
+    api.signals.running.add(workflow_id(WS, item))
+    connect = functools.partial(psycopg.connect, api.conninfo)
+    enter(connect, item, "admitted")
+    enter(connect, item, state, detail=detail)
+
+
+def escalated_with(
+    cause: str, outcome: str | None = None, action: str | None = None
+) -> dict[str, Any]:
+    asked: dict[str, Any] = {
+        "state": "fixing",
+        "cause": cause,
+        "outcome": outcome,
+        "action": action,
+        "detail": {},
+    }
+    return {"need": "a-different-answer", "question": asked}
+
+
+@requires_postgres
+def test_each_question_lists_its_answers_and_one_outside_them_is_refused_422(api: Api) -> None:
+    shipped_answers = shipped().states["decision"].answers
+    cases = {
+        "q-unproven": (escalated_with("outcome", "unproven"), "unproven"),
+        "q-stuck": (escalated_with("outcome", "stuck"), "stuck"),
+        "q-no-change": (escalated_with("outcome", "no-change"), "no-change"),
+        "q-no-progress": (escalated_with("no-progress"), "no-progress"),
+        "q-limit": (escalated_with("limit", action="narrow-or-split"), "limit"),
+        "q-unanswered": (escalated_with("limit", action="unanswered"), "unanswered"),
+    }
+    for item, (detail, cause) in cases.items():
+        held(api, item, "escalated", detail)
+        got = api.ws("GET", f"/items/{item}", "viewer").body["question"]
+        assert got == {"cause": cause, "answers": list(shipped_answers[cause])}, item
+        outside = [a for a in PERSON_ANSWERS if a not in shipped_answers[cause]]
+        assert outside, cause
+        for answer in outside:
+            reply = api.ws("POST", f"/items/{item}/requests", "admin",
+                           {"answer": answer, "reason": "outside"})  # fmt: skip
+            assert reply.status == 422, (item, answer, reply.body)
+            assert reply.body["answers"] == list(shipped_answers[cause])
+            assert cause in reply.body["detail"]
+    # An item in work has no question open: what a person may ask of it is the request list.
+    held(api, "q-work", "building", {})
+    assert api.ws("GET", "/items/q-work", "viewer").body["question"]["cause"] == "request"
+    refused = api.ws("POST", "/items/q-work/requests", "operator",
+                     {"answer": "resume", "reason": "the gap of 2026-12-06"})  # fmt: skip
+    assert refused.status == 422, refused.body
+    # Resume and rebuild, answered 202 and then not applied before (2026-12-06): refused now.
+    refused = api.ws("POST", "/items/q-stuck/requests", "operator",
+                     {"answer": "rebuild", "reason": "the gap of 2026-12-06"})  # fmt: skip
+    assert refused.status == 422, refused.body
+    assert api.signals is not None and api.signals.sent == []
+    # One that fits is sent, with the role the token carries.
+    ok = api.ws("POST", "/items/q-work/requests", "operator", {"answer": "wait", "reason": "x"})
+    assert ok.status == 202, ok.body
+    (sent,) = api.signals.sent
+    assert sent[1]["request"]["answer"] == "wait"
+    assert sent[1]["request"]["by"]["role"] == "operator"
+
+
+@requires_postgres
+def test_an_answer_brings_its_input_and_no_other(api: Api) -> None:
+    held(api, "in-a", "escalated", escalated_with("outcome", "stuck"))
+    path = "/items/in-a/requests"
+    missing = api.ws("POST", path, "operator", {"answer": "change-spec", "reason": "x"})
+    assert missing.status == 422 and "spec" in missing.body["detail"], missing.body
+    other = api.ws("POST", path, "operator", {"answer": "direct", "reason": "x", "spec": NEW_SPEC})
+    assert other.status == 422, other.body
+    untested = {"answer": "change-spec", "reason": "x", "spec": {"outcome": "no test"}}
+    bad = api.ws("POST", path, "operator", untested)
+    assert bad.status == 422, bad.body
+    relinked = api.ws("POST", path, "operator",
+                      {"answer": "relink", "reason": "x", "blocked_by": ["in-a"]})  # fmt: skip
+    assert relinked.status == 422 and relinked.body["reason_code"] == "cycle", relinked.body

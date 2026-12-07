@@ -437,8 +437,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
     base = f"refs/heads/{brief['base']}"
-    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-037).
-    continued = mode == "build" and bool(seen) and _ahead(origin, base, seen)
+    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-037), unless a
+    # person answered restart (D3): then it starts from the base, and its push replaces the
+    # branch (the lease is the tip seen here).
+    restart = mode == "build" and brief.get("restart") is True
+    continued = mode == "build" and bool(seen) and not restart and _ahead(origin, base, seen)
     if mode == "build":
         start = seen if continued else f"refs/remotes/origin/{brief['base']}"
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)

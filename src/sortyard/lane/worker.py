@@ -369,6 +369,19 @@ def brief(
     if mode == BUILD and "unproven" in takes:  # the one-pass workflow (SY-DEC-043)
         made["proof"] = True
         lines.append(PROOF_RULE)
+    if mode == BUILD and detail.get("restart") is True:  # a person answered restart (D3)
+        made["restart"] = True  # the worker starts the branch again from the base
+        lines.append(
+            "A person asked for this item to start again: the work branch starts from the base "
+            "here, and what it held before is replaced when your work is pushed."
+        )
+    if mode == BUILD and isinstance(detail.get("direction"), str) and detail["direction"]:
+        lines += [  # a person's words for the build (D3), before the item's review
+            "A person's direction for this build ("
+            + str(detail.get("finding", "")).split(":")[0]
+            + "); follow it within the spec:",
+            json.dumps(detail["direction"]),
+        ]
     if mode == FIX:
         made["finding"] = detail
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)

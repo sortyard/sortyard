@@ -4,7 +4,16 @@
 format) and refuses a file it cannot read in full. `Policy.decide` is the item workflow's
 decision step: the first rule that matches the question answers it; when none does it returns
 nothing, and the item's default, then the table's, apply. A rule may match a request's answer
-(`request`) and its sender's role (`role`).
+(`request`) and its sender's role (`role`), and the gravest kind of the findings the answer
+would close (`kind`: security, data-loss or other, which requestItemChange works out and puts on
+the request).
+
+D3 (SY-DEC-040's I117 amendment, P5): the answers a person may give a question are the table's
+(`answers` on its decision state, by `cause_of` the question); `grants` is whether this policy
+applies one for a role, which requestItemChange asks before it accepts a request, so an answer
+the policy would not apply is refused when it is sent, never accepted and dropped. `detail` is
+what the item takes on with a person's answer (the head it goes on from, the findings it closes,
+a person's direction for the fix).
 """
 
 from __future__ import annotations
@@ -15,7 +24,22 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
-MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role")
+MATCH_KEYS = ("state", "cause", "outcome", "action", "request", "role", "kind", "via")
+#: What a request checked by requestItemChange against the item's question carries as `via`
+#: (D3). The rules for a person's answers match it, so an item whose table lists no answers
+#: (one admitted before them, deciding by the deployment's policy) is decided as it was.
+CHECKED = "answers"
+#: The roles a request may be sent with (sortyard.api.permissions: requestItemChange).
+ROLES = ("operator", "admin")
+#: The finding kinds whose waiver the policy may keep from a role (`kind`), and the value for any
+#: other finding.
+GRAVE, OTHER = ("security", "data-loss"), "other"
+#: The answers that close the findings of an unresolved question, and the ones that send the item
+#: to a fix with a person's words.
+CLOSING = ("waive", "defer", "accept-out-of-scope")
+DIRECTING = ("continue", "choose", "direct", "change-spec", "re-scope")
+#: The answer that starts the item's branch again from its base.
+RESTART = "restart"
 _RULE_KEYS = frozenset({*MATCH_KEYS, "answer", "reverse"})
 
 
@@ -28,11 +52,101 @@ class Policy:
         request = request if isinstance(request, Mapping) else {}
         by = request.get("by")
         role = by.get("role") if isinstance(by, Mapping) else None
-        asked = {**question, "request": request.get("answer"), "role": role}
+        kind, via = request.get("kind"), request.get("via")
+        asked = {
+            **question,
+            "request": request.get("answer"),
+            "role": role,
+            "kind": kind,
+            "via": via,
+        }
         for rule in self.rules:
             if all(asked.get(key) == rule[key] for key in MATCH_KEYS if key in rule):
                 return {"answer": rule["answer"], "reverse": rule["reverse"]}
         return None
+
+
+def grants(policy: Policy, question: Mapping[str, Any], answer: str, role: str) -> bool:
+    """Whether the policy answers `answer` to a request for it from `role` (D3)."""
+    request = question.get("request")
+    request = dict(request) if isinstance(request, Mapping) else {}
+    asked = {
+        **question,
+        "request": {**request, "answer": answer, "by": {"role": role}, "via": CHECKED},
+    }
+    decided = policy.decide(asked)
+    return decided is not None and decided["answer"] == answer
+
+
+def cause_of(question: Mapping[str, Any] | None) -> str:
+    """The cause a person's question is listed by (D3): a work state's outcome (unproven,
+    unresolved, no-change, stuck), no-progress, unanswered (an escalation nobody answered by its
+    limit), a limit (any other limit, an owner that failed or an outcome not understood), or
+    request: no question is open, and a person asks for a change of an item in work."""
+    if not isinstance(question, Mapping):
+        return "request"
+    cause = question.get("cause")
+    if cause == "outcome" and isinstance(question.get("outcome"), str):
+        return str(question["outcome"])
+    if cause == "no-progress":
+        return "no-progress"
+    if question.get("action") == "unanswered":
+        return "unanswered"
+    return "limit"
+
+
+def offered(answers: Mapping[str, Any], cause: str) -> tuple[str, ...]:
+    """The answers a table's decision state lists for `cause`; a cause it does not name (an
+    outcome such as unrunnable) is a limit's."""
+    found = answers.get(cause, answers.get("limit", ()))
+    return tuple(found)
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def detail(question: Mapping[str, Any], answer: str) -> dict[str, Any] | None:
+    """What an item takes on with a person's answer, or None to keep its detail (D3).
+
+    `question` is the decision's: a request, with the question an escalation recorded in its
+    detail. An answer that closes the findings (waive, defer, accept-out-of-scope) goes on from
+    the head the fix left, with what it closed and the follow-up item a defer admitted; one
+    that sends the item on with a person's words (continue, choose, direct, change-spec,
+    re-scope) goes on from that head too, the words as the finding to fix and the findings the
+    question left open carried on (`carry`); restart starts the branch again from the base. Only
+    a request requestItemChange checked against the item's question (`via`) takes one."""
+    request = question.get("request")
+    if not isinstance(request, Mapping) or request.get("via") != CHECKED:
+        return None
+    if answer == RESTART:  # a build from the base: the branch's work is discarded
+        return {"answered": {"answer": answer, "request": request.get("id")}, "restart": True}
+    if answer not in (*CLOSING, *DIRECTING):
+        return None
+    held: Mapping[str, Any] = _mapping(question.get("detail"))
+    asked: Mapping[str, Any] = _mapping(held.get("question")) or held
+    was: Mapping[str, Any] = _mapping(asked.get("detail"))
+    found: dict[str, Any] = {"answered": {"answer": answer, "request": request.get("id")}}
+    if isinstance(was.get("head"), str):
+        found["head"] = was["head"]
+    reason = str(request.get("reason") or "")
+    if answer in CLOSING:
+        found["closed"] = {
+            "answer": answer,
+            "findings": list(request.get("closes") or []),
+            **({"follow_up": request["follow_up"]} if request.get("follow_up") else {}),
+        }
+        return found
+    found["finding"] = f"{answer}: {reason}"[:1000]
+    found["direction"] = reason[:1000]
+    carries = request.get("carries")
+    if isinstance(carries, list) and carries:
+        # The findings the question left open go on with the person's words: the workflow puts
+        # them back (by their places in the fix's findings), and the fix answers each again.
+        found["carry"] = [n for n in carries if isinstance(n, int)]
+    if request.get("input_version") is not None:
+        found["input_version"] = request["input_version"]
+    return found
 
 
 def errors(text: str) -> list[str]:
