@@ -939,8 +939,8 @@ def test_a_cleanup_is_the_ports_own_each_job_after_its_secret_with_no_read() -> 
         assert sorted(own) == [("job", running), ("secret", running), ("secret", running)]
         assert own[-1] == ("secret", running)  # deleted again once the Job's delete is tried
     assert [c for c in calls if c[1] == one] == [("secret", one), ("job", one), ("secret", one)]
-    # The ended Job (which runs nothing) goes last, once every running Job's delete is tried.
-    assert calls.index(("job", one)) > max(i for i, c in enumerate(calls) if c[1] != one)
+    # The ended Job (which runs nothing) goes once every Secret's first delete is tried.
+    assert all(calls.index(("job", one)) > calls.index(("secret", name)) for name in names)
     assert not jobs.jobs and not jobs.secrets
     assert threading.active_count() <= before + 1  # the labeller at most
     assert telemetry.settled(5)
@@ -1114,6 +1114,54 @@ def test_secret_deletes_stalled_on_every_thread_hold_no_running_jobs_cancellatio
         cleanup.join(10)
     assert not cleanup.is_alive()
     assert not jobs.jobs and not jobs.secrets
+
+
+def test_a_stalled_job_delete_whose_secret_delete_failed_holds_no_ended_jobs_outcome() -> None:
+    """A running Job whose Secret's delete fails is still cancelled; that Job's delete (its
+    ConfigMap's, say) stalling holds no ended Job's outcome: it is written owed and the ended
+    Job deleted while the stall lasts, and the cleanup still fails once the stall ends."""
+    label = item_label("ws-a", "ITEM-9")
+    running, ended = f"sy-{label}-1", f"sy-{label}-2"
+    release = threading.Event()
+
+    class Stalling(FakeJobs):
+        def delete_secret(self, name: str) -> None:
+            if name == running:
+                raise JobsError("DELETE secrets answered 503")
+            super().delete_secret(name)
+
+        def delete_job(self, name: str) -> None:
+            if name == running:
+                assert release.wait(10)
+            super().delete_job(name)
+
+    telemetry, jobs = KernelTelemetry(), Stalling()
+    jobs.jobs[running] = JobStatus(RUNNING)
+    jobs.jobs[ended] = JobStatus(FAILED, reason="DeadlineExceeded")
+    jobs.secrets.update((running, ended))
+    errors: list[Exception] = []
+
+    def cleanup() -> None:
+        try:
+            telemetry.jobs(jobs).delete_earlier(label, 6)  # type: ignore[arg-type]
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=cleanup)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while ended in jobs.jobs and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ended not in jobs.jobs and running in jobs.jobs  # owed and deleted meanwhile
+    finally:
+        release.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert errors and isinstance(errors[0], JobsError)
+    assert not jobs.jobs
+    assert telemetry.settled(5)
+    assert telemetry.job_outcomes.value(outcome="failed", reason="DeadlineExceeded") == 1
 
 
 def test_a_secret_a_launch_retry_puts_back_during_a_cleanup_is_deleted_after_its_job() -> None:

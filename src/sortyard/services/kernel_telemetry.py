@@ -32,8 +32,8 @@ Metrics (`sortyard.telemetry`, Prometheus text at `/metrics`), labelled by proje
       too; telemetry never reads or deletes anything of a cleanup's own: its deletes (each
       per-job Secret, and a running Job's delete beside it, on bounded threads of their own,
       Secret deletes apart from Job deletes so none waits on the other's) are the jobs
-      port's, and once every Secret and every running Job's delete is tried, the ended Jobs'
-      outcomes are written owed
+      port's, and once every Secret's delete is tried (a running Job's delete, stalled or not,
+      is not waited for), the ended Jobs' outcomes are written owed
       (`sortyard.job_counted`, waited for `OWE_SECONDS` at most) before those Jobs' deletes,
       so a kernel that stops before counting one leaves it to the next kernel's sweep;
       and every Job launched, or read running by a look, and not yet seen to end is read again
@@ -1353,7 +1353,7 @@ class _Deletes:
             self.JOB: deque(),
         }
         self._live = {self.SECRET: 0, self.JOB: 0}
-        self._running = 0
+        self._running = {self.SECRET: 0, self.JOB: 0}
         self._closed = False
         self._threads: list[threading.Thread] = []
 
@@ -1381,14 +1381,14 @@ class _Deletes:
                 self._live[lane] -= 1
                 self._cond.notify_all()
 
-    def _run(self, call: Callable[[], object]) -> None:
+    def _run(self, lane: str, call: Callable[[], object]) -> None:
         try:
             call()
         except Exception:
             log.exception("cleanup delete")
         finally:
             with self._cond:
-                self._running -= 1
+                self._running[lane] -= 1
                 self._cond.notify_all()
 
     def _work(self, lane: str) -> None:
@@ -1401,31 +1401,30 @@ class _Deletes:
                     self._cond.notify_all()
                     return
                 call = self._queued[lane].popleft()
-                self._running += 1
-            self._run(call)
+                self._running[lane] += 1
+            self._run(lane, call)
 
-    def wait(self) -> None:
-        """Return once every call submitted (those the calls submit included) has returned,
-        running on this thread the calls of a lane no thread of its own serves."""
+    def wait(self, *lanes: str) -> None:
+        """Return once every call submitted to `lanes` (every lane, when none is named; those
+        the calls submit included) has returned, running on this thread the calls of such a
+        lane no thread of its own serves. A lane not named is not waited for: its calls, stalled
+        or not, hold nothing that waits for the others."""
+        lanes = lanes or (self.SECRET, self.JOB)
         while True:
             with self._cond:
                 while True:
                     lane = next(
-                        (
-                            lane
-                            for lane, queued in self._queued.items()
-                            if queued and not self._live[lane]
-                        ),
+                        (lane for lane in lanes if self._queued[lane] and not self._live[lane]),
                         None,
                     )
                     if lane is not None:
                         call = self._queued[lane].popleft()
-                        self._running += 1
+                        self._running[lane] += 1
                         break
-                    if not self._running and not any(self._queued.values()):
+                    if not any(self._running[lane] or self._queued[lane] for lane in lanes):
                         return
                     self._cond.wait()
-            self._run(call)
+            self._run(lane, call)
 
     def close(self) -> None:
         """End the threads and wait for them to end. Called once `wait` has returned (or
@@ -1539,8 +1538,10 @@ class _CountedJobs:
         revocation. (A running Job deleted while its Secret's delete fails leaves no Secret for
         good: the Secret is deleted again after the Job, and it is owned by the Job, so the
         cluster's garbage collector removes it besides.) A cleanup never starts a thread per Job,
-        and one that cannot start a thread runs its deletes on those it has and on its own. Once all
-        have been tried, the ended Jobs' outcomes are written owed to the ledger (`owe_ended`,
+        and one that cannot start a thread runs its deletes on those it has and on its own. Once
+        every Secret's delete has been tried (the running Jobs' deletes are not waited for: one
+        that stalls, its Secret's delete failed or not, holds no ended Job's outcome), the ended
+        Jobs' outcomes are written owed to the ledger (`owe_ended`,
         waited for a bounded time), and only then are those Jobs, which run nothing, deleted (again
         on those threads): a kernel that stops before counting them leaves them to the next sweep,
         never lost with the deleted Jobs. No ledger write ever holds a running Job's delete. Their
@@ -1591,7 +1592,9 @@ class _CountedJobs:
                 deletes.submit(_Deletes.SECRET, functools.partial(first, name))
                 if status is None:  # running: cancelled at once, never behind a Secret delete
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
-            deletes.wait()
+            # Only the Secret deletes are waited for before the outcomes are written: a running
+            # Job's delete (its ConfigMap's) that stalls holds no ended Job's owed row.
+            deletes.wait(_Deletes.SECRET)
             ended = [(name, status) for name, status in listed if status is not None]
             try:
                 self._telemetry.owe_ended(ended)
