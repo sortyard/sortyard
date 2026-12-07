@@ -214,6 +214,7 @@ code is their other credential. No role may both create and claim tasks (§7). N
 | `getItem` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}` | implemented | `get_item` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `getItemTimeline` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/timeline` | implemented | `get_item_timeline` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `listItemRuns` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/runs` | implemented | `list_item_runs` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
+| `getItemFindings` | GET | `/v1/workspaces/{workspace_id}/items/{item_id}/findings` | implemented | `get_item_findings` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `createBacklogEntry` | POST | `/v1/workspaces/{workspace_id}/backlog` | implemented | `create_backlog_entry` | ✓ | ✓ |  | ✓ |  |  |  | ✓ |  |
 | `getBacklogEntry` | GET | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | implemented | `get_backlog_entry` | ✓ | ✓ | ✓ | ✓ | ✓ |  |  | ✓ |  |
 | `updateBacklogEntry` | PATCH | `/v1/workspaces/{workspace_id}/backlog/{backlog_entry_id}` | implemented |  | ✓ | ✓ |  |  |  |  |  |  |  |

@@ -34,6 +34,7 @@
   "getInstallation": [],
   "getIntegrator": [],
   "getItem": [],
+  "getItemFindings": [],
   "getItemTimeline": [],
   "getLane": [],
   "getMilestone": [],

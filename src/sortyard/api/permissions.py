@@ -99,6 +99,12 @@ _OPERATIONS = [
         "admin operator viewer filer conductor grooming-agent",
     ),
     _op(
+        "getItemFindings",
+        "GET",
+        "/items/{item_id}/findings",
+        "admin operator viewer filer conductor grooming-agent",
+    ),
+    _op(
         "getItem", "GET", "/items/{item_id}", "admin operator viewer filer conductor grooming-agent"
     ),
     _op("requestItemChange", "POST", "/items/{item_id}/requests", "admin operator"),
