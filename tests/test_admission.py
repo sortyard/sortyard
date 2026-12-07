@@ -273,10 +273,14 @@ def test_a_lane_without_bases_admits_any_base() -> None:
 
 
 def test_a_lanes_bases_are_distinct_branch_names() -> None:
-    """A lane file's bases, when given, list at least one branch name, each once."""
-    with_bases = load(LANE_TEXT.replace("slots = 2", 'slots = 2\nbases = ["main", "release/1.2"]'))
-    assert with_bases.bases == ("main", "release/1.2")
-    for bad in ("[]", '["main", "main"]', '"main"', "[1]", '["a..b"]', '["x/"]', '["-x"]'):
+    """A lane file's bases, when given, list at least one branch name, each once: any name
+    `git check-ref-format --branch` takes, and none it refuses."""
+    listed = '["main", "release/1.2", "release/v1+hotfix", "équipe/main"]'
+    with_bases = load(LANE_TEXT.replace("slots = 2", f"slots = 2\nbases = {listed}"))
+    assert with_bases.bases == ("main", "release/1.2", "release/v1+hotfix", "équipe/main")
+    refused = ['["a..b"]', '["x/"]', '["-x"]', '["a b"]', '["a:b"]', '["a@{b"]', '["HEAD"]']
+    refused += ['["x.lock"]', '["a/.b"]', '["a//b"]', '["x."]', '["a~b"]', '["a\\\\b"]']
+    for bad in ("[]", '["main", "main"]', '"main"', "[1]", *refused):
         try:
             load(LANE_TEXT.replace("slots = 2", f"slots = 2\nbases = {bad}"))
         except CapabilityError as error:

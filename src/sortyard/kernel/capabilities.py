@@ -55,9 +55,22 @@ _UNNAMED = frozenset({WORKER_IMAGE, RUNNER_POOL})
 _DIGEST = re.compile(r"[^@\s]+@(sha256:[0-9a-f]{64})")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _id = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}").fullmatch  # the API's ID_PATTERN
-# A branch name a lane's bases may list: no whitespace or character git refuses in a ref.
-_BRANCH = re.compile(r"(?!.*(\.\.|//|@\{|\.lock(/|$)|/\.|[/.]$))[A-Za-z0-9_][A-Za-z0-9._/-]{0,254}")
-_branch = _BRANCH.fullmatch
+# A branch name a lane's bases may list: one `git check-ref-format --branch` takes. Any other
+# character is allowed, non-ASCII ones too; git refuses control characters, space, ~ ^ : ? * [ \,
+# `..`, `@{`, a component that is empty, starts with `.` or ends with `.lock`, a name that
+# ends with `.` or is `@`, and a branch that starts with `-` or is HEAD.
+_REF_REFUSED = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{")
+
+
+def _branch(name: str) -> bool:
+    if name in ("@", "HEAD") or name.startswith("-") or name.endswith("."):
+        return False
+    parts = name.split("/")
+    return not _REF_REFUSED.search(name) and all(
+        part and not part.startswith(".") and not part.endswith(".lock") for part in parts
+    )
+
+
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 # A data need names an absolute path, no `..` part, no empty part: the probe has no clone, and
 # the agent runs in one, so a relative path would be read from two places.
