@@ -10,9 +10,9 @@ when the review opened. When no such stay is in the records, the branch was move
 outside the item's stays: a person, another tool with push rights, or the base merged in
 through GitHub.
 
-`attribute` judges rows of `sortyard.item_run`; `discarded_reviews` reads them (and only them)
-from Postgres; `sortyard-branch-movers` (`main`) prints the judgement as JSON. Nothing here
-writes.
+`attribute` judges rows of `sortyard.item_run`, each with the outcome its transition's ledger
+Event records (`facts.outcome`); `discarded_reviews` reads them from Postgres;
+`sortyard-branch-movers` (`main`) prints the judgement as JSON. Nothing here writes.
 """
 
 from __future__ import annotations
@@ -33,13 +33,17 @@ from psycopg.rows import dict_row
 # and fixes; the reviewer reads only).
 WRITERS = frozenset({"executor"})
 EARLIER_STAY, OUTSIDE = "earlier-stay", "outside-the-kernel"
+# The review's outcome when the branch moved past the head it reviewed. The run it leads to has
+# `cause = outcome`; the outcome itself is a fact of the transition's ledger Event.
+MOVED = "moved"
 
 RUNS = """
-SELECT workspace_id, item_id, sequence, state, owner, from_state, cause, dispatch,
-       entered_at, left_at, deadline
-FROM sortyard.item_run
-WHERE (%(workspace)s::text IS NULL OR workspace_id = %(workspace)s)
-ORDER BY workspace_id, item_id, sequence
+SELECT r.workspace_id, r.item_id, r.sequence, r.state, r.owner, r.from_state, r.cause,
+       e.doc -> 'facts' ->> 'outcome' AS outcome, r.dispatch, r.entered_at, r.left_at, r.deadline
+FROM sortyard.item_run AS r
+LEFT JOIN sortyard.event AS e ON e.id = r.event_id
+WHERE (%(workspace)s::text IS NULL OR r.workspace_id = %(workspace)s)
+ORDER BY r.workspace_id, r.item_id, r.sequence
 """
 
 
@@ -57,7 +61,7 @@ def attribute(runs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             if not (
                 review["state"] == "reviewing"
                 and after["from_state"] == "reviewing"
-                and after["cause"] == "moved"
+                and after.get("outcome") == MOVED
             ):
                 continue
             opened: datetime = review["entered_at"]

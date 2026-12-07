@@ -14,10 +14,23 @@ import pathlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
+from sortyard.kernel.ledger import Ledger
 from sortyard.lane.jobs import CLOSED, OPEN, STAY_KEY, TOKEN_KEY
 from sortyard.lane.worker import job_name
-from sortyard.report.branch_movers import EARLIER_STAY, OUTSIDE, attribute, summary
+from sortyard.report.branch_movers import (
+    EARLIER_STAY,
+    OUTSIDE,
+    attribute,
+    discarded_reviews,
+    summary,
+)
+from tests.api_harness import WS
+from tests.pg import requires_postgres
 from tests.test_lane_worker import TENANT, call, world
+from tests.test_ledger_projection import connect as _ledger_connect
+from tests.test_ledger_projection import transition
 from tests.test_worker_entry import BRANCH, brief, push_branch
 from tests.worker_harness import (
     agent_command,
@@ -109,6 +122,7 @@ def _run(item: str, sequence: int, state: str, owner: str | None, **over: Any) -
         "owner": owner,
         "from_state": None,
         "cause": "outcome",
+        "outcome": None,
         "dispatch": sequence,
         "entered_at": T0 + timedelta(minutes=10 * sequence),
         "left_at": T0 + timedelta(minutes=10 * sequence + 9),
@@ -127,11 +141,11 @@ def test_the_records_name_the_actor_that_moved_the_branch_under_each_discarded_r
         _run("ITEM-1", 1, "fixing", "executor", deadline=T0 + 60 * minute),
         _run("ITEM-1", 2, "checking", "ci-adapter", from_state="fixing"),
         _run("ITEM-1", 3, "reviewing", "reviewer"),
-        _run("ITEM-1", 4, "checking", "ci-adapter", from_state="reviewing", cause="moved"),
+        _run("ITEM-1", 4, "checking", "ci-adapter", from_state="reviewing", outcome="moved"),
         # ITEM-2: the build's Job was past its deadline: nothing of the kernel could push.
         _run("ITEM-2", 1, "building", "executor", deadline=T0 + 11 * minute),
         _run("ITEM-2", 2, "reviewing", "reviewer", from_state="building"),
-        _run("ITEM-2", 3, "checking", "ci-adapter", from_state="reviewing", cause="moved"),
+        _run("ITEM-2", 3, "checking", "ci-adapter", from_state="reviewing", outcome="moved"),
         _run("ITEM-2", 4, "reviewing", "reviewer", from_state="checking"),
         _run("ITEM-2", 5, "merging", "merge-adapter", from_state="reviewing"),
     ]
@@ -146,3 +160,34 @@ def test_the_records_name_the_actor_that_moved_the_branch_under_each_discarded_r
         "by_actor": {EARLIER_STAY: 1, OUTSIDE: 1},
         "by_item": {"ITEM-1": 1, "ITEM-2": 1},
     }
+
+
+ledger_db = pytest.fixture(_ledger_connect.__wrapped__, name="ledger_db")  # type: ignore[attr-defined]
+
+
+@requires_postgres
+def test_the_report_reads_a_moved_review_as_the_shipped_workflow_records_it(
+    ledger_db: Any,
+) -> None:
+    """The workflow records the review's end as `cause = outcome` with the outcome `moved` a
+    fact of the transition's ledger Event; the report reads it from there, through the ledger's
+    own write path, and charges the review to the fix whose Job was still alive."""
+    connect = ledger_db
+    books = Ledger(connect)
+    books.create_item(tenant=WS, item="ITEM-1", project="proj-a", title="First")
+    alive = (T0 + timedelta(hours=2)).isoformat()
+    moves = [
+        transition(1, "fixing", dispatch=1, deadline=alive, entered_at=T0.isoformat()),
+        transition(2, "checking", from_state="fixing", cause="outcome", outcome="fixed"),
+        transition(3, "reviewing", from_state="checking", cause="outcome", outcome="green"),
+        transition(4, "checking", from_state="reviewing", cause="outcome", outcome="moved"),
+    ]
+    for minutes, move in enumerate(moves):
+        books.record({**move, "entered_at": (T0 + timedelta(minutes=minutes)).isoformat()})
+    with connect() as conn:
+        conninfo = conn.info.dsn
+    found = discarded_reviews(conninfo, WS)
+    assert [(r["item_id"], r["review"]["sequence"], r["actor"]) for r in found] == [
+        ("ITEM-1", 3, EARLIER_STAY)
+    ]
+    assert found[0]["stays"] == [{"sequence": 1, "state": "fixing", "dispatch": 1}]
