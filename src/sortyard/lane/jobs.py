@@ -105,9 +105,6 @@ class Jobs(Protocol):
     def delete_job(self, name: str) -> None:
         """Delete the Job with its pods and brief, not its per-job secret (deleted already)."""
 
-    def delete_pods(self, name: str) -> None:
-        """Delete the pods of the Job, keeping the Job: none left is not an error."""
-
     def delete_earlier(self, item: str, dispatch: int) -> None:
         """Delete every Job labelled with the item whose dispatch is below `dispatch`."""
 
@@ -298,10 +295,6 @@ class KubeJobs:
     def delete_job(self, name: str) -> None:
         self._delete(f"{self._batch}/jobs/{name}")
         self._delete(f"{self._core}/configmaps/{name}")
-
-    def delete_pods(self, name: str) -> None:
-        selector = urllib.parse.quote(f"{JOB_LABEL}={name}")
-        self._delete(f"{self._core}/pods?labelSelector={selector}")
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for name in self.earlier(item, dispatch):

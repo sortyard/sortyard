@@ -571,7 +571,6 @@ class FakeJobs:
         self.refuse_secret = False
         self.secrets_deleted: list[str] = []
         self.secrets: set[str] = set()
-        self.pods_deleted: list[str] = []
 
     def launch(self, job: Any, *, brief: Any, token: Any, stamp: str) -> bool:
         name = job["metadata"]["name"]
@@ -602,9 +601,6 @@ class FakeJobs:
 
     def delete_job(self, name: str) -> None:
         self.jobs.pop(name, None)
-
-    def delete_pods(self, name: str) -> None:
-        self.pods_deleted.append(name)
 
     def delete_earlier(self, item: str, dispatch: int) -> None:
         for name in self.earlier(item, dispatch):
@@ -2230,8 +2226,7 @@ def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
     writes the owed rows on its own thread (a database that does not answer would hold its
     deletes past the bounded wait), gives the writer's permit back, and counts the Job here;
     and it keeps the ended Job (its Secret revoked) and fails, so its retry writes the outcome
-    owed before deleting it, never leaving it only in this process. The kept Job's pods are
-    deleted all the same: listed ended by a decided outcome, it may still have pods running."""
+    owed before deleting it, never leaving it only in this process."""
     ledger = FakeLedger()
     connect: Any = ledger
     label = item_label("ws-a", "ITEM-9")
@@ -2260,7 +2255,6 @@ def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
     assert len(refused) == 2
     assert not ledger.jobs_owed
     assert name in jobs.jobs  # kept: no owed row was even attempted
-    assert jobs.pods_deleted == [name]  # none of its pods outlives the cleanup
     assert name not in jobs.secrets  # its Secret revoked all the same
     for _ in range(_OWE_WRITERS):
         assert telemetry._writers.acquire(False)  # every permit given back
@@ -2330,6 +2324,14 @@ def test_a_refused_owed_writer_settles_no_deferred_claim_on_the_cleanups_thread(
         telemetry._owner("worker-launcher", cleanup, connect)(stay)
     assert not on_cleanup
     assert [n for n, _, _ in telemetry._reclaims] == [name]  # waiting, never counted unclaimed
+    # The sweep timer's retry, threads still refused: no claim on the sweep's own thread (a
+    # stalled ledger call would hold every later sweep); the Job still waits.
+    cleanup_threads.append(threading.get_ident())  # the sweep's thread: no claim made here
+    telemetry.retry_owed()
+    assert not on_cleanup
+    assert [n for n, _, _ in telemetry._reclaims] == [name]
+    assert telemetry._reclaiming == 0 and telemetry._reclaim_threads == 0
+    assert not reclaimed
     # Threads to be had again: the sweep timer's retry starts the reclaim nothing else would.
     monkeypatch.setattr(threading.Thread, "start", real_start)
     telemetry.retry_owed()  # what the sweep timer does

@@ -510,8 +510,13 @@ class KernelTelemetry:
         then those the ledger holds unclaimed, so none is lost to a restart or to the
         in-process list's bound. Jobs left waiting to be claimed again because no reclaiming
         thread could start (refused on a cleanup's thread, say) get one here, so none waits
-        for a claim nothing would ever start."""
-        self._start_reclaimer()
+        for a claim nothing would ever start. One refused here too makes no claim on this
+        thread (a stalled ledger call would hold every later sweep): they wait for the next."""
+        token = _NO_INLINE.set(True)  # on the sweep's thread: a refused one waits, no claim here
+        try:
+            self._start_reclaimer()
+        finally:
+            _NO_INLINE.reset(token)
         with self._lock:
             keys = list(self._owed)
         for key in keys:
@@ -1648,10 +1653,6 @@ class _CountedJobs:
         Secret is deleted again, whether the Job's delete (its ConfigMap's, say) succeeded or
         failed. A Secret that is gone already is no error, and nothing is read for it.
 
-        An ended Job kept because no owed write could even start (no thread to be had) has
-        its pods deleted, not the Job: one listed ended by a decided outcome may still have
-        pods running, and the Job itself is what the retry writes owed before deleting it.
-
         Each delete is tried whatever the one before it did; the first error is raised once
         all are tried, so the cleanup still fails (and is retried). An ended Job its first
         Secret delete failed for is not deleted: it is retried whole. Its outcome, when the
@@ -1720,16 +1721,14 @@ class _CountedJobs:
                 except Exception:  # telemetry never fails the cleanup it watches
                     log.exception("telemetry of the Jobs of %s", item)
             for name, _ in ended:
-                # No owed write could even start (no thread to be had): an ended Job is kept,
-                # so its outcome is not left only in this process; the cleanup fails and its
-                # retry writes it owed. Its pods are deleted now all the same: a Job listed
-                # ended by a decided outcome (`FailureTarget`, `SuccessCriteriaMet`) may still
-                # have pods running, and none may outlive the cleanup that cancels it.
-                if unwritten:
-                    deletes.submit(
-                        _Deletes.JOB, functools.partial(attempt, self._inner.delete_pods, name)
-                    )
-                elif name in revoked:
+                # No owed write could even start (no thread to be had): an ended Job, which
+                # runs nothing and whose Secret is revoked, is kept, so its outcome is not left
+                # only in this process; the cleanup fails and its retry writes it owed. Its
+                # pods are not deleted here: one listed ended by a decided outcome
+                # (`FailureTarget`, `SuccessCriteriaMet`) has them terminated by the Job
+                # controller itself, and the kernel holds no right to delete pods (a pod
+                # delete by label would reach pods no Job of its own owns).
+                if name in revoked and not unwritten:
                     deletes.submit(_Deletes.JOB, functools.partial(delete_revoked, name))
             deletes.wait()
         finally:
@@ -1738,9 +1737,6 @@ class _CountedJobs:
             raise failed[0]
         if unwritten and ended:
             raise RuntimeError(f"no thread for the owed outcomes of the Jobs of {item}")
-
-    def delete_pods(self, name: str) -> None:
-        self._inner.delete_pods(name)
 
     def earlier(self, item: str, dispatch: int) -> list[str]:
         return self._inner.earlier(item, dispatch)

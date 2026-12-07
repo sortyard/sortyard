@@ -243,11 +243,6 @@ class FakeCluster:
             return self._create(resource, request)
         if operation["operationId"].startswith("list"):
             return 200, self._list(resource, query.get("labelSelector", ""))
-        if operation["operationId"].startswith("deleteCoreV1Collection"):
-            # A collection delete by label selector: every match goes, none is no error.
-            for found in self._list(resource, query.get("labelSelector", ""))["items"]:
-                self._remove(resource, found["metadata"]["name"])
-            return self._status(200, "", "")
         current = self.objects.get((resource, name))
         if current is None:
             return self._status(404, "NotFound", f'{resource}s "{name}" not found')

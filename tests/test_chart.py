@@ -1327,7 +1327,6 @@ def exercised_port() -> set[tuple[str, str, str]]:
         jobs.secret_minted("sy-one-1")
         jobs.refresh_secret("sy-one-1", TOKEN, "2")
         jobs.launch(job("sy-one-2", 2), brief="{}", token=lambda: TOKEN, stamp="1")
-        jobs.delete_pods("sy-one-1")
         jobs.delete_earlier("one", 2)
         cluster.finish("sy-one-2", "{}")
         jobs.status("sy-one-2")
