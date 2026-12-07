@@ -83,7 +83,14 @@ from sortyard.lane.github import (
     branch_of,
 )
 from sortyard.lane.jobs import Jobs, JobsError
-from sortyard.lane.worker import EXECUTOR_OWNER, REVIEWER_OWNER, Launcher, Work, WorkerConfig
+from sortyard.lane.worker import (
+    BUILD,
+    EXECUTOR_OWNER,
+    REVIEWER_OWNER,
+    Launcher,
+    Work,
+    WorkerConfig,
+)
 from sortyard.lane.worker import probes as worker_probes
 
 # The outcomes of a worker that mean a change is on the item's branch.
@@ -203,17 +210,6 @@ def build(
             spec.repository, spec.base, declared.workflow_files, declared.checks, resolver
         )
 
-    preflight = Preflight(
-        lookup=needs,
-        probes={
-            REPOSITORY: RepositoryProbe(github),
-            **worker_probes(jobs, config, credentials),
-            **probes,
-        },
-        gaps=gaps,
-        sink=items.record_probe,
-    )
-
     launcher = Launcher(
         choose=choose,
         jobs=jobs,
@@ -224,6 +220,19 @@ def build(
         credentials=credentials,
         reviewed=items.reviewed_head,
     )
+    preflight = Preflight(
+        lookup=needs,
+        probes={
+            REPOSITORY: RepositoryProbe(github),
+            **worker_probes(
+                jobs, config, credentials, choose=lambda tenant: launcher.choice(tenant, BUILD)
+            ),
+            **probes,
+        },
+        gaps=gaps,
+        sink=items.record_probe,
+    )
+
     scheduler = Scheduler(connect, lanes, table)
     # The merge adapter's refusal count lives in the merging stay's saved detail, and the CI
     # adapter's count of looks that could not read a red head's output in the checking stay's.
@@ -402,7 +411,13 @@ def build(
         # Read by this step, not the workflow, so the workflow is unchanged.
         pinned = pinned_policy(str(question["tenant"]), str(question["item"]))
         chosen = policies.from_record(pinned) if pinned else deployment_policy
-        return chosen.decide(question)
+        reply = chosen.decide(question)
+        # A person's answer (D3) carries what the item goes on with: the head, the findings it
+        # closes, a person's words for the fix. Only a table with those answers takes them.
+        if reply is None:
+            return None
+        extra = policies.detail(question, reply["answer"])
+        return reply if extra is None else {**reply, "detail": extra}
 
     looks = {owner: current(look) for owner, look in looks.items()}
     return Runtime(owners, looks, decide, record, items, gaps, table)

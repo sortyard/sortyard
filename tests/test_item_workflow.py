@@ -1113,12 +1113,13 @@ def test_an_operator_withdraw_request_takes_an_item_from_any_state_to_withdrawn(
 def test_a_withdraw_request_from_any_other_role_is_not_honoured_and_a_merged_item_stays_merged() -> (  # noqa: E501
     None
 ):
-    """A withdraw request from a role other than operator changes nothing: the stay it
-    interrupted carries on. Withdrawing a merged item changes nothing either."""
+    """A withdraw request from a role the policy does not grant it to changes nothing: the
+    stay it interrupted carries on. Withdrawing a merged item changes nothing either. (An admin
+    is granted every answer of a person since D3.)"""
     fakes = Ruled(script={"building": [SILENT]})
     others: list[dict[str, Any]] = [
         {"kind": "operator", "id": "op-2", "role": role}
-        for role in ("admin", "viewer", "conductor", "grooming-agent", "build-worker", "sensor")
+        for role in ("viewer", "conductor", "grooming-agent", "build-worker", "sensor")
     ]
     # Who it is or says it is does not count: only the role the API wrote does.
     others += [{"kind": "operator", "id": "operator"}, {"kind": "operator", "role": ["operator"]}]

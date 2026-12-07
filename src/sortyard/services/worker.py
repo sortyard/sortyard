@@ -124,6 +124,7 @@ import pathlib
 import re
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -436,8 +437,11 @@ def clone(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> 
     git("clone", "--quiet", "--no-hardlinks", str(origin), str(workspace), cwd=work)
     git("remote", "set-url", "origin", url, cwd=workspace)
     base = f"refs/heads/{brief['base']}"
-    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-037).
-    continued = mode == "build" and bool(seen) and _ahead(origin, base, seen)
+    # A build continues the work an earlier dispatch pushed to the branch (SY-DEC-037), unless a
+    # person answered restart (D3): then it starts from the base, and its push replaces the
+    # branch (the lease is the tip seen here).
+    restart = mode == "build" and brief.get("restart") is True
+    continued = mode == "build" and bool(seen) and not restart and _ahead(origin, base, seen)
     if mode == "build":
         start = seen if continued else f"refs/remotes/origin/{brief['base']}"
         git("checkout", "--quiet", "-B", branch, start, cwd=workspace)
@@ -1075,6 +1079,57 @@ def _built(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any]:
     return result
 
 
+PROBE_OUTPUT = 160  # characters of one need's output
+
+
+def probe(brief: Mapping[str, Any]) -> dict[str, Any]:
+    """`sortyard-worker probe`: the needs found inside a worker (plan item G2), checked in a pod
+    of the lane's worker image with the lane's secrets (`sortyard.lane.worker.WorkerProbe`).
+
+    `tool:PROGRAM` passes when the program is on the PATH (where it is is not said: a PATH
+    could come from a secret); `credential:VARIABLE` when the variable is set and not empty
+    (its value is never read into the result, only whether it is there); `data:PATH` when the
+    absolute path exists and can be read. Each need gets `passed` and `output`, what was found.
+    The result stays within `RESULT_BUDGET` bytes, under the 4096 the kubelet keeps of a
+    termination message, so that it is never cut into what does not parse: outputs are cut,
+    and a need that does not fit is left out (the lane reports it unreported, a gap).
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for text in brief.get("needs") or ():
+        text = str(text)
+        kind, _, name = text.partition(":")
+        if kind == "tool":
+            there = shutil.which(name) is not None
+            output = f"{name} is on the PATH" if there else f"no {name} on the PATH"
+        elif kind == "credential":
+            there = bool(os.environ.get(name))
+            output = (
+                f"{name} is set in the worker"
+                if there
+                else f"{name} is not set in the worker (no secret of the lane gives it)"
+            )
+        elif kind == "data" and name.startswith("/"):
+            path = pathlib.Path(name)
+            there = path.exists() and os.access(path, os.R_OK)
+            what = (
+                "can be read" if there else "cannot be read" if path.exists() else "does not exist"
+            )
+            output = f"{name} {what} in the worker"
+        elif kind == "data":
+            there, output = False, f"{name} is not an absolute path"
+        else:
+            there, output = False, f"{text!r} is not checked inside a worker"
+        entry = {"passed": there, "output": output[:PROBE_OUTPUT]}
+        if _size({"outcome": "probed", "needs": {**found, text: entry}}) > RESULT_BUDGET:
+            continue
+        found[text] = entry
+    return {"outcome": "probed", "needs": found}
+
+
+def _size(result: Mapping[str, Any]) -> int:
+    return len(json.dumps(result, separators=(",", ":")).encode())
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args[:1] == ["sign-in"]:  # the Claude sign-in Job (claude_signin.py), not a dispatch
@@ -1084,17 +1139,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     step = args[:1]
     result: dict[str, Any]
     try:
-        if step not in (["clone"], ["agent"], ["push"]):
-            raise WorkerError("usage: sortyard-worker clone|agent|push")
+        if step not in (["clone"], ["agent"], ["push"], ["probe"]):
+            raise WorkerError("usage: sortyard-worker clone|agent|push|probe")
         brief = json.loads(pathlib.Path(os.environ[BRIEF_ENV]).read_text())
-        if brief.get("mode") not in ("build", "fix", "review") or not brief.get("agent"):
+        if step == ["probe"]:
+            if brief.get("mode") != "probe":
+                raise WorkerError("the brief names no probe")
+            result = probe(brief)
+        elif brief.get("mode") not in ("build", "fix", "review") or not brief.get("agent"):
             raise WorkerError("the brief names no work this worker does")
-        work = pathlib.Path(os.environ[WORK_ENV])
-        if step == ["agent"]:
-            result = agent(brief, work)
+        elif step == ["agent"]:
+            result = agent(brief, pathlib.Path(os.environ[WORK_ENV]))
         else:
             run = clone if step == ["clone"] else push
-            result = run(brief, work, pathlib.Path(os.environ[STATE_ENV]))
+            result = run(
+                brief, pathlib.Path(os.environ[WORK_ENV]), pathlib.Path(os.environ[STATE_ENV])
+            )
     except Exception as error:
         try:
             token = _token()

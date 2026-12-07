@@ -204,6 +204,10 @@ def _authorized(
             raise ApiError(400, "Bad Request", "a JSON body is required", "malformed")
         with conn.transaction():
             reply = handlers.HANDLERS[op.operation_id](request)
+        if request.after_commit:
+            conn.commit()  # what the handler wrote is seen before what waited for it is done
+            for then in request.after_commit:
+                then()
     except ApiError as error:
         return problem(error)
     return Answer(reply.status, reply.body, JSON)
