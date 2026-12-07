@@ -236,7 +236,15 @@ def build(
     def worked(stay: Payload) -> Payload | None:
         reply = launcher.observe(stay)
         if reply is not None and reply["outcome"] in PUSHED:
-            ensure_pull(github, items.spec(str(stay["tenant"]), str(stay["item"])))
+            spec = items.spec(str(stay["tenant"]), str(stay["item"]))
+            if spec.repository not in lanes[spec.lane].repositories:
+                # Admitted under an adopted dependency set (before audit S2): the lane file is
+                # the only source now, and it does not declare this repository. No token is
+                # asked for and no pull request opened.
+                raise ValueError(
+                    f"lane {spec.lane!r} does not declare {spec.repository}: no pull request"
+                )
+            ensure_pull(github, spec)
         return reply
 
     def reopened(adapter: CiAdapter | MergeAdapter, stay: Payload) -> Payload | None:

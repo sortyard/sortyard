@@ -22792,7 +22792,7 @@
           "object",
           "null"
         ],
-        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: always scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets.",
+        "description": "The definitions the item runs under for its life (SY-DEC-040), by kind, as admission resolved them (the project's latest version, else the workspace's, else the image's: scope default, version null). Every decision of the item is answered by its decision policy here. Null for an item admitted before items pinned their definitions: it runs on the table it started with and the deployment's decision policy. `dependency-set` (plan item G1) is the dependency set the item's lane runs with: scope default (version null), the lane file itself, which is a dependency set's only source (audit of 2026-12-07, S2); absent for an item admitted before dependency sets. An item admitted under an adopted set before S2 keeps that ref as the record of its admission; it runs on the lane file like any other.",
         "additionalProperties": false,
         "required": [
           "state-table",

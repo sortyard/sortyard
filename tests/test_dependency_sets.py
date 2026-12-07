@@ -188,3 +188,15 @@ def test_an_items_definitions_still_name_the_default_set_as_the_spec_documents(a
         reply = api.ws("GET", path, "viewer")
         assert reply.body["definitions"][d.DEPENDENCY_SET] == DEFAULT_REF
         assert contract_errors(operation, path, reply) == []
+
+
+@requires_postgres
+def test_the_store_never_reads_a_stored_set(api: Api) -> None:
+    stored_by_an_earlier_release(api, set_text(LANE), "proj-a")
+    stored_by_an_earlier_release(api, set_text(LANE), None)
+    with psycopg.connect(api.conninfo) as conn:
+        for project in ("proj-a", None):
+            assert d.versions(conn, WS, d.DEPENDENCY_SET, project) == []
+            assert d.version(conn, WS, d.DEPENDENCY_SET, 1, project) is None
+            assert d.latest(conn, WS, d.DEPENDENCY_SET, project) is None
+            assert d.resolve(conn, WS, d.DEPENDENCY_SET, project).ref() == DEFAULT_REF

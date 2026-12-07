@@ -395,6 +395,8 @@ def _definition(row: Mapping[str, Any]) -> Definition:
 
 
 def _rows(conn: Conn, workspace: str, kind: str, project: str | None, tail: str, *args: Any) -> Any:
+    if kind == DEPENDENCY_SET:  # never read: the lane file is the only source (audit S2)
+        return []
     with conn.cursor(row_factory=dict_row) as cursor:
         ident = definition_id(kind, workspace, project)
         return cursor.execute(_COLUMNS + tail, (workspace, ident, *args)).fetchall()
