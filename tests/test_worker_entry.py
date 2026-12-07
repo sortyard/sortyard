@@ -1435,8 +1435,11 @@ def test_a_verify_report_too_long_is_packed_by_the_items_own_blocking_kinds() ->
         for n in range(60)
     ]
     result = entry._verdict(verify_answer({}, new), "f" * 64, [], ("correctness",))
-    carried = [found for found in result["new"] if "kind" in found]
-    assert carried and {found["kind"] for found in carried} == {"correctness"}
+    # A security finding keeps its kind (no scope sets it aside: audit S3), but packs as an
+    # ordinary one here: after the blocking ones, and never counted in the overflow.
+    carried = [found for found in result["new"] if found.get("kind") == "correctness"]
+    kinds = [found.get("kind") for found in result["new"]]
+    assert "security" not in kinds or kinds.index("security") > kinds.index("correctness")
     more = carried[-1]
     assert more["key"] == "more-blocking-findings" and more["kind"] == "correctness"
     assert "correctness findings did not fit" in more["text"]
@@ -1715,7 +1718,7 @@ def answered(**answers: Any) -> str:
 STALE = {"answer": "stale", "reason": "already `x = 1` at this head"}
 
 
-def test_a_fix_answers_each_finding_and_only_an_unsettled_blocking_one_reaches_a_person(
+def test_a_fix_answers_each_finding_and_what_is_left_unresolved_reaches_a_person(
     tmp_path: pathlib.Path,
 ) -> None:
     bare = make_remote(tmp_path)
@@ -1742,15 +1745,14 @@ def test_a_fix_answers_each_finding_and_only_an_unsettled_blocking_one_reaches_a
     # Fixed with no commit is no answer; so is a disagree without a reason, or a conflict
     # naming a finding not handed in.
     bad = {"answer": "conflicts-with", "with": "elsewhere", "reason": "r"}
-    # Only a blocking finding (security, data loss) left so goes to a person (I118); the others
-    # are recorded unanswered ("-") and do not hold the item.
+    # An unanswered finding goes to a person, whatever its kind (audit of 2026-12-07, S3).
     said = run("c", "say:" + answered(naming={"answer": "fixed"}, leak=STALE, order=bad))
-    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,-"
-    assert "unresolved" not in said
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [0, 2]
+    assert said["answers"]["codes"] == "-,s,-"
     said = run("d", "say:" + answered(naming={"answer": "disagree"}, leak=STALE, order=disagree))
-    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,d"
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [0]
     said = run("d1", "say:" + answered(naming={"answer": []}, leak=STALE, order=disagree))
-    assert said["outcome"] == "replied" and said["answers"]["codes"] == "-,s,d"  # malformed: "-"
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [0]  # malformed: "-"
     said = run("d2", "say:" + answered(naming=conflict, leak={"answer": "stale"}, order=disagree))
     assert said["outcome"] == "unresolved" and said["unresolved"] == [1]  # no reason: no answer
     # A commit, every finding answered and every blocking one settled: fixed.
@@ -1758,10 +1760,9 @@ def test_a_fix_answers_each_finding_and_only_an_unsettled_blocking_one_reaches_a
     said = run("e", "commit-say:fix.txt:" + ok + "\nestate-agent: committed")
     assert said["outcome"] == "fixed" and said["head"] == remote_head(bare, BRANCH) != before
     assert said["answers"]["codes"] == "f,f,d"
-    # A commit that leaves a non-blocking finding unanswered is fixed, the finding recorded "-";
-    # one that leaves the security finding unanswered is unresolved.
+    # A commit that leaves a finding unanswered is unresolved all the same, whatever its kind.
     said = run("f", "commit-say:g.txt:" + answered(naming={"answer": "fixed"}, leak=STALE))
-    assert said["outcome"] == "fixed" and said["answers"]["codes"] == "f,s,-"
+    assert said["outcome"] == "unresolved" and said["unresolved"] == [2]
     said = run("g", "commit-say:h.txt:" + answered(naming={"answer": "fixed"}, order=disagree))
     assert said["outcome"] == "unresolved" and said["unresolved"] == [1]
 

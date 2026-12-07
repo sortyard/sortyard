@@ -285,7 +285,8 @@ def _verdict(
         return {"outcome": "approved", "head": head}
     if verdict.get("verdict") != "findings" or not isinstance(findings, list) or not findings:
         raise WorkerError("the review verdict is neither approve nor findings with a finding")
-    found = _ordered([_finding(f, TEXT_LIMIT, blocking) for f in findings], scope, repository)
+    found = [_finding(f, TEXT_LIMIT, blocking) for f in findings]
+    found = _ordered(found, scope, repository, blocking)
     kept = _unique(list(found), ())  # inside the scope first, the blocking ones first
     result: dict[str, Any] = {
         "outcome": "findings",
@@ -301,9 +302,11 @@ def _verdict(
         kept.pop()
         result["dropped"] = len(findings) - len(kept)
     inside = [f for f in found if _inside(f, scope, repository)]
-    left = sum("kind" in f for f in inside) - sum("kind" in f for f in kept if f in inside)
+    left = sum(_blocks(f, blocking) for f in inside)
+    left -= sum(_blocks(f, blocking) for f in kept if f in inside)
     if left and blocking:  # blocking findings that did not fit: one entry that blocks for them
-        more = f"{left + ('kind' in kept[-1])} more {' or '.join(blocking)} findings did not fit"
+        count = left + _blocks(kept[-1], blocking)
+        more = f"{count} more {' or '.join(blocking)} findings did not fit"
         kept[-1] = {"key": "more-blocking-findings", "text": more, "kind": blocking[0]}
         result["finding"] = kept[0]["key"]
     while not fits() and len(kept[0]["text"]) > 1:
@@ -323,14 +326,16 @@ def _evidenced(verdict: Mapping[str, Any], parts: Sequence[str]) -> None:
 
 def _finding(finding: Any, limit: int, blocking: Sequence[str] = BLOCKING) -> dict[str, str]:
     """A finding of the answer as a result carries it: its key as a slug, its text cut to
-    `limit` characters, and its kind when that is one that blocks a verify round."""
+    `limit` characters, and its kind when that is one that blocks a verify round, or a security
+    or data-loss one, which no scope sets aside (audit of 2026-12-07, S3)."""
     key = finding.get("key") if isinstance(finding, Mapping) else None
     text = finding.get("text") if isinstance(finding, Mapping) else None
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:80] if isinstance(key, str) else ""
     if not slug or not isinstance(text, str) or not text.strip():
         raise WorkerError("a review finding has no key or no text")
     kept = {"key": slug, "text": text.strip()[:limit]}
-    if isinstance(finding, Mapping) and finding.get("kind") in blocking:
+    kind = finding.get("kind") if isinstance(finding, Mapping) else None
+    if isinstance(kind, str) and (kind in blocking or kind in scopes.NEVER_OUTSIDE):
         kept["kind"] = finding["kind"]
     for anchor in ("repository", "file"):  # where it is anchored: the lane judges the scope
         said = finding.get(anchor) if isinstance(finding, Mapping) else None
@@ -344,12 +349,22 @@ def _inside(finding: Mapping[str, Any], scope: Mapping[str, Any] | None, reposit
     return scope is None or scopes.inside(scope, repository, finding)
 
 
+def _blocks(finding: Mapping[str, Any], blocking: Sequence[str]) -> bool:
+    """Whether a packed finding is of a kind that blocks the item's review (its table's)."""
+    return finding.get("kind") in blocking
+
+
 def _ordered(
-    found: list[dict[str, str]], scope: Mapping[str, Any] | None, repository: str
+    found: list[dict[str, str]],
+    scope: Mapping[str, Any] | None,
+    repository: str,
+    blocking: Sequence[str],
 ) -> list[dict[str, str]]:
     """`found` in the order it is packed: inside the scope before outside it, and in each the
     blocking ones before the others."""
-    return sorted(found, key=lambda f: (not _inside(f, scope, repository), "kind" not in f))
+    return sorted(
+        found, key=lambda f: (not _inside(f, scope, repository), not _blocks(f, blocking))
+    )
 
 
 def _bytes(finding: Mapping[str, Any]) -> int:
@@ -405,7 +420,8 @@ def _verified(
         raise WorkerError("the verify answer's new findings are not a list")
     _evidenced(verdict, ("evidence",))
     bits = "".join("1" if fixed.get(key) is True else "0" for key in recorded[:FIXED_LIMIT])
-    found = _ordered([_finding(f, TEXT_LIMIT, blocking_kinds) for f in new], scope, repository)
+    found = [_finding(f, TEXT_LIMIT, blocking_kinds) for f in new]
+    found = _ordered(found, scope, repository, blocking_kinds)
     for finding in _unique(found, recorded):
         finding["text"] = _clip(finding["text"], NEW_SHARE - 120)
     room = RESULT_BUDGET - VERIFY_FRAME - len(bits) - NEW_SHARE  # one slot kept for `more`
@@ -415,7 +431,7 @@ def _verified(
             break
         room -= _bytes(finding)
         placed.append(finding)
-    blocking = [f for f in found if "kind" in f and _inside(f, scope, repository)]
+    blocking = [f for f in found if _blocks(f, blocking_kinds) and _inside(f, scope, repository)]
     left = sum(f not in placed for f in blocking)
     result: dict[str, Any] = {"head": head, "fixed": bits, "new": placed}
     if left:
@@ -1006,11 +1022,11 @@ def _fixed_result(
 
     Every finding handed in needs a valid answer: `fixed` only with a commit this round,
     `already-fixed` and `stale` with a reason (the code that does it), `disagree` with a reason,
-    `conflicts-with` naming another finding handed in and why. Only a finding of a blocking kind
-    (security, data loss) not answered fixed, already fixed or stale is unresolved: a person
-    sees it (owner intent I118: only an unfixed security or data-loss finding goes to a person).
-    Any other finding without a valid answer is recorded as unanswered ("-") and does not hold
-    the item. Otherwise a commit is fixed, and answers alone are replied. The answers ride on the
+    `conflicts-with` naming another finding handed in and why. A finding without one (recorded
+    "-"), or of a blocking kind (security, data loss) answered other than fixed, already fixed
+    or stale, is unresolved: a person sees it (the audit of 2026-12-07 reverted #224's rule
+    that let an unanswered finding pass). Otherwise a commit is fixed, and answers alone are
+    replied. The answers ride on the
     result by index in the brief's order (`answers.codes`, "c<n>" naming the other finding),
     their reasons beside them, cut to fit the termination message."""
     handed = [f for f in brief.get("answers") or [] if isinstance(f, Mapping) and f.get("key")]
@@ -1039,8 +1055,7 @@ def _fixed_result(
         )
         if not valid:
             codes.append("-")
-            if finding.get("kind") in BLOCKING:
-                unresolved.append(n)
+            unresolved.append(n)  # an unanswered finding goes to a person (audit S3)
             continue
         code = ANSWERS[str(kind)] + (
             str(keys.index(str(other))) if kind == "conflicts-with" else ""

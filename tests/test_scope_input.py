@@ -36,7 +36,7 @@ INSIDE = {"key": "off-by-one", "text": "counts to nine", "kind": "other", "file"
 ELSEWHERE = {
     "key": "chart-value",
     "text": "the chart in the infra repository should set the new value",
-    "kind": "security",
+    "kind": "other",
     "repository": INFRA,
     "file": "charts/values.yaml",
 }
@@ -45,7 +45,7 @@ ELSEWHERE = {
 def test_a_review_finding_anchored_in_another_repository_is_noticed_and_not_sent_to_a_fix() -> None:
     """A review of an item scoped to its own repository raises one finding there and one in
     another repository: the reply the workflow gets carries only the first to the fix, the
-    other recorded as noticed (a security kind, which would block, blocks nothing outside)."""
+    other recorded as noticed."""
     with world() as w:
         launcher = w.launcher()
         stay = call("ITEM-1", "reviewing", 6)
@@ -115,7 +115,7 @@ def test_a_review_whose_findings_are_all_outside_the_scope_approves_and_records_
     ]
     [review] = finding_rounds(rows)
     assert review["verdict"] == "approved" and review["findings"] == []
-    assert review["noticed"] == [{"index": 0, "kind": "security"}]
+    assert review["noticed"] == [{"index": 0, "kind": None}]
     # A verify round's new finding outside it is kept apart, never judged as new.
     verify = scoped(
         {"outcome": "findings", "detail": {"head": HEAD, "fixed": "1", "new": [ELSEWHERE]}},
@@ -239,8 +239,8 @@ def test_a_long_in_scope_anchor_is_never_cut_into_one_outside_and_a_blocker_stil
 
 
 def test_findings_outside_the_scope_never_crowd_out_one_inside() -> None:
-    """The worker packs the findings inside the scope first: many long ones outside take no
-    room from one inside, and blocking ones outside that do not fit make no blocking entry."""
+    """The worker packs the findings inside the scope first: many long ordinary ones outside take
+    no room from one inside; security ones anywhere are inside (audit S3) and block."""
     scope = {"repositories": [APP]}
     many = [
         {**ELSEWHERE, "key": f"far-{n}", "text": "x" * 590, "kind": kind}
@@ -249,21 +249,29 @@ def test_findings_outside_the_scope_never_crowd_out_one_inside() -> None:
     ]
     answer = json.dumps({"verdict": "findings", "findings": [*many, INSIDE]})
     verdict = _verdict(answer, HEAD, None, BLOCKING, scope, APP)
-    assert verdict["findings"][0]["key"] == "off-by-one"
-    assert all(f["key"] != "more-blocking-findings" for f in verdict["findings"])
+    keys = [f["key"] for f in verdict["findings"]]
+    # Every ordinary finding outside is packed after the ones inside (security anywhere is
+    # inside, audit S3), so none of them is kept while one inside is left out.
+    assert not any(
+        k.startswith("far-") and f.get("kind") != "security"
+        for k, f in zip(keys, verdict["findings"], strict=True)
+    )
     reply = scoped({"outcome": "findings", "detail": verdict}, Work(LANE, APP, SPEC))
     assert reply is not None and reply["outcome"] == "findings"
-    assert [f["key"] for f in reply["detail"]["findings"]] == ["off-by-one"]
+    # The security findings anchored elsewhere are never outside (audit S3): they are handed
+    # to the fix with the one inside, and the ordinary ones outside are not.
+    assert {f.get("kind") for f in reply["detail"]["findings"] if f["key"] != "off-by-one"} <= {
+        "security"
+    }
     alone = json.dumps({"verdict": "findings", "findings": many})
     only = _verdict(alone, HEAD, None, BLOCKING, scope, APP)
-    assert all(f["key"] != "more-blocking-findings" for f in only["findings"])
-    approved = scoped({"outcome": "findings", "detail": only}, Work(LANE, APP, SPEC))
-    assert approved is not None and approved["outcome"] == "approved"
+    still = scoped({"outcome": "findings", "detail": only}, Work(LANE, APP, SPEC))
+    assert still is not None and still["outcome"] == "findings"  # never approved over them
 
 
 def test_a_verify_result_with_anchors_fits_the_termination_message() -> None:
     """A verify result whose new findings carry the longest anchors kept still fits the
-    termination message, and one inside the scope that does not fit is counted as blocking."""
+    termination message, and a blocking one that does not fit is counted as blocking."""
     path = "p" * (ANCHOR_LIMIT - 2)
     new = [
         {"key": f"k{n}-" + "k" * 70, "text": "é" * 600, "kind": "security", "file": path}
@@ -276,16 +284,18 @@ def test_a_verify_result_with_anchors_fits_the_termination_message() -> None:
     made = _verdict(answer, "f" * 64, ["r"] * 1000, BLOCKING, {"repositories": [APP]}, APP)
     assert len(json.dumps(made, separators=(",", ":")).encode()) <= RESULT_BUDGET
     assert made["new"][-1]["key"] == "more-blocking-findings" and made["outcome"] == "findings"
-    assert not any(f["key"].startswith("far") for f in made["new"])
+    # Security findings anchored elsewhere are inside (audit S3): kept or counted, never dropped
+    # as outside.
 
 
 def test_noticed_findings_are_served_by_kind_alone() -> None:
     """Findings outside the scope are served as their blocking kinds, never their text or
     anchors: in a stay's detail (listItemRuns) and in the item's current detail (getItem)."""
-    detail = {"head": HEAD, "noticed": [ELSEWHERE], "new": [], "outside": [ELSEWHERE, INSIDE]}
+    grave = {**ELSEWHERE, "kind": "data-loss"}  # as an older record may hold it
+    detail = {"head": HEAD, "noticed": [grave], "new": [], "outside": [grave, INSIDE]}
     for served in (_shown(_evidence(detail)), _evidence(detail)):
-        assert served["noticed"] == [{"kind": "security"}]
-        assert served["outside"] == [{"kind": "security"}, {}]
+        assert served["noticed"] == [{"kind": "data-loss"}]
+        assert served["outside"] == [{"kind": "data-loss"}, {}]
         assert "chart" not in json.dumps(served)
 
 
@@ -324,3 +334,57 @@ def test_admit_item_takes_a_scope_and_amendments_keep_it_within_the_lane(api: Ap
         "POST", "/items/sc-1/inputs", "operator", {"reason": "r", "scope": {"repositories": [APP]}}
     )
     assert narrowed.status == 200, narrowed.body
+
+
+LEAK_ELSEWHERE = {**ELSEWHERE, "key": "leak-elsewhere", "kind": "security"}
+LOSS_ELSEWHERE = {**ELSEWHERE, "key": "loss-elsewhere", "kind": "data-loss"}
+
+
+def test_a_security_or_data_loss_finding_is_never_outside_the_scope() -> None:
+    """Audit of 2026-12-07 (S3): a security or data-loss finding blocks wherever it is anchored.
+    In a full review it stays among the findings the fix is handed (so the item is never
+    approved over it), and in a verify round it stays a new finding the workflow judges."""
+    reply = scoped(
+        {
+            "outcome": "findings",
+            "detail": {
+                "head": HEAD,
+                "finding": "leak-elsewhere",
+                "findings": [LEAK_ELSEWHERE, ELSEWHERE, LOSS_ELSEWHERE],
+                "dropped": 0,
+            },
+        },
+        Work(LANE, APP, SPEC),
+    )
+    assert reply is not None and reply["outcome"] == "findings"
+    assert reply["detail"]["findings"] == [LEAK_ELSEWHERE, LOSS_ELSEWHERE]
+    assert reply["detail"]["noticed"] == [ELSEWHERE]
+    verify = scoped(
+        {"outcome": "findings", "detail": {"head": HEAD, "fixed": "1", "new": [LEAK_ELSEWHERE]}},
+        Work(LANE, APP, SPEC),
+    )
+    assert verify is not None
+    assert verify["detail"]["new"] == [LEAK_ELSEWHERE] and "outside" not in verify["detail"]
+
+
+SCOPE: dict[str, Any] = {"repositories": [APP]}
+
+
+def test_a_grave_finding_outside_the_scope_is_kept_whatever_the_table_lists() -> None:
+    """Audit of 2026-12-07 (S3), on a table whose `blocking` lists security alone: the worker
+    packs a data-loss finding with its kind, so the scope split keeps it for the fix."""
+    from sortyard.services.worker import _finding
+
+    loss = {"key": "loss", "text": "drops rows", "kind": "data-loss", "repository": "x/infra"}
+    packed = _finding(loss, 200, ("security",))
+    assert packed["kind"] == "data-loss"
+    assert scopes.inside(SCOPE, APP, packed)
+
+
+def test_a_finding_whose_kind_is_not_text_is_placed_by_its_anchor() -> None:
+    """A malformed kind (a list, an object) is no grave kind and never raises: the finding is
+    judged by its anchor like any other."""
+    for kind in (["security"], {"security": 1}, 7):
+        finding = {**ELSEWHERE, "kind": kind}
+        assert scopes.inside(SCOPE, APP, finding) is False
+        assert scopes.inside(SCOPE, APP, {"key": "k", "text": "t", "kind": kind}) is True

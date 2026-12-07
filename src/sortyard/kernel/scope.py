@@ -53,12 +53,21 @@ def of(scope: Any, repository: str) -> dict[str, Any]:
     return dict(scope) if not reasons(scope) else default(repository)
 
 
+# The finding kinds no scope sets aside: they block wherever they are anchored.
+NEVER_OUTSIDE = frozenset({"security", "data-loss"})
+
+
 def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
     """Whether a finding is anchored inside `scope`. Its anchor is the `repository` and `file`
     the reviewer reported; with no repository (or one not shaped owner/name) it is the item's
     (`repository`), with no file it is the repository as a whole. One it cannot place is
-    inside: it is worked as before, so a garbled anchor never takes a blocking finding out."""
+    inside: it is worked as before, so a garbled anchor never takes a blocking finding out. A
+    security or data-loss finding is inside wherever it is anchored (audit of 2026-12-07, S3): no
+    scope sets it aside, in the worker's packing or in the lane's split."""
     if not isinstance(finding, Mapping):
+        return True
+    kind = finding.get("kind")
+    if isinstance(kind, str) and kind in NEVER_OUTSIDE:
         return True
     named = finding.get("repository")
     named = named.strip() if isinstance(named, str) else ""
@@ -77,7 +86,8 @@ def inside(scope: Mapping[str, Any], repository: str, finding: Any) -> bool:
 def split(
     scope: Mapping[str, Any], repository: str, findings: Sequence[Any]
 ) -> tuple[list[Any], list[Any]]:
-    """`findings` as (inside the scope, outside it), each in its order."""
+    """`findings` as (inside the scope, outside it), each in its order. A security or data-loss
+    finding is never outside (`inside`): it blocks wherever it is anchored."""
     kept: list[Any] = []
     outside: list[Any] = []
     for finding in findings:

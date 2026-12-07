@@ -2069,7 +2069,7 @@ def test_one_pass_briefs_ask_a_build_for_local_proof_and_a_fix_for_an_answer_per
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     """An older worker image ignores the brief's asks and reports built or fixed bare: on a stay
     that takes unproven a bare built is unproven, and on one that takes replied a fix without
-    answers leaves its blocking findings to a person (I118)."""
+    answers leaves every finding to a person."""
     proof = [{"what": "tests", "command": "pytest -q", "output": "3 passed"}]
     building = {"outcomes": ["built", "unproven"]}
     findings = [{"key": "naming", "text": "t"}, {"key": "leak", "text": "t", "kind": "security"}]
@@ -2081,35 +2081,40 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
     built = outcome_of("building", result("built", proof=proof), 0.0, building)
     assert built is not None and built["outcome"] == "built" and built["detail"]["proof"] == proof
     assert outcome_of("building", result("built"), 0.0, {})["outcome"] == "built"  # type: ignore[index]
-    # Only the blocking finding is left to a person (I118); without one, a bare fix is fixed.
+    # A fix without answers leaves every finding unanswered: each is a person's (audit S3).
     bare = outcome_of("fixing", result("fixed"), 0.0, fixing)
     assert bare == {
         "outcome": "unresolved",
-        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [1]},
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
     }
-    plain = {**fixing, "findings": findings[:1]}
-    assert outcome_of("fixing", result("fixed"), 0.0, plain) == {
-        "outcome": "fixed",
-        "detail": {"head": HEAD, "answers": {"codes": "-"}},
+    plain = {**fixing, "findings": findings[:1], "head": HEAD}
+    assert outcome_of("fixing", result("no-change"), 0.0, plain) == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-"}, "unresolved": [0]},
     }
-    # Nothing committed and nothing answered on ordinary findings: replied, not a decision.
-    began = {**plain, "head": HEAD}
-    assert outcome_of("fixing", result("no-change"), 0.0, began) == {
-        "outcome": "replied",
-        "detail": {"head": HEAD, "answers": {"codes": "-"}},
-    }
-    # An older image's unresolved is judged again: only the blocking finding left unsettled is
-    # a person's, and with none left the round goes on.
-    legacy = result("unresolved", answers={"codes": "-,f"}, unresolved=[0])
+    # An older image's result is judged again the same way: unanswered or unsettled blocking
+    # findings are a person's; with every finding answered and the blocker fixed, it goes on.
+    legacy = result("unresolved", answers={"codes": "d,f"}, unresolved=[0])
     assert outcome_of("fixing", legacy, 0.0, {**fixing, "head": "0" * 40}) == {
         "outcome": "fixed",
-        "detail": {"head": HEAD, "answers": {"codes": "-,f"}},
+        "detail": {"head": HEAD, "answers": {"codes": "d,f"}},
     }
     legacy = result("unresolved", answers={"codes": "f,d"}, unresolved=[1])
     assert outcome_of("fixing", legacy, 0.0, fixing)["detail"]["unresolved"] == [1]  # type: ignore[index]
     # Prose in place of the codes is no answer.
     prose = result("replied", answers={"codes": "see the log"})
-    assert outcome_of("fixing", prose, 0.0, fixing)["detail"]["answers"] == {"codes": "-,-"}  # type: ignore[index]
+    judged = outcome_of("fixing", prose, 0.0, fixing)
+    assert judged == {
+        "outcome": "unresolved",
+        "detail": {"head": HEAD, "answers": {"codes": "-,-"}, "unresolved": [0, 1]},
+    }
+    # Each code is judged for its finding: `u` answers a failing check, never a review finding,
+    # and a conflict names another finding handed in. Any other is no answer.
+    for codes, unresolved in (("u,f", [0]), ("c7,f", [0]), ("c0,f", [0]), ("c1,f", [])):
+        judged = outcome_of("fixing", result("replied", answers={"codes": codes}), 0.0, fixing)
+        assert judged is not None
+        assert judged["detail"].get("unresolved", []) == unresolved, codes
+        assert judged["outcome"] == ("unresolved" if unresolved else "replied"), codes
     answers = {"codes": "s,s", "reasons": {"0": "already so", "1": "so too"}}
     got = outcome_of("fixing", result("replied", answers=answers), 0.0, fixing)
     assert got == {"outcome": "replied", "detail": {"head": HEAD, "answers": answers}}
@@ -2118,15 +2123,18 @@ def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:
 
 def test_a_full_reviews_finding_kinds_block_only_as_the_stays_table_says() -> None:
     """An older worker image tags findings by its own list; the stay's table (level 9
-    `blocking`) decides which kinds block, so a kind it does not list is no person's."""
+    `blocking`) decides which other kinds block, so a kind it does not list is no person's. A
+    security or data-loss finding keeps its kind whatever the table lists: no scope sets it
+    aside (audit of 2026-12-07, S3)."""
     found = [
         {"key": "a", "text": "t", "kind": "data-loss"},
         {"key": "b", "text": "t", "kind": "security"},
+        {"key": "c", "text": "t", "kind": "performance"},
     ]
     stay = {"recorded": None, "blocking": ["security"]}
     got = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, stay)
     assert got is not None
-    assert got["detail"]["findings"] == [{"key": "a", "text": "t"}, found[1]]
+    assert got["detail"]["findings"] == [found[0], found[1], {"key": "c", "text": "t"}]
     # A stay that does not say (before level 9) keeps the worker's tags.
     old = outcome_of("reviewing", result("findings", finding="a", findings=found), 0.0, {})
     assert old is not None and old["detail"]["findings"] == found
