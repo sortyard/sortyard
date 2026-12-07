@@ -17,6 +17,7 @@ from typing import Any
 import psycopg
 import pytest
 
+from sortyard.api import handlers
 from sortyard.engine import Registry
 from sortyard.engine.testing import time_skipping_engine
 from sortyard.kernel.item import register, start_item
@@ -144,7 +145,7 @@ def test_verify_rounds_of_the_shipped_table_count_what_stays_open_until_none_doe
             "reviewing": [
                 review(A, found("one"), found("two", "data-loss")),
                 {"outcome": "findings", "detail": {"head": B, "fixed": "10", "new": []}},
-                {"outcome": "approved", "detail": {"head": C, "fixed": "11", "new": []}},
+                {"outcome": "approved", "detail": {"head": C, "fixed": "11", "new": [found("x")]}},
             ],
             "fixing": [
                 {"outcome": "fixed", "detail": {"head": B}},
@@ -166,7 +167,10 @@ def test_verify_rounds_of_the_shipped_table_count_what_stays_open_until_none_doe
         {"index": 1, "kind": "data-loss", "fixed": False},
     ]
     assert rounds[2]["findings"] == [{"index": 0, "kind": "data-loss"}]
+    assert rounds[4]["noticed"] == [{"index": 0, "kind": None}]  # does not block
     assert rounds[4]["verdict"] == "approved" and rounds[4]["findings"] == []
+    # A fix that gave no answers still names what it was handed.
+    assert rounds[1]["findings"] == [{"index": 0, "kind": None}, {"index": 1, "kind": "data-loss"}]
     assert [r["committed"] for r in rounds if r["kind"] == "fix"] == [True, True]
     assert ran["findings"]["open"] == 0
     assert SECRET not in json.dumps(ran["findings"])
@@ -178,3 +182,64 @@ def test_an_item_with_no_review_yet_has_no_rounds_and_no_open_count(api: Api) ->
     assert reply.status == 200, reply.body
     assert reply.body == {"item_id": ITEM, "open": None, "rounds": []}
     assert api.ws("GET", "/items/no-such-item/findings", "viewer").status == 404
+
+
+def stay(
+    sequence: int, state: str, cause: str, dispatch: int, detail: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return {
+        "sequence": sequence,
+        "state": state,
+        "cause": cause,
+        "dispatch": dispatch,
+        "left_at": None,
+        "detail": detail or {},
+    }
+
+
+REVIEWED = [
+    stay(1, "checking", "outcome", 1),
+    stay(2, "reviewing", "outcome", 2, {"head": A}),
+]
+HANDED = {"head": A, "findings": [found("one"), found("two", "security")]}
+
+
+def test_a_fix_interrupted_by_a_request_and_resumed_keeps_its_round_and_its_answers() -> None:
+    """A person's request closes the fixing stay; resume carries the same work on in a new
+    stay of the same dispatch. The fix ends with the stay its outcome leads to."""
+    rows = [
+        *REVIEWED,
+        stay(3, "fixing", "outcome", 3, HANDED),
+        stay(4, "decision", "request", 4, {"head": A}),
+        stay(5, "fixing", "decision", 3, HANDED),
+        stay(6, "checking-after-fix", "outcome", 5, {"head": B, "answers": {"codes": "f,f"}}),
+        stay(7, "merging", "outcome", 6, {"head": B}),
+    ]
+    rounds = handlers.finding_rounds(rows)
+    assert [(r["kind"], r["open"]) for r in rounds] == [("review", 2), ("fix", 0)]
+    assert rounds[1]["to"] == "checking-after-fix" and rounds[1]["committed"] is True
+
+
+def test_a_review_stopped_as_no_progress_is_a_round_with_no_fix_after_it() -> None:
+    rows = [*REVIEWED, stay(3, "decision", "no-progress", 3, {**HANDED, "reason": "x"})]
+    rounds = handlers.finding_rounds(rows)
+    assert [(r["kind"], r["verdict"], r["open"]) for r in rounds] == [("review", "findings", 2)]
+
+
+def test_a_fix_that_ran_out_of_time_lists_what_it_was_handed_with_no_open_count() -> None:
+    rows = [*REVIEWED, stay(3, "fixing", "outcome", 3, HANDED), stay(4, "decision", "limit", 4)]
+    fix = handlers.finding_rounds(rows)[-1]
+    assert (fix["kind"], fix["to"], fix["open"]) == ("fix", "decision", None)
+    assert fix["findings"] == [{"index": 0, "kind": None}, {"index": 1, "kind": "security"}]
+
+
+@pytest.mark.parametrize("codes", [f"see {SECRET}", "f,,d", "x", "c", "f, d"])
+def test_answer_codes_not_in_the_workers_grammar_are_never_served(codes: str) -> None:
+    rows = [
+        *REVIEWED,
+        stay(3, "fixing", "outcome", 3, HANDED),
+        stay(4, "checking-after-fix", "outcome", 4, {"head": B, "answers": {"codes": codes}}),
+    ]
+    fix = handlers.finding_rounds(rows)[-1]
+    assert fix["open"] is None and all("answer" not in f for f in fix["findings"])
+    assert handlers._evidence({"answers": {"codes": codes}}) == {"answers": {}}

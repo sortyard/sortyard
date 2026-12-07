@@ -17146,7 +17146,7 @@
                             "format": "date-time"
                           },
                           "verdict": {
-                            "description": "A review or verify round's verdict: approved or findings.",
+                            "description": "A review or verify round's verdict: approved or findings. A round whose findings the workflow did not send to a fix again (no-progress: the same work on the same head) reads findings, with no fix round after it.",
                             "type": "string",
                             "enum": [
                               "approved",
@@ -17161,7 +17161,7 @@
                             ]
                           },
                           "to": {
-                            "description": "A fix round: the state the fix left for (checks after the fix, a decision, a wait).",
+                            "description": "A fix round: the state its work left for (checks after the fix, a decision, a wait). A request that interrupts the fix and a resume of it do not end the round.",
                             "type": "string"
                           },
                           "dropped": {
@@ -17225,11 +17225,8 @@
                             }
                           },
                           "findings": {
-                            "description": "A review or verify round: the findings that block, which the fix is handed. A fix round: the same findings, each with the fixer's answer; null when the fix gave no answers (a table before SY-DEC-043).",
-                            "type": [
-                              "array",
-                              "null"
-                            ],
+                            "description": "A review or verify round: the findings that block, which the fix is handed (none when approved, or when the workflow stopped a repeat of work already done). A fix round: the same findings, each with the fixer's answer where the fix gave answers (SY-DEC-043); a fix that gave none (a table before SY-DEC-043, a limit passed) lists them without one.",
+                            "type": "array",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -17289,6 +17286,61 @@
                               "null"
                             ],
                             "minimum": 0
+                          },
+                          "noticed": {
+                            "description": "A verify round: what else it noticed, which does not block the merge.",
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "index",
+                                "kind"
+                              ],
+                              "properties": {
+                                "index": {
+                                  "description": "The finding's place in the round's list, from 0: the place a fix's answers name it by.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "kind": {
+                                  "description": "`security` or `data-loss` where the finding is of a kind that blocks; null otherwise.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "security",
+                                    "data-loss",
+                                    null
+                                  ]
+                                },
+                                "fixed": {
+                                  "description": "A verify round's recorded finding: whether the reviewer found it fixed.",
+                                  "type": "boolean"
+                                },
+                                "answer": {
+                                  "description": "A fix round's answer to the finding (SY-DEC-043): fixed, already-fixed, stale, disagree or conflicts-with; null where the fixer gave no valid answer.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ],
+                                  "enum": [
+                                    "fixed",
+                                    "already-fixed",
+                                    "stale",
+                                    "disagree",
+                                    "conflicts-with",
+                                    null
+                                  ]
+                                },
+                                "with": {
+                                  "description": "For conflicts-with: the index of the other finding.",
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              }
+                            }
                           }
                         }
                       }

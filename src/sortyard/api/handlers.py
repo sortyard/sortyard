@@ -33,7 +33,7 @@ from sortyard.api.subscription_ports import ClaudeChannel, CodexIssuer
 from sortyard.engine import EngineUnavailable, WorkflowNotFound
 from sortyard.kernel import admission, ledger, states
 from sortyard.kernel.capabilities import Lane
-from sortyard.kernel.item import INPUT_SIGNAL, workflow_id
+from sortyard.kernel.item import INPUT_SIGNAL, NO_PROGRESS, workflow_id
 from sortyard.kernel.states import StateTable, merged_states, shipped, with_checking_limit
 from sortyard.kernel.store import inputs_ready, latest_input, pins_ready
 from sortyard.models import schema
@@ -1483,7 +1483,8 @@ def _evidence(value: Any) -> Any:
             ]
         elif key == "answers":
             codes = inner.get("codes") if isinstance(inner, dict) else None
-            shown[key] = {"codes": codes} if isinstance(codes, str) else {}
+            valid = isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes) is not None
+            shown[key] = {"codes": codes} if valid else {}
         else:
             shown[key] = _evidence(inner)
     return shown
@@ -1531,8 +1532,10 @@ def list_item_runs(req: Request) -> Reply:
 ANSWER_CODES = {"f": "fixed", "a": "already-fixed", "s": "stale", "d": "disagree"}
 SETTLED = frozenset({"fixed", "already-fixed", "stale"})  # sortyard.services.worker.SETTLED
 CONFLICTS = re.compile(r"c(\d+)")
+# A fix's `answers.codes` as the worker writes them: one code per finding, by comma.
+ANSWER_TEXT = re.compile(r"(?:[fasd-]|c\d{1,4})(?:,(?:[fasd-]|c\d{1,4}))*")
 _FINDING_RUNS = (
-    "SELECT sequence, state, from_state, cause, entered_at, left_at, detail"
+    "SELECT sequence, state, from_state, cause, entered_at, left_at, dispatch, detail"
     " FROM sortyard.item_run WHERE workspace_id = %s AND item_id = %s ORDER BY sequence"
 )
 
@@ -1560,71 +1563,87 @@ def _head(detail: Mapping[str, Any]) -> str | None:
     )
 
 
+def _listed(value: Any) -> list[dict[str, Any]]:
+    """A list of findings by place and blocking kind; anything else as none."""
+    found = value if isinstance(value, list) else []
+    return [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)]
+
+
 def finding_rounds(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The review, verify and fix rounds of an item's stays (in sequence order), each with its
-    findings and how many were open after it."""
+    findings and how many were open after it.
+
+    A review round ends a reviewing stay with a verdict: the item goes on to fixing (findings)
+    or merging (approved), or to the decision when the workflow stops a repeat of work already
+    done (no-progress), which keeps the review's findings on that stay. A fix round is the work
+    of the fixing stay those findings went to, followed by its dispatch: a person's request
+    interrupts a stay without ending the work, and a resume carries it on in a new stay of the
+    same dispatch. The fix ends with the first stay its work leaves for by any other cause; its
+    answers (SY-DEC-043) are on that stay."""
     rounds: list[dict[str, Any]] = []
     handed: dict[str, Any] | None = None  # the round whose findings the open fix answers
-    fixing: Mapping[str, Any] | None = None  # that fix's stay, while the item is in it
+    fix: Mapping[str, Any] | None = None  # the fixing stay that work began in
     for n, row in enumerate(rows):
         detail = row["detail"] if isinstance(row["detail"], dict) else {}
         before = rows[n - 1] if n else None
-        if before is not None and before["state"] == "reviewing" and row["cause"] == "outcome":
-            report = before["detail"] if isinstance(before["detail"], dict) else {}
-            verify = "fixed" in report
-            found = detail.get("findings") if row["state"] == "fixing" else []
-            found = found if isinstance(found, list) else []
-            entry: dict[str, Any] = {
-                "kind": "verify" if verify else "review",
-                "sequence": before["sequence"],
-                "head": _head(report) or _head(detail),
-                "at": _when(before["left_at"]),
-                "verdict": "findings" if found else "approved",
-                "findings": [{"index": i, "kind": _kind(f)} for i, f in enumerate(found)],
-                "open": len(found),
-            }
-            if verify:
-                recorded = report.get("recorded")
-                bits = str(report.get("fixed") or "")
-                entry["recorded"] = [
-                    {"index": i, "kind": _kind(f), "fixed": bits[i : i + 1] == "1"}
-                    for i, f in enumerate(recorded if isinstance(recorded, list) else [])
-                ]
-            if isinstance(dropped := detail.get("dropped"), int) and dropped > 0:
-                entry["dropped"] = dropped
-            if row["state"] in ("fixing", "merging"):  # findings to fix, or approved
-                rounds.append(entry)
-                handed, fixing = (entry, row) if found else (None, None)
+        if before is None:
             continue
-        if fixing is not None and before is fixing:  # the fix this round's findings went to
-            answers = detail.get("answers")
-            codes = answers.get("codes") if isinstance(answers, dict) else None
+        if (
+            fix is not None
+            and before["state"] == "fixing"
+            and before["dispatch"] == fix["dispatch"]
+            and row["cause"] != "request"
+        ):
             assert handed is not None
-            fix: dict[str, Any] = {
+            answers = detail.get("answers") if row["cause"] == "outcome" else None
+            codes = answers.get("codes") if isinstance(answers, dict) else None
+            head = _head(detail)
+            entry: dict[str, Any] = {
                 "kind": "fix",
-                "sequence": fixing["sequence"],
-                "head": _head(detail),
-                "at": _when(fixing["left_at"]),
+                "sequence": fix["sequence"],
+                "head": head,
+                "at": _when(before["left_at"]),
                 "committed": None
-                if _head(detail) is None or handed["head"] is None
-                else _head(detail) != handed["head"],
+                if head is None or handed["head"] is None
+                else head != handed["head"],
                 "to": row["state"],
+                "findings": [dict(f) for f in handed["findings"]],
+                "open": None,
             }
-            if isinstance(codes, str):
+            if isinstance(codes, str) and ANSWER_TEXT.fullmatch(codes):
                 given = codes.split(",")
-                fix["findings"] = [
-                    {
-                        "index": i,
-                        "kind": found["kind"],
-                        **_answer(given[i] if i < len(given) else "-"),
-                    }
-                    for i, found in enumerate(handed["findings"])
-                ]
-                fix["open"] = sum(f["answer"] not in SETTLED for f in fix["findings"])
-            else:  # a fix that gave no answers (a table before SY-DEC-043): open as it was
-                fix["findings"], fix["open"] = None, None
-            rounds.append(fix)
-            handed, fixing = None, None
+                for i, found in enumerate(entry["findings"]):
+                    found |= _answer(given[i] if i < len(given) else "-")
+                entry["open"] = sum(f["answer"] not in SETTLED for f in entry["findings"])
+            rounds.append(entry)
+            handed, fix = None, None
+            continue
+        verdict = row["cause"] == "outcome" and row["state"] in ("fixing", "merging")
+        if before["state"] != "reviewing" or not (verdict or row["cause"] == NO_PROGRESS):
+            continue
+        report = before["detail"] if isinstance(before["detail"], dict) else {}
+        found = _listed(detail.get("findings")) if row["state"] != "merging" else []
+        entry = {
+            "kind": "verify" if "fixed" in report else "review",
+            "sequence": before["sequence"],
+            "head": _head(report) or _head(detail),
+            "at": _when(before["left_at"]),
+            "verdict": "findings" if found else "approved",
+            "findings": found,
+            "open": len(found),
+        }
+        if "fixed" in report:  # a verify round: the recorded findings it judged, and others
+            bits = str(report.get("fixed") or "")
+            entry["recorded"] = [
+                {**f, "fixed": bits[f["index"] : f["index"] + 1] == "1"}
+                for f in _listed(report.get("recorded"))
+            ]
+            entry["noticed"] = _listed(report.get("noticed"))
+        if isinstance(dropped := detail.get("dropped"), int) and dropped > 0:
+            entry["dropped"] = dropped
+        rounds.append(entry)
+        # Findings sent to a fix open a fix round; a stopped repeat (no-progress) sends none.
+        handed, fix = (entry, row) if found and row["state"] == "fixing" else (None, None)
     return [{"round": i, **entry} for i, entry in enumerate(rounds, 1)]
 
 
