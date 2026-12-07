@@ -34,7 +34,9 @@
                 {"key": "item_id", "header": "Item", "kind": "text"},
                 {"key": "title", "header": "Title", "kind": "text"},
                 {"key": "state", "header": "State", "kind": "state"},
+                {"key": "asked", "header": "Asked", "kind": "list"},
                 {"key": "held", "header": "Items waiting", "kind": "count"},
+                {"key": "held_ids", "header": "Waiting items", "kind": "list"},
                 {"key": "entered_at", "header": "Asked for", "kind": "age"}
               ],
               "empty": "Nothing waits on a person in this project"
