@@ -155,7 +155,8 @@ def pinned_lane(connect: Connect, tenant: str, item: str, lane: Lane) -> Lane:
         if not pins_ready(conn):
             return lane
         row = conn.execute(_PINNED_SET, (tenant, item)).fetchone()
-    return with_set(lane, row[0] if row is not None else None)
+    record = row[0] if row is not None else None
+    return with_set(lane, record if isinstance(record, Mapping) else None)
 
 
 def build(
