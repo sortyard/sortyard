@@ -206,6 +206,54 @@ def test_ten_items_in_a_row_go_admitted_to_merged(tmp_path: pathlib.Path) -> Non
 
 
 @requires_postgres
+def test_a_fix_after_the_review_is_reviewed_for_its_diff_before_it_merges(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Trust T2, end to end on the shipped table: the review finds what is missing, the fix
+    commits it, the checks pass; the merge adapter reads from the item's record that the head is
+    not the commit the review saw, so the fix's diff goes to a review of its own (told the
+    reviewed commit), and only the commit that review approved is merged."""
+
+    async def scenario() -> None:
+        actions = {"build": "commit:feature.txt", "fix": "commit:fix.txt"}
+        async with world(tmp_path, adopted=None, actions=actions) as w:
+            admitted = w.admit("ITEM-1", needs=["secret:MODEL_API_KEY"], title="Add fix.txt")
+            assert admitted.status == 201, admitted.body
+            service = Service(w)
+            try:
+                await drive(w, service, lambda: all_merged(w, 1), "ITEM-1 merged")
+            finally:
+                await service.kill()
+            assert w.path("ITEM-1") == [
+                *HAPPY[:5],
+                "fixing",
+                "checking-after-fix",
+                "merging",
+                "reviewing",
+                "merging",
+                "merged",
+            ]
+            reviews = [brief for brief in w.ran if brief["mode"] == "review"]
+            assert len(reviews) == 2
+            runs = w.api.ws("GET", "/items/ITEM-1/runs", "viewer").body["items"]
+            first_verdict = next(r for r in runs if r["from_state"] == "reviewing")
+            built_head = first_verdict["detail"]["head"]
+            fix_head = next(r for r in runs if r["state"] == "checking-after-fix")["detail"]["head"]
+            assert built_head != fix_head
+            # The second review was told the commit the first one saw, and to review the diff.
+            assert reviews[1]["since"] == built_head
+            assert f"git diff {built_head} HEAD" in reviews[1]["text"]
+            assert "since" not in reviews[0]
+            # The merge recorded the commit its review saw: the fix's head, not the build's.
+            merged = next(r for r in runs if r["state"] == "merged")
+            assert merged["detail"]["reviewed"] == fix_head
+            (pull,) = w.repo.pulls
+            assert pull.merged and pull.merges == 1
+
+    asyncio.run(scenario())
+
+
+@requires_postgres
 def test_the_service_is_stopped_mid_build_and_mid_check_and_every_item_still_merges(
     tmp_path: pathlib.Path,
 ) -> None:

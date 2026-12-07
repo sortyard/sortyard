@@ -230,6 +230,7 @@ def build(
             github,
             target,
             count=lambda stay, key, head, said: items.count_in_stay(stay, key, head, said),
+            reviewed_of=items.reviewed_commit,
         ),
     )
 

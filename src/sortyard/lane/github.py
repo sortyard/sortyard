@@ -68,6 +68,7 @@ from sortyard.kernel.item import (
     OUTPUT_UNAVAILABLE,
     RED_ON_BASE,
     RUNNING,
+    UNREVIEWED,
     Payload,
     logged,
 )
@@ -871,9 +872,13 @@ class MergeAdapter(_Adapter):
         *,
         method: str = "squash",
         count: Count = lambda call, key, head, said: None,
+        reviewed_of: Callable[[str, str], str | None] | None = None,
     ) -> None:
         super().__init__(port, target_of)
         self._method, self._count = method, count
+        # The commit the item's last review gave its verdict on, read from the item's record
+        # (trust T2), not from the stay: after a fix the stay's head is the fix's, not reviewed.
+        self._reviewed_of = reviewed_of
 
     def _update(self, call: Payload, token: Token, repository: str, pull: Pull) -> bool:
         """A branch update, with the refusal count reset when it is requested: a response
@@ -904,11 +909,23 @@ class MergeAdapter(_Adapter):
     ) -> Observation:
         repository = target.repository
         stay = call.get("detail") or {}
-        reviewed = stay.get("head")
+        # A table whose merging takes `unreviewed` (T2) merges only the commit its last review
+        # saw, or that commit with merges of the base alone on top; anything else is reviewed
+        # again, for its own diff. An older table goes on reading the stay's head, as before.
+        takes = stay.get("outcomes")
+        checked = isinstance(takes, list) and UNREVIEWED in takes and self._reviewed_of is not None
+        if checked:
+            assert self._reviewed_of is not None
+            reviewed = self._reviewed_of(str(call["tenant"]), str(call["item"]))
+        else:
+            reviewed = stay.get("head")
         seen = {**seen, "reviewed": reviewed}
         if pull.merged:
             return Observation("merged", {**seen, "sha": pull.merge_sha})
         if not self._reviewed(token, repository, pull, reviewed):
+            if checked:
+                since = {"since": reviewed} if isinstance(reviewed, str) else {}
+                return Observation(UNREVIEWED, {**seen, **since})
             return Observation("moved", seen)
         if pull.mergeable is False:
             return self._stuck(f"merge conflict with {pull.base}", **seen)

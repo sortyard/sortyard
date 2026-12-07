@@ -445,6 +445,54 @@ def test_only_merges_of_the_base_on_top_of_the_reviewed_commit_are_not_a_moved_h
         assert w.calls("pulls/merge") == 0 and not pull.merged
 
 
+def test_a_table_that_takes_unreviewed_merges_only_the_commit_its_review_saw() -> None:
+    """Trust T2: the merge adapter reads the reviewed commit from the item's record, not from
+    the stay (whose head after a fix is the fix's). A commit on top of it is unreviewed (with
+    the reviewed commit as `since`, for a review of that diff); merges of the base alone on top
+    merge, recording the reviewed commit; no review at all is unreviewed. A table whose merging
+    does not take unreviewed reads the stay's head, as before."""
+    takes = ["conflict", "merged", "moved", "unreviewed"]
+
+    def look(
+        arrange: Callable[[World, FakePull, str], None], reviewed: str | None = "", **stay: Any
+    ) -> Mapping[str, Any]:
+        with world() as w:
+            pull = w.open()
+            first = pull.head
+            arrange(w, pull, first)
+            w.fake.check(w.repo, pull.head, "test")
+            record = first if reviewed == "" else reviewed
+            adapter = MergeAdapter(w.port, w.target_of, reviewed_of=lambda tenant, item: record)
+            # The stay names the fix's head, as it does after checking-after-fix.
+            reply = adapter(call("merging", head=pull.head, **stay))
+        assert reply is not None
+        return reply
+
+    def fix(w: World, pull: FakePull, reviewed: str) -> None:
+        w.fake.push(w.repo, BRANCH)
+
+    def base_merge(w: World, pull: FakePull, reviewed: str) -> None:
+        w.fake.push(w.repo, BRANCH, parents=[pull.head, w.fake.push(w.repo, "main")])
+
+    def nothing(w: World, pull: FakePull, reviewed: str) -> None:
+        return None
+
+    unreviewed = look(fix, outcomes=takes)
+    assert unreviewed["outcome"] == "unreviewed"
+    assert unreviewed["detail"]["since"] == unreviewed["detail"]["reviewed"]
+    assert unreviewed["detail"]["reviewed"] != unreviewed["detail"]["head"]
+    merged = look(base_merge, outcomes=takes)
+    assert (
+        merged["outcome"] == "merged" and merged["detail"]["reviewed"] != merged["detail"]["head"]
+    )
+    same = look(nothing, outcomes=takes)
+    assert same["outcome"] == "merged" and same["detail"]["reviewed"] == same["detail"]["head"]
+    never = look(nothing, None, outcomes=takes)
+    assert never["outcome"] == "unreviewed" and "since" not in never["detail"]
+    # An older table: the stay's head stands for the review, as before T2.
+    assert look(fix, outcomes=["conflict", "merged", "moved"])["outcome"] == "merged"
+
+
 def test_what_cannot_clear_by_itself_in_merging_answers_conflict_with_a_stable_finding() -> None:
     """A pull request GitHub will not merge until someone changes it answers `conflict` with
     the same finding on every look; what clears by itself is waited for; a merge made

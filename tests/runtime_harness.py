@@ -25,7 +25,7 @@ import contextlib
 import json
 import os
 import pathlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -242,7 +242,11 @@ async def drive(
 
 
 @asynccontextmanager
-async def world(tmp_path: pathlib.Path, adopted: str | None = VERIFY_TABLE) -> AsyncIterator[World]:
+async def world(
+    tmp_path: pathlib.Path,
+    adopted: str | None = VERIFY_TABLE,
+    actions: Mapping[str, str] | None = None,
+) -> AsyncIterator[World]:
     """A running world. Its workspace adopts `adopted` as its state table through the
     registry, as a deployment would: the verify-round table these tests were written for
     (tests/verify_table.py) unless a test asks for the shipped default (None)."""
@@ -273,11 +277,13 @@ async def world(tmp_path: pathlib.Path, adopted: str | None = VERIFY_TABLE) -> A
                 fake.protect(repo, "main", [CHECK])
                 cluster.add_secret("model-api-key", {"MODEL_API_KEY": "the-lane-secret-value"})
                 (tmp_path / "kube-token").write_text(cluster.token + "\n")
-                agents = {
-                    "build": agent_command(tmp_path, "commit:fix.txt", "build"),
-                    "fix": agent_command(tmp_path, "fix-or-stuck:repair.txt", "fix"),
-                    "review": agent_command(tmp_path, "review", "review"),
+                acts = {
+                    "build": "commit:fix.txt",
+                    "fix": "fix-or-stuck:repair.txt",
+                    "review": "review",
+                    **(actions or {}),
                 }
+                agents = {mode: agent_command(tmp_path, act, mode) for mode, act in acts.items()}
                 (tmp_path / "worker.toml").write_text(
                     f'git-url = "{tmp_path.as_uri()}/{{repository}}.git"\n'
                     f'[services]\ncluster-api = "{cluster.url}/healthz"\n'
