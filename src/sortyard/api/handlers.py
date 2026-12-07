@@ -1460,6 +1460,11 @@ def _named(value: Any) -> Any:
     }
 
 
+def _is_proof(value: list[Any]) -> bool:
+    """Whether `value` is a build's proof as the worker writes it: entries naming a command."""
+    return bool(value) and all(isinstance(p, dict) and "command" in p for p in value)
+
+
 def _evidence(value: Any) -> Any:
     """`value` (an item's detail, or a timeline entry) with a build's proof shown as what was
     run (each command, masked) and a fix's answers as their codes (SY-DEC-043), at any depth:
@@ -1471,13 +1476,13 @@ def _evidence(value: Any) -> Any:
         return value
     shown: dict[str, Any] = {}
     for key, inner in value.items():
-        if key == "proof" and isinstance(inner, list):
+        if key == "proof" and isinstance(inner, list) and _is_proof(inner):
             shown[key] = [
                 {k: _masked(p[k]) for k in ("what", "command") if k in p}
                 for p in inner
                 if isinstance(p, dict)
             ]
-        elif key == "answers" and isinstance(inner, dict):
+        elif key == "answers" and isinstance(inner, dict) and isinstance(inner.get("codes"), str):
             shown[key] = {"codes": inner["codes"]} if isinstance(inner.get("codes"), str) else {}
         else:
             shown[key] = _evidence(inner)
@@ -1759,6 +1764,10 @@ def request_item_change(req: Request) -> Reply:
 # item's timeline gets one Event per amendment naming who changed what and the previous value.
 # An item in work takes an amendment only as a decision answer (requestItemChange), never here.
 
+#: The deployment setting that turns amending in place off (chart `items.amendInPlace`): set
+#: false while a release that does not read input versions (before migration 0022's) is the
+#: rollback target, since it would dispatch an amended item on its first spec.
+AMEND_ENV = "SORTYARD_AMEND_IN_PLACE"
 #: The inputs an amendment may change.
 AMENDABLE = ("spec", "scope", "blocked_by", "priority")
 
@@ -1845,6 +1854,15 @@ def amend_item(req: Request) -> Reply:
     closed(body, {*AMENDABLE, "reason"}, ("reason",))
     reason = non_empty_string(body, "reason")
     asked = amended_inputs(body)
+    if os.environ.get(AMEND_ENV, "").strip().lower() in ("false", "0", "off", "no"):
+        raise ApiError(
+            503,
+            "Service Unavailable",
+            f"amending a queued item is off in this deployment ({AMEND_ENV}, chart "
+            "items.amendInPlace): the release it can be rolled back to does not read input "
+            "versions, and would dispatch the item on its first spec",
+            "setting",
+        )
     if not inputs_ready(req.conn):
         raise ApiError(
             503,
