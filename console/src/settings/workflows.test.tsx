@@ -20,6 +20,7 @@ interface Version {
   adopted_by: { kind: string; id: string };
   adopted_at: string;
   reason: string | null;
+  follow?: "default" | null;
 }
 let stored: Version[] = [];
 
@@ -55,8 +56,9 @@ function fakeApi(role: string) {
     const mine = (p: string | null) =>
       stored.filter((v) => v.kind === kind && v.project_id === p).sort((a, b) => b.version - a.version);
     if (!tail && method === "GET") {
-      const found = (project ? mine(project)[0] : undefined) ?? mine(null)[0] ?? defaults(kind);
-      return Response.json(found);
+      const found = (project ? mine(project)[0] : undefined) ?? mine(null)[0];
+      if (found?.follow === "default") return Response.json({ ...defaults(kind), followed_by: found });
+      return Response.json(found ?? defaults(kind));
     }
     if (tail === "/versions" && method === "GET" && number)
       return Response.json(mine(project).find((v) => v.version === Number(number)));
@@ -65,7 +67,7 @@ function fakeApi(role: string) {
     if (tail === "/check") return Response.json({ ok: check(body.text).length === 0, errors: check(body.text) });
     if (tail === "/versions" && method === "POST") {
       if (role === "viewer") return Response.json({ title: "Forbidden", status: 403, detail: "no" }, { status: 403 });
-      const errors = check(body.text);
+      const errors = body.follow === "default" ? [] : check(body.text);
       if (errors.length)
         return Response.json(
           { title: "Unprocessable", status: 422, detail: errors.join("; "), reason_code: "definition", errors },
@@ -77,7 +79,8 @@ function fakeApi(role: string) {
         scope: scope ? "project" : "workspace",
         project_id: scope,
         version: (mine(scope)[0]?.version ?? 0) + 1,
-        text: body.text,
+        text: body.follow === "default" ? "" : body.text,
+        follow: body.follow ?? null,
         adopted_by: { kind: "operator", id: "op-operator" },
         adopted_at: "2026-12-06T12:00:00Z",
         reason: body.reason ?? null,
@@ -188,4 +191,36 @@ test("a project with no items is opened by its id, and adopts the workspace's ta
     [null, 1],
     ["proj-new", 1],
   ]);
+});
+
+test("a project that holds a copy follows the default again, and its versions say so", async () => {
+  const fn = fakeApi("operator");
+  stored.push({
+    kind: "state-table",
+    scope: "project",
+    project_id: "proj-a",
+    version: 1,
+    text: DEFAULT_TABLE.replace('medium = "1h"', 'medium = "3h"'),
+    adopted_by: { kind: "operator", id: "op-operator" },
+    adopted_at: "2026-12-01T12:00:00Z",
+    reason: null,
+    follow: null,
+  });
+  await openWorkflows();
+  fireEvent.change(screen.getByLabelText("For"), { target: { value: "proj-a" } });
+  await waitFor(() => expect(screen.getByTestId("definition-source").textContent).toContain("Version 1 of project proj-a"));
+  fireEvent.change(screen.getByLabelText("Why (kept with the version)"), { target: { value: "track the release" } });
+  fireEvent.click(screen.getByRole("button", { name: "Follow the default for project proj-a" }));
+  expect((await screen.findByText(/Saved as version 2/)).textContent).toContain("follows the default");
+  await waitFor(() => expect(editor().value).toBe(DEFAULT_TABLE));
+  const source = screen.getByTestId("definition-source").textContent;
+  expect(source).toContain("Version 2 of project proj-a follows the default Sortyard ships");
+  expect(source).toContain("operator op-operator");
+  const versions = within(screen.getByRole("list", { name: "Versions" }));
+  expect(versions.getByText("Follows the default")).toBeTruthy();
+  expect(versions.getByText("track the release")).toBeTruthy();
+  expect(versions.queryByRole("button", { name: "Open version 2" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Follow the default/ })).toBeNull();
+  const post = fn.mock.calls.find(([url, init]) => init?.method === "POST" && String(url).endsWith("/versions"));
+  expect(JSON.parse(String(post?.[1]?.body))).toEqual({ follow: "default", project_id: "proj-a", reason: "track the release" });
 });

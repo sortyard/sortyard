@@ -41,9 +41,13 @@
       "$ref": "common.schema.json#/$defs/ref"
     },
     "text": {
-      "description": "The definition's TOML text, as adopted.",
+      "description": "The definition's TOML text, as adopted; empty on a version that follows the default.",
       "type": "string",
-      "minLength": 1
+      "minLength": 0
+    },
+    "follow": {
+      "description": "On a version that holds no text: what its scope follows instead (sy-definitions-follow-default). `default`: the image's definition, as the running release ships it; such a version's text is empty and its record {}.",
+      "const": "default"
     },
     "record": {
       "description": "The checked record: for a state table, sortyard.kernel.states.to_record; for a decision policy, {version, rules}.",

@@ -21,6 +21,17 @@ export interface Definition {
   adopted_by: { kind?: string; id?: string } | null;
   adopted_at: string | null;
   reason: string | null;
+  /** On a version that holds no text: what its scope follows ("default"). */
+  follow?: "default" | null;
+  /** On the default as a scope resolves to it: the version that chose to follow it. */
+  followed_by?: {
+    scope: "project" | "workspace";
+    project_id: string | null;
+    version: number;
+    adopted_by: Definition["adopted_by"];
+    adopted_at: string | null;
+    reason: string | null;
+  } | null;
 }
 
 const KINDS = [
@@ -41,6 +52,11 @@ const scopeQuery = (project: string) => (project ? `?project_id=${encodeURICompo
 
 /** Where a definition comes from, in words. */
 export function source(d: Definition, project: string): string {
+  const via = d.followed_by;
+  if (d.scope === "default" && via) {
+    const scope = via.scope === "project" ? `project ${via.project_id}` : "the workspace";
+    return `Version ${via.version} of ${scope} follows the default Sortyard ships, adopted by ${who(via.adopted_by)} at ${when(via.adopted_at)}: each release's default reaches it.`;
+  }
   if (d.scope === "default")
     return project
       ? "Nothing is adopted for this project or the workspace: it runs on the default Sortyard ships."
@@ -183,6 +199,44 @@ export function Workflows({ session }: { session: Session }) {
     );
   }
 
+  async function followDefault() {
+    // A version that holds no text: the scope follows the default Sortyard ships from now on.
+    const epoch = getEpoch();
+    const from = selection;
+    const why = reason.trim();
+    setBusy(true);
+    setNotice(null);
+    let adopted: Definition;
+    try {
+      const body: Record<string, string> = { follow: "default" };
+      if (project) body.project_id = project;
+      if (why) body.reason = why;
+      adopted = await apiSend<Definition>("POST", `${base(session.workspace_id, kind)}/versions`, body);
+    } catch (e) {
+      if (!(e instanceof Unauthorized)) setNotice({ ok: false, text: failure(e) });
+      setBusy(false);
+      return;
+    }
+    setBusy(false);
+    if (getEpoch() !== epoch || current.current !== from) return;
+    setNotice({
+      ok: true,
+      text: `Saved as version ${adopted.version}, by ${who(adopted.adopted_by)}: it follows the default. The next item admitted here runs under the default of the release then running; items already running keep theirs.`,
+    });
+    setReason("");
+    setHistory((h) => [adopted, ...h.filter((v) => v.version !== adopted.version)]);
+    load().then(
+      ({ now, versions }) => {
+        if (current.current !== from) return;
+        setEffective(now);
+        setHistory(versions);
+        setDraft(now.text);
+        drafted.current++;
+      },
+      () => undefined, // the saved version is already listed; the rest reloads next time
+    );
+  }
+
   async function open(version: number) {
     const from = selection;
     const before = drafted.current;
@@ -214,6 +268,8 @@ export function Workflows({ session }: { session: Session }) {
   const dirty = effective !== null && draft !== effective.text;
   // What is shown comes from outside the chosen scope (the default, or the workspace's for a
   // project): saving it unchanged makes it the scope's own first version.
+  // The scope's latest version already follows the default: following it again adds nothing.
+  const following = history[0]?.follow === "default";
   const inherited =
     effective !== null && (effective.scope === "default" || (project !== WORKSPACE && effective.scope === "workspace"));
 
@@ -354,6 +410,11 @@ export function Workflows({ session }: { session: Session }) {
                     >
                       {busy ? "Working…" : project ? `Save for project ${project}` : "Save for the workspace"}
                     </Button>
+                    {!following && (
+                      <Button variant="outline" size="sm" disabled={busy} onClick={() => void followDefault()}>
+                        {project ? `Follow the default for project ${project}` : "Follow the default for the workspace"}
+                      </Button>
+                    )}
                     {dirty && (
                       <Button
                         variant="outline"
@@ -389,15 +450,20 @@ export function Workflows({ session }: { session: Session }) {
                   {history.map((v) => (
                     <li key={v.version} className="flex flex-col gap-0.5 border-b border-slate-200 pb-2 text-sm dark:border-slate-700">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium">Version {v.version}</span>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          aria-label={`Open version ${v.version}`}
-                          onClick={() => void open(v.version ?? 0)}
-                        >
-                          Open
-                        </Button>
+                        <span className="font-medium">
+                          Version {v.version}
+                          {v.follow === "default" && <Badge variant="outline" className="ml-2">Follows the default</Badge>}
+                        </span>
+                        {v.follow !== "default" && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            aria-label={`Open version ${v.version}`}
+                            onClick={() => void open(v.version ?? 0)}
+                          >
+                            Open
+                          </Button>
+                        )}
                       </div>
                       <span className="text-slate-600 dark:text-slate-300">
                         {who(v.adopted_by)} · {when(v.adopted_at)}

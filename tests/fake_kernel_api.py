@@ -364,7 +364,14 @@ class FakeKernelApi:
         found: dict[str, Any] = {**DEFAULTS["dependency-set"], "text": ""}
         if asked in self.sets:
             found.update(scope="project", project_id=asked, version=1, text=self.sets[asked])
-        return 200, {**found, "adopted_by": None, "adopted_at": None, "reason": None}
+        return 200, {
+            **found,
+            "adopted_by": None,
+            "adopted_at": None,
+            "reason": None,
+            "follow": None,
+            "followed_by": None,
+        }
 
     def _get_project_queue(
         self, params: Mapping[str, str], body: Any, role: str, project: str | None
