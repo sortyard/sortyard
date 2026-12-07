@@ -118,6 +118,19 @@ OUTCOMES: Mapping[str, frozenset[str]] = {
 BRIEF_DIR, TOKEN_DIR = "/var/run/sortyard/brief", "/var/run/sortyard/github"
 # The agent's workspace, and what `clone` hands `push` where the agent cannot reach.
 WORK_DIR, STATE_DIR = "/work", "/var/run/sortyard/state"
+# A Job that proves (T1): the `proof` container, where the agent's head is handed to it and its
+# result to `push`, where `clone` leaves its keys, and its own directory.
+PROOF = "proof"
+HANDOFF_DIR, PROOF_KEYS_DIR, PROOF_WORK_DIR = (
+    "/var/run/sortyard/handoff",
+    "/var/run/sortyard/proofkeys",
+    "/proof",
+)
+HANDOFF_ENV, PROOF_KEYS_ENV, PROOF_WORK_ENV = (
+    "SORTYARD_HANDOFF",
+    "SORTYARD_PROOF_KEYS",
+    "SORTYARD_PROOF_WORK",
+)
 BRIEF_ENV, TOKEN_FILE_ENV = "SORTYARD_BRIEF", "SORTYARD_GITHUB_TOKEN_FILE"
 WORK_ENV, STATE_ENV, LIMIT_ENV = "SORTYARD_WORKDIR", "SORTYARD_STATE", "SORTYARD_LIMIT_SECONDS"
 # A container's termination message is cut at 4096 bytes; the worker keeps its result under it.
@@ -571,6 +584,7 @@ def manifest(
     deadline: int,
     labels: Mapping[str, str] | None = None,
     chosen: Mapping[str, Any] | None = None,
+    proving: bool = False,
 ) -> dict[str, Any]:
     """The batch/v1 Job the launcher creates under `name` for a task of `lane`.
 
@@ -578,6 +592,12 @@ def manifest(
     container) and `push` hold the per-job secret and a state volume of their own; `agent`
     holds neither, and alone gets the lane's declared secrets and its seconds (`LIMIT_ENV`:
     `agent_seconds` of the deadline).
+
+    A Job that proves (T1: its brief carries the repository's proof commands) has a fourth,
+    `proof`: no secret, no lane variable, not the workspace. It gets the agent's committed head
+    from the agent container through `handoff`, and its keys from `clone` through `proofkeys`,
+    and runs the proof in `proofwork`, a volume of its own; `push` reads its sealed result in
+    `handoff`.
     """
     note = {CHOSEN: json.dumps(chosen)}
     labels = {"app.kubernetes.io/managed-by": "sortyard", JOB_LABEL: name, **(labels or {})}
@@ -637,22 +657,54 @@ def manifest(
             "volumeMounts": [brief, work, *mounts],
         }
 
+    handoff = {"name": "handoff", "mountPath": HANDOFF_DIR}
+    keys = {"name": "proofkeys", "mountPath": PROOF_KEYS_DIR}
+    to_handoff = envs({HANDOFF_ENV: HANDOFF_DIR}) if proving else []
+    key_env = envs({PROOF_KEYS_ENV: PROOF_KEYS_DIR}) if proving else []
+    limit_env = {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}
+    read_handoff = [{**handoff, "readOnly": True}] if proving else []
+    clone = container(CLONE, [*holds_token, *key_env], [*trusted, *([keys] if proving else [])])
+    agent = container(
+        AGENT, [*lane_secrets, limit_env, *to_handoff], [*mounted, *([handoff] if proving else [])]
+    )
+    push = container(RESULT_CONTAINER, [*holds_token, *to_handoff], [*trusted, *read_handoff])
+    proof = {
+        "name": PROOF,
+        "image": lane.worker_image.reference,
+        "command": [*config.command, PROOF],
+        # No lane secret, no stored credential, no workspace: what a proof command can read is
+        # the brief, the committed head it is handed, and a directory of its own.
+        "env": envs(
+            {
+                BRIEF_ENV: f"{BRIEF_DIR}/{BRIEF_KEY}",
+                HANDOFF_ENV: HANDOFF_DIR,
+                PROOF_KEYS_ENV: PROOF_KEYS_DIR,
+                PROOF_WORK_ENV: PROOF_WORK_DIR,
+            }
+        ),
+        "terminationMessagePath": TERMINATION_LOG,
+        "terminationMessagePolicy": "File",
+        "volumeMounts": [
+            brief,
+            handoff,
+            keys,
+            {"name": "proofwork", "mountPath": PROOF_WORK_DIR},
+        ],
+    }
     pod = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
-        "initContainers": [container(CLONE, holds_token, trusted)],
-        "containers": [
-            container(
-                AGENT,
-                [*lane_secrets, {"name": LIMIT_ENV, "value": str(agent_seconds(deadline))}],
-                mounted,
-            ),
-            container(RESULT_CONTAINER, holds_token, trusted),
-        ],
+        "initContainers": [clone],
+        "containers": [agent, *([proof] if proving else []), push],
         "volumes": [
             {"name": "brief", "configMap": {"name": name}},
             {"name": "github", "secret": {"secretName": name}},
             *({"name": n, "emptyDir": {}} for n in ("work", "state")),
+            *(
+                {"name": n, "emptyDir": {}}
+                for n in ("handoff", "proofkeys", "proofwork")
+                if proving
+            ),
             *credential_volume,
         ],
     }
@@ -695,7 +747,13 @@ def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
     return {**reply, "detail": detail}
 
 
-def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
+def outcome_of(
+    state: str,
+    message: str,
+    now: float,
+    stay: Any = None,
+    commands: Mapping[str, str] | None = None,
+) -> Payload | None:
     """The outcome a worker's termination message carries for `state`, if it is one the state
     can use: a known outcome, the head commit, for findings one finding key, and for capacity
     the wait until the reset (seen at `now`). `stay` is the stay's detail: a version 4 review's
@@ -747,6 +805,10 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
     for key in ("proof", "answers", "unresolved"):
         if isinstance(result.get(key), list | dict):
             detail[key] = result[key]
+    if isinstance(detail.get("proof"), list):  # only what the worker ran: an exit status (T1)
+        detail["proof"] = [
+            p for p in detail["proof"] if isinstance(p, Mapping) and type(p.get("exit")) is int
+        ]
     outcome = str(result["outcome"])
     # The stay's contract (SY-DEC-043), whatever worker image ran it: a build its state asks
     # for proof is built only with proof, and a fix its state asks for answers ends with an
@@ -764,11 +826,32 @@ def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payloa
         outcome = _answered(outcome, detail, handed, (stay or {}).get("head"))
     # Proof the worker ran (T1), whatever worker image ran it: a build or a fix its state asks
     # for proof moves the work on only when both proof commands exited 0 on this very head.
-    if "unproven" in takes and outcome in PROVEN and not proven(detail.get("proof"), head):
+    # With the repository's declared commands (`commands`, as the launcher reads them from the
+    # lane: {} for none), each entry must also be of the command declared for its kind.
+    if (
+        "unproven" in takes
+        and outcome in PROVEN
+        and not (proven(detail.get("proof"), head) and _declared(detail.get("proof"), commands))
+    ):
         outcome = "unproven"
     return {"outcome": outcome, "detail": detail}
 
 
+def _declared(proof: Any, commands: Mapping[str, str] | None) -> bool:
+    """Whether each proof entry ran the command the lane declares for its kind (T1); every
+    proof is, where the caller names no commands."""
+    if commands is None:
+        return True
+    return isinstance(proof, list) and all(
+        isinstance(p, Mapping)
+        and p.get("what") in commands
+        and p.get("command") == commands[str(p["what"])][:PROOF_COMMAND]
+        for p in proof
+    )
+
+
+# The characters of a proof's command the worker keeps on its result (as the entry point cuts it).
+PROOF_COMMAND = 200
 # The outcomes that move a build or a fix on, which a state that asks for proof gives only on
 # proof the worker ran (T1).
 PROVEN = frozenset({"built", "fixed", "replied"})
@@ -977,7 +1060,15 @@ class Launcher:
                 call = {**call, "detail": {**detail, "since": since}}  # a verify round's base
         made = brief(MODES[state], work, call, self._config, chosen["agent"])
         labels = {ITEM_LABEL: item_label(tenant, item), DISPATCH_LABEL: str(call["dispatch"])}
-        job = manifest(name, work.lane, self._config, made["limit_seconds"], labels, chosen)
+        job = manifest(
+            name,
+            work.lane,
+            self._config,
+            made["limit_seconds"],
+            labels,
+            chosen,
+            proving="proof_run" in made,
+        )
 
         # The brief carries the argv of the Job that is there, whichever call made it.
         def text(held: Mapping[str, Any]) -> str:
@@ -1009,7 +1100,13 @@ class Launcher:
         self._jobs.delete_secret(name)
         if status is None or status.phase != SUCCEEDED:
             return None
-        reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+        commands = None
+        if MODES.get(state) in (BUILD, FIX):  # the proof commands the lane declares (T1)
+            work = self._lookup(tenant, item)
+            declared = work.lane.repositories.get(work.repository)
+            proof = declared.proof if declared is not None else None
+            commands = {} if proof is None else {"tests": proof.tests, "system": proof.system}
+        reply = outcome_of(state, status.message, self._clock(), stay.get("detail"), commands)
         if MODES.get(state) == REVIEW:
             reply = scoped(reply, self._lookup(tenant, item))
         if reply is not None and reply["outcome"] == CAPACITY:

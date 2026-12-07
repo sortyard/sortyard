@@ -2134,8 +2134,11 @@ def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -
         assert got is not None and got["outcome"] == "unproven", proof
     got = outcome_of("building", result("built", proof=run()), 0.0, building)
     assert got is not None and got["outcome"] == "built"
-    fixing = {"outcomes": ["fixed", "replied", "unproven", "unresolved"], "head": "0" * 40}
-    fixing["findings"] = [{"key": "naming", "text": "t"}]
+    fixing: dict[str, Any] = {
+        "outcomes": ["fixed", "replied", "unproven", "unresolved"],
+        "head": "0" * 40,
+        "findings": [{"key": "naming", "text": "t"}],
+    }
     said = {"codes": "f"}
     red = outcome_of("fixing", result("fixed", answers=said, proof=run(1)), 0.0, fixing)
     assert red is not None and red["outcome"] == "unproven"
@@ -2148,6 +2151,54 @@ def test_only_proof_the_worker_ran_green_on_the_head_moves_a_build_or_fix_on() -
     # A state that does not take unproven (an older table) is judged as before.
     got = outcome_of("fixing-checks", result("fixed"), 0.0, {"outcomes": ["fixed"]})
     assert got is not None and got["outcome"] == "fixed"
+
+
+def test_a_job_that_proves_runs_the_proof_in_a_container_with_no_secret_and_no_workspace() -> None:
+    """T1: the proof runs in a container of its own: no lane secret, no stored credential, not
+    the agent's workspace or the token; it shares only the handoff with the agent and `push`,
+    and its keys volume with `clone`. A Job that does not prove has no such container."""
+    takes = ["built", "no-change", "unproven"]
+    with world() as w:
+        launcher = w.launcher()
+        for item, repository in (("ITEM-1", "walwarden/infra"), ("ITEM-2", "walwarden/app")):
+            w.repositories[item] = repository
+            launcher.launch(call(item, "building", 1, detail={"outcomes": takes}))
+        proving = w.cluster.get("job", job_name(TENANT, "ITEM-1", 1))["spec"]["template"]["spec"]
+        plain = w.cluster.get("job", job_name(TENANT, "ITEM-2", 1))["spec"]["template"]["spec"]
+    containers = {c["name"]: c for c in proving["containers"]}
+    assert list(containers) == ["agent", "proof", "push"]
+    proof = containers["proof"]
+    assert not any("valueFrom" in env for env in proof["env"])
+    assert {m["name"] for m in proof["volumeMounts"]} == {
+        "brief",
+        "handoff",
+        "proofkeys",
+        "proofwork",
+    }
+    mounts = {c["name"]: {m["name"] for m in c["volumeMounts"]} for c in proving["containers"]}
+    assert "handoff" in mounts["agent"] and "proofkeys" not in mounts["agent"]
+    assert {"proofkeys"} <= {m["name"] for m in proving["initContainers"][0]["volumeMounts"]}
+    assert [c["name"] for c in plain["containers"]] == ["agent", "push"]
+
+
+def test_a_proof_of_other_commands_than_the_lane_declares_is_unproven() -> None:
+    """T1: the launcher gives the kernel the commands the lane declares; a proof entry of any
+    other command (or a repository that declares none) is unproven, whatever its exits."""
+    proof = [
+        {"what": "tests", "command": "./test.sh", "exit": 0, "head": HEAD},
+        {"what": "system", "command": "./smoke.sh", "exit": 0, "head": HEAD},
+    ]
+    stay = {"outcomes": ["built", "unproven"]}
+    declared = {"tests": "./test.sh", "system": "./smoke.sh"}
+    message = result("built", proof=proof)
+    assert outcome_of("building", message, 0.0, stay, declared)["outcome"] == "built"  # type: ignore[index]
+    other = {**declared, "tests": "true"}
+    assert outcome_of("building", message, 0.0, stay, other)["outcome"] == "unproven"  # type: ignore[index]
+    assert outcome_of("building", message, 0.0, stay, {})["outcome"] == "unproven"  # type: ignore[index]
+    # A model-printed entry (no exit) is not recorded as proof.
+    printed = [{"what": "tests", "command": "pytest", "output": "ok"}]
+    got = outcome_of("building", result("built", proof=printed), 0.0, stay, declared)
+    assert got is not None and got["detail"]["proof"] == []
 
 
 def test_a_stays_contract_holds_whatever_worker_image_ran_it() -> None:

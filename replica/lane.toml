@@ -16,3 +16,6 @@ ci = "__WORKER_IMAGE__"
 [[repositories]]
 name = "replica/app"
 checks = []
+# The proof the worker runs on each build and fix (T1), in its proof container: the scripted
+# agent's commit is in the checkout, and the change can be read back.
+proof = { tests = "test -n \"$(git ls-files)\" && echo tests ok", system = "git log -1 --format=%H", seconds = 120 }

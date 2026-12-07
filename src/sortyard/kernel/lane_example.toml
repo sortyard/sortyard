@@ -69,7 +69,8 @@ ci = "registry.example/lanes/example-ci@sha256:0123456789abcdef0123456789abcdef0
 # request there must pass before review and merge: left out, the base branch's required checks
 # (and when it requires none, every check that runs); an empty list, the repository runs none.
 # proof gives the commands that prove a build or a fix works (T1): the worker itself, never the
-# model, runs them in a fresh checkout of the head it pushes, inside the lane's worker, and
+# model, runs them in a fresh checkout of the head it pushes, in a container of the Job that holds
+# no secret and cannot see the agent's workspace, and
 # records each one's exit status and the end of its output (masked). tests runs the tests;
 # system starts the changed system and exercises it. Both must exit 0, or the build or fix is
 # unproven and a person decides. seconds bounds the two together (900 when left out). The

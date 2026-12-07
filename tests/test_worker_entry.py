@@ -1723,6 +1723,9 @@ def test_the_worker_runs_the_declared_proof_and_never_reads_a_proof_the_model_pr
     red = proved(tmp_path, "red", said, {**GREEN, "tests": "echo 2 failed; exit 3"})
     assert red["outcome"] == "unproven" and red["head"] == red["remote"]
     assert [p["exit"] for p in red["proof"]] == [3, 0] and red["proof"][0]["output"] == "2 failed\n"
+    # A build that commits nothing is no-change, and the proof that ran is kept on it.
+    nothing = proved(tmp_path, "nothing", "say:" + json.dumps(PROOF), GREEN)
+    assert nothing["outcome"] == "no-change" and [p["exit"] for p in nothing["proof"]] == [1, 0]
     # Asked for proof with no commands declared: nothing the model says makes it proven.
     none = proved(tmp_path, "none", said, None)
     assert none["outcome"] == "unproven" and none["proof"] == []
@@ -1734,20 +1737,26 @@ def test_the_worker_runs_the_declared_proof_and_never_reads_a_proof_the_model_pr
 
 
 def test_the_proof_is_of_the_pushed_commit_alone(tmp_path: pathlib.Path) -> None:
-    """What the agent left uncommitted is not in the proof's checkout; and a proof command that
-    moves the agent's branch makes the proof one of another head than the one pushed: both are
-    unproven."""
+    """What the agent left uncommitted is not in the proof's checkout; each command runs in a
+    checkout of its own (one cannot change what the next proves); and before any command runs
+    the handoff (the bundle, anything the agent put there) and the keys are gone, and no
+    variable of the worker's is in its environment."""
     dirty = proved(
         tmp_path, "dirty", "commit-dirty:a.txt:b.txt", {**GREEN, "tests": "test -f b.txt"}
     )
     assert dirty["outcome"] == "unproven" and dirty["proof"][0]["exit"] == 1
-    sneak = (
-        "cd ../clone && git -c user.name=x -c user.email=x@x commit -q --allow-empty -m sneak"
-        " && echo moved"
+    commit = "git -c user.name=x -c user.email=x@x"
+    meddle = f"echo x > injected.txt && {commit} add . && {commit} commit -qm x && echo meddled"
+    apart_run = {**GREEN, "tests": meddle, "system": "test ! -e injected.txt"}
+    apart = proved(tmp_path, "apart", "commit:a.txt", apart_run)
+    assert [p["exit"] for p in apart["proof"]] == [0, 0] and apart["outcome"] == "built"
+    job = tmp_path / "job-bare"
+    bare = (
+        f'test -z "$(ls -A {job}/handoff)" && test -z "$(ls -A {job}/proofkeys)"'
+        ' && test -z "$(env | grep SORTYARD_)" && echo bare'
     )
-    moved = proved(tmp_path, "moved", "commit:a.txt", {**GREEN, "tests": sneak})
-    assert [p["exit"] for p in moved["proof"]] == [0, 0]
-    assert moved["outcome"] == "unproven" and moved["proof"][0]["head"] != moved["head"]
+    seen_bare = proved(tmp_path, "bare", "commit:a.txt", {**GREEN, "tests": bare})
+    assert seen_bare["proof"][0]["exit"] == 0, seen_bare["proof"][0]["output"]
 
 
 def test_a_proof_is_bounded_in_time_and_left_processes_and_gets_no_credential(
@@ -1794,29 +1803,30 @@ def test_a_fix_asked_for_proof_is_fixed_only_with_it_green(tmp_path: pathlib.Pat
         assert result["answers"]["codes"] == "f" and result["head"] == remote_head(bare, BRANCH)
 
 
-def test_a_sealed_proof_cannot_be_changed_after_the_entry_point_sealed_it(
-    tmp_path: pathlib.Path,
-) -> None:
-    """The proof is sealed with the answer and the status: a sentinel whose proof was turned
-    green (or added, or taken away) after the entry point sealed it is a failed result."""
+def test_a_proof_push_did_not_see_sealed_is_never_read(tmp_path: pathlib.Path) -> None:
+    """The proof is sealed with a key the proof container and `push` alone hold: a result turned
+    green after it was sealed (or written by anyone else) is not read; `push` waits for the
+    sealed one, and reads it once it is there."""
     bare = make_remote(tmp_path)
     job = tmp_path / "job"
     made = brief(bare, "build", agent_command(tmp_path, "commit:a.txt"))
     made.update(proof=True, proof_run={**GREEN, "tests": "exit 1"})
     assert json.loads(run_worker(job, made)[1])["outcome"] == "unproven"
     trusted, _ = worker_env(job, made)
-    sentinel = job / "work" / "agent-done"
-    sealed = json.loads(sentinel.read_text())
-    green = [{**p, "exit": 0} for p in sealed["proof"]]
-    for n, changed in enumerate(({"proof": green}, {"proof": []})):
-        sentinel.write_text(json.dumps({**sealed, **changed}))
-        result = job / f"p{n}.json"
-        status, reported = finish(start_step("push", trusted, result), result)
-        assert (status, reported["outcome"]) == (1, "failed"), changed
-    unsealed = {k: v for k, v in sealed.items() if k != "proof"}
-    sentinel.write_text(json.dumps(unsealed))
-    status, reported = finish(start_step("push", trusted, job / "p9.json"), job / "p9.json")
-    assert (status, reported["outcome"]) == (1, "failed")
+    trusted["SORTYARD_HANDOFF"] = str(job / "handoff")
+    proved_file = job / "handoff" / "proof.json"
+    sealed = json.loads(proved_file.read_text())
+    green = {**sealed, "proof": [{**p, "exit": 0} for p in sealed["proof"]]}
+    proved_file.write_text(json.dumps(green))
+    waiting = start_step("push", trusted, job / "p0.json")
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            waiting.wait(timeout=3)  # the forged one is passed over: still waiting
+        proved_file.write_text(json.dumps(sealed))  # the sealed one appears
+        status, reported = finish(waiting, job / "p0.json")
+    finally:
+        waiting.kill()
+    assert (status, reported["outcome"]) == (0, "unproven")
 
 
 HANDED = [{"key": "naming"}, {"key": "leak", "kind": "security"}, {"key": "order"}]
@@ -1886,12 +1896,12 @@ def test_long_proof_and_many_answers_still_fit_the_termination_message(
         "system": 'python3 -c \'print("x" * 5000 + "TAIL")\'',
         "seconds": 60,
     }
-    result = proved(tmp_path, "long", "commit:a.txt", long)
-    assert result["outcome"] == "built"
+    built = proved(tmp_path, "long", "commit:a.txt", long)
+    assert built["outcome"] == "built"
     # The end of each output is what is kept: where a failure says what failed.
-    assert result["proof"][0]["output"].endswith("END\n")
-    assert result["proof"][1]["output"].endswith("TAIL\n")
-    assert len(result["proof"][0]["command"]) == entry.PROOF_COMMAND
+    assert built["proof"][0]["output"].endswith("END\n")
+    assert built["proof"][1]["output"].endswith("TAIL\n")
+    assert len(built["proof"][0]["command"]) == entry.PROOF_COMMAND
     handed = [{"key": f"{'k' * 75}{n:02}"} for n in range(25)]
     said = {
         f["key"]: {
