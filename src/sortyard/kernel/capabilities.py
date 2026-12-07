@@ -319,3 +319,142 @@ def load(text: str) -> Lane:
 def example_text() -> str:
     """The text of the example lane capability file this package ships."""
     return resources.files("sortyard.kernel").joinpath("lane_example.toml").read_text()
+
+
+# --- the dependency set (plan item G1, I116; SY-DEC-040) ------------------------------------
+#
+# What a lane's work depends on (its default needs, the repositories it pushes to, the secrets
+# it reads, the services it calls, its checking limit) is a definition of kind dependency-set
+# in the registry (`sortyard.definitions`), adopted per workspace or project, versioned and
+# pinned at admission like the state table. The lane file keeps the rest (images, runner pool,
+# resolver, slots, projects) and stays the dependency set of a project that has adopted none.
+# An adopted set replaces those keys of the item's lane, whole: what it does not declare, the
+# item does not have.
+
+#: The keys of a dependency set: the lane file's keys it takes over, and its format version.
+SET_KEYS = frozenset({"version", "defaults", "repositories", "secrets", "services", "check-limit"})
+_SET = "dependency-set"  # how a set's errors name it, where a lane's name its lane
+
+
+@dataclass(frozen=True)
+class DependencySet:
+    """A loaded dependency set: the needs it declares and its items' checking limit."""
+
+    repositories: Mapping[str, Repository]
+    secrets: tuple[str, ...]
+    services: tuple[str, ...]
+    defaults: tuple[Need, ...]
+    check_limit: timedelta | None = None
+
+
+def set_record(text: str) -> dict[str, Any]:
+    """The checked record of a dependency set's TOML text (its keys as data), or
+    `CapabilityError`. `load_set` reads the record back."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise CapabilityError("malformed-file", f"not TOML: {error}") from error
+    load_set(raw)
+    return raw
+
+
+def load_set(raw: Mapping[str, Any]) -> DependencySet:
+    """A dependency set from its record, or `CapabilityError` naming the rule it breaks."""
+    if type(raw.get("version")) is not int or raw["version"] != 1:
+        raise _fail("malformed-file", _SET, f"version must be 1, not {raw.get('version')!r}")
+    unknown = sorted(set(raw) - SET_KEYS)
+    if unknown:
+        raise _fail("unknown-key", _SET, f"unknown keys {unknown} (a set holds {sorted(SET_KEYS)})")
+    secrets = _entries(raw, "secrets", _SET)
+    for secret in secrets:
+        optional = secret.get("optional", False)
+        if not isinstance(optional, bool):
+            raise _fail("malformed-file", _SET, f"secret {secret['name']!r}: optional is a boolean")
+        if optional:
+            why = "is declared optional; a set either reads a secret or does not declare it"
+            raise _fail("no-optional-credentials", _SET, f"secret {secret['name']!r} {why}")
+    repositories: dict[str, Repository] = {}
+    for entry in _entries(raw, "repositories", _SET):
+        workflow_files, where = entry.get("workflow-files", False), f"repository {entry['name']!r}"
+        if not isinstance(workflow_files, bool):
+            raise _fail("malformed-file", _SET, f"{where}: workflow-files is a boolean")
+        checks = entry.get("checks")
+        if checks is not None and not (
+            isinstance(checks, list) and all(isinstance(c, str) and c for c in checks)
+        ):
+            raise _fail("malformed-file", _SET, f"{where}: checks is a list of names")
+        repositories[entry["name"]] = Repository(
+            entry["name"], workflow_files, None if checks is None else tuple(checks)
+        )
+    services = tuple(entry["name"] for entry in _entries(raw, "services", _SET))
+    named = {REPOSITORY: repositories, SECRET: [s["name"] for s in secrets], SERVICE: services}
+    defaults = raw.get("defaults", [])
+    if not isinstance(defaults, list):
+        raise _fail("malformed-file", _SET, "defaults must be a list of needs")
+    needs: dict[Need, None] = {}
+    for text in defaults:
+        need = Need.parse(text)
+        if need.kind not in _UNNAMED and need.name not in named[need.kind]:
+            raise CapabilityError(
+                "undeclared-need", f"{_SET}: defaults name {need.text!r}, which it does not declare"
+            )
+        needs.setdefault(need)
+    return DependencySet(
+        repositories=repositories,
+        secrets=tuple(entry["name"] for entry in secrets),
+        services=services,
+        defaults=tuple(needs),
+        check_limit=_limit(raw, "check-limit", _SET, strict=True),
+    )
+
+
+def with_set(lane: Lane, record: Mapping[str, Any] | None) -> Lane:
+    """The lane an item runs on: `lane` with an adopted dependency set's keys in place of its
+    file's. No set (None, or the empty record of the default): the lane file, as it is."""
+    if not record:
+        return lane
+    dependencies = load_set(record)
+    declared = replace(
+        lane,
+        repositories=dependencies.repositories,
+        secrets=dependencies.secrets,
+        services=dependencies.services,
+        check_limit=dependencies.check_limit,
+        defaults=(),
+    )
+    return replace(
+        declared, defaults=declared.needs_for([WORKER_IMAGE, RUNNER_POOL, *dependencies.defaults])
+    )
+
+
+def _duration(limit: timedelta) -> str:
+    seconds = int(limit.total_seconds())
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def set_text(lane: Lane) -> str:
+    """A lane file's dependencies as the text of a dependency set: what a project adopts as its
+    version 1 to run as the lane file runs it (`with_set(lane, set_record(set_text(lane)))`
+    is `lane`)."""
+
+    def strings(values: Iterable[str]) -> str:
+        return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+
+    lines = ["version = 1"]
+    extra = [n.text for n in lane.defaults if n.kind not in _UNNAMED]
+    lines.append(f"defaults = {strings(extra)}")
+    if lane.check_limit is not None:
+        lines.append(f'check-limit = "{_duration(lane.check_limit)}"')
+    for repository in lane.repositories.values():
+        lines += ["", "[[repositories]]", f'name = "{repository.name}"']
+        if repository.workflow_files:
+            lines.append("workflow-files = true")
+        if repository.checks is not None:
+            lines.append(f"checks = {strings(repository.checks)}")
+    for section, names in (("secrets", lane.secrets), ("services", lane.services)):
+        for name in names:
+            lines += ["", f"[[{section}]]", f'name = "{name}"']
+    return "\n".join(lines) + "\n"

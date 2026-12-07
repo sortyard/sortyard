@@ -50,7 +50,7 @@ import psycopg
 
 from sortyard.engine import Engine, Registry
 from sortyard.kernel import policy as policies
-from sortyard.kernel.capabilities import REPOSITORY, Lane
+from sortyard.kernel.capabilities import REPOSITORY, Lane, with_set
 from sortyard.kernel.item import (
     LIMIT_STATUS,
     PERSON_OWNER,
@@ -65,7 +65,7 @@ from sortyard.kernel.observer import Look, Observer
 from sortyard.kernel.preflight import CAPACITY_NEED, NEED_OWNER, Preflight, Probe, TaskNeeds
 from sortyard.kernel.scheduler import SCHEDULER_OWNER, Scheduler
 from sortyard.kernel.states import StateTable
-from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry
+from sortyard.kernel.store import Connect, Items, ItemSpec, PgGapRegistry, pins_ready
 from sortyard.lane import worker
 from sortyard.lane.github import (
     CI_OWNER,
@@ -136,6 +136,28 @@ class Runtime:
         return Observer(engine, self.items.open_stays, self.looks)
 
 
+#: The dependency set an item pinned at admission (plan item G1; `sortyard.definitions`,
+#: migrations 0021 and 0023): its adopted version's record, by the ref item_spec keeps.
+_PINNED_SET = (
+    "SELECT w.doc -> 'record' FROM sortyard.item_spec AS s JOIN sortyard.workflow AS w"
+    "  ON w.workspace_id = s.workspace_id AND w.kind = 'dependency-set'"
+    " AND w.number = (s.definitions -> 'dependency-set' ->> 'version')::integer"
+    " AND w.project_id IS NOT DISTINCT FROM s.definitions -> 'dependency-set' ->> 'project_id'"
+    " WHERE s.workspace_id = %s AND s.item_id = %s"
+)
+
+
+def pinned_lane(connect: Connect, tenant: str, item: str, lane: Lane) -> Lane:
+    """The lane an item runs on: its lane file, with the dependency set it pinned at admission in
+    place of the file's dependencies. An item that pinned none (the default, or admitted before
+    sets) runs on the lane file, as it always did."""
+    with connect() as conn:
+        if not pins_ready(conn):
+            return lane
+        row = conn.execute(_PINNED_SET, (tenant, item)).fetchone()
+    return with_set(lane, row[0] if row is not None else None)
+
+
 def build(
     *,
     connect: Connect,
@@ -159,17 +181,20 @@ def build(
     secrets alone."""
     items, gaps = Items(connect), PgGapRegistry(connect)
 
+    def lane_of(tenant: str, item: str, spec: ItemSpec) -> Lane:
+        return pinned_lane(connect, tenant, item, lanes[spec.lane])
+
     def needs(tenant: str, item: str) -> TaskNeeds:
         spec = items.spec(tenant, item)
-        return TaskNeeds(lanes[spec.lane], spec.needs)
+        return TaskNeeds(lane_of(tenant, item, spec), spec.needs)
 
     def work(tenant: str, item: str) -> Work:
         spec = items.spec(tenant, item)
-        return Work(lanes[spec.lane], spec.repository, spec.spec, spec.base)
+        return Work(lane_of(tenant, item, spec), spec.repository, spec.spec, spec.base)
 
     def target(tenant: str, item: str) -> Target:
         spec = items.spec(tenant, item)
-        declared = lanes[spec.lane].repositories[spec.repository]
+        declared = lane_of(tenant, item, spec).repositories[spec.repository]
         return Target(spec.repository, spec.base, declared.workflow_files, declared.checks)
 
     preflight = Preflight(

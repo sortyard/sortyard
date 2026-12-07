@@ -1674,7 +1674,9 @@ class Workflow(Model):
     """One adopted version of a workflow definition in the definition registry (owner intent I112;
     DECISIONS.md SY-DEC-040): the item state table (`state-table`, the format of
     src/sortyard/kernel/item_states.toml) or the decision policy its decision step consults
-    (`decision-policy`, the format of decision_policy.toml), in the scope of a workspace or, with
+    (`decision-policy`, the format of decision_policy.toml), or the dependencies a lane's work
+    runs with (`dependency-set`: the lane capability file's defaults, repositories, secrets,
+    services and check-limit; plan item G1, migration 0023), in the scope of a workspace or, with
     project_id, of one project. `text` is the TOML as adopted; `record` is the checked record the
     item workflow runs on. Versions are numbered per scope and kind from 1 and are never changed.
     A project resolves to its latest version, else its workspace's, else the image's file. An
@@ -1696,7 +1698,7 @@ class Workflow(Model):
     content_hash: str | None = None
     #: Where the version was materialised from (§5.1: git mode or DB-only mode).
     source: Literal["git", "db"] | None = None
-    kind: Literal["state-table", "decision-policy"]
+    kind: Literal["state-table", "decision-policy", "dependency-set"]
     #: What the definition is of. The first slice has one: `item`, the delivery item's state table
     #: and its decision policy.
     name: str | None = None

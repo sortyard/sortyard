@@ -36,11 +36,17 @@ from psycopg.types.json import Jsonb
 
 from sortyard.api import store
 from sortyard.api.store import Conn, Doc
-from sortyard.kernel import item, policy, states
+from sortyard.kernel import capabilities, item, policy, states
 from sortyard.lane.worker import MODES
 
 STATE_TABLE, DECISION_POLICY = "state-table", "decision-policy"
+#: What a lane's work depends on (plan item G1, I116; migration 0023): the lane file's defaults,
+#: repositories, secrets, services and check-limit, adopted per workspace or project. Its default
+#: is the item's lane file itself (an empty record): nothing changes until a set is adopted.
+DEPENDENCY_SET = "dependency-set"
 KINDS = (STATE_TABLE, DECISION_POLICY)
+#: Every kind the registry stores and admission pins. The API serves KINDS.
+ALL_KINDS = (*KINDS, DEPENDENCY_SET)
 #: The states every stored table keeps, with their owners: the slice limit (SY-DEC-040).
 GUARDED = ("checking", "reviewing", "fixing")
 #: The rules levels a stored table is admitted from: every level the workflow reads.
@@ -259,14 +265,19 @@ def check(
     breaks none. `levels` are the state-table rules levels accepted: those a table may be adopted
     at (`adoptable()`, the default), or, for a stored table checked again at admission, `READ`."""
     levels = adoptable() if levels is None else levels
-    if kind not in KINDS:
-        raise ValueError(f"kind is one of {list(KINDS)}")
+    if kind not in ALL_KINDS:
+        raise ValueError(f"kind is one of {list(ALL_KINDS)}")
     if not isinstance(text, str) or not text.strip():
         return ["the definition is empty"], None
     if "\x00" in text:
         return ["the definition holds a NUL character, which cannot be stored"], None
     if kind == STATE_TABLE:
         found, record = _table_errors(text, levels)
+    elif kind == DEPENDENCY_SET:
+        try:
+            found, record = [], capabilities.set_record(text)
+        except capabilities.CapabilityError as error:
+            found, record = [str(error)], None
     else:
         found = policy.errors(text)
         record = None if found else _policy_record(policy.load(text))
@@ -281,6 +292,8 @@ def image_text(kind: str) -> str:
     else the image's."""
     if kind == STATE_TABLE:
         return states.shipped_text()
+    if kind == DEPENDENCY_SET:  # the item's lane file is the set: nothing of the registry's
+        return ""
     configured = os.environ.get("SORTYARD_DECISION_POLICY")
     if configured:
         return pathlib.Path(configured).read_text()
@@ -291,6 +304,8 @@ def default(kind: str) -> Definition:
     """The default definition of `kind`: the file the image ships (the deployment's own decision
     policy, when it configures one), as it is."""
     text = image_text(kind)
+    if kind == DEPENDENCY_SET:
+        return Definition(kind, "default", None, None, text, {})
     record = (
         states.to_record(states.load(text))
         if kind == STATE_TABLE
@@ -454,3 +469,10 @@ def table_of(definition: Definition) -> states.StateTable:
 def policy_of(definition: Definition) -> policy.Policy:
     assert definition.kind == DECISION_POLICY
     return policy.from_record(definition.record)
+
+
+def lane_of(lane: capabilities.Lane, definition: Definition) -> capabilities.Lane:
+    """The lane an item runs on under a dependency-set definition: the lane file, its
+    dependencies replaced by an adopted set's (the default's empty record replaces nothing)."""
+    assert definition.kind == DEPENDENCY_SET
+    return capabilities.with_set(lane, definition.record)
