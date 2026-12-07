@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pathlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -25,6 +26,7 @@ from sortyard.services import worker as entry
 from tests.test_item_workflow import Fakes, kernel, stopped_or_merged
 from tests.test_lane_github import LANE, REPO, TENANT, World
 from tests.test_red_carries_failure import LOG, TEST, Looks, OnGitHub, world
+from tests.worker_harness import agent_command, make_remote, remote_head, run_worker
 
 TABLE = load(shipped_text())
 H = "a" * 40
@@ -194,3 +196,26 @@ def test_the_fixer_is_asked_for_and_the_worker_reads_an_unrelated_failure_answer
     older = {**stay, "outcomes": ["fixed", "no-change", "stuck"]}
     made = brief(FIX, Work(LANE, REPO, {"outcome": "o"}), {**CALL, "detail": older}, config)
     assert "unrelated" not in made
+
+
+def test_an_unrelated_failure_answer_beside_a_commit_is_not_dropped(tmp_path: pathlib.Path) -> None:
+    """A fixer that commits a fix for one failed check and answers another unrelated-failure:
+    the commit is pushed, and the result is unrelated-failure on the pushed head, so a person
+    decides with both outputs rather than the answer being lost as fixed."""
+    from tests.test_worker_entry import brief as job
+    from tests.test_worker_entry import push_branch
+
+    bare = make_remote(tmp_path)
+    before = push_branch(tmp_path, bare, "feature.txt")
+    said = {"answers": {"lint": {"answer": UNRELATED, "reason": "red on main too"}}}
+    agent = agent_command(tmp_path, "commit-say:fix.txt:" + json.dumps(said))
+    status, text = run_worker(tmp_path / "job", job(bare, "fix", agent, unrelated=["test", "lint"]))
+    assert status == 0, text
+    result = json.loads(text)
+    pushed = remote_head(bare, "sortyard/ITEM-7")
+    assert pushed is not None and pushed != before
+    assert result == {
+        "outcome": UNRELATED,
+        "head": pushed,
+        "answers": {"codes": "-,u", "reasons": {"1": "red on main too"}},
+    }

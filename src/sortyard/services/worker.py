@@ -1018,7 +1018,7 @@ def _fixed_result(
 
 
 def _unrelated_result(brief: Mapping[str, Any], answer: str, head: str) -> dict[str, Any] | None:
-    """A failing check's fix that committed nothing and answered a failed check the brief handed
+    """A failing check's fix (with a commit or not) that answered a failed check the brief handed
     (`unrelated`) unrelated-failure with a reason (sy-red-on-base): its result, the answers by
     index in the brief's order ("u", or "-" for a check not so answered) and their reasons, cut
     to fit the termination message. None when the brief hands none or none is so answered."""
@@ -1106,6 +1106,10 @@ def push(brief: Mapping[str, Any], work: pathlib.Path, state: pathlib.Path) -> d
         )
     if mode == "build":
         return _built(brief, answer, head)
+    if unrelated := _unrelated_result(brief, answer, head):
+        # A check answered unrelated-failure beside a commit (for another check, say): the
+        # commit is pushed, and the answer is not dropped: a person decides (sy-red-on-base).
+        return unrelated
     return _fixed_result(brief, answer, head, True) or {"outcome": "fixed", "head": head}
 
 
