@@ -1,8 +1,9 @@
 """The definition registry's API (SY-DEC-040 first slice entry 2, sy-definitions-registry-api).
 
-A workspace or a project reads, checks and adopts its item state table (`state-table`) and its
-decision policy (`decision-policy`) here; `sortyard.definitions` holds the rules and the store.
-Every console action on a definition is one of these operations (SY-DEC-036 API-first rule 1).
+A workspace or a project reads, checks and adopts its item state table (`state-table`), its
+decision policy (`decision-policy`) and its dependency set (`dependency-set`, plan item G1)
+here; `sortyard.definitions` holds the rules and the store. Every console action on a definition
+is one of these operations (SY-DEC-036 API-first rule 1).
 
 Scope is the `project_id` query parameter on reads and the body's `project_id` on an adoption:
 absent, the workspace's own definition. A project-confined token reads and adopts only for its
