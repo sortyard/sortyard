@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.capabilities import (
     IN_WORKER,
     REPOSITORY,
@@ -188,6 +189,8 @@ class Work:
     repository: str
     spec: Mapping[str, Any]
     base: str = "main"
+    #: The repositories (and paths) the item may change (plan item X1); None: its repository.
+    scope: Mapping[str, Any] | None = None
 
 
 # From (tenant, item) to the item's work.
@@ -395,7 +398,19 @@ def brief(
             + "); follow it within the spec:",
             json.dumps(detail["direction"]),
         ]
+    if mode in (FIX, REVIEW):  # the scope it may change (plan item X1), which both are told
+        made["scope"] = scopes.of(work.scope, work.repository)
+        lines.append(
+            scopes.said(made["scope"])
+            + (
+                " Report each finding's anchor: the repository and the file the change it asks "
+                "for belongs in."
+                if mode == REVIEW
+                else " Change nothing outside it."
+            )
+        )
     if mode == FIX:
+        detail.pop("noticed", None)  # outside the scope: recorded, never the fixer's
         made["finding"] = detail
         no_run = str(detail.get("finding", "")).startswith(NO_RUN)
         answering = "replied" in takes and isinstance(detail.get("findings"), list)
@@ -481,11 +496,13 @@ def brief(
             "budgets are not findings (SY-DEC-026). End your answer with one line holding a single "
             "JSON object:",
             '{"verdict":"verify","fixed":{"<recorded key>":true or false},"new":[{"key":"<a short '
-            'stable name>","text":"<what is wrong and where>","kind":"<kind>"}],"evidence":["<each '
+            'stable name>","text":"<what is wrong and where>","kind":"<kind>","repository":'
+            '"<owner/name>","file":"<path in it>"}],"evidence":["<each '
             'command you ran and what it showed>"]}; a recorded key left out is not fixed.'
             if verify
             else '{"verdict":"findings","findings":[{"key":"<a short stable name for the finding>",'
-            '"text":"<what is wrong and where>","kind":"<kind>"}]}, most important first, each '
+            '"text":"<what is wrong and where>","kind":"<kind>","repository":"<owner/name>",'
+            '"file":"<path in it>"}]}, most important first, each '
             f'of kind {named} when it is one (those block) or "other"; or {{"verdict":"approve",'
             '"checked":["<each finding you looked for and ruled out>"],"evidence":["<each command '
             'you ran and what it showed>"]}. An approve without both lists is not an approval.',
@@ -608,6 +625,32 @@ def manifest(
             "template": {"metadata": {"labels": labels}, "spec": pod},
         },
     }
+
+
+def scoped(reply: Payload | None, work: Work | None) -> Payload | None:
+    """A review's reply with the findings anchored outside the item's scope taken out (plan
+    item X1, judged here, never by the reviewer): kept as `noticed` (a verify report's as
+    `outside`), they block nothing and never reach the fixer. A review whose findings are all
+    outside is approved. Any other reply as it is."""
+    if reply is None or work is None:
+        return reply
+    detail = dict(reply.get("detail") or {})
+    scope = scopes.of(work.scope, work.repository)
+    if isinstance(detail.get("new"), list):  # a verify report: the workflow judges the rest
+        kept, outside = scopes.split(scope, work.repository, detail["new"])
+        if outside:
+            detail.update(new=kept, outside=outside)
+        return {**reply, "detail": detail}
+    if reply.get("outcome") != "findings" or not isinstance(detail.get("findings"), list):
+        return reply
+    kept, outside = scopes.split(scope, work.repository, detail["findings"])
+    if not outside:
+        return reply
+    if not kept:
+        approved = {k: detail[k] for k in ("head", "dropped") if k in detail}
+        return {"outcome": "approved", "detail": {**approved, "noticed": outside}}
+    detail.update(findings=kept, finding=kept[0]["key"], noticed=outside)
+    return {**reply, "detail": detail}
 
 
 def outcome_of(state: str, message: str, now: float, stay: Any = None) -> Payload | None:
@@ -855,6 +898,8 @@ class Launcher:
         if status is None or status.phase != SUCCEEDED:
             return None
         reply = outcome_of(state, status.message, self._clock(), stay.get("detail"))
+        if MODES.get(state) == REVIEW:
+            reply = scoped(reply, self._lookup(tenant, item))
         if reply is not None and reply["outcome"] == CAPACITY:
             return self._failover(stay, name, dict(reply["detail"]))
         return reply

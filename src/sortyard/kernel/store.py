@@ -15,12 +15,13 @@ Nothing here is held in a process: a kernel service that restarts reads all of i
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, field
 from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
 
+from sortyard.kernel import scope as scopes
 from sortyard.kernel.preflight import GapItem, ProbeRecord
 
 Conn = psycopg.Connection[Any]
@@ -47,6 +48,7 @@ def pins_ready(conn: Conn) -> bool:
 
 _INPUTS_READY = False
 _DURATIONS_READY = False
+_SCOPE_READY = False
 
 #: How many of a check's latest runs, and of how many days back, its checking limit is from; and
 #: the base branch's latest heads whose checks are the ones that count.
@@ -110,6 +112,27 @@ def _names(names: Collection[str] | None) -> list[str] | None:
     return None if names is None else sorted(names)
 
 
+def scope_ready(conn: Conn) -> bool:
+    """Whether admission records an item's scope (migration 0025, item_spec's `scope`); once
+    seen, kept."""
+    global _SCOPE_READY
+    if not _SCOPE_READY:
+        row = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema ="
+            " 'sortyard' AND table_name = 'item_spec' AND column_name = 'scope')"
+        ).fetchone()
+        _SCOPE_READY = bool(row and row[0])
+    return _SCOPE_READY
+
+
+def scope_of(alias: str, ready: bool) -> str:
+    """The SQL of an item's scope of now, `alias` its item_spec and `v` its latest input
+    version (`latest_input`): that version's (null: cleared), else what it was admitted with.
+    Null means its own repository (sortyard.scope.of)."""
+    admitted = f"{alias}.scope" if ready else "NULL::jsonb"
+    return f"CASE WHEN v.version IS NULL THEN {admitted} ELSE v.scope END"
+
+
 def inputs_ready(conn: Conn) -> bool:
     """Whether the database holds amended input versions (migration 0022, `sortyard.item_input`).
     Until then an item's inputs are what it was admitted with, as in the release before; once
@@ -154,6 +177,8 @@ class ItemSpec:
     base: str
     needs: tuple[str, ...]
     spec: Mapping[str, Any]
+    #: The repositories and paths it may change of now (plan item X1), never None.
+    scope: Mapping[str, Any] = field(default_factory=dict)
 
 
 class Items:
@@ -164,7 +189,8 @@ class Items:
         """The item's spec, or `LookupError` for an item that was not admitted with one."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec)"
+                "SELECT i.title, s.lane, s.repository, s.base, s.needs, COALESCE(v.spec, s.spec),"
+                f" {scope_of('s', scope_ready(conn))}"
                 " FROM sortyard.item_spec AS s JOIN sortyard.item AS i"
                 "   ON (i.workspace_id, i.id) = (s.workspace_id, s.item_id)"
                 f"{latest_input('s', inputs_ready(conn))}"
@@ -173,7 +199,8 @@ class Items:
             ).fetchone()
         if row is None:
             raise LookupError(f"item {item!r} of {tenant!r} has no spec: it was not admitted")
-        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5])
+        scope = scopes.of(row[6], row[2])
+        return ItemSpec(tenant, item, row[0], row[1], row[2], row[3], tuple(row[4]), row[5], scope)
 
     def open_stays(self) -> list[dict[str, Any]]:
         """Every open stay, oldest item first, shaped as the owner's call was: tenant, item,
