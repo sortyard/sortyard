@@ -34,7 +34,7 @@ from sortyard import telemetry
 from sortyard.api import auth
 from sortyard.lane.jobs import BRIEF_KEY, FAILED, RUNNING, SUCCEEDED, JobsError, JobStatus
 from sortyard.lane.worker import item_label
-from sortyard.services.kernel_telemetry import KernelTelemetry
+from sortyard.services.kernel_telemetry import _OWE_WRITERS, KernelTelemetry
 from sortyard.telemetry import Registry, Tracer, serve_metrics
 from tests.api_harness import ITEM, OTHER_WS, WS, role_binding, running_api
 from tests.pg import requires_postgres
@@ -2173,8 +2173,8 @@ def test_a_cleanup_whose_owed_writer_gets_no_thread_still_owes_before_deleting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The delete threads took the last thread slots: the owed writer's thread is refused, and
-    the owed rows are written on the cleanup's own thread, still before the ended Job is
-    deleted, so a kernel stopped before counting it loses no count."""
+    is started again once the Secret deletes are tried, still before the ended Job is deleted,
+    so a kernel stopped before counting it loses no count."""
     ledger = FakeLedger()
     connect: Any = ledger
     label = item_label("ws-a", "ITEM-9")
@@ -2195,7 +2195,7 @@ def test_a_cleanup_whose_owed_writer_gets_no_thread_still_owes_before_deleting(
     refused: list[str] = []
 
     def start(thread: threading.Thread) -> None:
-        if thread.name == "job-owe":
+        if thread.name == "job-owe" and not refused:
             refused.append(thread.name)
             raise RuntimeError("can't start new thread")
         real_start(thread)
@@ -2212,6 +2212,48 @@ def test_a_cleanup_whose_owed_writer_gets_no_thread_still_owes_before_deleting(
     restarted.recount_jobs(connect)
     assert (
         restarted.job_outcomes.value(
+            **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("error", [RuntimeError, MemoryError])
+def test_a_cleanup_whose_owed_writer_never_gets_a_thread_writes_nothing_inline(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    """The owed writer's thread is refused every time (whatever the error): the cleanup never
+    writes the owed rows on its own thread (a database that does not answer would hold its
+    deletes past the bounded wait), gives the writer's permit back, and counts the Job here."""
+    ledger = FakeLedger()
+    connect: Any = ledger
+    label = item_label("ws-a", "ITEM-9")
+    name = f"sy-{label}-3"
+    ledger.stages[3] = "building"
+    telemetry = KernelTelemetry()
+    jobs = FakeJobs()
+    jobs.jobs[name] = JobStatus(FAILED, reason="BackoffLimitExceeded")
+    real_start = threading.Thread.start
+    refused: list[str] = []
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == "job-owe":
+            refused.append(thread.name)
+            raise error("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    counted = telemetry.jobs(jobs)  # type: ignore[arg-type]
+    stay = {"tenant": "ws-a", "item": "ITEM-9", "state": "fixing", "dispatch": 5}
+    telemetry._owner("worker-launcher", lambda s: counted.delete_earlier(label, 5), connect)(stay)
+    assert len(refused) == 2
+    assert not ledger.jobs_owed
+    assert not jobs.jobs
+    for _ in range(_OWE_WRITERS):
+        assert telemetry._writers.acquire(False)  # every permit given back
+    assert telemetry.settled(5)
+    assert (
+        telemetry.job_outcomes.value(
             **WHERE, stage="building", outcome="failed", reason="BackoffLimitExceeded"
         )
         == 1

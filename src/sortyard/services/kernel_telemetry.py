@@ -851,22 +851,30 @@ class KernelTelemetry:
                     self._writers.release()
                     owing.settle(done)
 
-            try:
-                threading.Thread(target=write, name="job-owe", daemon=True).start()
-                inline = False
-            except RuntimeError:
-                # No thread to be had (the delete threads took the last slots): the write runs
-                # on the calling thread once `finish` is called, still before any of these
-                # Jobs is deleted, so no outcome is left unwritten for want of a thread.
-                log.warning("owed rows of %s written on the cleanup's thread", stay["item"])
-                inline = True
+            def start() -> bool:
+                try:
+                    threading.Thread(target=write, name="job-owe", daemon=True).start()
+                except Exception:  # no thread to be had (a resource limit, memory): not started
+                    log.warning("no thread for the owed rows of %s", stay["item"], exc_info=True)
+                    return False
+                return True
+
+            started = start()
             began = time.monotonic()
 
             def finish() -> None:
                 nonlocal began
-                if inline:
+                if not started:
+                    # The delete threads took the last slots: tried again once the Secret
+                    # deletes are, still on a thread of its own, so the write is held to the
+                    # same bounded wait (never run on the cleanup's thread, where a database
+                    # that does not answer would hold the deletes past it). Refused again, no
+                    # write is made: the permit is given back and each Job is counted here.
                     began = time.monotonic()
-                    write()
+                    if not start():
+                        self._writers.release()
+                        owing.settle(False)
+                        began -= OWE_SECONDS
                 owed = stay.get("_owed")
                 left = max(0.0, OWE_SECONDS - (time.monotonic() - began))
                 if written.wait(left) and isinstance(owed, set):
@@ -1598,8 +1606,9 @@ class _CountedJobs:
         ended Jobs' owed write to the ledger (`owe_begin`) starts once the delete threads have
         (so it takes no thread slot a delete would have had) and before any delete runs on the
         calling thread, on a thread of its own, so no delete, stalled or not, holds it; when the
-        delete threads took the last slots, it runs on the calling thread once the Secret deletes
-        are tried, still before any ended Job is deleted, so no outcome goes unwritten. Once
+        delete threads took the last slots, its thread is tried again once the Secret deletes
+        are, still before any ended Job is deleted (never run on the calling thread, where a
+        database that does not answer would hold the deletes past the bounded wait). Once
         every Secret's delete has been tried (the running Jobs' deletes are not waited for), it
         is waited for a bounded time, and only then are those Jobs, which run nothing, deleted
         (again on those threads): a kernel that stops before counting them leaves them to the
