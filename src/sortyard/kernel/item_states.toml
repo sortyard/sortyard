@@ -15,10 +15,11 @@
 #   fixing              one fix round. The fixer answers every finding: fixed (committed this
 #                       round), already-fixed or stale (with the code that does it), disagree
 #                       (why), conflicts-with (the other finding). A commit is fixed, answers
-#                       alone are replied; both go to checking-after-fix. A finding without a
-#                       valid answer, or a security or data-loss finding not fixed, already fixed
-#                       or stale, is unresolved: a person decides. Every other answer is recorded
-#                       on the item and does not block.
+#                       alone are replied; both go to checking-after-fix. Only a security or
+#                       data-loss finding not fixed, already fixed or stale (answered so, or not
+#                       answered) is unresolved: a person decides (I118). Every other answer, and
+#                       an unanswered finding of another kind ("-"), is recorded on the item and
+#                       does not block.
 #   checking-after-fix  CI after the fix. Green: merging, no second review. Red: fixing.
 #                       Red is a red head with its failed tests and their output read: a red head
 #                       whose output the CI adapter cannot read is looked at once more, then is
